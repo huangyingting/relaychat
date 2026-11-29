@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="1000" viewBox="0 0 1220 1000">
+  <title>RelayChat 自有界面低保真设计</title>
+  <desc>六个示意页面：在线会话、NIP-17 私聊、附近频道、附近私聊、通话和设置。不是运行截图。</desc>
+  <style>
+    text{font-family:system-ui,sans-serif;fill:#17212b;font-size:15px}
+    .title{font-size:21px;font-weight:700}.small{font-size:13px;fill:#526171}
+    .phone{fill:#fff;stroke:#b7c2cd;stroke-width:2}.card{fill:#f1f4f7}
+    .online{fill:#2157a8}.nearby{fill:#126b50}.white{fill:#fff}
+    .bubble{fill:#e4efff}.local{fill:#e0f1e9}.rule{stroke:#dce3e9}
+  </style>
+  <rect width="1220" height="1000" fill="#f6f8fa"/>
+  <text x="35" y="36" class="title">RelayChat UI wireframes — 设计示意 / 非运行截图</text>
+  <g transform="translate(35 65)">
+    <rect width="350" height="410" rx="18" class="phone"/>
+    <text x="20" y="38" class="title">聊天</text><text x="222" y="36">搜索　新建</text>
+    <rect x="16" y="55" width="318" height="30" rx="8" class="card"/>
+    <text x="26" y="76" class="small">Nostr · relay 已连接 / 正在同步</text>
+    <text x="22" y="115">邀请 (2)</text><line x1="16" y1="130" x2="334" y2="130" class="rule"/>
+    <text x="22" y="162">团队</text><text x="208" y="162" class="small">MLS · 私密 · 3</text>
+    <text x="22" y="189" class="small">MLS 配对/恢复后查看历史</text>
+    <line x1="16" y1="207" x2="334" y2="207" class="rule"/>
+    <text x="22" y="236">林</text><text x="225" y="236" class="small">NIP-17</text>
+    <text x="22" y="261" class="small">回复、附件、回执按协议支持</text>
+    <line x1="16" y1="280" x2="334" y2="280" class="rule"/>
+    <text x="22" y="309">公开社区</text><text x="225" y="309" class="small">公开</text>
+    <text x="22" y="334" class="small">与私密群明确区分</text>
+    <rect x="0" y="362" width="350" height="48" rx="12" class="card"/>
+    <text x="22" y="392">聊天　附近　联系人　设置</text>
+  </g>
+  <g transform="translate(435 65)">
+    <rect width="350" height="410" rx="18" class="phone"/>
+    <text x="20" y="38" class="title">〈 林</text><text x="180" y="36">NIP-17 / 私密</text>
+    <text x="20" y="68" class="small">公钥已核对 · 通话能力待实际协商</text>
+    <line x1="16" y1="84" x2="334" y2="84" class="rule"/>
+    <rect x="95" y="110" width="230" height="62" rx="12" class="bubble"/>
+    <text x="111" y="140">下一次会议几点？</text>
+    <text x="116" y="190" class="small">已被服务器接受，不是送达证明</text>
+    <rect x="20" y="221" width="220" height="60" rx="12" class="card"/>
+    <text x="35" y="255">10 点，可以吗？</text>
+    <text x="20" y="326" class="small">断网：保留草稿 / 待联网发送</text>
+    <rect x="14" y="355" width="322" height="40" rx="10" class="card"/>
+    <text x="26" y="382">＋　输入消息...　　　　发送</text>
+  </g>
+  <g transform="translate(835 65)">
+    <rect width="350" height="410" rx="18" class="phone"/>
+    <text x="20" y="38" class="title">附近</text><text x="238" y="36">广播开关</text>
+    <rect x="16" y="55" width="318" height="42" rx="8" class="local"/>
+    <text x="26" y="82">无需互联网 · 需要 Bluetooth</text>
+    <text x="22" y="126">公开频道：范围内其他设备可见</text>
+    <line x1="16" y1="145" x2="334" y2="145" class="rule"/>
+    <text x="22" y="178">小舟</text><text x="140" y="178" class="small">直连 · Noise 已认证</text>
+    <text x="22" y="217">山</text><text x="140" y="217" class="small">多跳 · 未核对指纹</text>
+    <rect x="18" y="253" width="146" height="36" rx="8" class="nearby"/>
+    <text x="35" y="277" class="white">开启扫描</text>
+    <text x="188" y="277">权限设置</text>
+    <text x="22" y="326" class="small">待发 2 · 过期 1 · 后台最尽力</text>
+    <rect x="0" y="362" width="350" height="48" rx="12" class="card"/>
+    <text x="22" y="392">聊天　附近　联系人　设置</text>
+  </g>
+  <g transform="translate(35 525)">
+    <rect width="350" height="410" rx="18" class="phone"/>
+    <text x="20" y="38" class="title">〈 小舟</text><text x="160" y="36">Nearby / 私密</text>
+    <text x="20" y="68" class="small">Noise 已建立 · 指纹仍需双方核对</text>
+    <rect x="16" y="84" width="318" height="38" rx="8" class="local"/>
+    <text x="28" y="109">核对二维码　　查看身份详情</text>
+    <rect x="20" y="150" width="190" height="52" rx="12" class="card"/>
+    <text x="35" y="182">这里能收到吗？</text>
+    <rect x="91" y="228" width="234" height="56" rx="12" class="local"/>
+    <text x="107" y="260">等待远端确认...</text>
+    <text x="20" y="317" class="small">中断后留在本机队列，不自动上传</text>
+    <text x="20" y="345" class="small">RelayMesh: 120 / 4096 UTF-8 bytes</text>
+    <rect x="14" y="357" width="322" height="38" rx="10" class="card"/>
+    <text x="26" y="382">输入...　　　　　　　　发送</text>
+  </g>
+  <g transform="translate(435 525)">
+    <rect width="350" height="410" rx="18" class="phone"/>
+    <text x="20" y="38" class="title">群通话</text><text x="225" y="36">RelayChat</text>
+    <text x="20" y="69" class="small">连接中 · 验证媒体能力后才标加密</text>
+    <rect x="18" y="89" width="314" height="176" rx="12" class="card"/>
+    <text x="90" y="181">远端画面 / 头像占位</text>
+    <rect x="236" y="208" width="86" height="66" rx="10" class="bubble"/>
+    <text x="253" y="247" class="small">自己</text>
+    <text x="22" y="302" class="small">受众：已授权房间成员</text>
+    <text x="22" y="329" class="small">断网：正在重连，保留结束按钮</text>
+    <rect x="16" y="353" width="318" height="42" rx="10" class="card"/>
+    <text x="29" y="380">静音　镜头　音频　结束</text>
+  </g>
+  <g transform="translate(835 525)">
+    <rect width="350" height="410" rx="18" class="phone"/>
+    <text x="20" y="38" class="title">设置与安全</text>
+    <text x="22" y="84">Nostr 身份：npub...</text>
+    <text x="22" y="121">MLS 设备：配对 / 停用</text>
+    <text x="22" y="158">附近身份：指纹 / 绑定撤销</text>
+    <text x="22" y="195">辅助 API 会话：单独停用</text>
+    <text x="22" y="232">Courier：默认关闭</text>
+    <text x="22" y="269">通知预览：仅数量</text>
+    <text x="22" y="306">缓存 / 恢复 / 清除本机</text>
+    <text x="22" y="339" class="small">本机清除不代表全网擦除</text>
+    <rect x="0" y="362" width="350" height="48" rx="12" class="card"/>
+    <text x="22" y="392">聊天　附近　联系人　设置</text>
+  </g>
+  <text x="35" y="973" class="small">BitChat compatibility 的私信上限单独显示为 255 UTF-8 bytes；未通过真机互通测试不启用。</text>
+</svg>

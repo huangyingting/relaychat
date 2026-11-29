@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Validate design artifacts, not service implementations or cryptography."""
+
+import json
+import re
+import sqlite3
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
+from openapi_spec_validator import validate
+from pglast import parse_sql
+
+ROOT = Path(__file__).resolve().parents[1]
+METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
+
+
+def local_ref(document, ref):
+    if not ref.startswith("#/"):
+        raise ValueError(f"External schema reference is not supported: {ref}")
+    value = document
+    for part in ref[2:].split("/"):
+        value = value[part.replace("~1", "/").replace("~0", "~")]
+    return value
+
+
+def walk(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from walk(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from walk(child)
+
+
+def schema_validator(document, schema):
+    root = {
+        "allOf": [schema],
+        "components": document.get("components", {}),
+        "$defs": document.get("$defs", {}),
+    }
+    return Draft202012Validator(root, format_checker=FormatChecker())
+
+
+def validate_openapi(path):
+    document = yaml.safe_load(path.read_text())
+    validate(document)
+    operation_ids = []
+    for node in walk(document):
+        if "$ref" in node:
+            local_ref(document, node["$ref"])
+    for route, path_item in document["paths"].items():
+        for method, operation in path_item.items():
+            if method not in METHODS:
+                continue
+            operation_ids.append(operation["operationId"])
+            parameters = path_item.get("parameters", []) + operation.get("parameters", [])
+            parameters = [
+                local_ref(document, p["$ref"]) if "$ref" in p else p
+                for p in parameters
+            ]
+            declared = {p["name"] for p in parameters if p["in"] == "path" and p["required"]}
+            if declared != set(re.findall(r"\{([^}]+)\}", route)):
+                raise ValueError(f"Path parameter mismatch: {method} {route}")
+            for requirement in operation.get("security", document.get("security", [])):
+                for name in requirement:
+                    if name not in document["components"]["securitySchemes"]:
+                        raise ValueError(f"Undefined security scheme: {name}")
+    if len(operation_ids) != len(set(operation_ids)):
+        raise ValueError(f"Duplicate operationId in {path.name}")
+    for schema in document["components"]["schemas"].values():
+        Draft202012Validator.check_schema(schema)
+        for example in schema.get("examples", []):
+            schema_validator(document, schema).validate(example)
+    return operation_ids
+
+
+def validate_links(root):
+    paths = list((root / "docs/design").glob("*.md"))
+    paths += [root / "README.md", root / "docs/architecture.zh-CN.md"]
+    for path in paths:
+        for target in re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", path.read_text()):
+            parsed = urlsplit(target)
+            if parsed.scheme or parsed.netloc or not parsed.path:
+                continue
+            resolved = (path.parent / unquote(parsed.path)).resolve()
+            if not resolved.is_relative_to(root.resolve()) or not resolved.exists():
+                raise ValueError(f"Broken local link in {path.relative_to(root)}: {target}")
+        for target in re.findall(r"`((?:api|schema|research|tools)/[^`\s]+\.(?:json|yaml|sql|py|txt))`", path.read_text()):
+            if not (root / target).is_file():
+                raise ValueError(f"Missing contract in {path.relative_to(root)}: {target}")
+
+
+def validate_design(root=ROOT):
+    failures = []
+
+    def check(name, action):
+        try:
+            action()
+        except Exception as error:
+            failures.append(f"{name}: {error}")
+
+    check("documentation links", lambda: validate_links(root))
+    for path in [*sorted((root / "api").glob("*.json")), root / "research/decentralized-offline-evaluation.json"]:
+        check(str(path.relative_to(root)), lambda path=path: json.loads(path.read_text()))
+    operation_ids = []
+    for path in sorted((root / "api").glob("*.openapi.yaml")):
+        check(path.name, lambda path=path: operation_ids.extend(validate_openapi(path)))
+    if len(operation_ids) != len(set(operation_ids)):
+        failures.append("OpenAPI operationIds overlap across services")
+
+    def sqlite_schema():
+        with sqlite3.connect(":memory:") as database:
+            database.executescript((root / "schema/client.sql").read_text())
+            if database.execute("PRAGMA foreign_key_check").fetchall():
+                raise ValueError("SQLite foreign key errors")
+
+    check("SQLite migration", sqlite_schema)
+    for name in ["services.sql", "calls.sql"]:
+        check(f"PostgreSQL syntax {name}", lambda name=name: parse_sql((root / "schema" / name).read_text()))
+
+    def native_contract():
+        schema = json.loads((root / "api/native-types.schema.json").read_text())
+        Draft202012Validator.check_schema(schema)
+        for node in walk(schema):
+            if "$ref" in node:
+                local_ref(schema, node["$ref"])
+        bridge = json.loads((root / "api/native-bridge.json").read_text())
+        ids = [command["id"] for command in bridge["commands"]]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate native command")
+        for command in bridge["commands"]:
+            if command["plane"] not in [*bridge["planes"], "all", "online"]:
+                raise ValueError(f"Unknown plane: {command['id']}")
+        for name, definition in bridge["types"].items():
+            if definition["required"] != schema["$defs"][name]["required"]:
+                raise ValueError(f"DTO required fields diverged: {name}")
+
+    check("native DTO/command contracts", native_contract)
+    check("SVG syntax", lambda: ET.parse(root / "docs/design/ui-wireframes.svg"))
+    return failures
+
+
+if __name__ == "__main__":
+    errors = validate_design()
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        sys.exit(1)
+    print("Design contracts valid: OpenAPI/JSON/DTOs, local links, SQLite migration, PostgreSQL syntax, SVG.")
+    print("Not evaluated: live endpoints, PostgreSQL execution, mobile BLE, interop or encryption.")

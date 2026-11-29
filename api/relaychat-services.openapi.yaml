@@ -1,0 +1,515 @@
+openapi: 3.1.0
+info:
+  title: RelayChat Optional Services
+  version: 0.1.0-design
+  summary: Auxiliary services, not a replacement for Nostr relays or BLE.
+  description: |
+    Design contract only; no endpoints are implemented by this repository.
+    Core Nostr/MLS chat and local BLE work without this service.
+    Establish a session with a payload-bound NIP-98 proof and independent
+    app-device Ed25519 proof. Identity and MLS private keys never leave the client.
+    Do not send message bodies or mesh identity keys to these APIs.
+servers:
+  - url: https://api.relaychat.example
+    description: Documentation-only example domain.
+security:
+  - AppSession: []
+tags:
+  - name: Public
+  - name: Sessions
+  - name: Devices
+  - name: Preferences
+  - name: Diagnostics
+x-implemented: false
+paths:
+  /health:
+    get:
+      operationId: health
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Process health, not protocol or device readiness.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: {type: string, const: ok}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/capabilities:
+    get:
+      operationId: serviceCapabilities
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Optional service capabilities; cannot override client encryption policy.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Capabilities'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sessions/challenges:
+    post:
+      operationId: issueChallenge
+      tags: [Sessions]
+      security: []
+      description: Anonymous rate-limited challenge. No identity is verified yet.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChallengeRequest'}
+      responses:
+        '201':
+          description: One-time challenge, valid at most five minutes.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Challenge'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sessions:
+    post:
+      operationId: establishSession
+      tags: [Sessions]
+      security:
+        - NostrProof: []
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      description: |
+        Verify NIP-98 event ID, BIP-340 signature, kind 27235, exact URL/method,
+        server-clock timestamp within 60 seconds and SHA256 of exact body bytes.
+        Verify an EdDSA JWS binding challenge, nonce, audience, Nostr public key
+        and independent app-device key.
+        Consume the challenge atomically; cache idempotent response encrypted.
+        This proves key control, not real-world identity or MLS device pairing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SessionRequest'}
+      responses:
+        '201':
+          description: App bearer session; no Nostr or mesh identity secret returned.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SessionTokens'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sessions/refresh:
+    post:
+      operationId: refreshSession
+      tags: [Sessions]
+      security: []
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      description: |
+        One-time rotation. A duplicate request with the same key/body recovers
+        the same encrypted cached response. Replay under another key revokes
+        the session family. Do not extend the original family lifetime.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [refresh_token]
+              properties:
+                refresh_token: {$ref: '#/components/schemas/SecretToken'}
+      responses:
+        '200':
+          description: Rotated tokens.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SessionTokens'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sessions/current:
+    get:
+      operationId: currentSession
+      tags: [Sessions]
+      responses:
+        '200':
+          description: Authenticated auxiliary-service session metadata.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SessionView'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: revokeCurrentSession
+      tags: [Sessions]
+      description: Revoke this app session family; not Nostr key revocation.
+      responses:
+        '204': {description: Session family revoked.}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/devices:
+    get:
+      operationId: listAppDevices
+      tags: [Devices]
+      parameters:
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Devices of the authenticated user only.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 100
+                    items: {$ref: '#/components/schemas/AppDevice'}
+                  next_cursor: {type: [string, 'null'], maxLength: 2048}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/devices/{device_id}:
+    parameters:
+      - {$ref: '#/components/parameters/DeviceId'}
+    patch:
+      operationId: renameAppDevice
+      tags: [Devices]
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [label]
+              properties:
+                label: {type: string, minLength: 1, maxLength: 80}
+      responses:
+        '200':
+          description: Updated device and revision.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AppDevice'}
+        '404': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: revokeAppDevice
+      tags: [Devices]
+      description: |
+        Revoke only the owned app device and its auxiliary sessions.
+        MLS device removal is a separate engine operation.
+      responses:
+        '204': {description: App device revoked.}
+        '404': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/preferences:
+    get:
+      operationId: getPreferences
+      tags: [Preferences]
+      responses:
+        '200':
+          description: Non-secret auxiliary preferences.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PreferenceSnapshot'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: replacePreferences
+      tags: [Preferences]
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      description: Atomic compare-and-swap; stale revision never overwrites newer preferences.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Preferences'}
+      responses:
+        '200':
+          description: New preference revision.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PreferenceSnapshot'}
+        '412': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/devices/{device_id}/push:
+    parameters:
+      - {$ref: '#/components/parameters/DeviceId'}
+    post:
+      operationId: registerPushSubscription
+      tags: [Devices]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      description: |
+        Owned app device only, explicit consent. Token encrypted at rest.
+        Compatible relay hooks can emit count-only notifications; this does
+        not delegate the Nostr private key or enable every relay's push.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PushRegistration'}
+      responses:
+        '201':
+          description: Subscription stored, not proof OS delivery is guaranteed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [subscription_id, expires_at]
+                properties:
+                  subscription_id: {type: string, format: uuid}
+                  expires_at: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: unregisterDevicePush
+      tags: [Devices]
+      description: Delete all push subscriptions for this owned device.
+      responses:
+        '204': {description: Push subscriptions removed.}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/diagnostics:
+    post:
+      operationId: submitDiagnostics
+      tags: [Diagnostics]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      description: |
+        Explicit opt-in counters only, at most 16 KiB. Reject unknown fields,
+        identifiers, message content, network addresses, tokens and stack dumps.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Diagnostics'}
+      responses:
+        '201':
+          description: Diagnostic counters accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [diagnostic_id]
+                properties:
+                  diagnostic_id: {type: string, format: uuid}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    AppSession:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque-app-session
+      description: Short-lived auxiliary API token, never an identity private key.
+    NostrProof:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: |
+        Nostr <base64 NIP-98 event JSON>. Verify ID/signature, kind, exact URL,
+        method, fresh timestamp and mandatory payload hash. Max header 16 KiB.
+  parameters:
+    DeviceId:
+      name: device_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      schema: {type: string, minLength: 1, maxLength: 2048}
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 16, maxLength: 128}
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+  headers:
+    ETag:
+      description: Quoted positive revision number.
+      schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+    RetryAfter:
+      description: Backoff seconds for a 429 or transient failure.
+      schema: {type: integer, minimum: 1, maximum: 86400}
+    RequestId:
+      schema: {type: string, format: uuid}
+  responses:
+    Error:
+      description: |
+        Structured error. 400 invalid input; 401 expired/invalid session;
+        403 scope/ownership failure; 404 unavailable resource; 409 key/replay
+        conflict; 412 stale revision; 413 size limit; 429 rate limit; 5xx failure.
+      headers:
+        X-Request-Id: {$ref: '#/components/headers/RequestId'}
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message, request_id, retryable]
+      properties:
+        code:
+          type: string
+          enum: [invalid_request, unauthorized, forbidden, not_found,
+                 idempotency_conflict, replay_detected, stale_revision,
+                 payload_too_large, rate_limited, unavailable, internal_error]
+        message: {type: string, maxLength: 512}
+        request_id: {type: string, format: uuid}
+        retryable: {type: boolean}
+    Capabilities:
+      type: object
+      additionalProperties: false
+      required: [api_version, optional_services, max_body_bytes]
+      properties:
+        api_version: {type: string, const: v1}
+        optional_services:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [preferences, device_labels, diagnostics, push]}
+        max_body_bytes: {type: integer, minimum: 16384, maximum: 65536}
+    PublicKey:
+      type: string
+      description: Base64url unpadded Ed25519 public key, exactly 32 decoded bytes.
+      pattern: '^[A-Za-z0-9_-]{43}$'
+    NostrPublicKey:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+      description: Canonical BIP-340 x-only public key, not npub or nsec.
+    SecretToken:
+      type: string
+      minLength: 32
+      maxLength: 4096
+      x-sensitive: true
+    ChallengeRequest:
+      type: object
+      additionalProperties: false
+      required: [nostr_public_key, device_public_key]
+      properties:
+        nostr_public_key: {$ref: '#/components/schemas/NostrPublicKey'}
+        device_public_key: {$ref: '#/components/schemas/PublicKey'}
+    Challenge:
+      type: object
+      additionalProperties: false
+      required: [challenge_id, nonce, audience, expires_at]
+      properties:
+        challenge_id: {type: string, format: uuid}
+        nonce: {type: string, minLength: 32, maxLength: 128}
+        audience: {type: string, format: uri}
+        expires_at: {type: string, format: date-time}
+    SessionRequest:
+      type: object
+      additionalProperties: false
+      required: [challenge_id, nostr_public_key, device_public_key, device_label,
+                 device_proof_jws]
+      properties:
+        challenge_id: {type: string, format: uuid}
+        nostr_public_key: {$ref: '#/components/schemas/NostrPublicKey'}
+        device_public_key: {$ref: '#/components/schemas/PublicKey'}
+        device_label: {type: string, minLength: 1, maxLength: 80}
+        device_proof_jws:
+          type: string
+          minLength: 20
+          maxLength: 4096
+          pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+          x-sensitive: true
+    SessionTokens:
+      type: object
+      additionalProperties: false
+      required: [session_id, device_id, access_token, refresh_token, token_type,
+                 expires_in, refresh_expires_in]
+      properties:
+        session_id: {type: string, format: uuid}
+        device_id: {type: string, format: uuid}
+        access_token: {$ref: '#/components/schemas/SecretToken'}
+        refresh_token: {$ref: '#/components/schemas/SecretToken'}
+        token_type: {type: string, const: Bearer}
+        expires_in: {type: integer, minimum: 1, maximum: 900}
+        refresh_expires_in: {type: integer, minimum: 1, maximum: 604800}
+    SessionView:
+      type: object
+      additionalProperties: false
+      required: [session_id, device_id, nostr_public_key, access_expires_at]
+      properties:
+        session_id: {type: string, format: uuid}
+        device_id: {type: string, format: uuid}
+        nostr_public_key: {$ref: '#/components/schemas/NostrPublicKey'}
+        access_expires_at: {type: string, format: date-time}
+    AppDevice:
+      type: object
+      additionalProperties: false
+      required: [device_id, label, revision, created_at]
+      properties:
+        device_id: {type: string, format: uuid}
+        label: {type: string, minLength: 1, maxLength: 80}
+        revision: {type: integer, minimum: 1}
+        created_at: {type: string, format: date-time}
+        revoked_at: {type: [string, 'null'], format: date-time}
+    Preferences:
+      type: object
+      additionalProperties: false
+      required: [locale, theme, push_preview]
+      properties:
+        locale: {type: string, enum: [zh-CN, en]}
+        theme: {type: string, enum: [system, light, dark]}
+        push_preview: {type: string, enum: [none, count]}
+    PreferenceSnapshot:
+      type: object
+      additionalProperties: false
+      required: [value, revision, updated_at]
+      properties:
+        value: {$ref: '#/components/schemas/Preferences'}
+        revision: {type: integer, minimum: 1}
+        updated_at: {type: string, format: date-time}
+    Diagnostics:
+      type: object
+      additionalProperties: false
+      required: [consent, consented_at, platform, app_version, counters]
+      properties:
+        consent: {type: boolean, const: true}
+        consented_at: {type: string, format: date-time}
+        platform: {type: string, enum: [ios, android, web, desktop]}
+        app_version: {type: string, minLength: 1, maxLength: 40}
+        counters:
+          type: object
+          additionalProperties: false
+          properties:
+            sync_failures: {type: integer, minimum: 0, maximum: 1000000}
+            mesh_disconnects: {type: integer, minimum: 0, maximum: 1000000}
+            outbox_expirations: {type: integer, minimum: 0, maximum: 1000000}
+            call_reconnects: {type: integer, minimum: 0, maximum: 1000000}
+    PushRegistration:
+      type: object
+      additionalProperties: false
+      required: [provider, token, consent, consented_at]
+      properties:
+        provider: {type: string, enum: [apns, fcm]}
+        token: {type: string, minLength: 16, maxLength: 4096, x-sensitive: true}
+        consent: {type: boolean, const: true}
+        consented_at: {type: string, format: date-time}

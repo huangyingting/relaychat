@@ -59,6 +59,10 @@ python3 -m unittest discover -s tools/tests
 
 ## Mosavi artifact research
 
+最新实施方案请阅读[完整自有产品设计包](docs/design/README.zh-CN.md)：
+Nostr 在线主协议、Marmot/MLS 群、原生 BLE 离线平面，以及 API、数据、技术栈和 UI。
+这些是设计与契约，不表示当前 0xchat 原型已完成 MDK/mesh/通话集成。
+
 团队架构设计请先阅读[中文研究总结与架构设计](docs/architecture.zh-CN.md)。
 
 The detailed [Android technical dossier](docs/mosavi-reverse-engineering.md)

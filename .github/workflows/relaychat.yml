@@ -20,6 +20,8 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - name: Install design validators
+        run: python3 -m pip install -r tools/requirements-design.txt
       - name: Independent domain tests
         working-directory: packages/relaychat_core
         run: |
@@ -32,6 +34,7 @@ jobs:
           flutter analyze lib/relaychat lib/relaychat_preview.dart test/relaychat_home_test.dart test/relaychat_gateway_test.dart
           flutter test test/relaychat_home_test.dart test/relaychat_gateway_test.dart
           python3 -m unittest discover -s tools/tests
+          python3 tools/validate_design.py
       - name: Build offline browser preview
         run: flutter build web --target lib/relaychat_preview.dart --no-wasm-dry-run
       - uses: actions/upload-artifact@v4

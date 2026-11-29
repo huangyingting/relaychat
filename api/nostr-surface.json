@@ -1,0 +1,69 @@
+{
+  "contract_version": 1,
+  "status": "design-not-implemented",
+  "identity": {"public_key":"32-byte BIP-340 x-only public key as lowercase 64-hex","display":"NIP-19 npub","private_key_export":"secure flow only"},
+  "spec_snapshot": {"nips_commit":"bec0fc89e75645e77a06d145598246efca844457","marmot_commit":"0622f6663e2171eea730c4af354af36864ee6650","mdk_tag":"v0.19.0","mdk_commit":"3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e","rule":"Pin compatible implementation and spec fixtures in P0; do not assume a later spec matches a released binary"},
+  "nips": [
+    {"id":"01","scope":"event ID/signature, relay subscription and publishing"},
+    {"id":"02","scope":"public follow list; private contacts remain local"},
+    {"id":"05","scope":"optional public name verification, not key ownership replacement"},
+    {"id":"09","scope":"best-effort deletion, not remote erasure guarantee"},
+    {"id":"11","scope":"relay information/limits"},
+    {"id":"17","scope":"private DM rumors 14/15/7, optional wrapped deletion"},
+    {"id":"19","scope":"npub and other encoded references; checksum validation"},
+    {"id":"25","scope":"reactions only in supported public/encrypted context"},
+    {"id":"28","scope":"optional public channels, distinct from MLS private groups"},
+    {"id":"42","scope":"relay AUTH, especially protected DM retrieval"},
+    {"id":"44","scope":"versioned encryption and published vectors"},
+    {"id":"46","scope":"optional remote signer; permission and NIP-44 capability gate"},
+    {"id":"59","scope":"seal/gift wrap; verify seal sender equals rumor sender"},
+    {"id":"65","scope":"public relay list; not a substitute for kind 10050"},
+    {"id":"98","scope":"HTTP service authentication; payload binding required by our API"}
+  ],
+  "relay_messages": {
+    "client": ["EVENT","REQ","CLOSE","AUTH"],
+    "server": ["EVENT","EOSE","OK","NOTICE","CLOSED","AUTH"],
+    "event_fields": ["id","pubkey","created_at","kind","tags","content","sig"],
+    "verification": "Bounded parsing; recompute ID over [0,pubkey,created_at,kind,tags,content]; verify BIP-340 signature; then apply kind-specific rules",
+    "ack_rule": "OK true proves relay acceptance only"
+  },
+  "private_dm": {
+    "plane":"nostr",
+    "crypto_suite":"nip17",
+    "text_rumor_kind":14,
+    "file_rumor_kind":15,
+    "reaction_rumor_kind":7,
+    "seal_kind":13,
+    "wrap_kind":1059,
+    "dm_relay_list_kind":10050,
+    "publish_rule":"Only recipient kind-10050 relays; missing list means recipient not ready, no legacy fallback",
+    "sender_copy":true,
+    "content_rule":"Kind-14 content is plain text, not proprietary JSON",
+    "dedup":"Authenticated rumor ID; persist exact per-recipient wraps for relay retries",
+    "remote_receipts":"No universal DM delivered/read protocol assumed",
+    "limits":{"text_utf8_bytes":4096,"max_event_json_bytes":262144,"history_overlap_seconds":172800}
+  },
+  "marmot": {
+    "plane":"marmot",
+    "crypto_suite":"marmot",
+    "engine":"MDK/MarmotKit",
+    "group_authority":"Engine canonical MLS state, not arrival order or cached participants",
+    "direct_conversation_is_nip17":false,
+    "transport_registry":"Current canonical Marmot Nostr transport; deprecated MIP numbering is not an implementation contract",
+    "spec_reference_kinds":{"key_package":30443,"welcome_rumor":444,"group_transport":445,"recipient_wrap":1059},
+    "multi_device":"MDK device groups require actual pairing, convergence and version tests"
+  },
+  "media": {
+    "transport":"Blossom ciphertext blobs",
+    "blossom_commit":"72ccc5dcce26489ee12dc88c47216a6ebbbb2d07",
+    "buds":["01","02","06","11","12","13"],
+    "http_operations":["OPTIONS /<sha256>","GET /<sha256>","HEAD /<sha256>","PUT /<sha256>","HEAD /upload","DELETE /<sha256>"],
+    "compatibility_upload":"PUT /upload only if BUD-02 capability verified",
+    "authorization":"BUD-11 kind 24242, base64url unpadded; scoped server/x/action/expiration, not NIP-98",
+    "descriptor":"NIP-17 kind-15 or pinned MDK format",
+    "nip17_file_profile":{"algorithm":"aes-gcm","key_bytes":32,"nonce_bytes":12,"thumbnail":"omit optional thumb rather than reuse key/nonce for different plaintext"},
+    "rule":"Hash and authenticate ciphertext; file keys stay inside encrypted chat, not public imeta"
+  },
+  "calls": {"standard_nostr_interop":false,"contract":"relaychat-calls.openapi.yaml","media":"LiveKit/WebRTC, separately validated media E2EE","encrypted_invite":"Text link in NIP-17 or MLS; native controls only for negotiated RelayChat capability"},
+  "excluded": ["automatic NIP-04 fallback","Mosavi proprietary group/call API compatibility","BitChat v2 envelope treated as NIP-17","universal remote delete or delivery guarantees"]
+}

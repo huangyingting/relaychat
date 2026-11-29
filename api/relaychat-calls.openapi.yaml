@@ -1,0 +1,257 @@
+openapi: 3.1.0
+info:
+  title: RelayChat Call Admission
+  version: 0.1.0-design
+  summary: Own Nostr-authenticated calling extension, not a Nostr call standard.
+  description: |
+    Design only. Compatible clients use encrypted NIP-17/MLS invitations.
+    This service sees explicit participant public keys and connection metadata.
+    It never receives identity private keys or media encryption keys.
+    SFU token grant and client media E2EE are independent requirements.
+servers:
+  - url: https://calls.relaychat.example
+    description: Documentation-only domain.
+security:
+  - NostrProof: []
+x-implemented: false
+x-media-e2ee-status: Exact media suite and client fixtures must pass R3 before enablement.
+paths:
+  /v1/calls:
+    post:
+      operationId: createCall
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      description: |
+        Proof pubkey is owner. Allocate an unpredictable room; never trust a
+        client-supplied MLS group ID for authorization. Total active devices <=32.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateCall'}
+      responses:
+        '201':
+          description: Admission policy created; not proof media is connected.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Call'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/calls/{call_id}:
+    parameters:
+      - {$ref: '#/components/parameters/CallId'}
+    get:
+      operationId: getCall
+      description: Only owner or currently allowed identity; 404 for unavailable calls.
+      responses:
+        '200':
+          description: Authorized call metadata.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Call'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      operationId: updateCallMembership
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      description: |
+        Owner only. Replace invitee allowlist, increase key_epoch and rotate
+        capability digest. Atomically bump revision, deny removed identities
+        and kick their existing SFU connections. Client distributes a fresh
+        media key to remaining devices and gates media until key confirmation.
+        The service cannot prove that media rekey succeeded.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateCall'}
+      responses:
+        '200':
+          description: Updated admission metadata, not cryptographic confirmation.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Call'}
+        '412': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: endCall
+      description: Owner only; deny future joins, revoke admission and kick all devices.
+      responses:
+        '204': {description: Call ended.}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/calls/{call_id}/join:
+    parameters:
+      - {$ref: '#/components/parameters/CallId'}
+    post:
+      operationId: joinCall
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      description: |
+        Require allowlisted proof pubkey AND matching invitation-capability
+        digest, current revision, unexpired active call and supported media E2EE.
+        Bind participant_id to proof pubkey; reject another identity claiming it.
+        Rejoin uses the same participant_id and a new idempotency key when a
+        fresh SFU token is needed. No anonymous link-only admission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JoinRequest'}
+      responses:
+        '200':
+          description: Short-lived scoped SFU grant; client still needs media key.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JoinGrant'}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/calls/{call_id}/participants/{participant_id}/leave:
+    parameters:
+      - {$ref: '#/components/parameters/CallId'}
+      - name: participant_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    post:
+      operationId: leaveCall
+      description: |
+        Matching identity only; disconnect this participant and preserve other
+        devices. A removed identity cannot rejoin without fresh admission.
+      responses:
+        '204': {description: Participant disconnected.}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    NostrProof:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: |
+        Nostr <base64 NIP-98 event JSON>, <=16 KiB. Verify recomputed ID,
+        BIP-340 signature, kind 27235, exact URL/method, timestamp within
+        60 seconds and mandatory payload hash for any body.
+        Cache event IDs so replay never reapplies a mutation. Idempotent
+        duplicates recover the same response; conflicting bodies return 409.
+  parameters:
+    CallId:
+      name: call_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 16, maxLength: 128}
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+  headers:
+    ETag:
+      schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+  responses:
+    Error:
+      description: |
+        400 input; 401 proof; 403 ownership/admission; 404 unavailable;
+        409 replay/capacity/idempotency conflict; 412 stale revision;
+        429 rate limit; 503 service/SFU failure.
+      headers:
+        Retry-After: {schema: {type: integer, minimum: 1, maximum: 86400}}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    PublicKey:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    Digest:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    Invitees:
+      type: array
+      uniqueItems: true
+      minItems: 1
+      maxItems: 31
+      items: {$ref: '#/components/schemas/PublicKey'}
+    CreateCall:
+      type: object
+      additionalProperties: false
+      required: [client_call_id, invitees, join_capability_digest, video,
+                 media_e2ee_required]
+      properties:
+        client_call_id: {type: string, format: uuid}
+        invitees: {$ref: '#/components/schemas/Invitees'}
+        join_capability_digest: {$ref: '#/components/schemas/Digest'}
+        video: {type: boolean}
+        media_e2ee_required: {type: boolean, const: true}
+        expires_in: {type: integer, minimum: 60, maximum: 28800, default: 3600}
+    UpdateCall:
+      type: object
+      additionalProperties: false
+      required: [invitees, join_capability_digest, key_epoch]
+      properties:
+        invitees: {$ref: '#/components/schemas/Invitees'}
+        join_capability_digest: {$ref: '#/components/schemas/Digest'}
+        key_epoch: {type: integer, minimum: 2}
+    Call:
+      type: object
+      additionalProperties: false
+      required: [call_id, owner_public_key, invitees, state, revision,
+                 key_epoch, expires_at, media_e2ee_required]
+      properties:
+        call_id: {type: string, format: uuid}
+        owner_public_key: {$ref: '#/components/schemas/PublicKey'}
+        invitees: {$ref: '#/components/schemas/Invitees'}
+        state: {type: string, enum: [inviting, active, ended]}
+        revision: {type: integer, minimum: 1}
+        key_epoch: {type: integer, minimum: 1}
+        expires_at: {type: string, format: date-time}
+        media_e2ee_required: {type: boolean, const: true}
+    JoinRequest:
+      type: object
+      additionalProperties: false
+      required: [participant_id, invitation_capability, expected_revision,
+                 media_e2ee_supported]
+      properties:
+        participant_id: {type: string, format: uuid}
+        invitation_capability:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          x-sensitive: true
+          description: Random 32-byte invitation secret, not media key.
+        expected_revision: {type: integer, minimum: 1}
+        media_e2ee_supported: {type: boolean, const: true}
+    JoinGrant:
+      type: object
+      additionalProperties: false
+      required: [participant_id, sfu_url, jwt, expires_in, key_epoch, media_e2ee_required]
+      properties:
+        participant_id: {type: string, format: uuid}
+        sfu_url: {type: string, format: uri, pattern: '^wss://'}
+        jwt: {type: string, minLength: 32, maxLength: 8192, x-sensitive: true}
+        expires_in: {type: integer, minimum: 1, maximum: 60}
+        key_epoch: {type: integer, minimum: 1}
+        media_e2ee_required: {type: boolean, const: true}
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message, request_id, retryable]
+      properties:
+        code:
+          type: string
+          enum: [invalid_request, unauthorized, forbidden, not_found,
+                 idempotency_conflict, replay_detected, stale_revision,
+                 capacity_exceeded, rate_limited, unavailable]
+        message: {type: string, maxLength: 512}
+        request_id: {type: string, format: uuid}
+        retryable: {type: boolean}

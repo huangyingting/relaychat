@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relaychat.example/design/native-types",
+  "title": "RelayChat native shared DTOs, design only",
+  "description": "Shared DTO schemas, not generated Pigeon/UniFFI bindings. Native code additionally enforces UTF-8 byte limits, session ownership and cryptographic verification.",
+  "$defs": {
+    "AccountRef": {
+      "type":"object","additionalProperties":false,
+      "required":["account_id","kind","session_generation"],
+      "properties":{"account_id":{"type":"string","format":"uuid"},"kind":{"enum":["nostr","local"]},"session_generation":{"type":"integer","minimum":1}}
+    },
+    "ConversationRef": {
+      "type":"object","additionalProperties":false,
+      "required":["conversation_id","plane","external_id","crypto_suite"],
+      "properties":{"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"external_id":{"type":"string","minLength":1,"maxLength":512},"crypto_suite":{"enum":["nip17","marmot","noise","bitchat","public","legacy_nip04"]}},
+      "oneOf":[
+        {"properties":{"plane":{"const":"nostr"},"crypto_suite":{"enum":["nip17","public","legacy_nip04"]}}},
+        {"properties":{"plane":{"const":"marmot"},"crypto_suite":{"const":"marmot"}}},
+        {"properties":{"plane":{"const":"relaymesh"},"crypto_suite":{"enum":["noise","public"]}}},
+        {"properties":{"plane":{"const":"bitchat"},"crypto_suite":{"enum":["bitchat","public"]}}}
+      ]
+    },
+    "PeerRef": {
+      "type":"object","additionalProperties":false,
+      "required":["peer_id","plane","external_id","trust"],
+      "properties":{"peer_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"external_id":{"type":"string","minLength":1,"maxLength":512},"trust":{"enum":["unknown","pinned","verified","changed","blocked"]}}
+    },
+    "Operation": {
+      "type":"object","additionalProperties":false,
+      "required":["operation_id","client_id","state"],
+      "properties":{"operation_id":{"type":"string","format":"uuid"},"client_id":{"type":"string","format":"uuid"},"state":{"enum":["queued","sending","accepted","carried","delivered","read","uncertain","failed","expired"]}}
+    },
+    "CapabilitySet": {
+      "type":"object","additionalProperties":false,
+      "required":["plane","authenticated","features","max_text_utf8_bytes","max_attachment_bytes"],
+      "properties":{"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"authenticated":{"type":"boolean"},"features":{"type":"array","uniqueItems":true,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":80}},"max_text_utf8_bytes":{"type":"integer","minimum":0,"maximum":65535},"max_attachment_bytes":{"type":"integer","minimum":0}},
+      "allOf":[{"if":{"properties":{"plane":{"const":"bitchat"}}},"then":{"properties":{"max_text_utf8_bytes":{"maximum":255}}}}]
+    },
+    "MessageView": {
+      "type":"object","additionalProperties":false,
+      "required":["message_id","conversation_id","plane","sender_external_id","created_at_ms","content_state","delivery_state"],
+      "properties":{"message_id":{"type":"string","format":"uuid"},"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"sender_external_id":{"type":"string","minLength":1,"maxLength":512},"created_at_ms":{"type":"integer","minimum":0},"content_state":{"enum":["available","undecryptable","redacted"]},"delivery_state":{"enum":["queued","sending","accepted","carried","delivered","read","uncertain","failed","expired"]},"decrypted_body":{"type":"string","maxLength":65535}},
+      "allOf":[{"if":{"properties":{"content_state":{"const":"available"}}},"then":{"required":["decrypted_body"]},"else":{"not":{"required":["decrypted_body"]}}}]
+    },
+    "TimelinePage": {
+      "type":"object","additionalProperties":false,
+      "required":["items","has_more"],
+      "properties":{"items":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/MessageView"}},"has_more":{"type":"boolean"},"next_cursor":{"type":"string","minLength":1,"maxLength":2048}},
+      "allOf":[{"if":{"properties":{"has_more":{"const":true}}},"then":{"required":["next_cursor"]}}]
+    },
+    "BridgeEvent": {
+      "type":"object","additionalProperties":false,
+      "required":["account_id","session_generation","sequence","type","payload"],
+      "properties":{"account_id":{"type":"string","format":"uuid"},"session_generation":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":1},"type":{"enum":["accountState","timelineChanged","operationChanged","peerChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","attachmentProgress","resyncRequired"]},"payload":{"type":"object"}}
+    }
+  }
+}
