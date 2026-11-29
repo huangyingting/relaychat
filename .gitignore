@@ -2,6 +2,10 @@
 *.class
 *.log
 *.pyc
+__pycache__/
+.venv/
+*.apk
+*.aab
 *.swp
 .DS_Store
 .atom/
@@ -102,6 +106,8 @@ build/
 .idea/libraries/Dart_SDK.xml
 .idea/workspace.xml
 pubspec.lock
+!/pubspec.lock
+!/packages/relaychat_core/pubspec.lock
 Podfile.lock
 /zapstore
 

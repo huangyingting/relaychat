@@ -1,0 +1,40 @@
+name: RelayChat checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  independent-shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.10'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Independent domain tests
+        working-directory: packages/relaychat_core
+        run: |
+          dart pub get
+          dart test
+          dart analyze
+      - name: Own shell and adapter checks
+        run: |
+          dart format --output=none --set-exit-if-changed lib/relaychat lib/relaychat_preview.dart test/relaychat_home_test.dart test/relaychat_gateway_test.dart packages/relaychat_core
+          flutter analyze lib/relaychat lib/relaychat_preview.dart test/relaychat_home_test.dart test/relaychat_gateway_test.dart
+          flutter test test/relaychat_home_test.dart test/relaychat_gateway_test.dart
+          python3 -m unittest discover -s tools/tests
+      - name: Build offline browser preview
+        run: flutter build web --target lib/relaychat_preview.dart --no-wasm-dry-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaychat-offline-preview
+          path: build/web

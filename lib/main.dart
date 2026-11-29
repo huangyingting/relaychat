@@ -36,6 +36,7 @@ import 'package:ox_theme/ox_theme.dart';
 import 'package:nostr_core_dart/nostr.dart';
 
 import 'app_initializer.dart';
+import 'relaychat/relaychat_entry.dart';
 
 const MethodChannel navigatorChannel = const MethodChannel('NativeNavigator');
 
@@ -178,6 +179,7 @@ class MainState extends State<MainApp>
   @override
   Widget build(BuildContext context) {
     return new MaterialApp(
+        title: 'RelayChat',
         key: UniqueKey(),
         navigatorKey: OXNavigator.navigatorKey,
         navigatorObservers: [OXNavigator.routeObserver],
@@ -189,7 +191,10 @@ class MainState extends State<MainApp>
         ),
         debugShowCheckedModeBanner: false,
         home: WillPopScope(
-            child: MultiRouteUtils.widgetForRoute(widget.routeName, context),
+            child: const bool.fromEnvironment('RELAYCHAT_SHELL') &&
+                    widget.routeName == '/'
+                ? const RelayChatEntry()
+                : MultiRouteUtils.widgetForRoute(widget.routeName, context),
             onWillPop: () async {
               if (Platform.isAndroid) {
                 OXCommon.backToDesktop();

@@ -1,5 +1,5 @@
 name: ox_chat_project
-description: 0xChat Flutter project.
+description: RelayChat bootstrap, initially powered by 0xchat.
 
 # The following line prevents the package from being accidentally published to
 # pub.dev using `pub publish`. This is preferred for private packages.
@@ -40,6 +40,10 @@ dependencies:
   # core
   chatcore:
     path: packages/0xchat-core
+  nostr_core_dart:
+    path: packages/nostr-dart
+  relaychat_core:
+    path: packages/relaychat_core
 
   # base framework
   ox_module_service:
@@ -80,6 +84,7 @@ dependencies:
 
 
 dev_dependencies:
+  flutter_lints: ^3.0.2
   flutter_test:
     sdk: flutter
   build_runner: ^2.4.9

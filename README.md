@@ -1,4 +1,101 @@
-# 0xchat
+# RelayChat
+
+Our own messenger, bootstrapped from [0xchat](https://github.com/0xchat-app/0xchat-app-main).
+The original application remains available while we replace it incrementally.
+This is an initial development baseline, **not a Mosavi-compatible or production-ready app**.
+
+## Our application boundary
+
+`packages/relaychat_core` contains our MIT-licensed messaging contracts and
+conversation rules, with no dependency on 0xchat, Flutter, storage or cryptography.
+`lib/relaychat/presentation` contains our inbox and text-only direct-chat interface.
+Only `lib/relaychat/infrastructure/oxchat_gateway.dart` imports the upstream
+messaging implementation. Replace that adapter, rather than importing upstream
+models into our interface, when our own backend is ready.
+
+The adapter uses upstream NIP-17 messaging and preserves its callback handlers.
+A relay acknowledgement means **accepted by a relay**, not delivered or read.
+Timed-out publishes may still arrive; the interface preserves the draft and
+does not retry automatically.
+
+### Run our shell over the 0xchat engine
+
+Requires Flutter `3.38.10`.
+
+```sh
+flutter pub get
+flutter run --dart-define=RELAYCHAT_SHELL=true
+```
+
+Create/import an identity using the bootstrap button, then return to our shell
+or restart the app. Contacts and message history use the upstream account database
+and relay connections. Onboarding, groups, attachments, calls and settings remain
+in the bootstrap. Accounts with an app passcode use upstream's unlock flow and
+upstream home until our own lock-screen integration is implemented.
+
+Without the define, the original 0xchat launch flow is unchanged.
+Native package identifiers, icons, Firebase configuration and release workflows
+are still upstream's: **do not publish mobile releases under this configuration**.
+The new shell has not been validated with two devices or against Mosavi.
+
+### Offline interface preview
+
+```sh
+flutter run -d chrome --target lib/relaychat_preview.dart
+flutter build web --target lib/relaychat_preview.dart --no-wasm-dry-run
+```
+
+The preview explicitly uses an in-memory adapter. It performs no encryption,
+relay communication or real delivery. It is not the production browser client.
+
+### Focused checks
+
+```sh
+(cd packages/relaychat_core && dart pub get && dart test && dart analyze)
+flutter test test/relaychat_home_test.dart test/relaychat_gateway_test.dart
+flutter analyze lib/relaychat lib/relaychat_preview.dart test/relaychat_home_test.dart test/relaychat_gateway_test.dart
+python3 -m unittest discover -s tools/tests
+```
+
+## Mosavi artifact research
+
+团队架构设计请先阅读[中文研究总结与架构设计](docs/architecture.zh-CN.md)。
+
+The detailed [Android technical dossier](docs/mosavi-reverse-engineering.md)
+documents recovered protocols, group keys, encrypted transport, media format,
+calls, storage, and implementation decisions. This is comprehensive static
+research, not complete runtime/server/native recovery.
+The JSON inventories include 154 application API contracts, 10 third-party
+contracts, 703 model schemas, deployment origins with secrets removed, and
+native-library metadata.
+
+`research/mosavi-1.9.4.json` is a sanitized, reproducible static APK report.
+`research/upstream.json` records the upstream commit, license boundaries,
+replacement sequence and known release blockers. No Mosavi APK, source,
+artwork or credential values are committed.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r tools/requirements-apk.txt
+curl -fL https://download.mosavi.io/original_apk/mosavi_1.9.4.apk -o /tmp/mosavi-1.9.4.apk
+.venv/bin/python tools/apk_inspector.py /tmp/mosavi-1.9.4.apk --output /tmp/mosavi-report.json
+```
+
+The inspected APK identifies a native Android implementation and packages
+Stream Video, Firebase Messaging, WCDB/MMKV, secp256k1 and libsodium. Its
+identifiers include NIP-04, NIP-44 v2, gift wrapping, group administration,
+message recall and disappearing messages. These are static indicators,
+not proof of active behavior, encryption guarantees or wire compatibility.
+In particular, Nostr identity compatibility does not establish compatible
+private groups or call signaling. No server authentication was bypassed and
+no runtime traffic was intercepted.
+
+The new domain package is MIT-licensed. Preserve upstream notices: the
+application/UI is MIT, while `chatcore` and some protocol components are
+LGPL-3.0. Review all dependencies and distribution obligations before release;
+isolating an adapter does not remove those obligations.
+
+## Upstream 0xchat documentation
 
 A secure, open-source chat app built on the [Nostr](https://nostr.com) protocol.
 
