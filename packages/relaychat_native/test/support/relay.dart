@@ -7,9 +7,24 @@ String get repositoryRoot =>
         ? Directory.current.path
         : Directory.current.parent.parent.path;
 
-String get nativeTestLibrary =>
-    Platform.environment['RELAYCHAT_NATIVE_TEST_LIBRARY'] ??
-    '$repositoryRoot/native/relaychat_nostr/target/debug/librelaychat_nostr.so';
+String get nativeTestLibrary {
+  final override = Platform.environment['RELAYCHAT_NATIVE_TEST_LIBRARY'];
+  if (override != null && override.isNotEmpty) return override;
+  final ext = Platform.isMacOS
+      ? 'librelaychat_nostr.dylib'
+      : Platform.isWindows
+          ? 'relaychat_nostr.dll'
+          : 'librelaychat_nostr.so';
+  final rel =
+      File('$repositoryRoot/native/relaychat_nostr/target/release/$ext');
+  final dbg = File('$repositoryRoot/native/relaychat_nostr/target/debug/$ext');
+  if (rel.existsSync() && dbg.existsSync()) {
+    final diff = rel.lastModifiedSync().difference(dbg.lastModifiedSync());
+    if (diff.inSeconds >= -30) return rel.path;
+  }
+  if (rel.existsSync()) return rel.path;
+  return dbg.path;
+}
 
 class LocalRelay {
   LocalRelay._(this.process, this.url);

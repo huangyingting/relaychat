@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use nostr_sdk::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,9 @@ CREATE TABLE IF NOT EXISTS engine_mls_groups (
 CREATE TABLE IF NOT EXISTS engine_account_locks (
     account_id TEXT PRIMARY KEY REFERENCES accounts(account_id) ON DELETE CASCADE,
     salt BLOB NOT NULL,
-    verifier BLOB NOT NULL
+    verifier BLOB NOT NULL,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until_ms INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -215,6 +218,10 @@ pub struct AttachmentDescriptor {
     pub ciphertext_sha256: String,
     pub plaintext_sha256: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waveform: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +236,10 @@ pub struct AttachmentView {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_cache_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waveform: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +305,17 @@ pub struct OutboxRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableMlsGroupEntry {
+    pub routing_id_hex: String,
+    pub mls_group_id_hex: String,
+    pub title: String,
+    pub epoch: u64,
+    pub role: String,
+    #[serde(default)]
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortableAccountBackup {
     pub format: String,
     pub kind: String,
@@ -302,6 +324,16 @@ pub struct PortableAccountBackup {
     pub noise_static_secret_hex: String,
     pub mesh_sign_secret_hex: String,
     pub endpoints: EndpointConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_nostr_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bunker_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip46_client_secret_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mls_storage_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mls_groups: Vec<PortableMlsGroupEntry>,
 }
 
 pub type CourierPayloadRecord = (String, Vec<u8>, Vec<u8>);
@@ -369,6 +401,18 @@ impl ClientStore {
         }
         conn.execute_batch(ENGINE_INTERNAL_SQL)
             .map_err(|_| EngineError::CryptoFailure)?;
+        let _ = conn.execute(
+            "ALTER TABLE engine_account_locks ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE engine_account_locks ADD COLUMN locked_until_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (1, ?1), (2, ?1)",
+            params![now_ms() as i64],
+        );
         // Any account with a configured PIN starts locked on cold boot until unlocked!
         let mut initial_locked = HashSet::new();
         if let Ok(mut stmt) = conn.prepare("SELECT account_id FROM engine_account_locks")
@@ -657,11 +701,13 @@ impl ClientStore {
         let verifier = hash_pin_argon2id(pin, &salt)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         conn.execute(
-            "INSERT INTO engine_account_locks(account_id, salt, verifier)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO engine_account_locks(account_id, salt, verifier, failed_attempts, locked_until_ms)
+             VALUES (?1, ?2, ?3, 0, 0)
              ON CONFLICT(account_id) DO UPDATE SET
                salt = excluded.salt,
-               verifier = excluded.verifier",
+               verifier = excluded.verifier,
+               failed_attempts = 0,
+               locked_until_ms = 0",
             params![account_id, salt.as_slice(), verifier.as_slice()],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
@@ -680,17 +726,22 @@ impl ClientStore {
     }
 
     fn verify_account_pin(&self, account_id: &str, pin: Option<&str>) -> Result<(), EngineError> {
-        let lock_row: Option<(Vec<u8>, Vec<u8>)> = {
+        let now = now_ms();
+        let lock_row: Option<(Vec<u8>, Vec<u8>, i64, i64)> = {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
             conn.query_row(
-                "SELECT salt, verifier FROM engine_account_locks WHERE account_id = ?1",
+                "SELECT salt, verifier, failed_attempts, locked_until_ms
+                 FROM engine_account_locks WHERE account_id = ?1",
                 params![account_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(|_| EngineError::CryptoFailure)?
         };
-        if let Some((salt_vec, verifier_vec)) = lock_row {
+        if let Some((salt_vec, verifier_vec, failed_attempts, locked_until_ms)) = lock_row {
+            if locked_until_ms > 0 && (now as i64) < locked_until_ms {
+                return Err(EngineError::ResourceLimit);
+            }
             let provided = pin.ok_or(EngineError::AccountLocked)?;
             if salt_vec.len() != 16 || verifier_vec.len() != 32 {
                 return Err(EngineError::CryptoFailure);
@@ -701,10 +752,69 @@ impl ClientStore {
             expected.copy_from_slice(&verifier_vec);
             let computed = hash_pin_argon2id(provided, &salt)?;
             if !constant_time_eq_32(&computed, &expected) {
+                let next_fails = failed_attempts.saturating_add(1);
+                let cooldown_ms: u64 = match next_fails {
+                    0..=4 => 0,
+                    5 => 5_000,
+                    6 => 15_000,
+                    7 => 60_000,
+                    _ => 300_000,
+                };
+                let next_until = if cooldown_ms > 0 {
+                    now.saturating_add(cooldown_ms) as i64
+                } else {
+                    0
+                };
+                if let Ok(conn) = self.conn.lock() {
+                    let _ = conn.execute(
+                        "UPDATE engine_account_locks
+                         SET failed_attempts = ?1, locked_until_ms = ?2
+                         WHERE account_id = ?3",
+                        params![next_fails, next_until, account_id],
+                    );
+                }
                 return Err(EngineError::CryptoFailure);
+            }
+            if (failed_attempts > 0 || locked_until_ms > 0)
+                && let Ok(conn) = self.conn.lock()
+            {
+                let _ = conn.execute(
+                    "UPDATE engine_account_locks
+                     SET failed_attempts = 0, locked_until_ms = 0
+                     WHERE account_id = ?1",
+                    params![account_id],
+                );
             }
         }
         Ok(())
+    }
+
+    pub fn account_nostr_signer(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<crate::nostr_ext::AccountNostrSigner>, EngineError> {
+        let acct = self.get_account(account_id)?;
+        let secrets = self.load_account_secrets(account_id)?;
+        if let Some(keys) = secrets.nostr_keys()? {
+            return Ok(Some(crate::nostr_ext::AccountNostrSigner::Local(keys)));
+        }
+        if let (Some(pk_hex), Some(buri), Some(csec)) = (
+            acct.nostr_public_key.as_deref(),
+            secrets.bunker_uri.as_deref(),
+            secrets.nip46_client_secret_hex.as_deref(),
+        ) {
+            let user_pubkey =
+                PublicKey::from_hex(pk_hex).map_err(|_| EngineError::CryptoFailure)?;
+            let client_keys =
+                Keys::new(SecretKey::from_hex(csec).map_err(|_| EngineError::CryptoFailure)?);
+            let bunker = crate::nostr_ext::parse_bunker_uri(buri)?;
+            return Ok(Some(crate::nostr_ext::AccountNostrSigner::Nip46 {
+                user_pubkey,
+                client_keys,
+                bunker,
+            }));
+        }
+        Ok(None)
     }
 
     pub fn lock_account(&self, account_id: &str) -> Result<AccountView, EngineError> {
@@ -900,6 +1010,15 @@ impl ClientStore {
             Some(keys) => Some(export_nip49_ncryptsec(&keys, passphrase)?),
             None => None,
         };
+        let remote_nostr_pubkey = if ncryptsec.is_none() {
+            account.nostr_public_key.clone()
+        } else {
+            None
+        };
+        let mls_storage_b64 = self
+            .load_mls_storage(account_id)?
+            .map(|raw| base64::engine::general_purpose::STANDARD.encode(raw));
+        let mls_groups = self.list_mls_groups_for_backup(account_id)?;
         let bundle = PortableAccountBackup {
             format: "relaychat-backup-v1".into(),
             kind: account.kind,
@@ -908,6 +1027,11 @@ impl ClientStore {
             noise_static_secret_hex: secrets.noise_static_secret_hex.clone(),
             mesh_sign_secret_hex: secrets.mesh_sign_secret_hex.clone(),
             endpoints,
+            remote_nostr_pubkey,
+            bunker_uri: secrets.bunker_uri.clone(),
+            nip46_client_secret_hex: secrets.nip46_client_secret_hex.clone(),
+            mls_storage_b64,
+            mls_groups,
         };
         let payload =
             Zeroizing::new(serde_json::to_vec(&bundle).map_err(|_| EngineError::CryptoFailure)?);
@@ -944,17 +1068,57 @@ impl ClientStore {
             return Err(EngineError::CryptoFailure);
         }
         sign.copy_from_slice(&sign_vec);
-        self.insert_account_internal(
+        let restored = self.insert_account_internal(
             &bundle.kind,
             nostr_keys,
-            None,
-            None,
-            None,
+            bundle.remote_nostr_pubkey,
+            bundle.bunker_uri,
+            bundle.nip46_client_secret_hex,
             bundle.display_name.as_deref(),
             Some(noise),
             Some(sign),
             bundle.endpoints,
-        )
+        )?;
+        if let Some(ref mls_b64) = bundle.mls_storage_b64 {
+            let mls_raw = base64::engine::general_purpose::STANDARD
+                .decode(mls_b64)
+                .map_err(|_| EngineError::CryptoFailure)?;
+            self.save_mls_storage(&restored.account_id, &mls_raw)?;
+        }
+        for g in &bundle.mls_groups {
+            let conv = self.upsert_conversation(
+                &restored.account_id,
+                "marmot",
+                &g.routing_id_hex,
+                "marmot",
+                "group",
+                "private",
+                &g.title,
+            )?;
+            self.save_mls_group_meta(
+                &restored.account_id,
+                &conv.conversation_id,
+                &g.mls_group_id_hex,
+                &g.routing_id_hex,
+                g.epoch,
+                &g.role,
+            )?;
+            for pk in &g.participants {
+                let _ = self.upsert_participant(
+                    &restored.account_id,
+                    "marmot",
+                    &conv.conversation_id,
+                    pk,
+                    "join",
+                    if Some(pk.as_str()) == restored.nostr_public_key.as_deref() {
+                        &g.role
+                    } else {
+                        "member"
+                    },
+                );
+            }
+        }
+        Ok(restored)
     }
 
     pub fn get_endpoints(&self, account_id: &str) -> Result<EndpointConfig, EngineError> {
@@ -1408,6 +1572,76 @@ impl ClientStore {
             .into_iter()
             .find(|c| c.conversation_id == conversation_id)
             .ok_or(EngineError::InvalidRequest)
+    }
+
+    pub fn set_conversation_archived(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        archived: bool,
+    ) -> Result<ConversationView, EngineError> {
+        {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let changed = conn
+                .execute(
+                    "UPDATE conversations SET archived = ?1 WHERE account_id = ?2 AND conversation_id = ?3",
+                    params![i32::from(archived), account_id, conversation_id],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            if changed == 0 {
+                return Err(EngineError::InvalidRequest);
+            }
+        }
+        self.get_conversation(account_id, conversation_id)
+    }
+
+    pub fn delete_conversation(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let cache_paths: Vec<String> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.attachment_id, a.cache_path_cipher
+                     FROM attachments a
+                     JOIN messages m ON m.account_id = a.account_id AND m.message_id = a.message_id
+                     WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND a.cache_path_cipher IS NOT NULL",
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let rows = stmt
+                .query_map(params![account_id, conversation_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mut paths = Vec::new();
+            for row in rows.flatten() {
+                let (aid, blob) = row;
+                if let Ok(raw) = decrypt_field(&pk, account_id, "attachments_path", &aid, &blob)
+                    && let Ok(p) = String::from_utf8(raw)
+                {
+                    paths.push(p);
+                }
+            }
+            drop(stmt);
+            let deleted = conn
+                .execute(
+                    "DELETE FROM conversations WHERE account_id = ?1 AND conversation_id = ?2",
+                    params![account_id, conversation_id],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            if deleted == 0 {
+                return Err(EngineError::InvalidRequest);
+            }
+            paths
+        };
+        for p in cache_paths {
+            let _ = fs::remove_file(p);
+        }
+        Ok(())
     }
 
     pub fn list_conversations(
@@ -1920,6 +2154,8 @@ impl ClientStore {
             bytes: descriptor.bytes,
             state: state.to_owned(),
             local_cache_path: local_cache_path.map(str::to_owned),
+            duration_ms: descriptor.duration_ms,
+            waveform: descriptor.waveform.clone(),
         })
     }
 
@@ -2039,6 +2275,8 @@ impl ClientStore {
                 bytes: desc.bytes,
                 state,
                 local_cache_path: cache_path,
+                duration_ms: desc.duration_ms,
+                waveform: desc.waveform,
             });
         }
         Ok(out)
@@ -2691,10 +2929,53 @@ impl ClientStore {
         Ok(out)
     }
 
-    /// Sweeps expired disappearing messages, expired outbox entries, mesh_seen, and mesh_couriers.
+    /// Sweeps expired disappearing messages (and unlinks their decrypted attachment cache files
+    /// from disk before cascading SQLite row deletion!), expired outbox entries, mesh_seen, and
+    /// mesh_couriers.
     pub fn sweep_expired(&self, account_id: &str) -> Result<usize, EngineError> {
         let now = now_ms() as i64;
+        let maybe_pk = self
+            .load_account_secrets(account_id)
+            .ok()
+            .and_then(|s| s.projection_key().ok());
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        if let Some(pk) = maybe_pk {
+            type AttachmentCipherRow = (String, Vec<u8>, Option<Vec<u8>>);
+            let mut rows_vec: Vec<AttachmentCipherRow> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT a.attachment_id, a.descriptor_cipher, a.cache_path_cipher
+                 FROM attachments a
+                 JOIN messages m ON a.message_id = m.message_id AND a.account_id = m.account_id
+                 WHERE m.account_id = ?1 AND m.expires_at_ms IS NOT NULL AND m.expires_at_ms <= ?2",
+            ) && let Ok(rows) = stmt.query_map(params![account_id, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            }) {
+                for r in rows.flatten() {
+                    rows_vec.push(r);
+                }
+            }
+            for (aid, desc_blob, path_blob) in rows_vec {
+                if let Some(pb) = path_blob
+                    && let Ok(raw) = decrypt_field(&pk, account_id, "attachments_path", &aid, &pb)
+                    && let Ok(path_str) = String::from_utf8(raw)
+                {
+                    let _ = fs::remove_file(path_str);
+                }
+                if let Ok(raw) = decrypt_field(&pk, account_id, "attachments", &aid, &desc_blob)
+                    && let Ok(desc) = serde_json::from_slice::<AttachmentDescriptor>(&raw)
+                {
+                    let staging = self
+                        .data_dir
+                        .join("blossom_staging")
+                        .join(&desc.ciphertext_sha256);
+                    let _ = fs::remove_file(staging);
+                }
+            }
+        }
         let purged_messages = conn
             .execute(
                 "DELETE FROM messages
@@ -2874,6 +3155,74 @@ impl ClientStore {
         .map_err(|_| EngineError::CryptoFailure)
     }
 
+    pub fn delete_mls_group_meta(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "DELETE FROM engine_mls_groups WHERE account_id = ?1 AND conversation_id = ?2",
+            params![account_id, conversation_id],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn list_mls_groups_for_backup(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<PortableMlsGroupEntry>, EngineError> {
+        let raw_rows: Vec<(String, String, String, u64, String)> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT conversation_id, mls_group_id_hex, routing_id_hex, epoch, role
+                     FROM engine_mls_groups WHERE account_id = ?1",
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mapped = stmt
+                .query_map(params![account_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item.map_err(|_| EngineError::CryptoFailure)?);
+            }
+            out
+        };
+        let mut entries = Vec::with_capacity(raw_rows.len());
+        for (cid, mls_gid, routing_id, epoch, role) in raw_rows {
+            let title = self
+                .get_conversation(account_id, &cid)
+                .map(|c| c.title)
+                .unwrap_or_else(|_| "Marmot Group".into());
+            let participants = self
+                .list_participants(account_id, &cid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.membership == "join")
+                .map(|p| p.external_id)
+                .collect();
+            entries.push(PortableMlsGroupEntry {
+                routing_id_hex: routing_id,
+                mls_group_id_hex: mls_gid,
+                title,
+                epoch,
+                role,
+                participants,
+            });
+        }
+        Ok(entries)
+    }
+
     pub fn device_public_b64(&self, account_id: &str) -> Result<String, EngineError> {
         let secrets = self.load_account_secrets(account_id)?;
         let sk = secrets.device_ed25519_secret()?;
@@ -2932,21 +3281,31 @@ impl ClientStore {
         &self,
         account_id: &str,
     ) -> Result<Vec<serde_json::Value>, EngineError> {
+        let current_device_id = self
+            .load_account_secrets(account_id)
+            .ok()
+            .map(|s| s.device_id);
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         let mut stmt = conn
             .prepare(
-                "SELECT device_id, mdk_device_ref, public_key, verified
+                "SELECT device_id, mdk_device_ref, public_key, verified, revoked_at_ms
                  FROM devices WHERE account_id = ?1 ORDER BY device_id ASC",
             )
             .map_err(|_| EngineError::CryptoFailure)?;
         let rows = stmt
             .query_map(params![account_id], |r| {
+                let dev_id: String = r.get(0)?;
                 let pk_bytes: Vec<u8> = r.get(2)?;
+                let revoked_at: Option<i64> = r.get(4)?;
+                let is_current = current_device_id.as_deref() == Some(dev_id.as_str());
                 Ok(serde_json::json!({
-                    "device_id": r.get::<_, String>(0)?,
+                    "device_id": dev_id,
                     "mdk_device_ref": r.get::<_, String>(1)?,
                     "public_key": String::from_utf8_lossy(&pk_bytes).to_string(),
                     "verified": r.get::<_, i64>(3)? != 0,
+                    "revoked": revoked_at.is_some(),
+                    "revoked_at_ms": revoked_at.map(|v| v as u64),
+                    "current": is_current,
                 }))
             })
             .map_err(|_| EngineError::CryptoFailure)?;
@@ -2955,6 +3314,34 @@ impl ClientStore {
             out.push(item.map_err(|_| EngineError::CryptoFailure)?);
         }
         Ok(out)
+    }
+
+    pub fn revoke_local_device(
+        &self,
+        account_id: &str,
+        device_id: &str,
+    ) -> Result<serde_json::Value, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        if secrets.device_id == device_id {
+            return Err(EngineError::InvalidRequest);
+        }
+        let revoked_ms = now_ms();
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let changed = conn
+            .execute(
+                "UPDATE devices SET revoked_at_ms = ?1, verified = 0
+                 WHERE account_id = ?2 AND device_id = ?3",
+                params![revoked_ms as i64, account_id, device_id],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        if changed == 0 {
+            return Err(EngineError::InvalidRequest);
+        }
+        Ok(serde_json::json!({
+            "account_id": account_id,
+            "device_id": device_id,
+            "revoked_at_ms": revoked_ms,
+        }))
     }
 
     pub fn raw_cipher_bytes_for_test(&self, account_id: &str, message_id: &str) -> Option<Vec<u8>> {

@@ -109,10 +109,7 @@ class _ChatsViewState extends State<ChatsView> {
                     controller: titleCtrl,
                     decoration: InputDecoration(
                       labelText: switch (preset) {
-                        'nip17_dm' ||
-                        'mesh_dm' ||
-                        'bitchat_dm' =>
-                          '会话备注名称（可选）',
+                        'nip17_dm' || 'mesh_dm' || 'bitchat_dm' => '会话备注名称（可选）',
                         'mesh_channel' => '近场频道名（如 nearby-general）',
                         _ => '群组 / 频道名称',
                       },
@@ -228,8 +225,8 @@ class _ChatsViewState extends State<ChatsView> {
                   const SizedBox(width: 8),
                   OutlinedButton.icon(
                     onPressed: () async {
-                      final picked =
-                          await widget.store.mediaBridge.pickAttachmentFile();
+                      final picked = await widget.store.mediaBridge
+                          .pickAttachmentFile();
                       if (picked != null) {
                         pathCtrl.text = picked;
                         if (picked.endsWith('.png')) {
@@ -409,10 +406,46 @@ class _ChatsViewState extends State<ChatsView> {
                       '路由标识 (隐匿真实 GroupID): ${latestConv.externalId}',
                     ),
                     const SizedBox(height: 8),
-                    OutlinedButton.icon(
-                      onPressed: ctrl.busy ? null : ctrl.publishMlsKeyPackage,
-                      icon: const Icon(Icons.vpn_key_outlined),
-                      label: const Text('发布我的最新 KeyPackage (kind 443)'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: ctrl.busy
+                              ? null
+                              : ctrl.publishMlsKeyPackage,
+                          icon: const Icon(Icons.vpn_key_outlined),
+                          label: const Text('发布最新 KeyPackage'),
+                        ),
+                        FilledButton.tonalIcon(
+                          key: const Key('mls-self-update-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () => ctrl.modifyGroupMembership(
+                                  conversationId: conv.conversationId,
+                                  action: 'self_update',
+                                ),
+                          icon: const Icon(Icons.autorenew),
+                          label: const Text('自更新叶节点密钥'),
+                        ),
+                        OutlinedButton.icon(
+                          key: const Key('mls-leave-group-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  Navigator.pop(ctx);
+                                  await ctrl.modifyGroupMembership(
+                                    conversationId: conv.conversationId,
+                                    action: 'leave',
+                                  );
+                                },
+                          icon: Icon(
+                            Icons.exit_to_app,
+                            color: Theme.of(ctx).colorScheme.error,
+                          ),
+                          label: const Text('退出群组'),
+                        ),
+                      ],
                     ),
                     const Divider(height: 24),
                     Text(
@@ -608,6 +641,13 @@ class _ChatsViewState extends State<ChatsView> {
                     onSelected: (_) => ctrl.setPlaneFilter(id),
                   ),
                 ),
+              FilterChip(
+                key: const Key('toggle-archived-chip'),
+                selected: ctrl.showArchived,
+                avatar: const Icon(Icons.inventory_2_outlined, size: 16),
+                label: Text('已归档 (${ctrl.archivedConversationCount})'),
+                onSelected: (v) => ctrl.setShowArchived(v),
+              ),
             ],
           ),
         ),
@@ -679,7 +719,9 @@ class _ChatsViewState extends State<ChatsView> {
                           }),
                         ),
                         title: Text(
-                          c.displayTitle,
+                          c.archived
+                              ? '[已归档] ${c.displayTitle}'
+                              : c.displayTitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -736,11 +778,13 @@ class _ChatsViewState extends State<ChatsView> {
         Material(
           elevation: 1,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
             child: Row(
               children: [
                 if (showBack)
                   IconButton(
+                    key: const Key('conv-back-btn'),
+                    visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.arrow_back),
                     onPressed: () => ctrl.selectConversation(null),
                   ),
@@ -749,7 +793,11 @@ class _ChatsViewState extends State<ChatsView> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        conv.displayTitle,
+                        conv.archived
+                            ? '[已归档] ${conv.displayTitle}'
+                            : conv.displayTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.titleMedium,
                       ),
                       Text(
@@ -764,6 +812,7 @@ class _ChatsViewState extends State<ChatsView> {
                 if (conv.isMarmotGroup)
                   IconButton(
                     key: const Key('mls-inspector-btn'),
+                    visualDensity: VisualDensity.compact,
                     tooltip: 'Marmot OpenMLS 群成员与前向棘轮',
                     icon: const Icon(Icons.manage_accounts_outlined),
                     onPressed: () => _openMlsInspector(conv),
@@ -771,6 +820,7 @@ class _ChatsViewState extends State<ChatsView> {
                 if (conv.supportsCalls) ...[
                   IconButton(
                     key: const Key('start-audio-call-btn'),
+                    visualDensity: VisualDensity.compact,
                     tooltip: '发起端到端加密语音通话',
                     icon: const Icon(Icons.call_outlined),
                     onPressed: ctrl.busy
@@ -780,22 +830,63 @@ class _ChatsViewState extends State<ChatsView> {
                             video: false,
                           ),
                   ),
-                  IconButton(
-                    tooltip: '发起端到端加密视频通话',
-                    icon: const Icon(Icons.videocam_outlined),
-                    onPressed: ctrl.busy
-                        ? null
-                        : () => ctrl.startCall(
-                            conversationId: conv.conversationId,
-                            video: true,
-                          ),
-                  ),
-                  IconButton(
-                    tooltip: '使用邀请令牌加入通话',
-                    icon: const Icon(Icons.phone_in_talk_outlined),
-                    onPressed: () => _openJoinCallDialog(conv.conversationId),
-                  ),
+                  if (!showBack)
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: '发起端到端加密视频通话',
+                      icon: const Icon(Icons.videocam_outlined),
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => ctrl.startCall(
+                              conversationId: conv.conversationId,
+                              video: true,
+                            ),
+                    ),
                 ],
+                PopupMenuButton<String>(
+                  key: const Key('conv-more-menu-btn'),
+                  tooltip: '会话管理操作',
+                  onSelected: (action) async {
+                    switch (action) {
+                      case 'video_call':
+                        await ctrl.startCall(
+                          conversationId: conv.conversationId,
+                          video: true,
+                        );
+                      case 'join_call':
+                        await _openJoinCallDialog(conv.conversationId);
+                      case 'archive':
+                        await ctrl.archiveConversation(
+                          conv.conversationId,
+                          archived: !conv.archived,
+                        );
+                      case 'delete':
+                        await ctrl.deleteConversation(conv.conversationId);
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    if (conv.supportsCalls && showBack)
+                      const PopupMenuItem(
+                        value: 'video_call',
+                        child: Text('发起端到端加密视频通话'),
+                      ),
+                    if (conv.supportsCalls)
+                      const PopupMenuItem(
+                        value: 'join_call',
+                        child: Text('使用邀请令牌加入通话'),
+                      ),
+                    PopupMenuItem(
+                      key: const Key('conv-archive-item'),
+                      value: 'archive',
+                      child: Text(conv.archived ? '取消归档会话' : '归档此会话'),
+                    ),
+                    PopupMenuItem(
+                      key: const Key('conv-delete-item'),
+                      value: 'delete',
+                      child: const Text('删除本地会话'),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -806,9 +897,31 @@ class _ChatsViewState extends State<ChatsView> {
               ? const Center(child: Text('连接已就绪，发送第一条消息吧'))
               : ListView.builder(
                   padding: const EdgeInsets.all(12),
-                  itemCount: messages.length,
+                  itemCount:
+                      messages.length +
+                      (ctrl.hasMoreTimelineFor(conv.conversationId) ? 1 : 0),
                   itemBuilder: (ctx, idx) {
-                    final msg = messages[idx];
+                    final hasOlder = ctrl.hasMoreTimelineFor(
+                      conv.conversationId,
+                    );
+                    if (hasOlder && idx == 0) {
+                      return Center(
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: OutlinedButton.icon(
+                            key: const Key('load-older-messages-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () => ctrl.loadOlderMessages(
+                                    conv.conversationId,
+                                  ),
+                            icon: const Icon(Icons.history, size: 16),
+                            label: const Text('加载更早历史消息'),
+                          ),
+                        ),
+                      );
+                    }
+                    final msg = messages[hasOlder ? idx - 1 : idx];
                     final outgoing = msg.senderExternalId == myId;
                     return _buildMessageBubble(context, msg, outgoing);
                   },
@@ -854,23 +967,27 @@ class _ChatsViewState extends State<ChatsView> {
                 children: [
                   if (conv.supportsAttachments) ...[
                     IconButton(
+                      visualDensity: VisualDensity.compact,
                       tooltip: '发送 AES-256-GCM 加密文件',
-                      icon: const Icon(Icons.attach_file),
+                      icon: const Icon(Icons.attach_file, size: 20),
                       onPressed: ctrl.busy ? null : _openSendAttachmentDialog,
                     ),
                     IconButton(
                       key: const Key('record-voice-note-btn'),
+                      visualDensity: VisualDensity.compact,
                       tooltip: '录制并发送端到端加密语音消息',
-                      icon: const Icon(Icons.mic_none_outlined),
+                      icon: const Icon(Icons.mic_none_outlined, size: 20),
                       onPressed: ctrl.busy ? null : _recordAndSendVoiceNote,
                     ),
                   ],
                   PopupMenuButton<int?>(
                     tooltip: '阅后即焚定时销毁',
+                    padding: EdgeInsets.zero,
                     icon: Icon(
                       ctrl.disappearingTtlMs != null
                           ? Icons.timer
                           : Icons.timer_off_outlined,
+                      size: 20,
                     ),
                     onSelected: ctrl.setDisappearingTtlMs,
                     itemBuilder: (_) => [
@@ -887,7 +1004,7 @@ class _ChatsViewState extends State<ChatsView> {
                       onSubmitted: (_) => _sendText(),
                       decoration: InputDecoration(
                         hintText: conv.plane == 'bitchat'
-                            ? '输入 BitChat 消息（公开广播 ≤138 UTF-8 字节）…'
+                            ? 'BitChat 消息 (≤138B)…'
                             : '输入消息…',
                         suffixText: conv.isBitchatPublic
                             ? '$utf8Len / 138 B'
@@ -904,7 +1021,7 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                   if (conv.isBitchatPublic)
                     Padding(
-                      padding: const EdgeInsets.only(left: 6),
+                      padding: const EdgeInsets.only(left: 4),
                       child: Text(
                         '$utf8Len/138B',
                         key: const Key('bitchat-byte-counter'),
@@ -915,12 +1032,15 @@ class _ChatsViewState extends State<ChatsView> {
                         ),
                       ),
                     ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
                   FilledButton(
                     key: const Key('composer-send-btn'),
-                    onPressed:
-                        ctrl.busy || overBitchatLimit ? null : _sendText,
-                    child: const Icon(Icons.send),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(44, 40),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onPressed: ctrl.busy || overBitchatLimit ? null : _sendText,
+                    child: const Icon(Icons.send, size: 18),
                   ),
                 ],
               );
@@ -995,6 +1115,20 @@ class _ChatsViewState extends State<ChatsView> {
                   label: const Text('棘轮轮换媒体密钥'),
                   onPressed: () => ctrl.rotateCallMediaKeys(call.callId),
                 ),
+                if (ctrl.selectedConversation?.plane == 'relaymesh')
+                  ActionChip(
+                    key: const Key('send-mesh-call-frame-btn'),
+                    avatar: const Icon(Icons.graphic_eq, size: 16),
+                    label: const Text('发送 Mesh 加密音频帧'),
+                    onPressed: () async {
+                      final captured = await widget.store.mediaBridge
+                          .captureVoiceNotePcm(durationMs: 120);
+                      await ctrl.sendMeshCallAudioFrame(
+                        call.callId,
+                        captured.pcmBase64,
+                      );
+                    },
+                  ),
                 ActionChip(
                   avatar: Icon(
                     Icons.call_end,
@@ -1195,8 +1329,8 @@ class _ChatsViewState extends State<ChatsView> {
                       icon: const Icon(Icons.play_arrow, size: 18),
                       onPressed: att.isDownloaded
                           ? () => widget.store.mediaBridge.playAudioFile(
-                                att.localCachePath!,
-                              )
+                              att.localCachePath!,
+                            )
                           : () => ctrl.downloadAttachment(att.attachmentId),
                     ),
                     const SizedBox(width: 8),
@@ -1209,8 +1343,9 @@ class _ChatsViewState extends State<ChatsView> {
                             for (final amp in bars)
                               Expanded(
                                 child: Container(
-                                  margin:
-                                      const EdgeInsets.symmetric(horizontal: 1),
+                                  margin: const EdgeInsets.symmetric(
+                                    horizontal: 1,
+                                  ),
                                   height: (6 + (amp.clamp(5, 100) * 0.2)),
                                   decoration: BoxDecoration(
                                     color: theme.colorScheme.primary,
@@ -1224,9 +1359,10 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      att.durationMs != null
-                          ? '${(att.durationMs! / 1000).toStringAsFixed(1)}s'
+                      att.formattedDuration.isNotEmpty
+                          ? att.formattedDuration
                           : '${att.bytes}B',
+                      key: Key('voice-duration-${att.attachmentId}'),
                       style: theme.textTheme.labelSmall,
                     ),
                   ],
@@ -1240,11 +1376,17 @@ class _ChatsViewState extends State<ChatsView> {
                     ? Icons.bluetooth_connected
                     : Icons.enhanced_encryption,
               ),
-              title: Text('${att.fileName} (${att.bytes} B)'),
+              title: Text(
+                '${att.fileName} (${att.bytes} B)',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
               subtitle: Text(
                 att.isDownloaded
                     ? '已解密缓存：${att.localCachePath}'
                     : 'AES-256-GCM 密文 SHA-256: ${att.ciphertextSha256.length > 16 ? att.ciphertextSha256.substring(0, 16) : att.ciphertextSha256}…',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
               trailing: Wrap(
                 spacing: 4,

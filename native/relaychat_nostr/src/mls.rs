@@ -429,6 +429,9 @@ impl MarmotEngine {
             .map_err(|_| EngineError::CryptoFailure)?
             .ok_or(EngineError::InvalidRequest)?;
 
+        if group.pending_commit().is_some() {
+            let _ = group.clear_pending_commit(provider.storage());
+        }
         let mut kps = Vec::new();
         let mut added_pubkeys = Vec::new();
         for s in member_key_packages_b64 {
@@ -508,6 +511,9 @@ impl MarmotEngine {
         let mut group = MlsGroup::load(provider.storage(), &gid)
             .map_err(|_| EngineError::CryptoFailure)?
             .ok_or(EngineError::InvalidRequest)?;
+        if group.pending_commit().is_some() {
+            let _ = group.clear_pending_commit(provider.storage());
+        }
         let target_leaf = group
             .members()
             .find(|m| extract_credential_identity(&m.credential) == target_nostr_pubkey)
@@ -545,6 +551,99 @@ impl MarmotEngine {
         Ok((new_epoch, commit_b64))
     }
 
+    /// Performs an RFC 9420 `self_update` leaf key rotation for post-compromise security (PCS),
+    /// ratcheting the group epoch forward and returning `(new_epoch, commit_b64)`.
+    pub fn self_update_group(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        conversation_id: &str,
+    ) -> Result<(u64, String), EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (mls_group_id_hex, routing_id_hex, _, role) = store
+            .get_mls_group_meta(account_id, conversation_id)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let gid = GroupId::from_slice(
+            &hex::decode(&mls_group_id_hex).map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let mut group = MlsGroup::load(provider.storage(), &gid)
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        if group.pending_commit().is_some() {
+            let _ = group.clear_pending_commit(provider.storage());
+        }
+        let commit_bundle = group
+            .self_update(&provider, &signer, LeafNodeParameters::default())
+            .map_err(|_| EngineError::CryptoFailure)?;
+        group
+            .merge_pending_commit(&provider)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let new_epoch = group.epoch().as_u64();
+        self.persist_state(store, account_id, &provider, &signer)?;
+        store.save_mls_group_meta(
+            account_id,
+            conversation_id,
+            &mls_group_id_hex,
+            &routing_id_hex,
+            new_epoch,
+            &role,
+        )?;
+        let commit_b64 = BASE64_STD.encode(
+            commit_bundle
+                .into_commit()
+                .tls_serialize_detached()
+                .map_err(|_| EngineError::CryptoFailure)?,
+        );
+        Ok((new_epoch, commit_b64))
+    }
+
+    /// Leaves an OpenMLS group (`group.leave_group`), returning `(routing_id_hex, leave_proposal_b64)`
+    /// and purging the local group metadata so future frames are ignored.
+    pub fn leave_group(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        conversation_id: &str,
+    ) -> Result<(String, String), EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (mls_group_id_hex, routing_id_hex, _, role) = store
+            .get_mls_group_meta(account_id, conversation_id)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let gid = GroupId::from_slice(
+            &hex::decode(&mls_group_id_hex).map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let mut group = MlsGroup::load(provider.storage(), &gid)
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        if group.pending_commit().is_some() {
+            let _ = group.clear_pending_commit(provider.storage());
+        }
+        let leave_msg = group
+            .leave_group(&provider, &signer)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let _ = group.delete(provider.storage());
+        self.persist_state(store, account_id, &provider, &signer)?;
+        store.delete_mls_group_meta(account_id, conversation_id)?;
+        let _ = store.upsert_participant(
+            account_id,
+            "marmot",
+            conversation_id,
+            nostr_pubkey_hex,
+            "leave",
+            &role,
+        );
+        let leave_b64 = BASE64_STD.encode(
+            leave_msg
+                .tls_serialize_detached()
+                .map_err(|_| EngineError::CryptoFailure)?,
+        );
+        Ok((routing_id_hex, leave_b64))
+    }
+
     /// Encrypts an application message in the group's current MLS epoch (`MlsMessageOut` Base64).
     pub fn encrypt_group_application(
         &self,
@@ -565,6 +664,9 @@ impl MarmotEngine {
         let mut group = MlsGroup::load(provider.storage(), &gid)
             .map_err(|_| EngineError::CryptoFailure)?
             .ok_or(EngineError::InvalidRequest)?;
+        if group.pending_commit().is_some() {
+            let _ = group.clear_pending_commit(provider.storage());
+        }
         let bytes = serde_json::to_vec(payload).map_err(|_| EngineError::CryptoFailure)?;
         let mls_out = group
             .create_message(&provider, &signer, &bytes)
@@ -608,10 +710,18 @@ impl MarmotEngine {
 
         let processed = match group.process_message(&provider, protocol_msg) {
             Ok(p) => p,
+            Err(ProcessMessageError::InvalidCommit(_))
+            | Err(ProcessMessageError::ValidationError(_)) => {
+                return Ok(ProcessedMarmotOutcome::IgnoredOwnMessage);
+            }
             Err(_) => return Err(EngineError::CryptoFailure),
         };
         let sender_cred = processed.credential().clone();
         let sender_identity = extract_credential_identity(&sender_cred);
+        if sender_identity == nostr_pubkey_hex {
+            self.persist_state(store, account_id, &provider, &signer)?;
+            return Ok(ProcessedMarmotOutcome::IgnoredOwnMessage);
+        }
 
         let outcome = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app_msg) => {

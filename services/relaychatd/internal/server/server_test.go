@@ -727,3 +727,183 @@ func TestPostgresDialectWakePushLiveKitEvictionAndBlossomPutSHA256(t *testing.T)
 	_ = directPutResp.Body.Close()
 }
 
+func TestPass7HardeningCORSBlossomListReplayRateLimitAndPrune(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := db.Open(filepath.Join(tmp, "pass7.sqlite3"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC()
+	srv, err := server.New(store, server.Config{
+		SFUURL:         "wss://sfu.relaychat.test",
+		LiveKitAPIKey:  "lk-test-key",
+		LiveKitSecret:  "lk-test-secret-0123456789abcdef",
+		BlobDir:        filepath.Join(tmp, "blobs"),
+		NowFunc:        func() time.Time { return now },
+		RateLimitRPS:   1000,
+		RateLimitBurst: 1000,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	client := ts.Client()
+
+	// 1. CORS & OPTIONS preflight + security headers
+	optReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/upload", nil)
+	optReq.Header.Set("Origin", "https://app.relaychat.example")
+	optReq.Header.Set("Access-Control-Request-Method", "PUT")
+	optResp, err := client.Do(optReq)
+	if err != nil {
+		t.Fatalf("OPTIONS failed: %v", err)
+	}
+	if optResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 for OPTIONS, got %d", optResp.StatusCode)
+	}
+	if optResp.Header.Get("Access-Control-Allow-Origin") != "*" ||
+		optResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing CORS or nosniff headers: %+v", optResp.Header)
+	}
+	_ = optResp.Body.Close()
+
+	// 2. NIP-98 bodyless GET with omitted payload tag succeeds; POST without payload tag fails
+	alice := newIdentity(t)
+	_, capDigest, _ := nostrauth.RandomTokenBase64URL(32)
+	createBody, _ := json.Marshal(map[string]any{
+		"client_call_id":         uuid.NewString(),
+		"video":                  false,
+		"media_e2ee_required":    true,
+		"invitees":               []string{alice.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest[:]),
+	})
+	badPostEv := alice.signEvent(t, 27235, [][]string{
+		{"u", ts.URL + "/v1/calls"},
+		{"method", "POST"},
+	}, "")
+	badPostReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/calls", bytes.NewReader(createBody))
+	badPostReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString([]byte(badPostEv)))
+	badPostReq.Header.Set("Idempotency-Key", uuid.NewString())
+	badPostResp, _ := client.Do(badPostReq)
+	if badPostResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for POST missing NIP-98 payload tag, got %d", badPostResp.StatusCode)
+	}
+	_ = badPostResp.Body.Close()
+
+	goodPostReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/calls", bytes.NewReader(createBody))
+	goodPostReq.Header.Set("Authorization", alice.nip98Header(t, ts.URL+"/v1/calls", http.MethodPost, createBody))
+	goodPostReq.Header.Set("Idempotency-Key", uuid.NewString())
+	goodPostResp, _ := client.Do(goodPostReq)
+	if goodPostResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create call failed: %d", goodPostResp.StatusCode)
+	}
+	var createdCall struct {
+		CallID string `json:"call_id"`
+	}
+	_ = json.NewDecoder(goodPostResp.Body).Decode(&createdCall)
+	_ = goodPostResp.Body.Close()
+
+	getURL := ts.URL + "/v1/calls/" + createdCall.CallID
+	bodylessGetEv := alice.signEvent(t, 27235, [][]string{
+		{"u", getURL},
+		{"method", "GET"},
+	}, "")
+	getReq, _ := http.NewRequest(http.MethodGet, getURL, nil)
+	getReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString([]byte(bodylessGetEv)))
+	getResp, _ := client.Do(getReq)
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for bodyless NIP-98 GET without payload tag, got %d", getResp.StatusCode)
+	}
+	_ = getResp.Body.Close()
+
+	// 3. Blossom BUD-02 GET /list/{pubkey} + BUD-11 delete replay protection
+	blob := []byte("pass7-blossom-list-and-replay-test-blob")
+	blobSHA := nostrauth.SHA256Hex(blob)
+	upReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/upload", bytes.NewReader(blob))
+	upReq.Header.Set("Authorization", alice.bud11Header(t, ts.URL, "upload", blobSHA))
+	upReq.Header.Set("X-SHA-256", blobSHA)
+	upResp, _ := client.Do(upReq)
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("Blossom upload failed: %d", upResp.StatusCode)
+	}
+	_ = upResp.Body.Close()
+
+	listReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/list/"+alice.pubHex+"?limit=10", nil)
+	listResp, _ := client.Do(listReq)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("Blossom list failed: %d", listResp.StatusCode)
+	}
+	var listed []map[string]any
+	_ = json.NewDecoder(listResp.Body).Decode(&listed)
+	_ = listResp.Body.Close()
+	if len(listed) != 1 || listed[0]["sha256"] != blobSHA {
+		t.Fatalf("unexpected Blossom list response: %+v", listed)
+	}
+
+	delAuth := alice.bud11Header(t, ts.URL, "delete", blobSHA)
+	delReq1, _ := http.NewRequest(http.MethodDelete, ts.URL+"/"+blobSHA, nil)
+	delReq1.Header.Set("Authorization", delAuth)
+	delResp1, _ := client.Do(delReq1)
+	if delResp1.StatusCode != http.StatusNoContent {
+		t.Fatalf("first Blossom delete failed: %d", delResp1.StatusCode)
+	}
+	_ = delResp1.Body.Close()
+
+	// Re-upload same blob and replay the exact same BUD-11 delete token -> must reject 409!
+	upReq2, _ := http.NewRequest(http.MethodPut, ts.URL+"/upload", bytes.NewReader(blob))
+	upReq2.Header.Set("Authorization", alice.bud11Header(t, ts.URL, "upload", blobSHA))
+	upReq2.Header.Set("X-SHA-256", blobSHA)
+	upResp2, _ := client.Do(upReq2)
+	if upResp2.StatusCode != http.StatusOK {
+		t.Fatalf("second Blossom upload failed: %d", upResp2.StatusCode)
+	}
+	_ = upResp2.Body.Close()
+
+	delReqReplay, _ := http.NewRequest(http.MethodDelete, ts.URL+"/"+blobSHA, nil)
+	delReqReplay.Header.Set("Authorization", delAuth)
+	delRespReplay, _ := client.Do(delReqReplay)
+	if delRespReplay.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 replay_detected for replayed BUD-11 delete, got %d", delRespReplay.StatusCode)
+	}
+	_ = delRespReplay.Body.Close()
+
+	// 4. PruneExpired cleans expired replay/call state when clock advances
+	pruned, err := srv.PruneExpired(now.Add(48 * time.Hour))
+	if err != nil || pruned < 2 {
+		t.Fatalf("expected PruneExpired >= 2 rows, got %d (err=%v)", pruned, err)
+	}
+
+	// 5. Per-IP token-bucket rate limiter (burst=2, rps=0.1 -> 3rd non-health request 429; /health still 200)
+	rlSrv, err := server.New(store, server.Config{
+		BlobDir:        filepath.Join(tmp, "blobs_rl"),
+		NowFunc:        func() time.Time { return now },
+		RateLimitRPS:   0.1,
+		RateLimitBurst: 2,
+	})
+	if err != nil {
+		t.Fatalf("new rlSrv: %v", err)
+	}
+	rlTS := httptest.NewServer(rlSrv)
+	t.Cleanup(rlTS.Close)
+
+	for i := 0; i < 2; i++ {
+		r, _ := rlTS.Client().Get(rlTS.URL + "/v1/capabilities")
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("burst request %d failed: %d", i, r.StatusCode)
+		}
+		_ = r.Body.Close()
+	}
+	r3, _ := rlTS.Client().Get(rlTS.URL + "/v1/capabilities")
+	if r3.StatusCode != http.StatusTooManyRequests || r3.Header.Get("Retry-After") != "1" {
+		t.Fatalf("expected 429 with Retry-After=1, got %d (%+v)", r3.StatusCode, r3.Header)
+	}
+	_ = r3.Body.Close()
+
+	hResp, _ := rlTS.Client().Get(rlTS.URL + "/health")
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("/health probe must bypass rate limit, got %d", hResp.StatusCode)
+	}
+	_ = hResp.Body.Close()
+}

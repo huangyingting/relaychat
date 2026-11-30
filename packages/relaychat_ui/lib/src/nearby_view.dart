@@ -166,21 +166,30 @@ class _NearbyViewState extends State<NearbyView> {
                       ],
                     ),
                     const SizedBox(height: 16),
-                    SegmentedButton<String>(
-                      key: const Key('mesh-mode-selector'),
-                      segments: const [
-                        ButtonSegment(value: 'off', label: Text('关闭')),
-                        ButtonSegment(value: 'foreground', label: Text('前台高频')),
-                        ButtonSegment(value: 'balanced', label: Text('均衡省电')),
-                        ButtonSegment(value: 'emergency', label: Text('应急信使')),
-                      ],
-                      selected: {mesh.enabled ? mesh.mode : 'off'},
-                      onSelectionChanged: ctrl.busy
-                          ? null
-                          : (sel) => widget.store.setMeshMode(
-                              sel.first,
-                              peerUdpAddrs: _parsePeers(),
-                            ),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: SegmentedButton<String>(
+                        key: const Key('mesh-mode-selector'),
+                        segments: const [
+                          ButtonSegment(value: 'off', label: Text('关闭')),
+                          ButtonSegment(
+                            value: 'foreground',
+                            label: Text('前台高频'),
+                          ),
+                          ButtonSegment(value: 'balanced', label: Text('均衡省电')),
+                          ButtonSegment(
+                            value: 'emergency',
+                            label: Text('应急信使'),
+                          ),
+                        ],
+                        selected: {mesh.enabled ? mesh.mode : 'off'},
+                        onSelectionChanged: ctrl.busy
+                            ? null
+                            : (sel) => widget.store.setMeshMode(
+                                sel.first,
+                                peerUdpAddrs: _parsePeers(),
+                              ),
+                      ),
                     ),
                     const SizedBox(height: 12),
                     TextField(
@@ -225,8 +234,12 @@ class _NearbyViewState extends State<NearbyView> {
                     SwitchListTile(
                       key: const Key('mesh-courier-switch'),
                       contentPadding: EdgeInsets.zero,
-                      title: const Text('启用离线信使存储转发 (Store-and-Forward Courier)'),
-                      subtitle: const Text('暂存不可达节点的 Noise XX 密文包并在偶遇时自动投递（最多 256 帧 / 8 MiB）'),
+                      title: const Text(
+                        '启用离线信使存储转发 (Store-and-Forward Courier)',
+                      ),
+                      subtitle: const Text(
+                        '暂存不可达节点的 Noise XX 密文包并在偶遇时自动投递（最多 256 帧 / 8 MiB）',
+                      ),
                       value: mesh.courierEnabled,
                       onChanged: ctrl.busy ? null : ctrl.setMeshCourierOptIn,
                     ),
@@ -292,7 +305,9 @@ class _NearbyViewState extends State<NearbyView> {
                       onChanged: (v) =>
                           setState(() => _bindNostrInQr = v ?? true),
                     ),
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
                         FilledButton.icon(
                           key: const Key('generate-mesh-qr-btn'),
@@ -304,8 +319,7 @@ class _NearbyViewState extends State<NearbyView> {
                           icon: const Icon(Icons.qr_code_2),
                           label: const Text('生成我的签名二维码载荷'),
                         ),
-                        if (ctrl.lastMeshQr != null) ...[
-                          const SizedBox(width: 8),
+                        if (ctrl.lastMeshQr != null)
                           OutlinedButton.icon(
                             onPressed: () => Clipboard.setData(
                               ClipboardData(text: ctrl.lastMeshQr!),
@@ -313,7 +327,6 @@ class _NearbyViewState extends State<NearbyView> {
                             icon: const Icon(Icons.copy),
                             label: const Text('复制二维码载荷'),
                           ),
-                        ],
                       ],
                     ),
                     if (ctrl.lastMeshQr != null) ...[
@@ -408,51 +421,78 @@ class _NearbyViewState extends State<NearbyView> {
                       )
                     else
                       for (final peer in meshPeers)
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            peer.trust == 'verified'
-                                ? Icons.verified_user
-                                : Icons.person_pin_circle_outlined,
-                            color: peer.trust == 'verified'
-                                ? theme.colorScheme.primary
-                                : null,
-                          ),
-                          title: Text(peer.displayName),
-                          subtitle: Text(
-                            '指纹: ${peer.externalId} · 信任等级: ${peer.trust}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Wrap(
-                            spacing: 6,
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              OutlinedButton(
-                                onPressed: () async {
-                                  await ctrl.createConversation(
-                                    plane: 'bitchat',
-                                    cryptoSuite: 'bitchat',
-                                    kind: 'direct',
-                                    title: '${peer.displayName} (BitChat)',
-                                    invitees: [peer.externalId],
-                                  );
-                                  widget.onJumpToChats();
-                                },
-                                child: const Text('BitChat私聊'),
+                              Row(
+                                children: [
+                                  Icon(
+                                    peer.trust == 'verified'
+                                        ? Icons.verified_user
+                                        : Icons.person_pin_circle_outlined,
+                                    color: peer.trust == 'verified'
+                                        ? theme.colorScheme.primary
+                                        : null,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          peer.displayName,
+                                          style: theme.textTheme.bodyLarge,
+                                        ),
+                                        Text(
+                                          '指纹: ${peer.externalId} · 信任等级: ${peer.trust}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.bodySmall,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
-                              FilledButton.tonalIcon(
-                                onPressed: () async {
-                                  await ctrl.createConversation(
-                                    plane: 'relaymesh',
-                                    cryptoSuite: 'noise',
-                                    kind: 'direct',
-                                    title: peer.displayName,
-                                    invitees: [peer.externalId],
-                                  );
-                                  widget.onJumpToChats();
-                                },
-                                icon: const Icon(Icons.lock_outline, size: 16),
-                                label: const Text('Noise XX 私聊'),
+                              const SizedBox(height: 6),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  OutlinedButton(
+                                    onPressed: () async {
+                                      await ctrl.createConversation(
+                                        plane: 'bitchat',
+                                        cryptoSuite: 'bitchat',
+                                        kind: 'direct',
+                                        title: '${peer.displayName} (BitChat)',
+                                        invitees: [peer.externalId],
+                                      );
+                                      widget.onJumpToChats();
+                                    },
+                                    child: const Text('BitChat私聊'),
+                                  ),
+                                  FilledButton.tonalIcon(
+                                    onPressed: () async {
+                                      await ctrl.createConversation(
+                                        plane: 'relaymesh',
+                                        cryptoSuite: 'noise',
+                                        kind: 'direct',
+                                        title: peer.displayName,
+                                        invitees: [peer.externalId],
+                                      );
+                                      widget.onJumpToChats();
+                                    },
+                                    icon: const Icon(
+                                      Icons.lock_outline,
+                                      size: 16,
+                                    ),
+                                    label: const Text('Noise XX 私聊'),
+                                  ),
+                                ],
                               ),
                             ],
                           ),

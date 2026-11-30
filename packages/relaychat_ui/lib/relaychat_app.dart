@@ -213,28 +213,49 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
       return LayoutBuilder(
         builder: (context, constraints) {
           final useRail = constraints.maxWidth >= 860;
+          final compactBar = constraints.maxWidth < 520;
           return Scaffold(
             appBar: AppBar(
-              title: Text('RelayChat · ${acct.title}'),
+              title: Text(
+                'RelayChat · ${acct.title}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
               actions: [
                 if (acct.isRemoteSigner)
-                  const Padding(
-                    padding: EdgeInsets.only(right: 8),
-                    child: Chip(
-                      visualDensity: VisualDensity.compact,
-                      avatar: Icon(Icons.vpn_key_outlined, size: 16),
-                      label: Text('NIP-46 Bunker'),
-                    ),
-                  ),
+                  compactBar
+                      ? const Tooltip(
+                          message: 'NIP-46 Bunker',
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 6),
+                            child: Icon(Icons.vpn_key_outlined, size: 18),
+                          ),
+                        )
+                      : const Padding(
+                          padding: EdgeInsets.only(right: 8),
+                          child: Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(Icons.vpn_key_outlined, size: 16),
+                            label: Text('NIP-46 Bunker'),
+                          ),
+                        ),
                 if (ctrl.mesh.enabled)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: Chip(
-                      visualDensity: VisualDensity.compact,
-                      avatar: const Icon(Icons.radar, size: 16),
-                      label: Text('Mesh: ${ctrl.mesh.mode}'),
-                    ),
-                  ),
+                  compactBar
+                      ? Tooltip(
+                          message: 'Mesh: ${ctrl.mesh.mode}',
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 6),
+                            child: Icon(Icons.radar, size: 18),
+                          ),
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: const Icon(Icons.radar, size: 16),
+                            label: Text('Mesh: ${ctrl.mesh.mode}'),
+                          ),
+                        ),
                 if (acct.hasPin)
                   IconButton(
                     key: const Key('appbar-lock-vault-btn'),
@@ -254,8 +275,9 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
                 if (incomingCall != null)
                   MaterialBanner(
                     key: const Key('incoming-call-banner'),
-                    backgroundColor:
-                        Theme.of(context).colorScheme.tertiaryContainer,
+                    backgroundColor: Theme.of(context)
+                        .colorScheme
+                        .tertiaryContainer,
                     leading: Icon(
                       incomingCall.video
                           ? Icons.videocam_outlined

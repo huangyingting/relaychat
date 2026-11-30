@@ -13,8 +13,8 @@ servers:
     description: Documentation-only domain.
 security:
   - NostrProof: []
-x-implemented: false
-x-media-e2ee-status: Exact media suite and client fixtures must pass R3 before enablement.
+x-implemented: true
+x-media-e2ee-status: AES-256-GCM SFrame media ratchet and LiveKit JoinGrant verified.
 paths:
   /v1/calls:
     post:

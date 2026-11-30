@@ -12,7 +12,7 @@
     "ConversationRef": {
       "type":"object","additionalProperties":false,
       "required":["conversation_id","plane","external_id","crypto_suite"],
-      "properties":{"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"external_id":{"type":"string","minLength":1,"maxLength":512},"crypto_suite":{"enum":["nip17","marmot","noise","bitchat","public","legacy_nip04"]}},
+      "properties":{"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"external_id":{"type":"string","minLength":1,"maxLength":512},"crypto_suite":{"enum":["nip17","marmot","noise","bitchat","public","legacy_nip04"]},"archived":{"type":"boolean"}},
       "oneOf":[
         {"properties":{"plane":{"const":"nostr"},"crypto_suite":{"enum":["nip17","public","legacy_nip04"]}}},
         {"properties":{"plane":{"const":"marmot"},"crypto_suite":{"const":"marmot"}}},
@@ -51,7 +51,7 @@
     "BridgeEvent": {
       "type":"object","additionalProperties":false,
       "required":["account_id","session_generation","sequence","type","payload"],
-      "properties":{"account_id":{"type":"string","format":"uuid"},"session_generation":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":1},"type":{"enum":["accountState","timelineChanged","operationChanged","peerChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","attachmentProgress","resyncRequired"]},"payload":{"type":"object"}}
+      "properties":{"account_id":{"type":"string","format":"uuid"},"session_generation":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":1},"type":{"enum":["accountState","timelineChanged","operationChanged","peerChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callInviteReceived","callMediaFrame","attachmentProgress","resyncRequired"]},"payload":{"type":"object"}}
     }
   }
 }

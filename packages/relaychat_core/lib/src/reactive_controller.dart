@@ -33,8 +33,11 @@ class RelayChatController {
   List<CallSessionView> _calls = const [];
 
   String _planeFilter = 'all';
+  bool _showArchived = false;
   String? _selectedConversationId;
   final Map<String, List<MessageItem>> _timelines = {};
+  final Map<String, String?> _timelineCursors = {};
+  final Map<String, bool> _timelineHasMore = {};
   final Map<String, List<ParticipantSummary>> _members = {};
 
   String _searchQuery = '';
@@ -50,6 +53,8 @@ class RelayChatController {
   bool _deviceSessionRegistered = false;
 
   IncomingCallInvitation? _incomingCall;
+  int _receivedMeshCallFramesCount = 0;
+  Map<String, dynamic>? _lastMeshCallFrame;
   ProfileMetadata? _currentProfile;
   Nip05Verification? _lastNip05Verification;
   List<RelayPolicyEntry> _nip65Relays = const [];
@@ -91,6 +96,11 @@ class RelayChatController {
       _publicBroadcastConsentedAccounts.contains(_activeAccount!.accountId);
 
   String get planeFilter => _planeFilter;
+  bool get showArchived => _showArchived;
+  int get archivedConversationCount =>
+      _conversations.where((c) => c.archived).length;
+  int get receivedMeshCallFramesCount => _receivedMeshCallFramesCount;
+  Map<String, dynamic>? get lastMeshCallFrame => _lastMeshCallFrame;
   String? get selectedConversationId => _selectedConversationId;
   String get searchQuery => _searchQuery;
   List<MessageItem> get searchResults => _searchResults;
@@ -105,11 +115,18 @@ class RelayChatController {
   String? get errorMessage => _errorMessage;
 
   List<ConversationSummary> get filteredConversations {
-    if (_planeFilter == 'all') return _conversations;
-    return _conversations
-        .where((c) => c.plane == _planeFilter)
-        .toList(growable: false);
+    return _conversations.where((c) {
+      if (!_showArchived && c.archived) return false;
+      if (_planeFilter != 'all' && c.plane != _planeFilter) return false;
+      return true;
+    }).toList(growable: false);
   }
+
+  List<PeerSummary> get blockedPeers =>
+      _peers.where((p) => p.trust == 'blocked').toList(growable: false);
+
+  bool hasMoreTimelineFor(String conversationId) =>
+      _timelineHasMore[conversationId] ?? false;
 
   ConversationSummary? get selectedConversation {
     final id = _selectedConversationId;
@@ -410,10 +427,104 @@ class RelayChatController {
     return created;
   }
 
+  Future<void> setShowArchived(bool show) async {
+    _showArchived = show;
+    final acct = _activeAccount;
+    if (acct != null && !acct.locked) {
+      await _runGuarded(() async {
+        await _refreshSnapshotFor(acct);
+      });
+    } else {
+      _notify();
+    }
+  }
+
+  Future<void> archiveConversation(
+    String conversationId, {
+    required bool archived,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.setConversationArchived(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: conversationId,
+        archived: archived,
+      );
+      if (_isCurrentSession(acct)) {
+        if (archived &&
+            !_showArchived &&
+            _selectedConversationId == conversationId) {
+          _selectedConversationId = null;
+        }
+        await _refreshSnapshotFor(acct);
+        _statusMessage = archived ? '已归档会话' : '已取消归档会话';
+      }
+    });
+  }
+
+  Future<void> deleteConversation(String conversationId) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.deleteConversation(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: conversationId,
+      );
+      if (_isCurrentSession(acct)) {
+        _timelines.remove(conversationId);
+        _timelineCursors.remove(conversationId);
+        _timelineHasMore.remove(conversationId);
+        _members.remove(conversationId);
+        if (_selectedConversationId == conversationId) {
+          _selectedConversationId = null;
+        }
+        await _refreshSnapshotFor(acct);
+        if (_selectedConversationId == null &&
+            filteredConversations.isNotEmpty) {
+          _selectedConversationId = filteredConversations.first.conversationId;
+          await _loadConversationDetails(acct, _selectedConversationId!);
+        }
+        _statusMessage = '已永久删除本地会话记录';
+      }
+    });
+  }
+
+  Future<void> loadOlderMessages([String? conversationId]) async {
+    final acct = _activeAccount;
+    final convId = conversationId ?? _selectedConversationId;
+    if (acct == null || convId == null) return;
+    if (!hasMoreTimelineFor(convId)) return;
+    final cursor = _timelineCursors[convId];
+    if (cursor == null || cursor.isEmpty) return;
+
+    await _runGuarded(() async {
+      final page = await gateway.loadTimeline(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: convId,
+        cursor: cursor,
+        limit: 50,
+      );
+      if (!_isCurrentSession(acct)) return;
+      final byId = <String, MessageItem>{
+        for (final m in (_timelines[convId] ?? const [])) m.messageId: m,
+        for (final m in page.items) m.messageId: m,
+      };
+      final merged = byId.values.toList()
+        ..sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
+      _timelines[convId] = List.unmodifiable(merged);
+      _timelineCursors[convId] = page.nextCursor;
+      _timelineHasMore[convId] = page.hasMore;
+    });
+  }
+
   Future<void> modifyGroupMembership({
     required String conversationId,
     required String action,
-    required String peer,
+    String peer = '',
   }) async {
     final acct = _activeAccount;
     if (acct == null) return;
@@ -427,9 +538,19 @@ class RelayChatController {
       );
       if (_isCurrentSession(acct)) {
         await _refreshSnapshotFor(acct);
-        await _loadConversationDetails(acct, conversationId);
-        _statusMessage =
-            action == 'add' ? '已添加成员并推进 OpenMLS Epoch' : '已移除成员并完成前向安全密钥棘轮更新';
+        if (action == 'leave') {
+          if (_selectedConversationId == conversationId) {
+            _selectedConversationId = null;
+          }
+          _statusMessage = '已通过 OpenMLS 自移除提案安全退群';
+        } else {
+          await _loadConversationDetails(acct, conversationId);
+          _statusMessage = switch (action) {
+            'add' => '已添加成员并推进 OpenMLS Epoch',
+            'self_update' => '已完成 OpenMLS 自身叶子密钥前向轮换 (Self-Update)',
+            _ => '已移除成员并完成前向安全密钥棘轮更新',
+          };
+        }
       }
     });
   }
@@ -514,6 +635,7 @@ class RelayChatController {
     final acct = _activeAccount;
     final convId = _selectedConversationId;
     if (acct == null || convId == null) return;
+    final ttl = _disappearingTtlMs;
     await _runGuarded(() async {
       await gateway.sendAttachment(
         accountId: acct.accountId,
@@ -522,6 +644,7 @@ class RelayChatController {
         clientId: _generateClientId(),
         filePath: filePath,
         mimeType: mimeType,
+        expiresInMs: ttl,
       );
       if (_isCurrentSession(acct)) {
         await _loadConversationDetails(acct, convId);
@@ -1052,6 +1175,7 @@ class RelayChatController {
     final acct = _activeAccount;
     final convId = _selectedConversationId;
     if (acct == null || convId == null) return;
+    final ttl = _disappearingTtlMs;
     await _runGuarded(() async {
       await gateway.sendVoiceNote(
         accountId: acct.accountId,
@@ -1062,6 +1186,7 @@ class RelayChatController {
         pcmPath: pcmPath,
         sampleRateHz: sampleRateHz,
         durationMs: durationMs,
+        expiresInMs: ttl,
       );
       if (_isCurrentSession(acct)) {
         await _loadConversationDetails(acct, convId);
@@ -1069,6 +1194,60 @@ class RelayChatController {
         _statusMessage = '已加密发送端到端语音消息';
       }
     });
+  }
+
+  Future<void> revokeLocalPairedDevice(String deviceId) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.revokeLocalDevice(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        deviceId: deviceId,
+      );
+      await refreshPairedDevices();
+      _statusMessage = '已吊销本地 MLS 配对设备';
+    });
+  }
+
+  Future<int> sendMeshCallAudioFrame(
+    String callId,
+    String frameBase64,
+  ) async {
+    final acct = _activeAccount;
+    if (acct == null) return 0;
+    var sent = 0;
+    await _runGuarded(() async {
+      sent = await gateway.sendMeshCallFrame(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        callId: callId,
+        frameBase64: frameBase64,
+      );
+    });
+    return sent;
+  }
+
+  Future<int> sweepExpiredMessages() async {
+    final acct = _activeAccount;
+    if (acct == null) return 0;
+    var purged = 0;
+    await _runGuarded(() async {
+      purged = await gateway.maintenanceSweep(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        if (_selectedConversationId != null) {
+          await _loadConversationDetails(acct, _selectedConversationId!);
+        }
+        if (purged > 0) {
+          _statusMessage = '已清理 $purged 条到期阅后即焚消息与附件缓存';
+        }
+      }
+    });
+    return purged;
   }
 
   Future<void> deleteRemoteAttachment(String attachmentId) async {
@@ -1110,8 +1289,7 @@ class RelayChatController {
     required bool reverifyAndTrust,
   }) async {
     await updatePeerTrust(peerId, reverifyAndTrust ? 'verified' : 'blocked');
-    _statusMessage =
-        reverifyAndTrust ? '已确认对端新身份指纹并恢复加密通信' : '已屏蔽密钥异常变更的可疑节点';
+    _statusMessage = reverifyAndTrust ? '已确认对端新身份指纹并恢复加密通信' : '已屏蔽密钥异常变更的可疑节点';
     _notify();
   }
 
@@ -1299,11 +1477,19 @@ class RelayChatController {
       accountId: acct.accountId,
       sessionGeneration: acct.sessionGeneration,
     );
+    List<ConversationSummary> allConvs = snap.conversations;
+    if (_showArchived) {
+      allConvs = await gateway.listConversations(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        includeArchived: true,
+      );
+    }
     if (!_isCurrentSession(acct)) return;
     _activeAccount = snap.account;
     _endpoints = snap.endpoints;
     _capabilities = snap.capabilities;
-    _conversations = snap.conversations;
+    _conversations = allConvs;
     _peers = snap.peers;
     _mesh = snap.mesh;
     _calls = snap.calls;
@@ -1329,6 +1515,8 @@ class RelayChatController {
     final sorted = page.items.toList()
       ..sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
     _timelines[conversationId] = List.unmodifiable(sorted);
+    _timelineCursors[conversationId] = page.nextCursor;
+    _timelineHasMore[conversationId] = page.hasMore;
     _members[conversationId] = List.unmodifiable(members);
     if (sorted.isNotEmpty) {
       unawaited(gateway
@@ -1355,6 +1543,11 @@ class RelayChatController {
     if (event.type == 'callInviteReceived' || event.type == 'incomingCall') {
       _incomingCall = IncomingCallInvitation.fromJson(event.payload);
       _notify();
+    } else if (event.type == 'callMediaFrame') {
+      _receivedMeshCallFramesCount++;
+      _lastMeshCallFrame = event.payload;
+      _notify();
+      return;
     } else if (event.type == 'callUpdated') {
       final cid = event.payload['call_id']?.toString();
       final state = event.payload['state']?.toString();
@@ -1660,7 +1853,11 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
           maxAttachmentBytes: 0,
         ),
       ],
-      conversations: List.unmodifiable(_conversations[accountId] ?? const []),
+      conversations: List.unmodifiable(
+        (_conversations[accountId] ?? const [])
+            .where((c) => !c.archived)
+            .toList(growable: false),
+      ),
       peers: List.unmodifiable(_peers[accountId] ?? const []),
       mesh: _meshStatus,
       calls: _calls.values.toList(growable: false),
@@ -1675,7 +1872,38 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     bool includeArchived = false,
   }) async {
     _requireAccount(accountId, sessionGeneration);
-    return List.unmodifiable(_conversations[accountId] ?? const []);
+    final all = _conversations[accountId] ?? const [];
+    if (includeArchived) return List.unmodifiable(all);
+    return List.unmodifiable(all.where((c) => !c.archived));
+  }
+
+  @override
+  Future<ConversationSummary> setConversationArchived({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool archived,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final list = _conversations[accountId] ?? [];
+    final idx = list.indexWhere((c) => c.conversationId == conversationId);
+    if (idx == -1) throw StateError('conversation_not_found');
+    final updated = list[idx].copyWith(archived: archived);
+    list[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<void> deleteConversation({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    _conversations[accountId]
+        ?.removeWhere((c) => c.conversationId == conversationId);
+    _messages.remove(conversationId);
+    _members.remove(conversationId);
   }
 
   @override
@@ -1741,28 +1969,31 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required int sessionGeneration,
     required String conversationId,
     required String action,
-    required String peer,
+    String peer = '',
   }) async {
-    _requireAccount(accountId, sessionGeneration);
+    final acct = _requireAccount(accountId, sessionGeneration);
     final list = _conversations[accountId]!;
     final idx = list.indexWhere((c) => c.conversationId == conversationId);
+    if (action == 'leave') {
+      if (idx != -1) {
+        list[idx] = list[idx].copyWith(archived: true);
+      }
+      _members[conversationId]
+          ?.removeWhere((m) => m.externalId == acct.primaryExternalId);
+      return const OperationReceipt(
+        operationId: 'op-mls-leave',
+        clientId: 'cid-mls-leave',
+        state: 'accepted',
+      );
+    }
     final old = list[idx];
-    final updated = ConversationSummary(
-      conversationId: old.conversationId,
-      plane: old.plane,
-      externalId: old.externalId,
-      cryptoSuite: old.cryptoSuite,
-      kind: old.kind,
-      privacy: old.privacy,
-      encryptionEnabled: old.encryptionEnabled,
-      title: old.title,
-      archived: old.archived,
+    final updated = old.copyWith(
       lastActivityMs: DateTime.now().millisecondsSinceEpoch,
       mlsEpoch: (old.mlsEpoch ?? 1) + 1,
     );
     list[idx] = updated;
     final members = (_members[conversationId] ?? const []).toList();
-    if (action == 'add') {
+    if (action == 'add' && peer.isNotEmpty) {
       members.add(ParticipantSummary(
         peerId: 'peer-$peer',
         externalId: peer,
@@ -1770,7 +2001,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
         role: 'member',
         trust: 'unverified',
       ));
-    } else {
+    } else if (action == 'remove') {
       members.removeWhere((m) => m.externalId == peer);
     }
     _members[conversationId] = members;
@@ -1799,9 +2030,22 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     int limit = 50,
   }) async {
     _requireAccount(accountId, sessionGeneration);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final all = (_messages[conversationId] ?? const [])
+        .where((m) => m.expiresAtMs == null || m.expiresAtMs! > now)
+        .toList();
+    all.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+    var startIdx = 0;
+    if (cursor != null && cursor.isNotEmpty) {
+      final found = all.indexWhere((m) => m.messageId == cursor);
+      if (found != -1) startIdx = found + 1;
+    }
+    final slice = all.skip(startIdx).take(limit).toList(growable: false);
+    final hasMore = startIdx + slice.length < all.length;
     return TimelinePage(
-      items: List.unmodifiable(_messages[conversationId] ?? const []),
-      hasMore: false,
+      items: List.unmodifiable(slice),
+      hasMore: hasMore,
+      nextCursor: hasMore && slice.isNotEmpty ? slice.last.messageId : null,
     );
   }
 
@@ -1992,8 +2236,10 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String clientId,
     required String filePath,
     String? mimeType,
+    int? expiresInMs,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
+    final now = DateTime.now().millisecondsSinceEpoch;
     final list = _messages.putIfAbsent(conversationId, () => []);
     final msgId = 'msg-att-${list.length + 1}';
     final att = AttachmentSummary(
@@ -2014,7 +2260,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       plane: 'nostr',
       senderExternalId: acct.primaryExternalId,
       kind: 'attachment',
-      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      createdAtMs: now,
+      expiresAtMs: expiresInMs != null ? now + expiresInMs : null,
       contentState: 'decrypted',
       deliveryState: 'accepted',
       decryptedBody: '📎 ${att.fileName}',
@@ -2553,7 +2800,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     _requireAccount(accountId, sessionGeneration);
     return _nip65[pubkey] ??
         const [
-          RelayPolicyEntry(url: 'wss://relay.damus.io', read: true, write: true),
+          RelayPolicyEntry(
+              url: 'wss://relay.damus.io', read: true, write: true),
         ];
   }
 
@@ -2576,6 +2824,34 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
         ),
       ],
     );
+  }
+
+  @override
+  Future<PairedDeviceSummary> revokeLocalDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final list = await listLocalDevices(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+    );
+    final idx = list.indexWhere((d) => d.deviceId == deviceId);
+    if (idx == -1) throw StateError('device_not_found');
+    final old = list[idx];
+    final revoked = PairedDeviceSummary(
+      deviceId: old.deviceId,
+      label: old.label,
+      platform: old.platform,
+      publicKey: old.publicKey,
+      verified: old.verified,
+      revoked: true,
+      current: old.current,
+      revision: old.revision + 1,
+    );
+    _localDevices[accountId]![idx] = revoked;
+    return revoked;
   }
 
   @override
@@ -2666,8 +2942,10 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     String? pcmPath,
     int sampleRateHz = 16000,
     int durationMs = 1500,
+    int? expiresInMs,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
+    final now = DateTime.now().millisecondsSinceEpoch;
     final list = _messages.putIfAbsent(conversationId, () => []);
     final msgId = 'msg-vn-${list.length + 1}';
     final att = AttachmentSummary(
@@ -2691,7 +2969,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       plane: conversationId.contains('mesh') ? 'relaymesh' : 'nostr',
       senderExternalId: acct.primaryExternalId,
       kind: 'voice_note',
-      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      createdAtMs: now,
+      expiresAtMs: expiresInMs != null ? now + expiresInMs : null,
       contentState: 'decrypted',
       deliveryState: 'accepted',
       decryptedBody: '🎙️ 语音消息 (${(durationMs / 1000).toStringAsFixed(1)}s)',
@@ -2852,7 +3131,10 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String token,
   }) async {
     _requireAccount(accountId, sessionGeneration);
-    _pushTokens['$accountId:$deviceId'] = {'platform': platform, 'token': token};
+    _pushTokens['$accountId:$deviceId'] = {
+      'platform': platform,
+      'token': token
+    };
     return {'registered': true};
   }
 
@@ -2900,6 +3182,34 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   }) async {
     _requireAccount(accountId, sessionGeneration);
     return {'accepted': true, 'bundle_id': 'diag-${_seq++}'};
+  }
+
+  @override
+  Future<int> sendMeshCallFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String frameBase64,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    if (!_calls.containsKey(callId)) throw StateError('call_not_found');
+    return 1;
+  }
+
+  @override
+  Future<int> maintenanceSweep({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var purged = 0;
+    for (final list in _messages.values) {
+      final before = list.length;
+      list.removeWhere((m) => m.expiresAtMs != null && m.expiresAtMs! <= now);
+      purged += before - list.length;
+    }
+    return purged;
   }
 
   @override

@@ -178,7 +178,8 @@ void main() {
       relays: [relay.url],
       dmRelays: [relay.url],
     );
-    await c1.createNostrAccount(displayName: 'PrimaryDev', endpoints: endpoints);
+    await c1.createNostrAccount(
+        displayName: 'PrimaryDev', endpoints: endpoints);
 
     // 1. Set PIN, lock vault, verify locked state, unlock via Argon2id PIN
     await c1.setPinCode('9182');
@@ -194,13 +195,15 @@ void main() {
       displayName: 'Primary Verified',
       about: 'Sovereign Rust+Flutter v2',
     ));
-    final fetched = await c1.fetchPeerProfile(c1.activeAccount!.nostrPublicKey!);
+    final fetched =
+        await c1.fetchPeerProfile(c1.activeAccount!.nostrPublicKey!);
     expect(fetched?.displayName, 'Primary Verified');
 
     await c1.publishNip65RelayPolicy([
       RelayPolicyEntry(url: relay.url, read: true, write: true),
     ]);
-    final pol = await c1.fetchNip65RelayPolicy(c1.activeAccount!.nostrPublicKey!);
+    final pol =
+        await c1.fetchNip65RelayPolicy(c1.activeAccount!.nostrPublicKey!);
     expect(pol.any((r) => r.url == relay.url), isTrue);
 
     // 3. MLS multi-device pairing across two separate encrypted vaults
@@ -212,5 +215,69 @@ void main() {
     // 4. Courier opt-in toggle on real Rust engine
     await c1.setMeshCourierOptIn(true);
     expect(c1.mesh.courierEnabled, isTrue);
+
+    // 5. Pass 8: >64 KiB PCM voice note over WorkerIsolate (4 MiB cap), WAV 32-bar waveform,
+    //    archive/delete conversation, local device revoke, OpenMLS self_update, and maintenanceSweep
+    final meshDm = await c1.createConversation(
+      plane: 'relaymesh',
+      cryptoSuite: 'noise',
+      kind: 'direct',
+      title: 'Offline Voice Peer',
+      invitees: ['d' * 64],
+    );
+    // 49,050 bytes of raw 16-bit PCM -> 65,400 chars Base64 (~65.6 KiB JSON > old 64 KiB Dart FFI cap)
+    // while WAV size is 49,094 bytes (<= 49,152-byte offline BLE GATT inline attachment cap).
+    final pcmSamples = List<int>.generate(
+      49050,
+      (i) => ((i * 37) & 0xff),
+    );
+    final encodedLargePcm =
+        UriData.fromBytes(pcmSamples).uri.toString().split(',').last;
+    expect(encodedLargePcm.length, greaterThan(65350));
+
+    c1.setDisappearingTtlMs(1000);
+    await c1.sendVoiceNoteMessage(
+      pcmBase64: encodedLargePcm,
+      sampleRateHz: 16000,
+      durationMs: 1532,
+    );
+    expect(c1.errorMessage, isNull);
+    final vnItem = c1.timelineFor(meshDm!.conversationId).single;
+    expect(vnItem.attachments.single.waveform.length, 32);
+    expect(vnItem.attachments.single.durationMs, greaterThan(1500));
+
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    final purged = await c1.sweepExpiredMessages();
+    expect(purged, greaterThanOrEqualTo(1));
+
+    await c1.archiveConversation(meshDm.conversationId, archived: true);
+    expect(
+      c1.filteredConversations
+          .any((c) => c.conversationId == meshDm.conversationId),
+      isFalse,
+    );
+    await c1.setShowArchived(true);
+    expect(
+      c1.filteredConversations
+          .any((c) => c.conversationId == meshDm.conversationId && c.archived),
+      isTrue,
+    );
+    await c1.deleteConversation(meshDm.conversationId);
+    expect(
+      c1.allConversations.any((c) => c.conversationId == meshDm.conversationId),
+      isFalse,
+    );
+
+    await c1.refreshPairedDevices();
+    final nonCurrent = c1.localDevices.where((d) => !d.current).firstOrNull;
+    if (nonCurrent != null) {
+      await c1.revokeLocalPairedDevice(nonCurrent.deviceId);
+      expect(
+        c1.localDevices
+            .firstWhere((d) => d.deviceId == nonCurrent.deviceId)
+            .revoked,
+        isTrue,
+      );
+    }
   });
 }

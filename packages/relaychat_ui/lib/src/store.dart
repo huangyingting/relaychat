@@ -91,12 +91,15 @@ class RelayMeshBleHostBridge {
 /// ConnectionService system call notifications.
 class RelayChatMediaHostBridge {
   static const MethodChannel _media = MethodChannel('io.relaychat.media/host');
-  static const MethodChannel _scanner =
-      MethodChannel('io.relaychat.media/scanner');
-  static const MethodChannel _biometrics =
-      MethodChannel('io.relaychat.security/biometrics');
-  static const MethodChannel _callkit =
-      MethodChannel('io.relaychat.rtc/callkit');
+  static const MethodChannel _scanner = MethodChannel(
+    'io.relaychat.media/scanner',
+  );
+  static const MethodChannel _biometrics = MethodChannel(
+    'io.relaychat.security/biometrics',
+  );
+  static const MethodChannel _callkit = MethodChannel(
+    'io.relaychat.rtc/callkit',
+  );
 
   bool get _hasMobileHostPlugin =>
       !kIsWeb &&
@@ -173,7 +176,8 @@ class RelayChatMediaHostBridge {
     for (var i = 0; i < sampleCount; i++) {
       final t = i / sampleRate;
       final env = sin(pi * (i / sampleCount));
-      final wave = sin(2 * pi * 440.0 * t) * 0.6 + sin(2 * pi * 660.0 * t) * 0.3;
+      final wave =
+          sin(2 * pi * 440.0 * t) * 0.6 + sin(2 * pi * 660.0 * t) * 0.3;
       final sample = (wave * env * 14000).round().clamp(-32768, 32767);
       bytes.setInt16(i * 2, sample, Endian.little);
     }
@@ -210,10 +214,9 @@ class RelayChatMediaHostBridge {
   Future<String?> authenticateBiometricPin({required String accountId}) async {
     if (!_hasMobileHostPlugin) return null;
     try {
-      return await _biometrics.invokeMethod<String>(
-        'unlockPin',
-        {'account_id': accountId},
-      );
+      return await _biometrics.invokeMethod<String>('unlockPin', {
+        'account_id': accountId,
+      });
     } on MissingPluginException {
       return null;
     } on PlatformException {

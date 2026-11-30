@@ -16,6 +16,7 @@ use crate::session::{EngineError, Nip17Session, SessionConfig, parse_peer};
 use crate::store::EndpointConfig;
 
 const MAX_REQUEST_BYTES: usize = 65_536;
+const MAX_MEDIA_ENGINE_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSIONS: usize = 16;
 const MAX_ENGINES: usize = 16;
 
@@ -166,6 +167,21 @@ enum Request {
         #[serde(default)]
         include_archived: bool,
     },
+    ConversationsSetArchived {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        archived: bool,
+    },
+    ConversationsDelete {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+    },
     ConversationsCreate {
         engine_handle: u64,
         account_id: String,
@@ -193,6 +209,7 @@ enum Request {
         session_generation: Option<u64>,
         conversation_id: String,
         action: String,
+        #[serde(default)]
         peer: String,
     },
     MlsPublishKeyPackage {
@@ -278,6 +295,8 @@ enum Request {
         file_path: String,
         #[serde(default)]
         mime_type: Option<String>,
+        #[serde(default)]
+        expires_in_ms: Option<u64>,
     },
     AttachmentsDownload {
         engine_handle: u64,
@@ -526,6 +545,13 @@ enum Request {
         #[serde(default)]
         session_generation: Option<u64>,
     },
+    DevicesRevokeLocal {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        device_id: String,
+    },
     DevicesPairExport {
         engine_handle: u64,
         account_id: String,
@@ -562,6 +588,8 @@ enum Request {
         sample_rate_hz: u32,
         #[serde(default = "default_voice_duration_ms")]
         duration_ms: u64,
+        #[serde(default)]
+        expires_in_ms: Option<u64>,
     },
     MeshSetCourierPolicy {
         engine_handle: u64,
@@ -597,6 +625,14 @@ enum Request {
         session_generation: Option<u64>,
         call_id: String,
         ciphertext_b64: String,
+    },
+    CallsSendMeshFrame {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        frame_b64: String,
     },
     ServicesRefreshSession {
         engine_handle: u64,
@@ -670,6 +706,12 @@ enum Request {
         summary: String,
         #[serde(default)]
         entries: Vec<String>,
+    },
+    MaintenanceSweep {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
     },
 }
 
@@ -951,6 +993,46 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                     .list_conversations(&account_id, include_archived)?
             ))
         }
+        Request::ConversationsSetArchived {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            archived,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let updated =
+                inst.store
+                    .set_conversation_archived(&account_id, &conversation_id, archived)?;
+            let acct = inst.store.get_account(&account_id)?;
+            inst.emit_bridge_event(
+                &account_id,
+                acct.session_generation,
+                "timelineChanged",
+                json!({"conversation_id": conversation_id, "archived": archived}),
+            );
+            Ok(json!(updated))
+        }
+        Request::ConversationsDelete {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.store
+                .delete_conversation(&account_id, &conversation_id)?;
+            let acct = inst.store.get_account(&account_id)?;
+            inst.emit_bridge_event(
+                &account_id,
+                acct.session_generation,
+                "timelineChanged",
+                json!({"conversation_id": conversation_id, "deleted": true}),
+            );
+            Ok(json!({"deleted": true, "conversation_id": conversation_id}))
+        }
         Request::ConversationsCreate {
             engine_handle,
             account_id,
@@ -1135,16 +1217,18 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             client_id,
             file_path,
             mime_type,
+            expires_in_ms,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             let (op, att) = inst
-                .send_encrypted_attachment(
+                .send_encrypted_attachment_expiring(
                     &account_id,
                     &conversation_id,
                     &client_id,
                     &file_path,
                     mime_type.as_deref(),
+                    expires_in_ms,
                 )
                 .await?;
             Ok(json!({"operation": op, "attachment": att}))
@@ -1537,6 +1621,18 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.verify_generation(&account_id, session_generation)?;
             Ok(json!(inst.store.list_local_devices(&account_id)?))
         }
+        Request::DevicesRevokeLocal {
+            engine_handle,
+            account_id,
+            session_generation,
+            device_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.store.revoke_local_device(&account_id, &device_id)?
+            ))
+        }
         Request::DevicesPairExport {
             engine_handle,
             account_id,
@@ -1580,6 +1676,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             pcm_path,
             sample_rate_hz,
             duration_ms,
+            expires_in_ms,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
@@ -1595,13 +1692,14 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 None
             };
             let (op, att) = inst
-                .send_voice_note(
+                .send_voice_note_expiring(
                     &account_id,
                     &conversation_id,
                     &client_id,
                     pcm_or_wav,
                     sample_rate_hz,
                     duration_ms,
+                    expires_in_ms,
                 )
                 .await?;
             Ok(json!({"operation": op, "attachment": att}))
@@ -1660,6 +1758,23 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.verify_generation(&account_id, session_generation)?;
             let plain = inst.calls.decrypt_media_frame(&call_id, &ciphertext_b64)?;
             Ok(json!({"frame_b64": BASE64_STD.encode(plain)}))
+        }
+        Request::CallsSendMeshFrame {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            frame_b64,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let raw = BASE64_STD
+                .decode(frame_b64.trim())
+                .map_err(|_| EngineError::InvalidRequest)?;
+            let sent_frames = inst
+                .send_call_mesh_frame(&account_id, &call_id, &raw)
+                .await?;
+            Ok(json!({"sent_frames": sent_frames}))
         }
         Request::ServicesRefreshSession {
             engine_handle,
@@ -1767,12 +1882,43 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.aux_submit_diagnostics(&account_id, &summary, &entries)
                 .await
         }
+        Request::MaintenanceSweep {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let purged = inst.store.sweep_expired(&account_id)?;
+            Ok(json!({"purged_messages": purged}))
+        }
     }
+}
+
+fn allows_large_engine_payload(bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_MEDIA_ENGINE_REQUEST_BYTES {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    [
+        "attachments_send_voice_note",
+        "accounts_restore",
+        "calls_encrypt_frame",
+        "calls_decrypt_frame",
+        "calls_send_mesh_frame",
+        "mesh_ingest_gatt_frame",
+    ]
+    .iter()
+    .any(|cmd| text.contains(cmd))
 }
 
 pub fn request_json(bytes: &[u8]) -> String {
     let result = std::panic::catch_unwind(|| {
-        if bytes.len() > MAX_REQUEST_BYTES {
+        if bytes.len() > MAX_MEDIA_ENGINE_REQUEST_BYTES
+            || (bytes.len() > MAX_REQUEST_BYTES && !allows_large_engine_payload(bytes))
+        {
             return json!({"ok":false,"error":"payload_too_large"});
         }
         let request: Request = match serde_json::from_slice(bytes) {
@@ -1793,8 +1939,10 @@ pub fn request_json(bytes: &[u8]) -> String {
 /// be freed exactly once with `relaychat_nostr_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn relaychat_nostr_request(data: *const u8, length: usize) -> *mut c_char {
-    let result = if data.is_null() || length > MAX_REQUEST_BYTES {
+    let result = if data.is_null() {
         r#"{"ok":false,"error":"invalid_request"}"#.to_owned()
+    } else if length > MAX_MEDIA_ENGINE_REQUEST_BYTES {
+        r#"{"ok":false,"error":"payload_too_large"}"#.to_owned()
     } else {
         request_json(unsafe { std::slice::from_raw_parts(data, length) })
     };

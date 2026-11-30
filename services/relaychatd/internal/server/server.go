@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,6 +58,13 @@ type Config struct {
 	BlobDir         string
 	BootstrapRelays []string
 	NowFunc         func() time.Time
+	RateLimitRPS    float64
+	RateLimitBurst  int
+}
+
+type ipBucket struct {
+	tokens   float64
+	lastSeen time.Time
 }
 
 type Server struct {
@@ -63,6 +72,8 @@ type Server struct {
 	cfg        Config
 	httpClient *http.Client
 	mux        *http.ServeMux
+	rlMu       sync.Mutex
+	rlBuckets  map[string]*ipBucket
 }
 
 func New(store *db.Store, cfg Config) (*Server, error) {
@@ -93,6 +104,12 @@ func New(store *db.Store, cfg Config) (*Server, error) {
 	if len(cfg.BootstrapRelays) == 0 {
 		cfg.BootstrapRelays = []string{"wss://relay.damus.io", "wss://nos.lol"}
 	}
+	if cfg.RateLimitRPS == 0 {
+		cfg.RateLimitRPS = 200
+	}
+	if cfg.RateLimitBurst == 0 {
+		cfg.RateLimitBurst = 400
+	}
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Second}
@@ -103,12 +120,86 @@ func New(store *db.Store, cfg Config) (*Server, error) {
 		cfg:        cfg,
 		httpClient: hc,
 		mux:        http.NewServeMux(),
+		rlBuckets:  make(map[string]*ipBucket),
 	}
 	s.registerRoutes()
 	return s, nil
 }
 
+func clientIPFromRequest(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if first != "" {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown"
+}
+
+func (s *Server) allowRequest(ip string, now time.Time) bool {
+	if s.cfg.RateLimitRPS < 0 || s.cfg.RateLimitBurst < 0 {
+		return true
+	}
+	s.rlMu.Lock()
+	defer s.rlMu.Unlock()
+	if len(s.rlBuckets) > 4096 {
+		cutoff := now.Add(-10 * time.Minute)
+		for k, b := range s.rlBuckets {
+			if b.lastSeen.Before(cutoff) {
+				delete(s.rlBuckets, k)
+			}
+		}
+	}
+	burst := float64(s.cfg.RateLimitBurst)
+	b, ok := s.rlBuckets[ip]
+	if !ok {
+		b = &ipBucket{tokens: burst, lastSeen: now}
+		s.rlBuckets[ip] = b
+	} else {
+		elapsed := now.Sub(b.lastSeen).Seconds()
+		if elapsed > 0 {
+			b.tokens += elapsed * s.cfg.RateLimitRPS
+			if b.tokens > burst {
+				b.tokens = burst
+			}
+		}
+		b.lastSeen = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-SHA-256, X-Content-Length, X-Content-Type, Idempotency-Key, If-Match")
+	w.Header().Set("Access-Control-Expose-Headers", "ETag, X-Reason, X-Request-Id, Retry-After")
+	w.Header().Set("Access-Control-Max-Age", "86400")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.URL.Path != "/health" && r.URL.Path != "/v1/healthz" {
+		if !s.allowRequest(clientIPFromRequest(r), s.now()) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "per-IP request rate exceeded", true)
+			return
+		}
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, MaxBlossomBlobBytes)
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -147,6 +238,7 @@ func (s *Server) registerRoutes() {
 	// Note: In Go net/http ServeMux, "GET /{sha256}" automatically serves both GET and HEAD.
 	s.mux.HandleFunc("HEAD /upload", s.handleBlossomPreflight)
 	s.mux.HandleFunc("PUT /upload", s.handleBlossomUpload)
+	s.mux.HandleFunc("GET /list/{pubkey}", s.handleBlossomList)
 	s.mux.HandleFunc("PUT /{sha256}", s.handleBlossomUpload)
 	s.mux.HandleFunc("GET /{sha256}", s.handleBlossomGet)
 	s.mux.HandleFunc("DELETE /{sha256}", s.handleBlossomDelete)
@@ -207,6 +299,10 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func readBoundedBody(r *http.Request, limit int64) ([]byte, int, string, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, http.StatusRequestEntityTooLarge, "payload_too_large", err
+		}
 		return nil, http.StatusBadRequest, "invalid_request", err
 	}
 	if int64(len(raw)) > limit {
@@ -2005,8 +2101,32 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dest := s.blobFilePath(actualSHA)
-	if err := os.WriteFile(dest, raw, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(s.cfg.BlobDir, ".upload-*")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "stage blob failed", true)
+		return
+	}
+	tmpName := tmpFile.Name()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
 		writeError(w, http.StatusInternalServerError, "internal_error", "write blob failed", true)
+		return
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		writeError(w, http.StatusInternalServerError, "internal_error", "chmod blob failed", true)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		writeError(w, http.StatusInternalServerError, "internal_error", "close blob failed", true)
+		return
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		_ = os.Remove(tmpName)
+		writeError(w, http.StatusInternalServerError, "internal_error", "commit blob failed", true)
 		return
 	}
 	uploadedUnix := s.now().Unix()
@@ -2068,15 +2188,96 @@ func (s *Server) handleBlossomGet(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func (s *Server) handleBlossomList(w http.ResponseWriter, r *http.Request) {
+	pubParam := strings.ToLower(strings.TrimSpace(r.PathValue("pubkey")))
+	if !reHex64.MatchString(pubParam) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid pubkey", false)
+		return
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if _, err := nostrauth.VerifyBUD11(auth, "list", s.serverOrigin(r), "", s.now()); err != nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid BUD-11 list proof", false)
+			return
+		}
+	}
+	q := r.URL.Query()
+	var sinceUnix int64
+	if v := strings.TrimSpace(q.Get("since")); v != "" {
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid since parameter", false)
+			return
+		}
+		sinceUnix = parsed
+	}
+	untilUnix := int64(1<<62 - 1)
+	if v := strings.TrimSpace(q.Get("until")); v != "" {
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid until parameter", false)
+			return
+		}
+		untilUnix = parsed
+	}
+	limit := 200
+	if v := strings.TrimSpace(q.Get("limit")); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil || parsed < 1 || parsed > 1000 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be 1..1000", false)
+			return
+		}
+		limit = parsed
+	}
+
+	rows, err := s.store.Query(`
+		SELECT sha256, size_bytes, mime_type, uploaded_unix
+		FROM blossom_blobs
+		WHERE uploader_pubkey = ? AND uploaded_unix >= ? AND uploaded_unix <= ?
+		ORDER BY uploaded_unix DESC, sha256 ASC
+		LIMIT ?`,
+		pubParam, sinceUnix, untilUnix, limit,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "query blobs failed", true)
+		return
+	}
+	defer rows.Close()
+
+	origin := s.serverOrigin(r)
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		var sha string
+		var sizeBytes, uploadedUnix int64
+		var mimeType string
+		if err := rows.Scan(&sha, &sizeBytes, &mimeType, &uploadedUnix); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"url":      origin + "/" + sha,
+			"sha256":   sha,
+			"size":     sizeBytes,
+			"type":     "application/octet-stream",
+			"uploaded": uploadedUnix,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 	shaParam := strings.ToLower(strings.TrimSpace(r.PathValue("sha256")))
 	if !reHex64.MatchString(shaParam) {
 		writeError(w, http.StatusNotFound, "not_found", "not found", false)
 		return
 	}
-	ev, err := nostrauth.VerifyBUD11(r.Header.Get("Authorization"), "delete", s.serverOrigin(r), shaParam, s.now())
+	now := s.now()
+	ev, err := nostrauth.VerifyBUD11(r.Header.Get("Authorization"), "delete", s.serverOrigin(r), shaParam, now)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid BUD-11 delete proof", false)
+		return
+	}
+	var replayExists int
+	if err := s.store.QueryRow(`SELECT 1 FROM service_auth_replays WHERE event_id = ?`, ev.ID).Scan(&replayExists); err == nil {
+		writeError(w, http.StatusConflict, "replay_detected", "replayed BUD-11 delete event", false)
 		return
 	}
 	var uploader string
@@ -2088,7 +2289,45 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "only uploader can delete blob", false)
 		return
 	}
+	nowStr := now.Format(time.RFC3339Nano)
+	expStr := now.Add(24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := s.store.Exec(`
+		INSERT INTO service_auth_replays(event_id, public_key, operation, applied_at, expires_at)
+		VALUES (?, ?, 'blossomDelete', ?, ?)`,
+		ev.ID, ev.PubKey, nowStr, expStr,
+	); err != nil {
+		writeError(w, http.StatusConflict, "replay_detected", "replayed BUD-11 delete event", false)
+		return
+	}
 	_ = os.Remove(s.blobFilePath(shaParam))
 	_, _ = s.store.Exec(`DELETE FROM blossom_blobs WHERE sha256 = ?`, shaParam)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// PruneExpired sweeps expired challenges, replay markers, idempotency entries, sessions, and call rooms.
+func (s *Server) PruneExpired(now time.Time) (int64, error) {
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	queries := []string{
+		`DELETE FROM service_auth_challenges WHERE expires_at <= ?`,
+		`DELETE FROM service_auth_replays WHERE expires_at <= ?`,
+		`DELETE FROM call_auth_replays WHERE expires_at <= ?`,
+		`DELETE FROM service_idempotency WHERE expires_at <= ?`,
+		`DELETE FROM call_idempotency WHERE expires_at <= ?`,
+		`DELETE FROM service_sessions WHERE refresh_expires_at <= ?`,
+		`DELETE FROM service_session_families WHERE expires_at <= ?`,
+		`DELETE FROM service_diagnostics WHERE expires_at <= ?`,
+		`DELETE FROM service_push_subscriptions WHERE expires_at <= ?`,
+		`DELETE FROM call_sessions WHERE expires_at <= ?`,
+	}
+	var total int64
+	for _, q := range queries {
+		res, err := s.store.Exec(q, nowStr)
+		if err != nil {
+			return total, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			total += n
+		}
+	}
+	return total, nil
 }

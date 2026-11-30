@@ -2,14 +2,38 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ::url::Url;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{
-    build_bud11_authorization, decrypt_attachment_aes256gcm, encrypt_attachment_aes256gcm,
-};
+use crate::crypto::{decrypt_attachment_aes256gcm, encrypt_attachment_aes256gcm};
+use crate::nostr_ext::AccountNostrSigner;
 use crate::session::EngineError;
-use crate::store::{AttachmentDescriptor, AttachmentView, ClientStore};
+use crate::store::{AttachmentDescriptor, AttachmentView, ClientStore, now_ms};
+
+async fn build_bud11_authorization_for_signer(
+    signer: &AccountNostrSigner,
+    server_origin: &str,
+    action: &str,
+    sha256_hex_digest: &str,
+    ttl_secs: u64,
+) -> Result<String, EngineError> {
+    let now_secs = (now_ms() / 1000).max(1);
+    let exp = now_secs + ttl_secs.clamp(30, 300);
+    let tags = vec![
+        Tag::parse(["t", action]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["x", &sha256_hex_digest.to_ascii_lowercase()])
+            .map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["server", server_origin]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["expiration", &exp.to_string()]).map_err(|_| EngineError::InvalidRequest)?,
+    ];
+    let builder = EventBuilder::new(Kind::Custom(24242), format!("Blossom {action}"))
+        .tags(tags)
+        .custom_created_at(Timestamp::from(now_secs));
+    let ev = signer.sign_builder(builder).await?;
+    Ok(format!("Nostr {}", BASE64_STD.encode(ev.as_json())))
+}
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -66,12 +90,13 @@ fn server_origin_string(blossom_url: &str) -> Result<String, EngineError> {
 }
 
 /// Encrypts a local file with AES-256-GCM, uploads ciphertext to Blossom via BUD-06 + BUD-02 + BUD-11
-/// (or stages ciphertext locally when `blossom_url` is `file://` or empty for offline/local media),
-/// and caches verified plaintext in the account cache directory.
+/// with automatic comma-separated BUD-03 mirror failover (or stages ciphertext locally when
+/// `blossom_url` is empty for offline/local media), and caches verified plaintext in the account
+/// cache directory.
 pub async fn encrypt_and_upload_attachment(
     store: &ClientStore,
     account_id: &str,
-    nostr_keys: Option<&Keys>,
+    nostr_signer: Option<&AccountNostrSigner>,
     blossom_url: &str,
     source_path: &Path,
     explicit_mime: Option<&str>,
@@ -101,7 +126,13 @@ pub async fn encrypt_and_upload_attachment(
     ));
     fs::write(&cached_plain_path, &plaintext).map_err(|_| EngineError::CryptoFailure)?;
 
-    let blob_url = if blossom_url.trim().is_empty() {
+    let mirrors: Vec<&str> = blossom_url
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let blob_url = if mirrors.is_empty() {
         let local_blob_dir = store.data_dir().join("blossom_staging");
         fs::create_dir_all(&local_blob_dir).map_err(|_| EngineError::CryptoFailure)?;
         let cipher_path = local_blob_dir.join(&encrypted.ciphertext_sha256);
@@ -110,69 +141,114 @@ pub async fn encrypt_and_upload_attachment(
             .map(|u| u.to_string())
             .unwrap_or_else(|_| format!("file://{}", cipher_path.display()))
     } else {
-        let keys = nostr_keys.ok_or(EngineError::InvalidRequest)?;
-        let base = blossom_url.trim().trim_end_matches('/');
-        let origin = server_origin_string(base)?;
-        let auth =
-            build_bud11_authorization(keys, &origin, "upload", &encrypted.ciphertext_sha256, 120)?;
-        let upload_url = format!("{base}/upload");
+        let signer = nostr_signer.ok_or(EngineError::InvalidRequest)?;
         let http = reqwest::Client::new();
-        // BUD-06 preflight HEAD /upload
-        let head_resp = http
-            .head(&upload_url)
-            .header("Authorization", &auth)
-            .header("X-SHA-256", &encrypted.ciphertext_sha256)
-            .header("X-Content-Type", "application/octet-stream")
-            .header("X-Content-Length", encrypted.ciphertext.len().to_string())
-            .send()
+        let mut uploaded_url = None;
+        let mut last_err = EngineError::RelayRejected;
+        for base in mirrors {
+            let origin = match server_origin_string(base) {
+                Ok(o) => o,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            let auth = match build_bud11_authorization_for_signer(
+                signer,
+                &origin,
+                "upload",
+                &encrypted.ciphertext_sha256,
+                120,
+            )
             .await
-            .map_err(|_| EngineError::RelayRejected)?;
-        if head_resp.status().is_client_error()
-            && head_resp.status().as_u16() != 404
-            && head_resp.status().as_u16() != 405
-        {
-            return Err(EngineError::RelayRejected);
-        }
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            let upload_url = format!("{base}/upload");
+            // BUD-06 preflight HEAD /upload
+            if let Ok(head_resp) = http
+                .head(&upload_url)
+                .header("Authorization", &auth)
+                .header("X-SHA-256", &encrypted.ciphertext_sha256)
+                .header("X-Content-Type", "application/octet-stream")
+                .header("X-Content-Length", encrypted.ciphertext.len().to_string())
+                .send()
+                .await
+                && head_resp.status().is_client_error()
+                && head_resp.status().as_u16() != 404
+                && head_resp.status().as_u16() != 405
+            {
+                last_err = EngineError::RelayRejected;
+                continue;
+            }
 
-        // BUD-02 primary PUT /<sha256> with automatic PUT /upload fallback
-        let direct_url = format!("{base}/{}", encrypted.ciphertext_sha256);
-        let mut put_resp = http
-            .put(&direct_url)
-            .header("Authorization", &auth)
-            .header("Content-Type", "application/octet-stream")
-            .header("X-SHA-256", &encrypted.ciphertext_sha256)
-            .body(encrypted.ciphertext.clone())
-            .send()
-            .await
-            .map_err(|_| EngineError::RelayRejected)?;
-        if matches!(put_resp.status().as_u16(), 404 | 405) {
-            put_resp = http
-                .put(&upload_url)
+            // BUD-02 primary PUT /<sha256> with automatic PUT /upload fallback
+            let direct_url = format!("{base}/{}", encrypted.ciphertext_sha256);
+            let mut put_resp = match http
+                .put(&direct_url)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/octet-stream")
                 .header("X-SHA-256", &encrypted.ciphertext_sha256)
                 .body(encrypted.ciphertext.clone())
                 .send()
                 .await
-                .map_err(|_| EngineError::RelayRejected)?;
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    last_err = EngineError::RelayRejected;
+                    continue;
+                }
+            };
+            if matches!(put_resp.status().as_u16(), 404 | 405) {
+                put_resp = match http
+                    .put(&upload_url)
+                    .header("Authorization", &auth)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-SHA-256", &encrypted.ciphertext_sha256)
+                    .body(encrypted.ciphertext.clone())
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        last_err = EngineError::RelayRejected;
+                        continue;
+                    }
+                };
+            }
+            if !put_resp.status().is_success() {
+                last_err = EngineError::RelayRejected;
+                continue;
+            }
+            let body_json: serde_json::Value = put_resp
+                .json()
+                .await
+                .unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(returned_sha) = body_json.get("sha256").and_then(|v| v.as_str())
+                && !returned_sha.eq_ignore_ascii_case(&encrypted.ciphertext_sha256)
+            {
+                return Err(EngineError::CryptoFailure);
+            }
+            uploaded_url = Some(
+                body_json
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{base}/{}", encrypted.ciphertext_sha256)),
+            );
+            break;
         }
-        if !put_resp.status().is_success() {
-            return Err(EngineError::RelayRejected);
-        }
-        let body_json: serde_json::Value = put_resp
-            .json()
-            .await
-            .unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(returned_sha) = body_json.get("sha256").and_then(|v| v.as_str())
-            && !returned_sha.eq_ignore_ascii_case(&encrypted.ciphertext_sha256)
-        {
-            return Err(EngineError::CryptoFailure);
-        }
-        body_json
-            .get("url")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{base}/{}", encrypted.ciphertext_sha256))
+        uploaded_url.ok_or(last_err)?
+    };
+
+    let (duration_ms, waveform) = if mime_type.starts_with("audio/") {
+        extract_wav_metadata(&plaintext)
+    } else {
+        (None, Vec::new())
     };
 
     Ok(PreparedAttachment {
@@ -186,17 +262,21 @@ pub async fn encrypt_and_upload_attachment(
             ciphertext_sha256: encrypted.ciphertext_sha256,
             plaintext_sha256: encrypted.plaintext_sha256,
             bytes: encrypted.ciphertext.len() as u64,
+            duration_ms,
+            waveform,
         },
         local_cache_path: cached_plain_path,
     })
 }
 
-/// Downloads ciphertext from Blossom (or `file://` local staging), verifies `SHA256(ciphertext) == x`
-/// BEFORE decryption, decrypts AES-256-GCM, verifies `ox`, and stores decrypted file in cache.
+/// Downloads ciphertext from Blossom (with automatic BUD-03 mirror failover across configured
+/// Blossom bases) or `file://` local staging, verifies `SHA256(ciphertext) == x` BEFORE decryption,
+/// decrypts AES-256-GCM, verifies `ox`, and stores decrypted file in cache.
 pub async fn download_and_decrypt_attachment(
     store: &ClientStore,
     account_id: &str,
-    nostr_keys: Option<&Keys>,
+    nostr_signer: Option<&AccountNostrSigner>,
+    blossom_url: &str,
     attachment_id: &str,
 ) -> Result<AttachmentView, EngineError> {
     let (message_id, desc, _state, existing_cache) =
@@ -214,6 +294,8 @@ pub async fn download_and_decrypt_attachment(
             bytes: desc.bytes,
             state: "available".into(),
             local_cache_path: Some(path_str.clone()),
+            duration_ms: desc.duration_ms,
+            waveform: desc.waveform,
         });
     }
 
@@ -225,22 +307,44 @@ pub async fn download_and_decrypt_attachment(
         fs::read(file_path).map_err(|_| EngineError::RelayRejected)?
     } else {
         let http = reqwest::Client::new();
-        let mut req = http.get(&desc.url);
-        if let (Some(keys), Ok(origin)) = (nostr_keys, server_origin_string(&desc.url))
-            && let Ok(auth) =
-                build_bud11_authorization(keys, &origin, "get", &desc.ciphertext_sha256, 120)
+        let mut candidate_urls = vec![desc.url.clone()];
+        for mirror_base in blossom_url
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
         {
-            req = req.header("Authorization", auth);
+            let mirror_url = format!("{mirror_base}/{}", desc.ciphertext_sha256);
+            if !candidate_urls.contains(&mirror_url) {
+                candidate_urls.push(mirror_url);
+            }
         }
-        let resp = req.send().await.map_err(|_| EngineError::RelayRejected)?;
-        if !resp.status().is_success() {
-            return Err(EngineError::RelayRejected);
+        let mut fetched = None;
+        for candidate in candidate_urls {
+            let mut req = http.get(&candidate);
+            if let (Some(signer), Ok(origin)) = (nostr_signer, server_origin_string(&candidate))
+                && let Ok(auth) = build_bud11_authorization_for_signer(
+                    signer,
+                    &origin,
+                    "get",
+                    &desc.ciphertext_sha256,
+                    120,
+                )
+                .await
+            {
+                req = req.header("Authorization", auth);
+            }
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(bytes) = resp.bytes().await
+            {
+                if bytes.len() as u64 > MAX_ATTACHMENT_BYTES + 64 {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                fetched = Some(bytes.to_vec());
+                break;
+            }
         }
-        let bytes = resp.bytes().await.map_err(|_| EngineError::RelayRejected)?;
-        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES + 64 {
-            return Err(EngineError::PayloadTooLarge);
-        }
-        bytes.to_vec()
+        fetched.ok_or(EngineError::RelayRejected)?
     };
 
     let expected_plain =
@@ -274,25 +378,40 @@ pub async fn download_and_decrypt_attachment(
         bytes: desc.bytes,
         state: "available".into(),
         local_cache_path: Some(out_path_str),
+        duration_ms: desc.duration_ms,
+        waveform: desc.waveform,
     })
 }
 
 pub async fn delete_remote_blossom_blob(
-    nostr_keys: &Keys,
+    nostr_signer: &AccountNostrSigner,
     blossom_url: &str,
     ciphertext_sha256: &str,
 ) -> Result<(), EngineError> {
-    let base = blossom_url.trim().trim_end_matches('/');
-    let origin = server_origin_string(base)?;
-    let auth = build_bud11_authorization(nostr_keys, &origin, "delete", ciphertext_sha256, 120)?;
-    let resp = reqwest::Client::new()
-        .delete(format!("{base}/{ciphertext_sha256}"))
-        .header("Authorization", auth)
-        .send()
-        .await
-        .map_err(|_| EngineError::RelayRejected)?;
-    if !resp.status().is_success() && resp.status().as_u16() != 404 {
-        return Err(EngineError::RelayRejected);
+    let mirrors: Vec<&str> = blossom_url
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for base in mirrors {
+        let origin = server_origin_string(base)?;
+        let auth = build_bud11_authorization_for_signer(
+            nostr_signer,
+            &origin,
+            "delete",
+            ciphertext_sha256,
+            120,
+        )
+        .await?;
+        let resp = reqwest::Client::new()
+            .delete(format!("{base}/{ciphertext_sha256}"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            return Err(EngineError::RelayRejected);
+        }
     }
     Ok(())
 }
@@ -302,7 +421,7 @@ pub async fn delete_remote_blossom_blob(
 pub async fn delete_attachment_everywhere(
     store: &ClientStore,
     account_id: &str,
-    nostr_keys: Option<&Keys>,
+    nostr_signer: Option<&AccountNostrSigner>,
     blossom_url: &str,
     attachment_id: &str,
 ) -> Result<(), EngineError> {
@@ -318,9 +437,9 @@ pub async fn delete_attachment_everywhere(
             let _ = fs::remove_file(p);
         }
     } else if !blossom_url.trim().is_empty()
-        && let Some(keys) = nostr_keys
+        && let Some(signer) = nostr_signer
     {
-        delete_remote_blossom_blob(keys, blossom_url, &desc.ciphertext_sha256).await?;
+        delete_remote_blossom_blob(signer, blossom_url, &desc.ciphertext_sha256).await?;
     }
     store.mark_attachment_deleted(account_id, attachment_id)
 }
@@ -413,6 +532,18 @@ pub fn build_nip17_kind15_tags(
         Tag::parse(["size", &desc.bytes.to_string()]).map_err(|_| EngineError::InvalidRequest)?,
         Tag::parse(["alt", &desc.file_name]).map_err(|_| EngineError::InvalidRequest)?,
     ];
+    if let Some(dur_ms) = desc.duration_ms {
+        tags.push(
+            Tag::parse(["duration-ms", &dur_ms.to_string()])
+                .map_err(|_| EngineError::InvalidRequest)?,
+        );
+    }
+    if !desc.waveform.is_empty() {
+        tags.push(
+            Tag::parse(["waveform-hex", &hex::encode(&desc.waveform)])
+                .map_err(|_| EngineError::InvalidRequest)?,
+        );
+    }
     if let Some(reply) = reply_to_event {
         tags.push(Tag::parse(["e", reply]).map_err(|_| EngineError::InvalidRequest)?);
     }
@@ -451,6 +582,14 @@ pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescr
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     let file_name = find_tag("alt").unwrap_or_else(|| "attachment.bin".into());
+    let duration_ms = find_tag("duration-ms").and_then(|s| s.parse::<u64>().ok());
+    let waveform = find_tag("waveform-hex")
+        .and_then(|h| hex::decode(h).ok())
+        .map(|mut v| {
+            v.truncate(64);
+            v
+        })
+        .unwrap_or_default();
     Some(AttachmentDescriptor {
         url,
         mime_type,
@@ -461,7 +600,84 @@ pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescr
         ciphertext_sha256,
         plaintext_sha256,
         bytes,
+        duration_ms,
+        waveform,
     })
+}
+
+/// Extracts `(duration_ms, 32-bucket RMS waveform)` from a RIFF/WAVE 16-bit mono PCM buffer.
+pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return (None, Vec::new());
+    }
+    let sample_rate =
+        u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
+    let channels = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]).max(1) as usize;
+    let bits_per_sample = u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]).max(8) as usize;
+    let bytes_per_frame = channels * (bits_per_sample / 8).max(1);
+
+    // Locate `data` chunk starting at offset 12.
+    let mut offset = 12usize;
+    let mut pcm_slice: &[u8] = &wav_bytes[44..];
+    while offset + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav_bytes[offset + 4],
+            wav_bytes[offset + 5],
+            wav_bytes[offset + 6],
+            wav_bytes[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        if chunk_id == b"data" {
+            let end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
+            pcm_slice = &wav_bytes[data_start..end];
+            break;
+        }
+        offset = data_start.saturating_add(chunk_len + (chunk_len & 1));
+    }
+
+    let duration_ms = if sample_rate > 0 && bytes_per_frame > 0 {
+        let frames = pcm_slice.len() / bytes_per_frame;
+        Some(((frames as u64).saturating_mul(1000)) / u64::from(sample_rate))
+    } else {
+        None
+    };
+
+    if bits_per_sample != 16 || pcm_slice.len() < 2 {
+        return (duration_ms, Vec::new());
+    }
+    let total_samples = pcm_slice.len() / 2;
+    let buckets = 32usize;
+    let mut peaks = Vec::with_capacity(buckets);
+    let mut max_peak = 1u32;
+    for b in 0..buckets {
+        let start = (b * total_samples) / buckets;
+        let end = (((b + 1) * total_samples) / buckets)
+            .max(start + 1)
+            .min(total_samples);
+        let mut sum_sq: u64 = 0;
+        let mut count: u64 = 0;
+        for idx in start..end {
+            let lo = pcm_slice[idx * 2];
+            let hi = pcm_slice[idx * 2 + 1];
+            let sample = i16::from_le_bytes([lo, hi]).unsigned_abs() as u64;
+            sum_sq = sum_sq.saturating_add(sample * sample);
+            count += 1;
+        }
+        let rms = sum_sq
+            .checked_div(count)
+            .map(|mean_sq| (mean_sq as f64).sqrt() as u32)
+            .unwrap_or(0);
+        if rms > max_peak {
+            max_peak = rms;
+        }
+        peaks.push(rms);
+    }
+    let waveform: Vec<u8> = peaks
+        .into_iter()
+        .map(|p| ((p.saturating_mul(255)) / max_peak).clamp(8, 255) as u8)
+        .collect();
+    (duration_ms, waveform)
 }
 
 fn sanitize_filename(name: &str) -> String {

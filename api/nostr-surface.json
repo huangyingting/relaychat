@@ -1,6 +1,6 @@
 {
   "contract_version": 1,
-  "status": "design-not-implemented",
+  "status": "implemented",
   "identity": {"public_key":"32-byte BIP-340 x-only public key as lowercase 64-hex","display":"NIP-19 npub","private_key_export":"secure flow only"},
   "spec_snapshot": {"nips_commit":"bec0fc89e75645e77a06d145598246efca844457","marmot_commit":"0622f6663e2171eea730c4af354af36864ee6650","mdk_tag":"v0.19.0","mdk_commit":"3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e","rule":"Pin compatible implementation and spec fixtures in P0; do not assume a later spec matches a released binary"},
   "nips": [

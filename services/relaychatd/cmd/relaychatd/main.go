@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,20 @@ import (
 
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func parseFloatOr(raw string, fallback float64) float64 {
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil {
+		return v
+	}
+	return fallback
+}
+
+func parseIntOr(raw string, fallback int) int {
+	if v, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
 		return v
 	}
 	return fallback
@@ -42,6 +57,8 @@ func main() {
 		apnsTopic  = flag.String("apns-topic", envOr("RELAYCHATD_APNS_TOPIC", ""), "Optional APNs bundle topic")
 		masterSeed = flag.String("master-key", envOr("RELAYCHATD_MASTER_KEY", "relaychatd-dev-ephemeral-seed"), "At-rest AEAD key seed")
 		relaysCSV  = flag.String("relays", envOr("RELAYCHATD_RELAYS", "wss://relay.damus.io,wss://nos.lol"), "Comma-separated bootstrap Nostr relays")
+		rlRPS      = flag.Float64("rate-limit-rps", parseFloatOr(envOr("RELAYCHATD_RATE_LIMIT_RPS", "200"), 200), "Per-IP rate limit requests/sec (<0 disables)")
+		rlBurst    = flag.Int("rate-limit-burst", parseIntOr(envOr("RELAYCHATD_RATE_LIMIT_BURST", "400"), 400), "Per-IP rate limit burst (<0 disables)")
 	)
 	flag.Parse()
 
@@ -76,6 +93,8 @@ func main() {
 		AtRestMasterKey: sha256.Sum256([]byte(*masterSeed)),
 		BlobDir:         *blobDir,
 		BootstrapRelays: rels,
+		RateLimitRPS:    *rlRPS,
+		RateLimitBurst:  *rlBurst,
 	})
 	if err != nil {
 		log.Fatalf("init relaychatd server: %v", err)
@@ -93,6 +112,26 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sigCtx.Done():
+				return
+			case <-ticker.C:
+				if pruned, err := srv.PruneExpired(time.Now().UTC()); err != nil {
+					log.Printf("prune expired rows error: %v", err)
+				} else if pruned > 0 {
+					log.Printf("pruned %d expired rows", pruned)
+				}
+			}
+		}
+	}()
+
 	go func() {
 		log.Printf("relaychatd listening on http://%s", ln.Addr().String())
 		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
@@ -100,9 +139,8 @@ func main() {
 		}
 	}()
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	<-sigCtx.Done()
+	log.Printf("shutting down relaychatd gracefully...")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

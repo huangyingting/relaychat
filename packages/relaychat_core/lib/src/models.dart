@@ -217,6 +217,26 @@ class ConversationSummary {
   final int lastActivityMs;
   final int? mlsEpoch;
 
+  ConversationSummary copyWith({
+    String? title,
+    bool? archived,
+    int? lastActivityMs,
+    int? mlsEpoch,
+  }) =>
+      ConversationSummary(
+        conversationId: conversationId,
+        plane: plane,
+        externalId: externalId,
+        cryptoSuite: cryptoSuite,
+        kind: kind,
+        privacy: privacy,
+        encryptionEnabled: encryptionEnabled,
+        title: title ?? this.title,
+        archived: archived ?? this.archived,
+        lastActivityMs: lastActivityMs ?? this.lastActivityMs,
+        mlsEpoch: mlsEpoch ?? this.mlsEpoch,
+      );
+
   String get displayTitle {
     if (title.trim().isNotEmpty) return title.trim();
     if (externalId.length > 16) {
@@ -303,7 +323,8 @@ class PeerSummary {
   final String peerId;
   final String plane;
   final String externalId;
-  final String trust; // 'unknown' | 'unverified' | 'verified' | 'quarantined' | 'blocked'
+  final String
+      trust; // 'unknown' | 'unverified' | 'verified' | 'quarantined' | 'blocked'
   final String? fingerprint;
   final String? name;
   final int? lastSeenMs;
@@ -368,6 +389,18 @@ class AttachmentSummary {
   bool get isVideo => mimeType.startsWith('video/');
   bool get isAudio => mimeType.startsWith('audio/');
   bool get isRelayMeshInline => url.startsWith('relaymesh://');
+
+  String get formattedDuration {
+    final ms = durationMs;
+    if (ms == null || ms <= 0) return '';
+    if (ms < 60000) {
+      return '${(ms / 1000).toStringAsFixed(1)}s';
+    }
+    final totalSec = ms ~/ 1000;
+    final mins = totalSec ~/ 60;
+    final secs = (totalSec % 60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
 }
 
 class MessageItem {
@@ -775,7 +808,7 @@ class PairedDeviceSummary {
         publicKey:
             (json['public_key'] ?? json['device_pubkey'] ?? '').toString(),
         verified: json['verified'] as bool? ?? true,
-        revoked: json['revoked'] as bool? ?? false,
+        revoked: (json['revoked'] as bool?) ?? (json['revoked_at_ms'] != null),
         current: json['current'] as bool? ?? false,
         revision: (json['revision'] as num?)?.toInt() ?? 1,
       );
@@ -838,4 +871,3 @@ class IncomingCallInvitation {
   final String? invitationCapability;
   final String? sfuUrl;
 }
-

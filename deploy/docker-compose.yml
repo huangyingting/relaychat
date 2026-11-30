@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-relaychat}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-relaychat-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-relaychat}
+    volumes:
+      - relaychat_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-relaychat} -d ${POSTGRES_DB:-relaychat}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  relaychatd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.relaychatd
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${RELAYCHATD_PORT:-8787}:8787"
+    environment:
+      RELAYCHATD_LISTEN: "0.0.0.0:8787"
+      RELAYCHATD_POSTGRES_DSN: "postgres://${POSTGRES_USER:-relaychat}:${POSTGRES_PASSWORD:-relaychat-change-me}@postgres:5432/${POSTGRES_DB:-relaychat}?sslmode=disable"
+      RELAYCHATD_BLOBS: "/var/lib/relaychatd/blobs"
+      RELAYCHATD_PUBLIC_URL: "${RELAYCHATD_PUBLIC_URL:-http://localhost:8787}"
+      RELAYCHATD_SFU_URL: "${RELAYCHATD_SFU_URL:-wss://sfu.relaychat.example}"
+      RELAYCHATD_LIVEKIT_API_URL: "${RELAYCHATD_LIVEKIT_API_URL:-}"
+      RELAYCHATD_LIVEKIT_KEY: "${RELAYCHATD_LIVEKIT_KEY:-relaychat-livekit}"
+      RELAYCHATD_LIVEKIT_SECRET: "${RELAYCHATD_LIVEKIT_SECRET:-change-me-livekit-secret}"
+      RELAYCHATD_MASTER_KEY: "${RELAYCHATD_MASTER_KEY:-change-me-at-rest-master-seed}"
+      RELAYCHATD_RELAYS: "${RELAYCHATD_RELAYS:-wss://relay.damus.io,wss://nos.lol}"
+      RELAYCHATD_RATE_LIMIT_RPS: "${RELAYCHATD_RATE_LIMIT_RPS:-200}"
+      RELAYCHATD_RATE_LIMIT_BURST: "${RELAYCHATD_RATE_LIMIT_BURST:-400}"
+    volumes:
+      - relaychat_blobs:/var/lib/relaychatd/blobs
+
+volumes:
+  relaychat_pgdata:
+  relaychat_blobs:

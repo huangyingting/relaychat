@@ -11,10 +11,12 @@ APP_DIR="$REPO_ROOT/apps/relaychat_native_demo"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/build_mobile_native.sh [--linux] [--android] [--ios] [--all]
+Usage: scripts/build_mobile_native.sh [--linux] [--macos] [--windows] [--android] [--ios] [--all]
 
 Options:
   --linux    Build release librelaychat_nostr.so for Linux x86_64/aarch64
+  --macos    Build release librelaychat_nostr.dylib for macOS (arm64/x86_64)
+  --windows  Build release relaychat_nostr.dll for Windows x86_64
   --android  Cross-compile Android JNI .so libraries via cargo-ndk into android/app/src/main/jniLibs/
   --ios      Cross-compile iOS device + simulator static libraries into ios/Frameworks/RelayChatNostr.xcframework
   --all      Build all targets supported on the current host OS
@@ -23,24 +25,34 @@ EOF
 }
 
 BUILD_LINUX=0
+BUILD_MACOS=0
+BUILD_WINDOWS=0
 BUILD_ANDROID=0
 BUILD_IOS=0
 
 if [[ $# -eq 0 ]]; then
-  BUILD_LINUX=1
+  case "$(uname -s)" in
+    Darwin) BUILD_MACOS=1 ;;
+    MINGW*|MSYS*|CYGWIN*) BUILD_WINDOWS=1 ;;
+    *) BUILD_LINUX=1 ;;
+  esac
 fi
 
 for arg in "$@"; do
   case "$arg" in
     --linux) BUILD_LINUX=1 ;;
+    --macos) BUILD_MACOS=1 ;;
+    --windows) BUILD_WINDOWS=1 ;;
     --android) BUILD_ANDROID=1 ;;
     --ios) BUILD_IOS=1 ;;
     --all)
-      BUILD_LINUX=1
-      BUILD_ANDROID=1
       if [[ "$(uname -s)" == "Darwin" ]]; then
+        BUILD_MACOS=1
         BUILD_IOS=1
+      else
+        BUILD_LINUX=1
       fi
+      BUILD_ANDROID=1
       ;;
     --help|-h)
       usage
@@ -58,6 +70,18 @@ if [[ "$BUILD_LINUX" -eq 1 ]]; then
   echo "[RelayChat] Building Linux release engine (librelaychat_nostr.so)..."
   (cd "$CRATE_DIR" && cargo build --release --lib)
   echo "[RelayChat] Linux artifact ready: $CRATE_DIR/target/release/librelaychat_nostr.so"
+fi
+
+if [[ "$BUILD_MACOS" -eq 1 ]]; then
+  echo "[RelayChat] Building macOS release engine (librelaychat_nostr.dylib)..."
+  (cd "$CRATE_DIR" && cargo build --release --lib)
+  echo "[RelayChat] macOS artifact ready: $CRATE_DIR/target/release/librelaychat_nostr.dylib"
+fi
+
+if [[ "$BUILD_WINDOWS" -eq 1 ]]; then
+  echo "[RelayChat] Building Windows release engine (relaychat_nostr.dll)..."
+  (cd "$CRATE_DIR" && cargo build --release --lib)
+  echo "[RelayChat] Windows artifact ready: $CRATE_DIR/target/release/relaychat_nostr.dll"
 fi
 
 if [[ "$BUILD_ANDROID" -eq 1 ]]; then

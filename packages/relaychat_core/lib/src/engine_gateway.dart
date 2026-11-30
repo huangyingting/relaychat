@@ -95,6 +95,19 @@ abstract interface class RelayChatEngineGateway {
     List<String> invitees = const [],
   });
 
+  Future<ConversationSummary> setConversationArchived({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool archived,
+  });
+
+  Future<void> deleteConversation({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+  });
+
   Future<List<ParticipantSummary>> listMembers({
     required String accountId,
     required int sessionGeneration,
@@ -105,8 +118,8 @@ abstract interface class RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String conversationId,
-    required String action, // 'add' | 'remove'
-    required String peer,
+    required String action, // 'add' | 'remove' | 'self_update' | 'leave'
+    String peer = '',
   });
 
   Future<String> publishMlsKeyPackage({
@@ -177,6 +190,7 @@ abstract interface class RelayChatEngineGateway {
     required String clientId,
     required String filePath,
     String? mimeType,
+    int? expiresInMs,
   });
 
   Future<AttachmentSummary> downloadAttachment({
@@ -363,6 +377,12 @@ abstract interface class RelayChatEngineGateway {
     required int sessionGeneration,
   });
 
+  Future<PairedDeviceSummary> revokeLocalDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  });
+
   Future<String> exportDevicePairing({
     required String accountId,
     required int sessionGeneration,
@@ -389,6 +409,7 @@ abstract interface class RelayChatEngineGateway {
     String? pcmPath,
     int sampleRateHz = 16000,
     int durationMs = 1500,
+    int? expiresInMs,
   });
 
   Future<MeshStatus> setMeshCourierPolicy({
@@ -417,6 +438,18 @@ abstract interface class RelayChatEngineGateway {
     required int sessionGeneration,
     required String callId,
     required String ciphertextBase64,
+  });
+
+  Future<int> sendMeshCallFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String frameBase64,
+  });
+
+  Future<int> maintenanceSweep({
+    required String accountId,
+    required int sessionGeneration,
   });
 
   Future<Map<String, dynamic>> refreshDeviceSession({

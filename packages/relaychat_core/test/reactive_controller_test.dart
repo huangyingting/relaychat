@@ -132,7 +132,8 @@ void main() {
     expect(qrSmall.isDark(6, 6), isTrue);
     expect(qrSmall.isDark(0, qrSmall.size - 1), isTrue);
 
-    final qrLarge = QrCodeMatrix.fromString('{"v":"relaychat.mesh.id.v1","k":"${'a' * 128}"}');
+    final qrLarge = QrCodeMatrix.fromString(
+        '{"v":"relaychat.mesh.id.v1","k":"${'a' * 128}"}');
     expect(qrLarge.version, greaterThan(4));
     expect(qrLarge.isDark(0, 0), isTrue);
 
@@ -234,6 +235,93 @@ void main() {
     await ctrl.acceptIncomingCall();
     expect(ctrl.incomingCall, isNull);
     expect(ctrl.activeCall?.callId, 'call-inc-1');
+
+    await ctrl.dispose();
+    await gateway.close();
+  });
+
+  test(
+      'Pass 8: timeline pagination, conversation archive/delete, local device revoke, MLS self_update/leave, and expired sweep',
+      () async {
+    final gateway = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gateway);
+    await ctrl.initialize();
+    await ctrl.createNostrAccount(displayName: 'Pass8User');
+
+    final dm = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'Paginated Peer',
+      invitees: ['b' * 64],
+    );
+    expect(dm, isNotNull);
+
+    // Populate 95 messages so initial load (limit 80) leaves 15 older messages for loadOlderMessages()
+    for (var i = 1; i <= 95; i++) {
+      await gateway.sendTextMessage(
+        accountId: ctrl.activeAccount!.accountId,
+        sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+        conversationId: dm!.conversationId,
+        clientId: 'cid-p8-$i',
+        text: 'Message #$i',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+    }
+    await ctrl.selectConversation(dm!.conversationId);
+    expect(ctrl.timelineFor(dm.conversationId).length, 80);
+    expect(ctrl.hasMoreTimelineFor(dm.conversationId), isTrue);
+
+    await ctrl.loadOlderMessages(dm.conversationId);
+    expect(ctrl.timelineFor(dm.conversationId).length, 95);
+    expect(ctrl.hasMoreTimelineFor(dm.conversationId), isFalse);
+
+    // Archive -> hidden by default -> visible when showArchived = true -> delete
+    await ctrl.archiveConversation(dm.conversationId, archived: true);
+    expect(ctrl.filteredConversations, isEmpty);
+    await ctrl.setShowArchived(true);
+    expect(ctrl.filteredConversations.single.archived, isTrue);
+    expect(ctrl.archivedConversationCount, 1);
+
+    await ctrl.deleteConversation(dm.conversationId);
+    expect(ctrl.allConversations, isEmpty);
+
+    // Local device revoke + MLS self_update & leave + expiring sweep
+    final token = await ctrl.exportMlsDevicePairing();
+    await ctrl.acceptMlsDevicePairing(token!);
+    final paired = ctrl.localDevices.firstWhere((d) => !d.current);
+    await ctrl.revokeLocalPairedDevice(paired.deviceId);
+    expect(
+      ctrl.localDevices
+          .firstWhere((d) => d.deviceId == paired.deviceId)
+          .revoked,
+      isTrue,
+    );
+
+    final mls = await ctrl.createConversation(
+      plane: 'marmot',
+      cryptoSuite: 'marmot',
+      kind: 'group',
+      title: 'Ratchet Group',
+      invitees: ['c' * 64],
+    );
+    await ctrl.modifyGroupMembership(
+      conversationId: mls!.conversationId,
+      action: 'self_update',
+    );
+    expect(ctrl.selectedConversation!.mlsEpoch, 2);
+
+    ctrl.setDisappearingTtlMs(1);
+    await ctrl.sendComposerText('Ephemeral secret');
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    final purged = await ctrl.sweepExpiredMessages();
+    expect(purged, greaterThanOrEqualTo(1));
+
+    await ctrl.modifyGroupMembership(
+      conversationId: mls.conversationId,
+      action: 'leave',
+    );
+    expect(ctrl.selectedConversationId, isNull);
 
     await ctrl.dispose();
     await gateway.close();

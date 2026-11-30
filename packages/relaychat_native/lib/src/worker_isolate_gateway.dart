@@ -153,6 +153,10 @@ String resolveNativeLibraryPath({String? overridePath}) {
   }
   const envPath = String.fromEnvironment('RELAYCHAT_NATIVE_LIBRARY');
   if (envPath.isNotEmpty) return envPath;
+  final runtimeEnv = Platform.environment['RELAYCHAT_NATIVE_LIBRARY'];
+  if (runtimeEnv != null && runtimeEnv.trim().isNotEmpty) {
+    return runtimeEnv.trim();
+  }
 
   if (Platform.isIOS) return ':process:';
   if (Platform.isAndroid) return 'librelaychat_nostr.so';
@@ -186,10 +190,12 @@ String resolveNativeLibraryPath({String? overridePath}) {
 class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   WorkerIsolateEngineGateway._({
     required this.libraryPath,
+    required this.commandTimeout,
     required int engineHandle,
     required Isolate commandIsolate,
     required SendPort commandSendPort,
     required ReceivePort commandReplyPort,
+    required ReceivePort commandExitPort,
     required Isolate eventIsolate,
     required SendPort eventStopPort,
     required ReceivePort eventReceivePort,
@@ -197,18 +203,33 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         _commandIsolate = commandIsolate,
         _commandSendPort = commandSendPort,
         _commandReplyPort = commandReplyPort,
+        _commandExitPort = commandExitPort,
         _eventIsolate = eventIsolate,
         _eventStopPort = eventStopPort,
         _eventReceivePort = eventReceivePort {
     _commandReplyPort.listen(_onWorkerReply);
+    _commandExitPort.listen(_onWorkerExit);
     _eventReceivePort.listen(_onPumpEvent);
   }
 
+  static const int _maxControlRequestBytes = 65536;
+  static const int _maxMediaEngineRequestBytes = 4 * 1024 * 1024;
+  static const Set<String> _largePayloadCommands = {
+    'attachments_send_voice_note',
+    'accounts_restore',
+    'calls_encrypt_frame',
+    'calls_decrypt_frame',
+    'calls_send_mesh_frame',
+    'mesh_ingest_gatt_frame',
+  };
+
   final String libraryPath;
+  final Duration commandTimeout;
   int? _engineHandle;
   final Isolate _commandIsolate;
   final SendPort _commandSendPort;
   final ReceivePort _commandReplyPort;
+  final ReceivePort _commandExitPort;
   final Isolate _eventIsolate;
   final SendPort _eventStopPort;
   final ReceivePort _eventReceivePort;
@@ -224,6 +245,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   static Future<WorkerIsolateEngineGateway> open({
     String? libraryPath,
     String? dataDir,
+    Duration commandTimeout = const Duration(seconds: 30),
   }) async {
     final resolvedLib = resolveNativeLibraryPath(overridePath: libraryPath);
     final initPort = ReceivePort();
@@ -232,7 +254,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       [initPort.sendPort, resolvedLib],
       debugName: 'relaychat-ffi-worker',
     );
-    final initMsg = await initPort.first as List<Object?>;
+    final initMsg =
+        await initPort.first.timeout(commandTimeout) as List<Object?>;
     initPort.close();
     if (initMsg[0] != 'ok') {
       cmdIsolate.kill(priority: Isolate.immediate);
@@ -265,12 +288,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       if (dataDir != null && dataDir.trim().isNotEmpty) 'data_dir': dataDir,
     });
     cmdSendPort.send([0, replyPort.sendPort, openPayload]);
-    final openRaw = await openCompleter.future;
+    final openRaw = await openCompleter.future.timeout(commandTimeout);
     await bootstrapSub.cancel();
 
-    // Create fresh replyPort for steady-state command multiplexing.
+    // Create fresh replyPort & exitPort for steady-state command multiplexing.
     replyPort.close();
     final steadyReplyPort = ReceivePort();
+    final cmdExitPort = ReceivePort();
+    cmdIsolate.addOnExitListener(cmdExitPort.sendPort);
 
     final openDecoded = _unwrapEnvelope(openRaw) as Map<String, dynamic>;
     final handle = (openDecoded['engine_handle'] as num).toInt();
@@ -283,19 +308,37 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       [eventRecvPort.sendPort, eventCtrlInit.sendPort, resolvedLib, handle],
       debugName: 'relaychat-event-pump',
     );
-    final eventStopPort = await eventCtrlInit.first as SendPort;
+    final eventStopPort =
+        await eventCtrlInit.first.timeout(commandTimeout) as SendPort;
     eventCtrlInit.close();
 
     return WorkerIsolateEngineGateway._(
       libraryPath: resolvedLib,
+      commandTimeout: commandTimeout,
       engineHandle: handle,
       commandIsolate: cmdIsolate,
       commandSendPort: cmdSendPort,
       commandReplyPort: steadyReplyPort,
+      commandExitPort: cmdExitPort,
       eventIsolate: eventIsolate,
       eventStopPort: eventStopPort,
       eventReceivePort: eventRecvPort,
     );
+  }
+
+  void _onWorkerExit(Object? _) {
+    _engineHandle = null;
+    for (final c in _pending.values) {
+      if (!c.isCompleted) {
+        c.completeError(
+          const MessagingException(
+            MessagingFailure.sessionChanged,
+            'Native command worker isolate terminated',
+          ),
+        );
+      }
+    }
+    _pending.clear();
   }
 
   void _onWorkerReply(Object? raw) {
@@ -366,14 +409,26 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       ...args,
     };
     final encoded = jsonEncode(payloadMap);
-    if (utf8.encode(encoded).length > 65536) {
+    final maxBytes = _largePayloadCommands.contains(command)
+        ? _maxMediaEngineRequestBytes
+        : _maxControlRequestBytes;
+    if (utf8.encode(encoded).length > maxBytes) {
       throw const MessagingException(MessagingFailure.payloadTooLarge);
     }
     final reqId = _nextReqId++;
     final completer = Completer<String>();
     _pending[reqId] = completer;
     _commandSendPort.send([reqId, _commandReplyPort.sendPort, encoded]);
-    final raw = await completer.future;
+    final String raw;
+    try {
+      raw = await completer.future.timeout(commandTimeout);
+    } on TimeoutException {
+      _pending.remove(reqId);
+      throw MessagingException(
+        MessagingFailure.deliveryUnknown,
+        'Engine command timed out: $command',
+      );
+    }
     return _unwrapEnvelope(raw);
   }
 
@@ -591,6 +646,35 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   @override
+  Future<ConversationSummary> setConversationArchived({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool archived,
+  }) async {
+    final map = await _invoke('conversations_set_archived', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'conversation_id': conversationId,
+      'archived': archived,
+    }) as Map<String, dynamic>;
+    return ConversationSummary.fromJson(map);
+  }
+
+  @override
+  Future<void> deleteConversation({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+  }) async {
+    await _invoke('conversations_delete', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'conversation_id': conversationId,
+    });
+  }
+
+  @override
   Future<List<ParticipantSummary>> listMembers({
     required String accountId,
     required int sessionGeneration,
@@ -612,7 +696,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required int sessionGeneration,
     required String conversationId,
     required String action,
-    required String peer,
+    String peer = '',
   }) async {
     final map = await _invoke('conversations_modify_membership', {
       'account_id': accountId,
@@ -770,6 +854,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String clientId,
     required String filePath,
     String? mimeType,
+    int? expiresInMs,
   }) async {
     final map = await _invoke('attachments_send', {
       'account_id': accountId,
@@ -778,6 +863,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       'client_id': clientId,
       'file_path': filePath,
       if (mimeType != null && mimeType.isNotEmpty) 'mime_type': mimeType,
+      if (expiresInMs != null) 'expires_in_ms': expiresInMs,
     }) as Map<String, dynamic>;
     return (
       OperationReceipt.fromJson(map['operation'] as Map<String, dynamic>),
@@ -1228,6 +1314,20 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   @override
+  Future<PairedDeviceSummary> revokeLocalDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  }) async {
+    final map = await _invoke('devices_revoke_local', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'device_id': deviceId,
+    }) as Map<String, dynamic>;
+    return PairedDeviceSummary.fromJson(map);
+  }
+
+  @override
   Future<String> exportDevicePairing({
     required String accountId,
     required int sessionGeneration,
@@ -1276,6 +1376,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     String? pcmPath,
     int sampleRateHz = 16000,
     int durationMs = 1500,
+    int? expiresInMs,
   }) async {
     final map = await _invoke('attachments_send_voice_note', {
       'account_id': accountId,
@@ -1286,6 +1387,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       if (pcmPath != null && pcmPath.isNotEmpty) 'pcm_path': pcmPath,
       'sample_rate_hz': sampleRateHz,
       'duration_ms': durationMs,
+      if (expiresInMs != null) 'expires_in_ms': expiresInMs,
     }) as Map<String, dynamic>;
     return (
       OperationReceipt.fromJson(map['operation'] as Map<String, dynamic>),
@@ -1355,6 +1457,34 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       'ciphertext_b64': ciphertextBase64,
     }) as Map<String, dynamic>;
     return map['frame_b64'] as String;
+  }
+
+  @override
+  Future<int> sendMeshCallFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String frameBase64,
+  }) async {
+    final map = await _invoke('calls_send_mesh_frame', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'call_id': callId,
+      'frame_b64': frameBase64,
+    }) as Map<String, dynamic>;
+    return (map['sent_frames'] as num?)?.toInt() ?? 0;
+  }
+
+  @override
+  Future<int> maintenanceSweep({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final map = await _invoke('maintenance_sweep', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as Map<String, dynamic>;
+    return (map['purged_messages'] as num?)?.toInt() ?? 0;
   }
 
   @override
@@ -1533,7 +1663,9 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       }
     }
     _pending.clear();
+    _commandIsolate.removeOnExitListener(_commandExitPort.sendPort);
     _commandReplyPort.close();
+    _commandExitPort.close();
     _eventReceivePort.close();
     await _eventsController.close();
     _eventIsolate.kill(priority: Isolate.immediate);

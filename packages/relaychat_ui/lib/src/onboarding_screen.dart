@@ -251,7 +251,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   key: const Key('onboarding-bunker-uri'),
                   controller: _bunkerUriCtrl,
                   decoration: const InputDecoration(
-                    labelText: 'NIP-46 远程签名器 URI (bunker://<pubkey>?relay=wss://...)',
+                    labelText:
+                        'NIP-46 远程签名器 URI (bunker://<pubkey>?relay=wss://...)',
                     border: OutlineInputBorder(),
                   ),
                 ),

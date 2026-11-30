@@ -62,6 +62,200 @@ pub struct ParsedBunkerUri {
     pub secret: Option<String>,
 }
 
+/// Unified Nostr signing & NIP-59 GiftWrap abstraction supporting both local keys (`nsec`)
+/// and zero-key-exposure NIP-46 remote bunker signers (`bunker://`).
+#[derive(Debug, Clone)]
+pub enum AccountNostrSigner {
+    Local(Keys),
+    Nip46 {
+        user_pubkey: PublicKey,
+        client_keys: Keys,
+        bunker: ParsedBunkerUri,
+    },
+}
+
+fn nip59_random_timestamp() -> Timestamp {
+    let tweak_secs = u64::from_le_bytes(crate::crypto::random_bytes::<8>()) % 172_800;
+    Timestamp::from_secs(Timestamp::now().as_secs().saturating_sub(tweak_secs))
+}
+
+impl AccountNostrSigner {
+    pub fn public_key(&self) -> PublicKey {
+        match self {
+            Self::Local(keys) => keys.public_key(),
+            Self::Nip46 { user_pubkey, .. } => *user_pubkey,
+        }
+    }
+
+    pub fn transport_keys(&self) -> &Keys {
+        match self {
+            Self::Local(keys) => keys,
+            Self::Nip46 { client_keys, .. } => client_keys,
+        }
+    }
+
+    pub fn local_keys(&self) -> Option<&Keys> {
+        match self {
+            Self::Local(keys) => Some(keys),
+            Self::Nip46 { .. } => None,
+        }
+    }
+
+    pub async fn sign_builder(&self, builder: EventBuilder) -> Result<Event, EngineError> {
+        match self {
+            Self::Local(keys) => builder
+                .finalize(keys)
+                .map_err(|_| EngineError::CryptoFailure),
+            Self::Nip46 {
+                user_pubkey,
+                client_keys,
+                bunker,
+            } => {
+                let unsigned = builder.finalize_unsigned(*user_pubkey);
+                let signed_json = nip46_rpc_call(
+                    client_keys,
+                    bunker,
+                    "sign_event",
+                    vec![unsigned.as_json()],
+                    6000,
+                )
+                .await?;
+                let ev = Event::from_json(&signed_json).map_err(|_| EngineError::CryptoFailure)?;
+                ev.verify().map_err(|_| EngineError::CryptoFailure)?;
+                if ev.pubkey != *user_pubkey {
+                    return Err(EngineError::CryptoFailure);
+                }
+                Ok(ev)
+            }
+        }
+    }
+
+    pub async fn wrap_nip59_gift(
+        &self,
+        recipient: PublicKey,
+        mut rumor: UnsignedEvent,
+    ) -> Result<Event, EngineError> {
+        let _ = rumor.id();
+        match self {
+            Self::Local(keys) => GiftWrapBuilder::new(recipient, rumor)
+                .finalize(keys)
+                .map_err(|_| EngineError::CryptoFailure),
+            Self::Nip46 {
+                user_pubkey,
+                client_keys,
+                bunker,
+            } => {
+                if rumor.pubkey != *user_pubkey {
+                    return Err(EngineError::CryptoFailure);
+                }
+                let rumor_json = rumor.as_json();
+                let seal_cipher = nip46_rpc_call(
+                    client_keys,
+                    bunker,
+                    "nip44_encrypt",
+                    vec![recipient.to_hex(), rumor_json],
+                    6000,
+                )
+                .await?;
+                let seal_ts = nip59_random_timestamp();
+                let seal_unsigned = EventBuilder::new(Kind::Seal, seal_cipher)
+                    .custom_created_at(seal_ts)
+                    .finalize_unsigned(*user_pubkey);
+                let signed_seal_json = nip46_rpc_call(
+                    client_keys,
+                    bunker,
+                    "sign_event",
+                    vec![seal_unsigned.as_json()],
+                    6000,
+                )
+                .await?;
+                let seal =
+                    Event::from_json(&signed_seal_json).map_err(|_| EngineError::CryptoFailure)?;
+                seal.verify().map_err(|_| EngineError::CryptoFailure)?;
+                if seal.pubkey != *user_pubkey || seal.kind != Kind::Seal {
+                    return Err(EngineError::CryptoFailure);
+                }
+                let ephem = Keys::generate();
+                let gift_cipher = nip44::encrypt(
+                    ephem.secret_key(),
+                    &recipient,
+                    seal.as_json(),
+                    nip44::Version::V2,
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+                let wrap_ts = nip59_random_timestamp();
+                EventBuilder::new(Kind::GiftWrap, gift_cipher)
+                    .tag(Tag::public_key(recipient))
+                    .custom_created_at(wrap_ts)
+                    .finalize(&ephem)
+                    .map_err(|_| EngineError::CryptoFailure)
+            }
+        }
+    }
+
+    pub async fn unwrap_nip59_gift(
+        &self,
+        event: &Event,
+    ) -> Result<(PublicKey, UnsignedEvent), EngineError> {
+        if event.kind != Kind::GiftWrap {
+            return Err(EngineError::InvalidRequest);
+        }
+        event.verify().map_err(|_| EngineError::CryptoFailure)?;
+        let (seal_json, rumor_decrypt_mode) = match self {
+            Self::Local(keys) => {
+                let sj = nip44::decrypt(keys.secret_key(), &event.pubkey, &event.content)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                (sj, None)
+            }
+            Self::Nip46 {
+                client_keys,
+                bunker,
+                ..
+            } => {
+                let sj = nip46_rpc_call(
+                    client_keys,
+                    bunker,
+                    "nip44_decrypt",
+                    vec![event.pubkey.to_hex(), event.content.clone()],
+                    6000,
+                )
+                .await?;
+                (sj, Some((client_keys, bunker)))
+            }
+        };
+        let seal = Event::from_json(&seal_json).map_err(|_| EngineError::CryptoFailure)?;
+        seal.verify().map_err(|_| EngineError::CryptoFailure)?;
+        if seal.kind != Kind::Seal {
+            return Err(EngineError::InvalidRequest);
+        }
+        let rumor_json = match (self, rumor_decrypt_mode) {
+            (Self::Local(keys), _) => {
+                nip44::decrypt(keys.secret_key(), &seal.pubkey, &seal.content)
+                    .map_err(|_| EngineError::CryptoFailure)?
+            }
+            (_, Some((client_keys, bunker))) => {
+                nip46_rpc_call(
+                    client_keys,
+                    bunker,
+                    "nip44_decrypt",
+                    vec![seal.pubkey.to_hex(), seal.content.clone()],
+                    6000,
+                )
+                .await?
+            }
+            _ => return Err(EngineError::CryptoFailure),
+        };
+        let mut rumor =
+            UnsignedEvent::from_json(&rumor_json).map_err(|_| EngineError::CryptoFailure)?;
+        if rumor.pubkey != seal.pubkey {
+            return Err(EngineError::CryptoFailure);
+        }
+        let _ = rumor.id();
+        rumor.verify_id().map_err(|_| EngineError::CryptoFailure)?;
+        Ok((seal.pubkey, rumor))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Nip46RpcRequest {
     id: String,
@@ -465,4 +659,201 @@ pub async fn nip46_sign_unsigned_event(
     let ev = Event::from_json(&signed_json).map_err(|_| EngineError::CryptoFailure)?;
     ev.verify().map_err(|_| EngineError::CryptoFailure)?;
     Ok(ev)
+}
+
+/// Spawns a spec-compliant NIP-46 remote-signer (`bunker://`) daemon connected to `relay_url`,
+/// supporting `connect`, `ping`, `get_public_key`, `sign_event`, `nip44_encrypt`, and `nip44_decrypt`.
+pub async fn spawn_nip46_bunker_daemon(
+    user_keys: Keys,
+    relay_url: &str,
+    secret: Option<&str>,
+) -> Result<(String, tokio::task::JoinHandle<()>), EngineError> {
+    let client = Client::builder()
+        .authenticator(SignerAuthenticator::new(user_keys.clone()))
+        .build();
+    client
+        .add_relay(relay_url)
+        .and_connect()
+        .await
+        .map_err(|_| EngineError::InvalidRelay)?;
+    client.connect().and_wait(Duration::from_secs(2)).await;
+    let mut notifications = client.notifications();
+    let _ = client
+        .subscribe(
+            Filter::new()
+                .kind(Kind::Custom(24133))
+                .pubkey(user_keys.public_key()),
+        )
+        .await;
+
+    let mut uri = format!(
+        "bunker://{}?relay={}",
+        user_keys.public_key().to_hex(),
+        urlencoding_simple(relay_url)
+    );
+    let expected_secret = secret.map(str::to_owned);
+    if let Some(ref s) = expected_secret {
+        uri.push_str("&secret=");
+        uri.push_str(&urlencoding_simple(s));
+    }
+
+    let handle = tokio::spawn(async move {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(notif) = notifications.next().await {
+            let maybe_ev = match notif {
+                ClientNotification::Event { event, .. } => Some(*event),
+                ClientNotification::Message { message, .. } => match *message {
+                    RelayMessage::Event { event, .. } => Some(event.into_owned()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(ev) = maybe_ev else {
+                continue;
+            };
+            if ev.kind.as_u16() != 24133 || ev.pubkey == user_keys.public_key() {
+                continue;
+            }
+            if !seen.insert(ev.id) || ev.verify().is_err() {
+                continue;
+            }
+            let Ok(plain) = nip44::decrypt(user_keys.secret_key(), &ev.pubkey, &ev.content) else {
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<Nip46RpcRequest>(&plain) else {
+                continue;
+            };
+            let resp = match req.method.as_str() {
+                "ping" => Nip46RpcResponse {
+                    id: req.id,
+                    result: Some("pong".into()),
+                    error: None,
+                },
+                "connect" => {
+                    let secret_ok = match &expected_secret {
+                        Some(exp) => req.params.get(1).is_some_and(|got| got == exp),
+                        None => true,
+                    };
+                    if secret_ok {
+                        Nip46RpcResponse {
+                            id: req.id,
+                            result: Some("ack".into()),
+                            error: None,
+                        }
+                    } else {
+                        Nip46RpcResponse {
+                            id: req.id,
+                            result: None,
+                            error: Some("invalid_secret".into()),
+                        }
+                    }
+                }
+                "get_public_key" => Nip46RpcResponse {
+                    id: req.id,
+                    result: Some(user_keys.public_key().to_hex()),
+                    error: None,
+                },
+                "sign_event" => match req
+                    .params
+                    .first()
+                    .and_then(|s| UnsignedEvent::from_json(s).ok())
+                {
+                    Some(unsigned) => {
+                        let signed_res = EventBuilder::new(unsigned.kind, &unsigned.content)
+                            .tags(unsigned.tags.to_vec())
+                            .custom_created_at(unsigned.created_at)
+                            .finalize(&user_keys);
+                        match signed_res {
+                            Ok(signed) => Nip46RpcResponse {
+                                id: req.id,
+                                result: Some(signed.as_json()),
+                                error: None,
+                            },
+                            Err(_) => Nip46RpcResponse {
+                                id: req.id,
+                                result: None,
+                                error: Some("sign_failed".into()),
+                            },
+                        }
+                    }
+                    None => Nip46RpcResponse {
+                        id: req.id,
+                        result: None,
+                        error: Some("invalid_unsigned_event".into()),
+                    },
+                },
+                "nip44_encrypt" => {
+                    let res = (|| -> Option<String> {
+                        let peer_pk = PublicKey::from_hex(req.params.first()?).ok()?;
+                        let msg = req.params.get(1)?;
+                        nip44::encrypt(user_keys.secret_key(), &peer_pk, msg, nip44::Version::V2)
+                            .ok()
+                    })();
+                    match res {
+                        Some(ct) => Nip46RpcResponse {
+                            id: req.id,
+                            result: Some(ct),
+                            error: None,
+                        },
+                        None => Nip46RpcResponse {
+                            id: req.id,
+                            result: None,
+                            error: Some("encrypt_failed".into()),
+                        },
+                    }
+                }
+                "nip44_decrypt" => {
+                    let res = (|| -> Option<String> {
+                        let peer_pk = PublicKey::from_hex(req.params.first()?).ok()?;
+                        let ct = req.params.get(1)?;
+                        nip44::decrypt(user_keys.secret_key(), &peer_pk, ct).ok()
+                    })();
+                    match res {
+                        Some(pt) => Nip46RpcResponse {
+                            id: req.id,
+                            result: Some(pt),
+                            error: None,
+                        },
+                        None => Nip46RpcResponse {
+                            id: req.id,
+                            result: None,
+                            error: Some("decrypt_failed".into()),
+                        },
+                    }
+                }
+                _ => Nip46RpcResponse {
+                    id: req.id,
+                    result: None,
+                    error: Some("unsupported_method".into()),
+                },
+            };
+            if let Ok(resp_json) = serde_json::to_string(&resp)
+                && let Ok(enc) = nip44::encrypt(
+                    user_keys.secret_key(),
+                    &ev.pubkey,
+                    &resp_json,
+                    nip44::Version::V2,
+                )
+                && let Ok(reply_ev) = EventBuilder::new(Kind::Custom(24133), enc)
+                    .tag(Tag::public_key(ev.pubkey))
+                    .finalize(&user_keys)
+            {
+                let _ = client.send_event(&reply_ev).await;
+            }
+        }
+    });
+
+    Ok((uri, handle))
+}
+
+fn urlencoding_simple(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

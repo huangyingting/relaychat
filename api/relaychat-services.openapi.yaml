@@ -20,7 +20,8 @@ tags:
   - name: Devices
   - name: Preferences
   - name: Diagnostics
-x-implemented: false
+  - name: Blossom
+x-implemented: true
 paths:
   /health:
     get:
@@ -38,6 +39,70 @@ paths:
                 required: [status]
                 properties:
                   status: {type: string, const: ok}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/healthz:
+    get:
+      operationId: healthzV1
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Readiness probe alias for container orchestrators.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: {type: string, const: ok}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/relays/bootstrap:
+    get:
+      operationId: listBootstrapRelays
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Recommended public Nostr discovery and NIP-17 inbox relays.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [relays]
+                properties:
+                  relays:
+                    type: array
+                    items: {type: string, format: uri}
+        default: {$ref: '#/components/responses/Error'}
+  /list/{pubkey}:
+    parameters:
+      - name: pubkey
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/NostrPublicKey'}
+      - name: since
+        in: query
+        required: false
+        schema: {type: integer, minimum: 0}
+      - name: until
+        in: query
+        required: false
+        schema: {type: integer, minimum: 0}
+      - {$ref: '#/components/parameters/Limit'}
+    get:
+      operationId: listBlossomBlobs
+      tags: [Blossom]
+      security: []
+      responses:
+        '200':
+          description: Blossom BUD-02 ciphertext blob descriptors uploaded by pubkey.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BlossomDescriptor'}
         default: {$ref: '#/components/responses/Error'}
   /v1/capabilities:
     get:
@@ -513,3 +578,13 @@ components:
         token: {type: string, minLength: 16, maxLength: 4096, x-sensitive: true}
         consent: {type: boolean, const: true}
         consented_at: {type: string, format: date-time}
+    BlossomDescriptor:
+      type: object
+      additionalProperties: false
+      required: [url, sha256, size, type, uploaded]
+      properties:
+        url: {type: string, format: uri}
+        sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        size: {type: integer, minimum: 0}
+        type: {type: string, minLength: 1, maxLength: 128}
+        uploaded: {type: integer, minimum: 0}

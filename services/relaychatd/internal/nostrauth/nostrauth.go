@@ -175,7 +175,11 @@ func VerifyNIP98(authHeader, exactURL, method string, body []byte, now time.Time
 		return nil, ErrUnauthorized
 	}
 	pTag, ok := tagValue(ev.Tags, "payload")
-	if !ok || !strings.EqualFold(pTag, SHA256Hex(body)) {
+	if len(body) > 0 {
+		if !ok || !strings.EqualFold(pTag, SHA256Hex(body)) {
+			return nil, ErrUnauthorized
+		}
+	} else if ok && !strings.EqualFold(pTag, SHA256Hex(body)) {
 		return nil, ErrUnauthorized
 	}
 	return ev, nil

@@ -33,6 +33,214 @@ pub const BITCHAT_NOISE_PAYLOAD_READ_RECEIPT: u8 = 0x02;
 pub const BITCHAT_NOISE_PAYLOAD_DELIVERED: u8 = 0x03;
 
 const PADDING_BLOCK_SIZES: [usize; 4] = [256, 512, 1024, 2048];
+pub const BITCHAT_COMPRESS_THRESHOLD_BYTES: usize = 100;
+pub const BITCHAT_MAX_DECOMPRESSED_BYTES: usize = 4096;
+pub const BITCHAT_FRAGMENT_HEADER_LEN: usize = 13;
+
+/// Compresses `input` using a safe pure-Rust LZ4 raw block encoder prefixed with the 2-byte
+/// big-endian uncompressed length (`[orig_len_be16 || lz4_raw_block]`), matching
+/// `CompressionUtil` in `permissionlesstech/bitchat`. Returns `None` if `input` is smaller than
+/// `BITCHAT_COMPRESS_THRESHOLD_BYTES` or does not shrink.
+pub fn lz4_compress_bitchat(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < BITCHAT_COMPRESS_THRESHOLD_BYTES
+        || input.len() > BITCHAT_MAX_DECOMPRESSED_BYTES
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(2 + input.len());
+    out.extend_from_slice(&(input.len() as u16).to_be_bytes());
+    let mut table = [usize::MAX; 1024];
+    let hash4 = |slice: &[u8]| -> usize {
+        let v = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        ((v.wrapping_mul(2_654_435_761)) >> 22) as usize & 1023
+    };
+    let mut anchor = 0usize;
+    let mut pos = 0usize;
+    let match_limit = input.len().saturating_sub(5);
+    while pos + 4 <= match_limit {
+        let h = hash4(&input[pos..pos + 4]);
+        let candidate = table[h];
+        table[h] = pos;
+        if candidate != usize::MAX
+            && pos > candidate
+            && pos - candidate <= 65_535
+            && input[candidate..candidate + 4] == input[pos..pos + 4]
+        {
+            let lit_len = pos - anchor;
+            let offset = (pos - candidate) as u16;
+            let mut match_len = 4usize;
+            while pos + match_len < match_limit
+                && input[candidate + match_len] == input[pos + match_len]
+            {
+                match_len += 1;
+            }
+            let lit_tok = lit_len.min(15) as u8;
+            let mat_tok = (match_len - 4).min(15) as u8;
+            out.push((lit_tok << 4) | mat_tok);
+            if lit_len >= 15 {
+                let mut rem = lit_len - 15;
+                while rem >= 255 {
+                    out.push(255);
+                    rem -= 255;
+                }
+                out.push(rem as u8);
+            }
+            out.extend_from_slice(&input[anchor..pos]);
+            out.extend_from_slice(&offset.to_le_bytes());
+            if match_len - 4 >= 15 {
+                let mut rem = (match_len - 4) - 15;
+                while rem >= 255 {
+                    out.push(255);
+                    rem -= 255;
+                }
+                out.push(rem as u8);
+            }
+            pos += match_len;
+            anchor = pos;
+            continue;
+        }
+        pos += 1;
+    }
+    // Final literal sequence (required by LZ4 block specification)
+    let tail_len = input.len() - anchor;
+    let lit_tok = tail_len.min(15) as u8;
+    out.push(lit_tok << 4);
+    if tail_len >= 15 {
+        let mut rem = tail_len - 15;
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    }
+    out.extend_from_slice(&input[anchor..]);
+    if out.len() < input.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Safely decompresses a `[orig_len_be16 || lz4_raw_block]` payload with strict bounds checking
+/// (`orig_len <= BITCHAT_MAX_DECOMPRESSED_BYTES`) to prevent zip-bomb / OOM attacks.
+pub fn lz4_decompress_bitchat(compressed: &[u8]) -> Result<Vec<u8>, EngineError> {
+    if compressed.len() < 3 {
+        return Err(EngineError::InvalidRequest);
+    }
+    let expected_len = usize::from(u16::from_be_bytes([compressed[0], compressed[1]]));
+    if expected_len == 0 || expected_len > BITCHAT_MAX_DECOMPRESSED_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    let src = &compressed[2..];
+    let mut out = Vec::with_capacity(expected_len);
+    let mut idx = 0usize;
+    while idx < src.len() {
+        let token = src[idx];
+        idx += 1;
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            loop {
+                let extra = *src.get(idx).ok_or(EngineError::InvalidRequest)?;
+                idx += 1;
+                lit_len = lit_len.saturating_add(usize::from(extra));
+                if lit_len > BITCHAT_MAX_DECOMPRESSED_BYTES {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        if idx.saturating_add(lit_len) > src.len()
+            || out.len().saturating_add(lit_len) > expected_len
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+        out.extend_from_slice(&src[idx..idx + lit_len]);
+        idx += lit_len;
+        if idx == src.len() {
+            break;
+        }
+        if idx + 2 > src.len() {
+            return Err(EngineError::InvalidRequest);
+        }
+        let offset = usize::from(u16::from_le_bytes([src[idx], src[idx + 1]]));
+        idx += 2;
+        if offset == 0 || offset > out.len() {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut match_len = usize::from(token & 0x0f) + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                let extra = *src.get(idx).ok_or(EngineError::InvalidRequest)?;
+                idx += 1;
+                match_len = match_len.saturating_add(usize::from(extra));
+                if match_len > BITCHAT_MAX_DECOMPRESSED_BYTES {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        if out.len().saturating_add(match_len) > expected_len {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let copy_start = out.len() - offset;
+        for i in 0..match_len {
+            let b = out[copy_start + i];
+            out.push(b);
+        }
+    }
+    if out.len() != expected_len {
+        return Err(EngineError::InvalidRequest);
+    }
+    Ok(out)
+}
+
+/// Parsed 13-byte header of a `BitChat v1` `BITCHAT_TYPE_FRAGMENT` (`0x20`) payload:
+/// `[fragment_id: 8B || index: u16 BE || total: u16 BE || original_type: u8 || chunk...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitchatFragmentFrame {
+    pub fragment_id: [u8; 8],
+    pub index: u16,
+    pub total: u16,
+    pub original_type: u8,
+    pub chunk: Vec<u8>,
+}
+
+impl BitchatFragmentFrame {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(BITCHAT_FRAGMENT_HEADER_LEN + self.chunk.len());
+        out.extend_from_slice(&self.fragment_id);
+        out.extend_from_slice(&self.index.to_be_bytes());
+        out.extend_from_slice(&self.total.to_be_bytes());
+        out.push(self.original_type);
+        out.extend_from_slice(&self.chunk);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, EngineError> {
+        if data.len() <= BITCHAT_FRAGMENT_HEADER_LEN {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut fragment_id = [0u8; 8];
+        fragment_id.copy_from_slice(&data[0..8]);
+        let index = u16::from_be_bytes([data[8], data[9]]);
+        let total = u16::from_be_bytes([data[10], data[11]]);
+        let original_type = data[12];
+        if total == 0 || total > 64 || index >= total {
+            return Err(EngineError::InvalidRequest);
+        }
+        Ok(Self {
+            fragment_id,
+            index,
+            total,
+            original_type,
+            chunk: data[BITCHAT_FRAGMENT_HEADER_LEN..].to_vec(),
+        })
+    }
+}
 
 /// Derives the 8-byte `PeerID` (`senderID` / `recipientID`) as the first 8 bytes of
 /// `SHA256(noise_static_public_key)`.
@@ -89,6 +297,62 @@ pub struct BitchatWirePacket {
 }
 
 impl BitchatWirePacket {
+    /// Compresses `self.payload` with LZ4 when beneficial (`> 100` bytes and smaller output),
+    /// setting `self.is_compressed = true`. Must be called BEFORE `sign()`.
+    pub fn compress_payload_if_beneficial(&mut self) {
+        if !self.is_compressed
+            && let Some(compressed) = lz4_compress_bitchat(&self.payload)
+        {
+            self.payload = compressed;
+            self.is_compressed = true;
+        }
+    }
+
+    /// Returns the uncompressed inner payload bytes (decompressing LZ4 if `is_compressed` is set).
+    pub fn decompressed_payload(&self) -> Result<Vec<u8>, EngineError> {
+        if self.is_compressed {
+            lz4_decompress_bitchat(&self.payload)
+        } else {
+            Ok(self.payload.clone())
+        }
+    }
+
+    /// Splits a full serialized `BitchatWirePacket` across `BITCHAT_TYPE_FRAGMENT` (`0x20`) frames
+    /// when BLE ATT MTU limits require multi-packet BitChat delivery.
+    pub fn fragment(&self, max_chunk_bytes: usize) -> Result<Vec<Self>, EngineError> {
+        let full_raw = self.encode(false)?;
+        let chunk_cap = max_chunk_bytes.clamp(32, 460);
+        let total = full_raw.len().div_ceil(chunk_cap);
+        if total == 0 || total > 64 {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let digest = sha256_bytes(&full_raw);
+        let mut fragment_id = [0u8; 8];
+        fragment_id.copy_from_slice(&digest[..8]);
+        let mut out = Vec::with_capacity(total);
+        for (idx, part) in full_raw.chunks(chunk_cap).enumerate() {
+            let frag = BitchatFragmentFrame {
+                fragment_id,
+                index: idx as u16,
+                total: total as u16,
+                original_type: self.msg_type,
+                chunk: part.to_vec(),
+            };
+            out.push(Self {
+                version: BITCHAT_WIRE_VERSION_V1,
+                msg_type: BITCHAT_TYPE_FRAGMENT,
+                ttl: self.ttl,
+                timestamp_ms: self.timestamp_ms,
+                sender_id: self.sender_id,
+                recipient_id: self.recipient_id,
+                payload: frag.encode(),
+                signature: None,
+                is_compressed: false,
+            });
+        }
+        Ok(out)
+    }
+
     /// Encodes canonical unsigned bytes with `ttl = 0` and `signature = None` (matching
     /// `BitchatPacket.toBinaryDataForSigning()` in `permissionlesstech/bitchat`).
     pub fn to_binary_for_signing(&self) -> Result<Vec<u8>, EngineError> {

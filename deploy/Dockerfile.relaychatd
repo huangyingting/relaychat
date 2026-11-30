@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+
+ARG GO_VERSION=1.27
+FROM golang:${GO_VERSION}-alpine AS builder
+WORKDIR /src
+RUN apk add --no-cache ca-certificates tzdata
+COPY services/relaychatd/go.mod services/relaychatd/go.sum ./
+RUN go mod download
+COPY services/relaychatd/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/relaychatd ./cmd/relaychatd
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata wget \
+  && addgroup -S relaychat \
+  && adduser -S -G relaychat -h /var/lib/relaychatd relaychat \
+  && mkdir -p /var/lib/relaychatd/blobs \
+  && chown -R relaychat:relaychat /var/lib/relaychatd
+
+COPY --from=builder /out/relaychatd /usr/local/bin/relaychatd
+
+USER relaychat
+WORKDIR /var/lib/relaychatd
+
+ENV RELAYCHATD_LISTEN="0.0.0.0:8787" \
+    RELAYCHATD_DB="/var/lib/relaychatd/relaychatd.sqlite3" \
+    RELAYCHATD_BLOBS="/var/lib/relaychatd/blobs" \
+    RELAYCHATD_RATE_LIMIT_RPS="200" \
+    RELAYCHATD_RATE_LIMIT_BURST="400"
+
+VOLUME ["/var/lib/relaychatd"]
+EXPOSE 8787
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8787/health >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/relaychatd"]

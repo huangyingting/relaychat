@@ -117,11 +117,14 @@ class _ContactsViewState extends State<ContactsView> {
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.store.controller;
-    final peers = _planeFilter == 'all'
-        ? ctrl.peers
-        : ctrl.peers
-              .where((p) => p.plane == _planeFilter)
-              .toList(growable: false);
+    final peers = switch (_planeFilter) {
+      'all' => ctrl.peers,
+      'blocked' => ctrl.blockedPeers,
+      _ =>
+        ctrl.peers
+            .where((p) => p.plane == _planeFilter)
+            .toList(growable: false),
+    };
 
     final isNostr = ctrl.activeAccount?.isNostr ?? false;
     final nip05Res = ctrl.lastNip05Verification;
@@ -138,15 +141,28 @@ class _ContactsViewState extends State<ContactsView> {
                 runSpacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(value: 'all', label: Text('全部')),
-                      ButtonSegment(value: 'nostr', label: Text('Nostr')),
-                      ButtonSegment(value: 'relaymesh', label: Text('Mesh')),
-                    ],
-                    selected: {_planeFilter},
-                    onSelectionChanged: (s) =>
-                        setState(() => _planeFilter = s.first),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SegmentedButton<String>(
+                      segments: [
+                        const ButtonSegment(value: 'all', label: Text('全部')),
+                        const ButtonSegment(
+                          value: 'nostr',
+                          label: Text('Nostr'),
+                        ),
+                        const ButtonSegment(
+                          value: 'relaymesh',
+                          label: Text('Mesh'),
+                        ),
+                        ButtonSegment(
+                          value: 'blocked',
+                          label: Text('已屏蔽 (${ctrl.blockedPeers.length})'),
+                        ),
+                      ],
+                      selected: {_planeFilter},
+                      onSelectionChanged: (s) =>
+                          setState(() => _planeFilter = s.first),
+                    ),
                   ),
                   if (isNostr) ...[
                     OutlinedButton.icon(
@@ -296,22 +312,30 @@ class _ContactsViewState extends State<ContactsView> {
                                   }
                                 },
                               ),
-                              const SizedBox(width: 8),
-                              IconButton(
-                                tooltip: '发起端到端加密聊天',
-                                icon: const Icon(Icons.chat_bubble_outline),
-                                onPressed: () async {
-                                  final isMesh = p.plane == 'relaymesh';
-                                  await ctrl.createConversation(
-                                    plane: isMesh ? 'relaymesh' : 'nostr',
-                                    cryptoSuite: isMesh ? 'noise' : 'nip17',
-                                    kind: 'direct',
-                                    title: p.displayName,
-                                    invitees: [p.externalId],
-                                  );
-                                  widget.onJumpToChats();
-                                },
-                              ),
+                              const SizedBox(width: 4),
+                              if (p.trust == 'blocked')
+                                TextButton(
+                                  key: Key('unblock-peer-${p.peerId}'),
+                                  onPressed: () =>
+                                      ctrl.updatePeerTrust(p.peerId, 'unknown'),
+                                  child: const Text('解除屏蔽'),
+                                )
+                              else
+                                IconButton(
+                                  tooltip: '发起端到端加密聊天',
+                                  icon: const Icon(Icons.chat_bubble_outline),
+                                  onPressed: () async {
+                                    final isMesh = p.plane == 'relaymesh';
+                                    await ctrl.createConversation(
+                                      plane: isMesh ? 'relaymesh' : 'nostr',
+                                      cryptoSuite: isMesh ? 'noise' : 'nip17',
+                                      kind: 'direct',
+                                      title: p.displayName,
+                                      invitees: [p.externalId],
+                                    );
+                                    widget.onJumpToChats();
+                                  },
+                                ),
                             ],
                           ),
                         );

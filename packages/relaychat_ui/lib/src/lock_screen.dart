@@ -50,12 +50,16 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('RelayChat · 加密保险箱已锁定'),
+        title: const Text(
+          'RelayChat · 加密保险箱已锁定',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
-          TextButton.icon(
+          IconButton(
+            tooltip: '切换 / 新增账户',
             onPressed: widget.onAddAnotherAccount,
             icon: const Icon(Icons.person_add_alt),
-            label: const Text('切换 / 新增账户'),
           ),
         ],
       ),

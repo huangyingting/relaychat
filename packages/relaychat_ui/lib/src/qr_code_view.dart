@@ -37,10 +37,7 @@ class QrCodeView extends StatelessWidget {
           color: Theme.of(context).colorScheme.surfaceContainerHighest,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: const Text(
-          '载荷超过单张 QR 容量，请复制文本传输',
-          textAlign: TextAlign.center,
-        ),
+        child: const Text('载荷超过单张 QR 容量，请复制文本传输', textAlign: TextAlign.center),
       );
     }
 
@@ -51,27 +48,19 @@ class QrCodeView extends StatelessWidget {
       decoration: BoxDecoration(
         color: const Color(0xFFFFFFFF),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-        ),
+        border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
       ),
       child: CustomPaint(
         key: const Key('rendered-qr-custom-paint'),
         size: Size.square(size - 16),
-        painter: _QrMatrixPainter(
-          matrix: matrix,
-          quietZone: quietZoneModules,
-        ),
+        painter: _QrMatrixPainter(matrix: matrix, quietZone: quietZoneModules),
       ),
     );
   }
 }
 
 class _QrMatrixPainter extends CustomPainter {
-  const _QrMatrixPainter({
-    required this.matrix,
-    required this.quietZone,
-  });
+  const _QrMatrixPainter({required this.matrix, required this.quietZone});
 
   final QrCodeMatrix matrix;
   final int quietZone;

@@ -247,18 +247,20 @@ void main() {
 
       // 4. Incoming Encrypted Call Ringing Banner
       final acct = (await gateway.listAccounts()).first;
-      gateway.emitTestEvent(BridgeEvent(
-        accountId: acct.accountId,
-        sessionGeneration: acct.sessionGeneration,
-        sequence: 77,
-        type: 'callInviteReceived',
-        payload: {
-          'call_id': 'call-ring-1',
-          'conversation_id': 'conv-1',
-          'sender_pubkey': 'b' * 64,
-          'video': true,
-        },
-      ));
+      gateway.emitTestEvent(
+        BridgeEvent(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          sequence: 77,
+          type: 'callInviteReceived',
+          payload: {
+            'call_id': 'call-ring-1',
+            'conversation_id': 'conv-1',
+            'sender_pubkey': 'b' * 64,
+            'video': true,
+          },
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('incoming-call-banner')), findsOneWidget);
       await tester.tap(find.byKey(const Key('decline-incoming-call-btn')));
@@ -278,12 +280,11 @@ void main() {
         find.byKey(const Key('settings-export-device-pair-btn')),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('settings-export-device-pair-btn')));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const Key('device-pairing-qr-matrix')),
-        findsOneWidget,
+      await tester.tap(
+        find.byKey(const Key('settings-export-device-pair-btn')),
       );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('device-pairing-qr-matrix')), findsOneWidget);
 
       await tester.ensureVisible(find.byKey(const Key('settings-pin-input')));
       await tester.pumpAndSettle();
@@ -300,13 +301,189 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('加密保险箱已锁定'), findsOneWidget);
 
-      await tester.enterText(
-        find.byKey(const Key('pin-unlock-input')),
-        '2468',
-      );
+      await tester.enterText(find.byKey(const Key('pin-unlock-input')), '2468');
       await tester.tap(find.byKey(const Key('pin-unlock-btn')));
       await tester.pumpAndSettle();
       expect(find.textContaining('Bob V2'), findsWidgets);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'Pass 9: 360x800 narrow mobile viewport renders zero overflow across all 4 tabs, search jump, archive/delete, MLS self_update/leave, blocked filter, and local device revoke',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gateway = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
+      await tester.pumpAndSettle();
+
+      // Onboarding at 360x800
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Mobile Sovereign',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('onboarding-submit-button')),
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // Create Marmot MLS group on 360x800 mobile screen
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('Marmot OpenMLS').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Mobile MLS Squad',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        'd' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      // Send text + voice note at 360x800
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        'Quantum needle in haystack',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('record-voice-note-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('voice-duration-att-vn-2')), findsOneWidget);
+      expect(find.text('1.8s'), findsOneWidget);
+
+      // Open MLS inspector -> trigger self_update ratchet -> close
+      await tester.tap(find.byKey(const Key('mls-inspector-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('mls-self-update-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Epoch #2'), findsWidgets);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+
+      // Navigate back to mobile inbox -> test global encrypted search -> jump back to conversation
+      await tester.tap(find.byKey(const Key('conv-back-btn')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('global-message-search')),
+        'Quantum needle',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Quantum needle in haystack'), findsOneWidget);
+      await tester.tap(find.text('Quantum needle in haystack'));
+      await tester.pumpAndSettle();
+
+      // Archive conversation from header menu -> show archived -> delete
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-archive-item')));
+      await tester.pumpAndSettle();
+
+      // Archiving when !showArchived automatically returns to inbox with archived conv hidden
+      expect(find.textContaining('Mobile MLS Squad'), findsNothing);
+
+      await tester.ensureVisible(find.byKey(const Key('toggle-archived-chip')));
+      await tester.tap(find.byKey(const Key('toggle-archived-chip')));
+      await tester.pumpAndSettle();
+      expect(find.text('[已归档] Mobile MLS Squad'), findsOneWidget);
+
+      await tester.tap(find.text('[已归档] Mobile MLS Squad'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-delete-item')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Mobile MLS Squad'), findsNothing);
+
+      // Nearby tab at 360x800 (enable mesh + generate QR)
+      await tester.tap(find.text('附近'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('前台高频'));
+      await tester.pumpAndSettle();
+      if (find.text('知道了').evaluate().isNotEmpty) {
+        await tester.tap(find.text('知道了'));
+        await tester.pumpAndSettle();
+      }
+      final nearbyListScrollable = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('generate-mesh-qr-btn')),
+        220,
+        scrollable: nearbyListScrollable,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('generate-mesh-qr-btn')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('mesh-identity-qr-matrix')),
+        180,
+        scrollable: nearbyListScrollable,
+      );
+      expect(find.byKey(const Key('mesh-identity-qr-matrix')), findsOneWidget);
+
+      // Contacts tab at 360x800
+      await tester.tap(find.text('联系人'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('已屏蔽'), findsOneWidget);
+
+      // Settings tab at 360x800: pair local MLS device & revoke it cleanly
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-export-device-pair-btn')),
+        220,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-export-device-pair-btn')),
+      );
+      await tester.tap(
+        find.byKey(const Key('settings-export-device-pair-btn')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-pair-token-input')),
+        180,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings-pair-token-input')),
+        '{"schema":"relaychat.device.pair.v2"}',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-accept-device-pair-btn')),
+      );
+      await tester.tap(
+        find.byKey(const Key('settings-accept-device-pair-btn')),
+      );
+      await tester.pumpAndSettle();
+
+      final revokeFinder = find.byIcon(Icons.link_off);
+      await tester.scrollUntilVisible(
+        revokeFinder,
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(revokeFinder);
+      await tester.tap(revokeFinder);
+      await tester.pumpAndSettle();
+      expect(find.text('已吊销'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
     },

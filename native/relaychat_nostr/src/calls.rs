@@ -7,11 +7,31 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::crypto::{
-    build_nip98_authorization, decrypt_field, derive_subkey, encrypt_field, random_bytes,
-    sha256_hex, sign_device_proof_jws,
+    decrypt_field, derive_subkey, encrypt_field, random_bytes, sha256_hex, sign_device_proof_jws,
 };
+use crate::nostr_ext::AccountNostrSigner;
 use crate::session::EngineError;
 use crate::store::{ClientStore, now_ms};
+use nostr_sdk::prelude::{EventBuilder, Kind, Tag, Timestamp};
+
+async fn build_nip98_authorization_for_signer(
+    signer: &AccountNostrSigner,
+    url: &str,
+    method: &str,
+    body: &[u8],
+) -> Result<String, EngineError> {
+    let tags = vec![
+        Tag::parse(["u", url]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["method", &method.to_ascii_uppercase()])
+            .map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["payload", &sha256_hex(body)]).map_err(|_| EngineError::InvalidRequest)?,
+    ];
+    let builder = EventBuilder::new(Kind::Custom(27235), "")
+        .tags(tags)
+        .custom_created_at(Timestamp::from((now_ms() / 1000).max(1)));
+    let ev = signer.sign_builder(builder).await?;
+    Ok(format!("Nostr {}", BASE64_STD.encode(ev.as_json())))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallSessionViewDto {
@@ -82,7 +102,6 @@ impl CallSubsystem {
         video: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
         let conv = store.get_conversation(account_id, conversation_id)?;
-        let secrets = store.load_account_secrets(account_id)?;
         let endpoints = store.get_endpoints(account_id)?;
         let participants = store.list_participants(account_id, conversation_id)?;
         let media_secret = random_bytes::<32>();
@@ -98,9 +117,11 @@ impl CallSubsystem {
         let mut join_token = None;
 
         if !endpoints.call_url.trim().is_empty() {
-            let keys = secrets.nostr_keys()?.ok_or(EngineError::InvalidRequest)?;
+            let signer = store
+                .account_nostr_signer(account_id)?
+                .ok_or(EngineError::InvalidRequest)?;
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let my_pk = keys.public_key().to_hex();
+            let my_pk = signer.public_key().to_hex();
 
             let mut invitees: Vec<String> = participants
                 .into_iter()
@@ -130,7 +151,9 @@ impl CallSubsystem {
                 "expires_in": 3600,
             }))
             .map_err(|_| EngineError::CryptoFailure)?;
-            let create_auth = build_nip98_authorization(&keys, &create_url, "POST", &create_body)?;
+            let create_auth =
+                build_nip98_authorization_for_signer(&signer, &create_url, "POST", &create_body)
+                    .await?;
             let http = reqwest::Client::new();
             let create_resp = http
                 .post(&create_url)
@@ -167,7 +190,9 @@ impl CallSubsystem {
                 "media_e2ee_supported": true,
             }))
             .map_err(|_| EngineError::CryptoFailure)?;
-            let join_auth = build_nip98_authorization(&keys, &join_url, "POST", &join_body)?;
+            let join_auth =
+                build_nip98_authorization_for_signer(&signer, &join_url, "POST", &join_body)
+                    .await?;
             let join_resp = http
                 .post(&join_url)
                 .header("Authorization", join_auth)
@@ -228,26 +253,36 @@ impl CallSubsystem {
         conversation_id: &str,
         invitation_capability: Option<&str>,
     ) -> Result<CallSessionViewDto, EngineError> {
-        let secrets = store.load_account_secrets(account_id)?;
         let endpoints = store.get_endpoints(account_id)?;
         let participant_id = Uuid::new_v4().to_string();
         let mut sfu_url = None;
         let mut join_token = None;
         let mut revision = 1u64;
         let mut key_epoch = 1u64;
+        let stored_cap = self.calls.lock().ok().and_then(|g| {
+            g.get(call_id)
+                .and_then(|s| s.view.invitation_capability.clone())
+        });
+        let resolved_capability = invitation_capability
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(stored_cap);
 
         if !endpoints.call_url.trim().is_empty() {
-            let keys = secrets.nostr_keys()?.ok_or(EngineError::InvalidRequest)?;
-            let capability = invitation_capability
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let signer = store
+                .account_nostr_signer(account_id)?
+                .ok_or(EngineError::InvalidRequest)?;
+            let capability = resolved_capability
+                .as_deref()
                 .ok_or(EngineError::InvalidRequest)?;
             let base = endpoints.call_url.trim().trim_end_matches('/');
             let http = reqwest::Client::new();
 
             // Fetch current call state/revision first.
             let get_url = format!("{base}/v1/calls/{call_id}");
-            let get_auth = build_nip98_authorization(&keys, &get_url, "GET", b"")?;
+            let get_auth =
+                build_nip98_authorization_for_signer(&signer, &get_url, "GET", b"").await?;
             let get_resp = http
                 .get(&get_url)
                 .header("Authorization", get_auth)
@@ -274,7 +309,8 @@ impl CallSubsystem {
                 "media_e2ee_supported": true,
             }))
             .map_err(|_| EngineError::CryptoFailure)?;
-            let auth = build_nip98_authorization(&keys, &join_url, "POST", &req_body)?;
+            let auth =
+                build_nip98_authorization_for_signer(&signer, &join_url, "POST", &req_body).await?;
             let resp = http
                 .post(&join_url)
                 .header("Authorization", auth)
@@ -321,7 +357,7 @@ impl CallSubsystem {
             key_epoch,
             key_fingerprint: sha256_hex(&media_secret),
             participant_id: Some(participant_id),
-            invitation_capability: invitation_capability.map(str::to_owned),
+            invitation_capability: resolved_capability,
             sfu_url,
             join_token,
         };
@@ -414,16 +450,16 @@ impl CallSubsystem {
                 .and_then(|s| s.view.participant_id.clone())
         };
 
-        let secrets = store.load_account_secrets(account_id)?;
         let endpoints = store.get_endpoints(account_id)?;
         if !endpoints.call_url.trim().is_empty()
-            && let Some(keys) = secrets.nostr_keys()?
+            && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
             let http = reqwest::Client::new();
             if end_for_all {
                 let url = format!("{base}/v1/calls/{call_id}");
-                let auth = build_nip98_authorization(&keys, &url, "DELETE", b"")?;
+                let auth =
+                    build_nip98_authorization_for_signer(&signer, &url, "DELETE", b"").await?;
                 let resp = http
                     .delete(&url)
                     .header("Authorization", auth)
@@ -435,7 +471,7 @@ impl CallSubsystem {
                 }
             } else if let Some(pid) = maybe_pid {
                 let url = format!("{base}/v1/calls/{call_id}/participants/{pid}/leave");
-                let auth = build_nip98_authorization(&keys, &url, "POST", b"")?;
+                let auth = build_nip98_authorization_for_signer(&signer, &url, "POST", b"").await?;
                 let resp = http
                     .post(&url)
                     .header("Authorization", auth)
@@ -648,7 +684,6 @@ impl CallSubsystem {
             let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
             (st.view.revision, st.view.key_epoch)
         };
-        let secrets = store.load_account_secrets(account_id)?;
         let endpoints = store.get_endpoints(account_id)?;
         let mut new_rev = current_rev + 1;
         let next_epoch = current_epoch.max(1) + 1;
@@ -657,7 +692,7 @@ impl CallSubsystem {
         let mut new_cap: Option<String> = Some(fresh_cap);
 
         if !endpoints.call_url.trim().is_empty()
-            && let Some(keys) = secrets.nostr_keys()?
+            && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
             let mut http_builder = reqwest::Client::builder();
@@ -670,7 +705,8 @@ impl CallSubsystem {
 
             // Fetch current call state (`invitees`, `revision`) first.
             let get_url = format!("{base}/v1/calls/{call_id}");
-            let get_auth = build_nip98_authorization(&keys, &get_url, "GET", b"")?;
+            let get_auth =
+                build_nip98_authorization_for_signer(&signer, &get_url, "GET", b"").await?;
             let get_resp = http
                 .get(&get_url)
                 .header("Authorization", get_auth)
@@ -712,7 +748,7 @@ impl CallSubsystem {
                 invitees.retain(|x| x != &norm);
             }
             if invitees.is_empty() {
-                invitees.push(keys.public_key().to_hex());
+                invitees.push(signer.public_key().to_hex());
             }
             invitees.sort();
             invitees.dedup();
@@ -725,7 +761,8 @@ impl CallSubsystem {
                 "key_epoch": next_epoch,
             }))
             .map_err(|_| EngineError::CryptoFailure)?;
-            let auth = build_nip98_authorization(&keys, &patch_url, "PATCH", &body)?;
+            let auth =
+                build_nip98_authorization_for_signer(&signer, &patch_url, "PATCH", &body).await?;
             let resp = http
                 .patch(&patch_url)
                 .header("Authorization", auth)
@@ -775,12 +812,14 @@ pub async fn register_device_with_auxiliary(
 ) -> Result<serde_json::Value, EngineError> {
     let secrets = store.load_account_secrets(account_id)?;
     let endpoints = store.get_endpoints(account_id)?;
-    let keys = secrets.nostr_keys()?.ok_or(EngineError::InvalidRequest)?;
+    let signer = store
+        .account_nostr_signer(account_id)?
+        .ok_or(EngineError::InvalidRequest)?;
     let base = endpoints.service_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(EngineError::InvalidRelay);
     }
-    let nostr_pk_hex = keys.public_key().to_hex();
+    let nostr_pk_hex = signer.public_key().to_hex();
     let device_pub_b64 = store.device_public_b64(account_id)?;
     let device_sk = secrets.device_ed25519_secret()?;
     let http = reqwest::Client::new();
@@ -839,7 +878,8 @@ pub async fn register_device_with_auxiliary(
         "device_proof_jws": proof_jws,
     }))
     .map_err(|_| EngineError::CryptoFailure)?;
-    let s_auth = build_nip98_authorization(&keys, &sessions_url, "POST", &s_body)?;
+    let s_auth =
+        build_nip98_authorization_for_signer(&signer, &sessions_url, "POST", &s_body).await?;
     let s_resp = http
         .post(&sessions_url)
         .header("Authorization", s_auth)

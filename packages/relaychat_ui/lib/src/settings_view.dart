@@ -118,13 +118,16 @@ class _SettingsViewState extends State<SettingsView> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
                         Text(
                           '当前加密账户与多身份切换 (U13)',
                           style: theme.textTheme.titleMedium,
                         ),
-                        const Spacer(),
                         OutlinedButton.icon(
                           key: const Key('settings-add-account-btn'),
                           onPressed: widget.onAddAnotherAccount,
@@ -329,23 +332,23 @@ class _SettingsViewState extends State<SettingsView> {
                       style: theme.textTheme.titleMedium,
                     ),
                     const SizedBox(height: 8),
-                    Row(
+                    TextField(
+                      key: const Key('settings-pin-input'),
+                      controller: _pinCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: acct.hasPin
+                            ? '输入当前或新 PIN 口令'
+                            : '设置应用锁 PIN 口令（推荐 ≥4 位）',
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
-                        Expanded(
-                          child: TextField(
-                            key: const Key('settings-pin-input'),
-                            controller: _pinCtrl,
-                            obscureText: true,
-                            decoration: InputDecoration(
-                              labelText: acct.hasPin
-                                  ? '输入当前或新 PIN 口令'
-                                  : '设置应用锁 PIN 口令（推荐 ≥4 位）',
-                              border: const OutlineInputBorder(),
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
                         FilledButton.tonal(
                           key: const Key('settings-set-pin-btn'),
                           onPressed: ctrl.busy
@@ -359,7 +362,6 @@ class _SettingsViewState extends State<SettingsView> {
                           child: Text(acct.hasPin ? '更新 PIN' : '启用 PIN'),
                         ),
                         if (acct.hasPin) ...[
-                          const SizedBox(width: 8),
                           OutlinedButton(
                             key: const Key('settings-clear-pin-btn'),
                             onPressed: ctrl.busy
@@ -372,7 +374,6 @@ class _SettingsViewState extends State<SettingsView> {
                                   },
                             child: const Text('解除 PIN'),
                           ),
-                          const SizedBox(width: 8),
                           FilledButton.icon(
                             key: const Key('settings-lock-now-btn'),
                             onPressed: ctrl.busy
@@ -444,14 +445,13 @@ class _SettingsViewState extends State<SettingsView> {
                         onPressed: ctrl.busy
                             ? null
                             : () => ctrl.publishProfileMetadata(
-                                  ProfileMetadata(
-                                    name: _profileDisplayCtrl.text.trim(),
-                                    displayName:
-                                        _profileDisplayCtrl.text.trim(),
-                                    nip05: _profileNip05Ctrl.text.trim(),
-                                    about: _profileAboutCtrl.text.trim(),
-                                  ),
+                                ProfileMetadata(
+                                  name: _profileDisplayCtrl.text.trim(),
+                                  displayName: _profileDisplayCtrl.text.trim(),
+                                  nip05: _profileNip05Ctrl.text.trim(),
+                                  about: _profileAboutCtrl.text.trim(),
                                 ),
+                              ),
                         icon: const Icon(Icons.badge_outlined),
                         label: const Text('签名并发布 NIP-00 个人资料'),
                       ),
@@ -476,7 +476,9 @@ class _SettingsViewState extends State<SettingsView> {
                           ),
                         ),
                         TextButton.icon(
-                          onPressed: ctrl.busy ? null : ctrl.refreshPairedDevices,
+                          onPressed: ctrl.busy
+                              ? null
+                              : ctrl.refreshPairedDevices,
                           icon: const Icon(Icons.devices_outlined, size: 18),
                           label: const Text('刷新设备列表'),
                         ),
@@ -502,9 +504,9 @@ class _SettingsViewState extends State<SettingsView> {
                             onPressed: ctrl.busy
                                 ? null
                                 : () => ctrl.saveSyncedPreferences({
-                                      'theme': 'system',
-                                      'courier_opt_in': ctrl.mesh.courierEnabled,
-                                    }),
+                                    'theme': 'system',
+                                    'courier_opt_in': ctrl.mesh.courierEnabled,
+                                  }),
                             icon: const Icon(Icons.cloud_sync_outlined),
                             label: const Text('同步加密偏好'),
                           ),
@@ -513,10 +515,12 @@ class _SettingsViewState extends State<SettingsView> {
                             onPressed: ctrl.busy
                                 ? null
                                 : () => ctrl.submitDiagnosticBundle(
-                                      summary: 'RelayChat v2 client health ok',
-                                      entries: ['mesh=${ctrl.mesh.mode}'],
-                                    ),
-                            icon: const Icon(Icons.medical_information_outlined),
+                                    summary: 'RelayChat v2 client health ok',
+                                    entries: ['mesh=${ctrl.mesh.mode}'],
+                                  ),
+                            icon: const Icon(
+                              Icons.medical_information_outlined,
+                            ),
                             label: const Text('上报脱敏诊断'),
                           ),
                         ],
@@ -570,10 +574,7 @@ class _SettingsViewState extends State<SettingsView> {
                     if (ctrl.localDevices.isNotEmpty ||
                         ctrl.serviceDevices.isNotEmpty) ...[
                       const Divider(height: 20),
-                      for (final dev in [
-                        ...ctrl.localDevices,
-                        ...ctrl.serviceDevices,
-                      ])
+                      for (final dev in ctrl.localDevices)
                         ListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
@@ -582,11 +583,40 @@ class _SettingsViewState extends State<SettingsView> {
                           subtitle: Text('ID: ${dev.deviceId}'),
                           trailing: dev.current
                               ? const Chip(label: Text('本机'))
+                              : dev.revoked
+                              ? const Chip(label: Text('已吊销'))
                               : IconButton(
-                                  tooltip: '吊销设备会话',
+                                  key: Key(
+                                    'revoke-local-device-${dev.deviceId}',
+                                  ),
+                                  tooltip: '吊销本地配对设备',
                                   icon: const Icon(Icons.link_off),
-                                  onPressed: () =>
-                                      ctrl.revokeAuxiliaryDevice(dev.deviceId),
+                                  onPressed: ctrl.busy
+                                      ? null
+                                      : () => ctrl.revokeLocalPairedDevice(
+                                          dev.deviceId,
+                                        ),
+                                ),
+                        ),
+                      for (final dev in ctrl.serviceDevices)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.cloud_done_outlined),
+                          title: Text('${dev.label} (${dev.platform})'),
+                          subtitle: Text('ID: ${dev.deviceId}'),
+                          trailing: dev.current
+                              ? const Chip(label: Text('本机'))
+                              : dev.revoked
+                              ? const Chip(label: Text('已吊销'))
+                              : IconButton(
+                                  tooltip: '吊销辅助服务设备会话',
+                                  icon: const Icon(Icons.link_off),
+                                  onPressed: ctrl.busy
+                                      ? null
+                                      : () => ctrl.revokeAuxiliaryDevice(
+                                          dev.deviceId,
+                                        ),
                                 ),
                         ),
                     ],
@@ -600,7 +630,8 @@ class _SettingsViewState extends State<SettingsView> {
                               key: const Key('settings-push-token-input'),
                               controller: _pushTokenCtrl,
                               decoration: const InputDecoration(
-                                labelText: '零明文唤醒推送令牌 (FCM / APNs / UnifiedPush)',
+                                labelText:
+                                    '零明文唤醒推送令牌 (FCM / APNs / UnifiedPush)',
                                 border: OutlineInputBorder(),
                                 isDense: true,
                               ),
@@ -641,22 +672,21 @@ class _SettingsViewState extends State<SettingsView> {
                       style: theme.textTheme.titleMedium,
                     ),
                     const SizedBox(height: 8),
-                    Row(
+                    TextField(
+                      key: const Key('settings-backup-passphrase'),
+                      controller: _backupPassCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: '设置备份加密口令（Argon2id + XChaCha20-Poly1305）',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
-                        Expanded(
-                          child: TextField(
-                            key: const Key('settings-backup-passphrase'),
-                            controller: _backupPassCtrl,
-                            obscureText: true,
-                            decoration: const InputDecoration(
-                              labelText:
-                                  '设置备份加密口令（Argon2id + XChaCha20-Poly1305）',
-                              border: OutlineInputBorder(),
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
                         FilledButton.tonalIcon(
                           key: const Key('settings-export-backup-btn'),
                           onPressed: ctrl.busy
@@ -668,6 +698,14 @@ class _SettingsViewState extends State<SettingsView> {
                                 },
                           icon: const Icon(Icons.enhanced_encryption),
                           label: const Text('生成加密备份'),
+                        ),
+                        OutlinedButton.icon(
+                          key: const Key('settings-sweep-expired-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : ctrl.sweepExpiredMessages,
+                          icon: const Icon(Icons.auto_delete_outlined),
+                          label: const Text('清理已到期阅后即焚消息'),
                         ),
                       ],
                     ),
