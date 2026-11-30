@@ -25,7 +25,9 @@
     <key>NSCameraUsageDescription</key>
     <string>RelayChat 使用相机扫描面对面加密身份二维码及进行端到端加密视频通话。</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>RelayChat 使用麦克风进行端到端加密语音通话。</string>
+    <string>RelayChat 使用麦克风录制端到端加密语音消息及进行端到端加密语音通话。</string>
+    <key>NSFaceIDUsageDescription</key>
+    <string>RelayChat 使用面容 ID 解锁本地 Argon2id 加密主密钥保险箱。</string>
     <key>UIBackgroundModes</key>
     <array>
         <string>bluetooth-central</string>

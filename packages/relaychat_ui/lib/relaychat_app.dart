@@ -7,11 +7,14 @@ import 'package:relaychat_native/relaychat_native.dart';
 
 import 'src/chats_view.dart';
 import 'src/contacts_view.dart';
+import 'src/lock_screen.dart';
 import 'src/nearby_view.dart';
 import 'src/onboarding_screen.dart';
 import 'src/settings_view.dart';
 import 'src/store.dart';
 
+export 'src/lock_screen.dart';
+export 'src/qr_code_view.dart';
 export 'src/store.dart';
 
 String _defaultVaultDirectory() {
@@ -20,6 +23,13 @@ String _defaultVaultDirectory() {
   final rtEnv = Platform.environment['RELAYCHAT_DATA_DIR'];
   if (rtEnv != null && rtEnv.trim().isNotEmpty) return rtEnv.trim();
 
+  if (Platform.isAndroid) {
+    return '${Directory.systemTemp.parent.path}/files/relaychat';
+  }
+  if (Platform.isIOS) {
+    final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+    return '$home/Documents/RelayChat';
+  }
   if (Platform.isWindows) {
     final appData =
         Platform.environment['APPDATA'] ?? Directory.systemTemp.path;
@@ -173,6 +183,13 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
         );
       }
 
+      if (acct.locked) {
+        return RelayChatLockScreen(
+          store: widget.store,
+          onAddAnotherAccount: () => setState(() => _addingAccount = true),
+        );
+      }
+
       final body = switch (_tabIndex) {
         0 => ChatsView(store: widget.store),
         1 => NearbyView(
@@ -191,6 +208,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
 
       final bannerText = ctrl.errorMessage ?? ctrl.statusMessage;
       final isError = ctrl.errorMessage != null;
+      final incomingCall = ctrl.incomingCall;
 
       return LayoutBuilder(
         builder: (context, constraints) {
@@ -199,6 +217,15 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
             appBar: AppBar(
               title: Text('RelayChat · ${acct.title}'),
               actions: [
+                if (acct.isRemoteSigner)
+                  const Padding(
+                    padding: EdgeInsets.only(right: 8),
+                    child: Chip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: Icon(Icons.vpn_key_outlined, size: 16),
+                      label: Text('NIP-46 Bunker'),
+                    ),
+                  ),
                 if (ctrl.mesh.enabled)
                   Padding(
                     padding: const EdgeInsets.only(right: 8),
@@ -207,6 +234,13 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
                       avatar: const Icon(Icons.radar, size: 16),
                       label: Text('Mesh: ${ctrl.mesh.mode}'),
                     ),
+                  ),
+                if (acct.hasPin)
+                  IconButton(
+                    key: const Key('appbar-lock-vault-btn'),
+                    tooltip: '立即锁定加密保险箱',
+                    onPressed: ctrl.busy ? null : ctrl.lockCurrentAccount,
+                    icon: const Icon(Icons.lock_outline),
                   ),
                 IconButton(
                   tooltip: '同步最新快照',
@@ -217,6 +251,37 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
             ),
             body: Column(
               children: [
+                if (incomingCall != null)
+                  MaterialBanner(
+                    key: const Key('incoming-call-banner'),
+                    backgroundColor:
+                        Theme.of(context).colorScheme.tertiaryContainer,
+                    leading: Icon(
+                      incomingCall.video
+                          ? Icons.videocam_outlined
+                          : Icons.ring_volume_outlined,
+                    ),
+                    content: Text(
+                      '收到端到端加密${incomingCall.video ? '视频' : '语音'}来电 · '
+                      '来自 ${incomingCall.callerPubkey.length > 14 ? '${incomingCall.callerPubkey.substring(0, 14)}…' : incomingCall.callerPubkey}',
+                    ),
+                    actions: [
+                      TextButton(
+                        key: const Key('decline-incoming-call-btn'),
+                        onPressed: () => ctrl.declineIncomingCall(),
+                        child: const Text('拒接'),
+                      ),
+                      FilledButton.icon(
+                        key: const Key('accept-incoming-call-btn'),
+                        onPressed: () async {
+                          await ctrl.acceptIncomingCall();
+                          if (mounted) setState(() => _tabIndex = 0);
+                        },
+                        icon: const Icon(Icons.call),
+                        label: const Text('接听'),
+                      ),
+                    ],
+                  ),
                 if (bannerText != null)
                   MaterialBanner(
                     backgroundColor: isError

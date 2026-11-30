@@ -457,3 +457,273 @@ func TestCallAdmissionAndBlossomCiphertextIntegrity(t *testing.T) {
 	}
 	_ = aliceDelResp.Body.Close()
 }
+
+func TestPostgresDialectWakePushLiveKitEvictionAndBlossomPutSHA256(t *testing.T) {
+	// 1. Verify PostgreSQL DSN routing, bind rebinding (preserving quoted '?'), and PostgreSQL DDL schema
+	if !db.IsPostgresDSN("postgres://user:pass@localhost:5432/relaychat?sslmode=disable") ||
+		!db.IsPostgresDSN("postgresql://localhost/relaychat") ||
+		db.IsPostgresDSN("./relaychatd.sqlite3") {
+		t.Fatalf("unexpected IsPostgresDSN classification")
+	}
+	rebound := db.RebindForDialect(
+		db.DialectPostgres,
+		`UPDATE call_sessions SET state = 'ended?no', revision = ? WHERE call_id = ? AND owner_public_key = ?`,
+	)
+	expectedRebound := `UPDATE call_sessions SET state = 'ended?no', revision = $1 WHERE call_id = $2 AND owner_public_key = $3`
+	if rebound != expectedRebound {
+		t.Fatalf("rebind mismatch:\n got: %s\nwant: %s", rebound, expectedRebound)
+	}
+	pgDDL := db.PostgresSchema()
+	for _, table := range []string{
+		"service_users", "service_devices", "service_sessions", "service_push_subscriptions",
+		"call_sessions", "call_allowlist", "call_participants", "blossom_blobs",
+	} {
+		if !strings.Contains(pgDDL, "CREATE TABLE IF NOT EXISTS "+table) {
+			t.Fatalf("postgres schema missing table %s", table)
+		}
+	}
+
+	// 2. Mock FCM HTTP v1, APNs HTTP/2, and LiveKit Twirp RoomService servers
+	var fcmHits []map[string]any
+	fcmMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fcm-secret-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		fcmHits = append(fcmHits, payload)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"projects/rc/messages/1"}`))
+	}))
+	defer fcmMock.Close()
+
+	var apnsPaths []string
+	apnsMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("apns-push-type") != "background" || r.Header.Get("apns-topic") != "io.relaychat.app" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		apnsPaths = append(apnsPaths, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apnsMock.Close()
+
+	type lkCall struct {
+		path string
+		auth string
+		body map[string]any
+	}
+	var lkCalls []lkCall
+	lkMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		lkCalls = append(lkCalls, lkCall{
+			path: r.URL.Path,
+			auth: r.Header.Get("Authorization"),
+			body: body,
+		})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer lkMock.Close()
+
+	tmp := t.TempDir()
+	store, err := db.Open(filepath.Join(tmp, "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	srv, err := server.New(store, server.Config{
+		SFUURL:          "wss://sfu.relaychat.test",
+		LiveKitAPIURL:   lkMock.URL,
+		LiveKitAPIKey:   "lk-admin-key",
+		LiveKitSecret:   "lk-admin-secret-0123456789abcdef",
+		FCMEndpoint:     fcmMock.URL,
+		FCMBearerToken:  "fcm-secret-token",
+		APNsEndpoint:    apnsMock.URL,
+		APNsAuthToken:   "apns-jwt-token",
+		APNsTopic:       "io.relaychat.app",
+		AtRestMasterKey: sha256.Sum256([]byte("v2-master-key")),
+		BlobDir:         filepath.Join(tmp, "blobs"),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	client := ts.Client()
+
+	alice := newIdentity(t)
+	bob := newIdentity(t)
+	carol := newIdentity(t)
+
+	establishAndRegisterPush := func(id testIdentity, provider, token string) {
+		chBody, _ := json.Marshal(map[string]string{
+			"nostr_public_key":  id.pubHex,
+			"device_public_key": id.devPubB64,
+		})
+		chResp, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(chBody))
+		var ch struct {
+			ChallengeID string `json:"challenge_id"`
+			Nonce       string `json:"nonce"`
+			Audience    string `json:"audience"`
+		}
+		_ = json.NewDecoder(chResp.Body).Decode(&ch)
+		_ = chResp.Body.Close()
+
+		sessURL := ts.URL + "/v1/sessions"
+		sessBody, _ := json.Marshal(map[string]string{
+			"challenge_id":      ch.ChallengeID,
+			"nostr_public_key":  id.pubHex,
+			"device_public_key": id.devPubB64,
+			"device_label":      "Mobile",
+			"device_proof_jws":  id.deviceJWS(t, ch.ChallengeID, ch.Nonce, ch.Audience),
+		})
+		sessReq, _ := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(sessBody))
+		sessReq.Header.Set("Authorization", id.nip98Header(t, sessURL, http.MethodPost, sessBody))
+		sessReq.Header.Set("Idempotency-Key", uuid.NewString())
+		sessResp, _ := client.Do(sessReq)
+		var sess struct {
+			DeviceID    string `json:"device_id"`
+			AccessToken string `json:"access_token"`
+		}
+		_ = json.NewDecoder(sessResp.Body).Decode(&sess)
+		_ = sessResp.Body.Close()
+
+		pushBody, _ := json.Marshal(map[string]any{
+			"provider":     provider,
+			"token":        token,
+			"consent":      true,
+			"consented_at": time.Now().UTC().Format(time.RFC3339),
+		})
+		pushReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/devices/"+sess.DeviceID+"/push", bytes.NewReader(pushBody))
+		pushReq.Header.Set("Authorization", "Bearer "+sess.AccessToken)
+		pushReq.Header.Set("Idempotency-Key", uuid.NewString())
+		pushResp, _ := client.Do(pushReq)
+		if pushResp.StatusCode != http.StatusCreated {
+			t.Fatalf("register push failed: %d", pushResp.StatusCode)
+		}
+		_ = pushResp.Body.Close()
+	}
+
+	establishAndRegisterPush(bob, "fcm", "fcm-device-token-bob-0123456789")
+	establishAndRegisterPush(carol, "apns", "apns-device-token-carol-0123456789")
+
+	// 3. Explicit POST /v1/push/wake dispatches wake-only FCM + APNs pushes with zero message content
+	wakeURL := ts.URL + "/v1/push/wake"
+	wakeBody, _ := json.Marshal(map[string]any{
+		"recipients": []string{bob.pubHex, carol.pubHex},
+		"reason":     "sync",
+	})
+	wakeReq, _ := http.NewRequest(http.MethodPost, wakeURL, bytes.NewReader(wakeBody))
+	wakeReq.Header.Set("Authorization", alice.nip98Header(t, wakeURL, http.MethodPost, wakeBody))
+	wakeResp, _ := client.Do(wakeReq)
+	if wakeResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 from /v1/push/wake, got %d", wakeResp.StatusCode)
+	}
+	var wakeRes struct {
+		Dispatched int `json:"dispatched"`
+	}
+	_ = json.NewDecoder(wakeResp.Body).Decode(&wakeRes)
+	_ = wakeResp.Body.Close()
+	if wakeRes.Dispatched != 2 || len(fcmHits) != 1 || len(apnsPaths) != 1 {
+		t.Fatalf("unexpected push dispatch counts: %+v fcm=%d apns=%d", wakeRes, len(fcmHits), len(apnsPaths))
+	}
+	if apnsPaths[0] != "/3/device/apns-device-token-carol-0123456789" {
+		t.Fatalf("unexpected APNs path: %s", apnsPaths[0])
+	}
+
+	// 4. Create Call -> Join Bob & Carol -> Evict Carol (LiveKit RemoveParticipant) -> End Call (LiveKit DeleteRoom)
+	cap1, cap1Digest, _ := nostrauth.RandomTokenBase64URL(32)
+	callsURL := ts.URL + "/v1/calls"
+	createBody, _ := json.Marshal(map[string]any{
+		"client_call_id":         uuid.NewString(),
+		"invitees":               []string{bob.pubHex, carol.pubHex},
+		"join_capability_digest": hex.EncodeToString(cap1Digest[:]),
+		"video":                  true,
+		"media_e2ee_required":    true,
+	})
+	createReq, _ := http.NewRequest(http.MethodPost, callsURL, bytes.NewReader(createBody))
+	createReq.Header.Set("Authorization", alice.nip98Header(t, callsURL, http.MethodPost, createBody))
+	createReq.Header.Set("Idempotency-Key", uuid.NewString())
+	createResp, _ := client.Do(createReq)
+	var callObj struct {
+		CallID string `json:"call_id"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&callObj)
+	_ = createResp.Body.Close()
+	// Call creation also auto-woke Bob (FCM) and Carol (APNs)!
+	if len(fcmHits) != 2 || len(apnsPaths) != 2 {
+		t.Fatalf("expected call creation auto-wake push, got fcm=%d apns=%d", len(fcmHits), len(apnsPaths))
+	}
+
+	joinParticipant := func(id testIdentity) string {
+		pid := uuid.NewString()
+		jURL := ts.URL + "/v1/calls/" + callObj.CallID + "/join"
+		jBody, _ := json.Marshal(map[string]any{
+			"participant_id":        pid,
+			"invitation_capability": cap1,
+			"expected_revision":     1,
+			"media_e2ee_supported":  true,
+		})
+		jReq, _ := http.NewRequest(http.MethodPost, jURL, bytes.NewReader(jBody))
+		jReq.Header.Set("Authorization", id.nip98Header(t, jURL, http.MethodPost, jBody))
+		jReq.Header.Set("Idempotency-Key", uuid.NewString())
+		jResp, _ := client.Do(jReq)
+		if jResp.StatusCode != http.StatusOK {
+			t.Fatalf("join failed: %d", jResp.StatusCode)
+		}
+		_ = jResp.Body.Close()
+		return pid
+	}
+	_ = joinParticipant(bob)
+	carolPID := joinParticipant(carol)
+
+	// Evict Carol via PATCH /v1/calls/{call_id} (keep only Bob) -> LiveKit RemoveParticipant(carolPID)
+	_, cap2Digest, _ := nostrauth.RandomTokenBase64URL(32)
+	patchURL := ts.URL + "/v1/calls/" + callObj.CallID
+	patchBody, _ := json.Marshal(map[string]any{
+		"invitees":               []string{bob.pubHex},
+		"join_capability_digest": hex.EncodeToString(cap2Digest[:]),
+		"key_epoch":              2,
+	})
+	patchReq, _ := http.NewRequest(http.MethodPatch, patchURL, bytes.NewReader(patchBody))
+	patchReq.Header.Set("Authorization", alice.nip98Header(t, patchURL, http.MethodPatch, patchBody))
+	patchReq.Header.Set("If-Match", `"1"`)
+	patchResp, _ := client.Do(patchReq)
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch call failed: %d", patchResp.StatusCode)
+	}
+	_ = patchResp.Body.Close()
+
+	if len(lkCalls) != 1 || lkCalls[0].path != "/twirp/livekit.RoomService/RemoveParticipant" || lkCalls[0].body["identity"] != carolPID {
+		t.Fatalf("expected LiveKit RemoveParticipant for Carol, got %+v", lkCalls)
+	}
+
+	// End Call via DELETE /v1/calls/{call_id} -> LiveKit DeleteRoom(callID)
+	delCallReq, _ := http.NewRequest(http.MethodDelete, patchURL, nil)
+	delCallReq.Header.Set("Authorization", alice.nip98Header(t, patchURL, http.MethodDelete, nil))
+	delCallResp, _ := client.Do(delCallReq)
+	if delCallResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("end call failed: %d", delCallResp.StatusCode)
+	}
+	_ = delCallResp.Body.Close()
+
+	if len(lkCalls) != 2 || lkCalls[1].path != "/twirp/livekit.RoomService/DeleteRoom" || lkCalls[1].body["room"] != callObj.CallID {
+		t.Fatalf("expected LiveKit DeleteRoom, got %+v", lkCalls)
+	}
+
+	// 5. Direct Blossom PUT /{sha256} route + mismatch rejection
+	blob := []byte("blossom-put-sha256-direct-route-ciphertext")
+	blobSHA := nostrauth.SHA256Hex(blob)
+	directPutReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/"+blobSHA, bytes.NewReader(blob))
+	directPutReq.Header.Set("Authorization", alice.bud11Header(t, ts.URL, "upload", blobSHA))
+	directPutResp, _ := client.Do(directPutReq)
+	if directPutResp.StatusCode != http.StatusOK {
+		t.Fatalf("Blossom PUT /{sha256} failed: %d", directPutResp.StatusCode)
+	}
+	_ = directPutResp.Body.Close()
+}
+

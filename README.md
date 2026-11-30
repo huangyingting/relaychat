@@ -1,34 +1,39 @@
 # RelayChat
 
-RelayChat is a full-stack decentralized messenger combining **online Nostr messaging** (NIP-17 gift-wrapped private DMs, Marmot/OpenMLS RFC 9420 forward-secret groups, NIP-28 public channels, Blossom AES-256-GCM E2EE attachments, NIP-98/EdDSA authenticated device sessions, and LiveKit SFU E2EE audio/video calls) with **offline near-field mesh networking** (`RelayMesh v1` Noise XX 1:1 DMs, multi-hop GATT MTU fragmentation, store-and-forward couriers, out-of-band QR identity verification, and `BitChat` ≤255B public channel compatibility), completely independent of `0xchat` runtime plugins.
+RelayChat is a full-stack decentralized messenger combining **online Nostr messaging** (NIP-17 gift-wrapped private DMs, NIP-00/02/05/46/65 social & remote-signer workflows, Marmot/OpenMLS RFC 9420 forward-secret groups + multi-device leaf pairing, NIP-28 public channels, Blossom AES-256-GCM E2EE attachments & voice notes, NIP-98/EdDSA authenticated device sessions, wake-only push notifications, and WebRTC/LiveKit SFU E2EE audio/video calls with NIP-17/MLS signaling) with **offline near-field mesh networking** (`RelayMesh v1` 100-byte binary header + CBOR payloads, Noise XX 1:1 DMs, 512-chunk GATT media & voice-note streaming, opt-in store-and-forward couriers, ISO 18004 QR identity verification & key-change quarantine, and authentic `permissionlesstech/bitchat` v1 binary packet + Noise XX DM compatibility), completely independent of `0xchat` runtime plugins.
 
 ## Full-Stack Architecture & Latest Stable Frameworks
 
-- **Client UI (`packages/relaychat_ui` & `apps/relaychat_native_demo`)**: **Flutter `3.50.1` / Dart `3.14.0`** (`material_ui: ^1.1.0`), adaptive Material 3 4-tab layout (`聊天 / 附近 / 联系人 / 设置`, screens U01–U15), plus native Android (`RelayMeshBlePlugin.kt`) and iOS (`RelayMeshBlePlugin.swift`) dual-role BLE Central + Peripheral GATT host bridges (`io.relaychat.mesh/ble` + `io.relaychat.mesh/ble_frames`).
-- **Reactive Domain (`packages/relaychat_core`)**: Pure-Dart immutable state snapshots, `RelayChatEngineGateway`, and unidirectional `RelayChatController` enforcing `session_generation` isolation across account switches, wipes, and background completions.
+- **Client UI (`packages/relaychat_ui` & `apps/relaychat_native_demo`)**: **Flutter `3.50.1` / Dart `3.14.0`** (`material_ui: ^1.1.0`), adaptive Material 3 4-tab layout (`聊天 / 附近 / 联系人 / 设置`, screens U01–U15, PIN/biometric vault lock screen, rendered ISO 18004 QR matrices, inline image & waveform voice-note player, incoming call ringing banner, BitChat UTF-8 byte counter, and public-broadcast consent guard), plus native Android (`RelayMeshBlePlugin.kt`, `RelayChatHostPlugin.kt`, `RelayChatConnectionService.kt`) and iOS (`RelayMeshBlePlugin.swift`, `RelayChatHostPlugin.swift`) bridges for BLE GATT (`RelayMesh` + `BitChat` UUIDs), 16kHz PCM audio, camera QR scanning, Keystore/Keychain biometrics, and Telecom `ConnectionService` / `CallKit`.
+- **Reactive Domain (`packages/relaychat_core`)**: Pure-Dart immutable state snapshots, ISO 18004 QR encoder (`QrCodeMatrix`), `RelayChatEngineGateway`, and unidirectional `RelayChatController` enforcing `session_generation` isolation across account switches, PIN vault locks, wipes, and background completions.
 - **Zero-Jank FFI Bridge (`packages/relaychat_native`)**: `WorkerIsolateEngineGateway` spawns a **persistent Command Worker Isolate** (`relaychat-ffi-worker`) and a **dedicated Event-Pump Isolate** (`relaychat-event-pump`) over C-ABI (`librelaychat_nostr`), keeping all cryptography, SQLite WAL I/O, and network operations 100% off the Flutter UI thread with zero timer polling.
-- **Native Core Engine (`native/relaychat_nostr`)**: **Rust `1.100.0` (`edition = "2024"`)** implementing `schema/client.sql` with XChaCha20-Poly1305 encrypted at-rest storage, Argon2id + NIP-49 (`ncryptsec1`) portable vault backups, NIP-17 / NIP-44 v2 / NIP-59 / NIP-42, `openmls 0.8` Marmot groups (`kind 443/444/445`), Blossom E2EE media, E2EE call frame encryption & key ratchets, and `RelayMesh v1` (`snow 0.10` Noise_XX_25519_ChaChaPoly_BLAKE2s + `BitChat` compatibility).
-- **Backend Services (`services/relaychatd`)**: **Go `1.27.4`** single-binary HTTP daemon implementing Auxiliary API (`NIP-98` verification, `Ed25519` JWS Bearer access tokens, one-time refresh token rotation with reuse revocation, device/push registration, relay bootstrap, privacy-preserving diagnostics), Blossom Ciphertext Store (`BUD-01/02/06/11`), and Call Admission (`HS256` LiveKit JoinGrant JWT + `Ed25519` signed `InvitationCapability` + host/admin epoch authorization).
+- **Native Core Engine (`native/relaychat_nostr`)**: **Rust `1.100.0` (`edition = "2024"`)** implementing `schema/client.sql` with XChaCha20-Poly1305 encrypted at-rest storage, Argon2id PIN vault lock + NIP-49 (`ncryptsec1`) portable backups, NIP-17 / NIP-44 v2 / NIP-59 / NIP-42 / NIP-00 / NIP-02 / NIP-05 / NIP-46 (`bunker://`) / NIP-65, `openmls 0.9.2` Marmot groups (`kind 443/444/445`) & multi-device leaf pairing, Blossom E2EE media & 16kHz WAV voice notes (`BUD-01/02/06/11`), WebRTC ICE/DTLS-SRTP SDP negotiation + AES-256-GCM SFrame media ratchets with encrypted NIP-17/MLS call signaling, `RelayMesh v1` binary wire (`100B` header + `ciborium` CBOR + up to 512 GATT chunks + key-pin quarantine), and authentic `BitChat v1` binary wire (`13B/14B` big-endian header, Ed25519 signatures, LZ4 decompression, and `0x10/0x11` Noise XX DMs).
+- **Backend Services (`services/relaychatd`)**: **Go `1.27.4`** single-binary HTTP daemon supporting both SQLite WAL and **PostgreSQL (`pgx/v5`)**, Auxiliary API (`NIP-98` verification, `Ed25519` JWS Bearer access tokens, one-time refresh token rotation with reuse revocation, device/push registration, synced preferences, relay bootstrap, privacy-preserving diagnostics), wake-only FCM HTTP v1 / APNs push dispatcher (`POST /v1/push/wake`), Blossom Ciphertext Store (`PUT/GET/HEAD/DELETE /{sha256}`, `PUT /upload`), and Call Admission (`HS256` LiveKit JoinGrant JWT + `Ed25519` signed `InvitationCapability` + LiveKit Twirp `RoomService` `RemoveParticipant` / `DeleteRoom` enforcement).
 
-Full Chinese implementation details: [`docs/implementation/full-stack-v1.zh-CN.md`](docs/implementation/full-stack-v1.zh-CN.md) and [`docs/design/README.zh-CN.md`](docs/design/README.zh-CN.md).
+Full Chinese implementation details: [`docs/implementation/full-stack-v2.zh-CN.md`](docs/implementation/full-stack-v2.zh-CN.md), [`docs/implementation/full-stack-v1.zh-CN.md`](docs/implementation/full-stack-v1.zh-CN.md), and [`docs/design/README.zh-CN.md`](docs/design/README.zh-CN.md).
 
 ### Quick Start (Standalone RelayChat Full Stack)
 
 ```sh
-# 1. Build & test Go 1.27+ services (Auxiliary + Blossom + Call Admission)
+# 1. Build & test Go 1.27+ services (SQLite + PostgreSQL + Blossom + Push + LiveKit Call Admission)
 (cd services/relaychatd && go test -race ./... && CGO_ENABLED=0 go build -o bin/relaychatd ./cmd/relaychatd)
 
-# 2. Build & test Rust 1.100+ (edition 2024) multi-plane engine
+# 2. Build & test Rust 1.100+ (edition 2024) multi-plane engine (debug + release)
 cargo test --manifest-path native/relaychat_nostr/Cargo.toml --locked
-cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --lib
+cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --lib --example local_relay
+./scripts/build_mobile_native.sh --linux
 
 # 3. Run Dart & Flutter 3.50+ / Dart 3.14+ verification and build Linux desktop bundle
-(cd packages/relaychat_core && dart pub get && dart analyze && dart test)
-(cd packages/relaychat_native && dart pub get && dart analyze && dart test)
-(cd packages/relaychat_ui && flutter pub get && flutter analyze && flutter test)
-(cd apps/relaychat_native_demo && flutter pub get && flutter analyze && flutter test && flutter build linux --release)
+(cd packages/relaychat_core && flutter analyze && flutter test)
+(cd packages/relaychat_native && flutter analyze && flutter test)
+(cd packages/relaychat_ui && flutter analyze && flutter test)
+(cd apps/relaychat_native_demo && flutter analyze && flutter test && flutter build linux --release)
 
-# 4. Launch optional local Go service + RelayChat desktop client
+# 4. Cross-compile mobile native artifacts when building Android APK / iOS IPA
+# ./scripts/build_mobile_native.sh --android   # requires Android NDK + cargo-ndk
+# ./scripts/build_mobile_native.sh --ios       # requires macOS + Xcode
+
+# 5. Launch optional local Go service + RelayChat desktop client
 ./services/relaychatd/bin/relaychatd -addr 127.0.0.1:8080 &
 ./apps/relaychat_native_demo/build/linux/x64/release/bundle/relaychat_native_demo
 ```

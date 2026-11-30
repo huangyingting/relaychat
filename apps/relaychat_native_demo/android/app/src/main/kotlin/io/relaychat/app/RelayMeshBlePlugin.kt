@@ -32,6 +32,10 @@ class RelayMeshBlePlugin(private val context: Context) :
         val RX_CHAR_UUID: UUID = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
         val TX_CHAR_UUID: UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
 
+        // Official permissionlesstech/bitchat BLE GATT Service & Characteristic UUIDs
+        val BITCHAT_SERVICE_UUID: UUID = UUID.fromString("F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C")
+        val BITCHAT_CHAR_UUID: UUID = UUID.fromString("A1B2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C5D")
+
         fun registerWith(flutterEngine: FlutterEngine, context: Context): RelayMeshBlePlugin {
             val plugin = RelayMeshBlePlugin(context.applicationContext)
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
@@ -65,15 +69,20 @@ class RelayMeshBlePlugin(private val context: Context) :
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "setMode" -> {
-                val mode = call.argument<String>("mode") ?: "off"
+            "startMesh", "setMode" -> {
+                val mode = call.argument<String>("mode") ?: "foreground"
                 val btState = applyPowerMode(mode)
                 result.success(btState)
             }
+            "stopMesh" -> {
+                stopAll()
+                result.success("off")
+            }
             "broadcastFrame" -> {
-                val b64 = call.argument<String>("frameBase64")
+                val b64 = call.argument<String>("frame_b64")
+                    ?: call.argument<String>("frameBase64")
                 if (b64.isNullOrEmpty()) {
-                    result.error("invalid_argument", "frameBase64 required", null)
+                    result.error("invalid_argument", "frame_b64 required", null)
                     return
                 }
                 val bytes = Base64.decode(b64, Base64.NO_WRAP)
@@ -159,13 +168,16 @@ class RelayMeshBlePlugin(private val context: Context) :
             "emergency" -> ScanSettings.SCAN_MODE_BALANCED
             else -> ScanSettings.SCAN_MODE_LOW_POWER
         }
-        val filter = ScanFilter.Builder()
+        val meshFilter = ScanFilter.Builder()
             .setServiceUuid(ParcelUuid(SERVICE_UUID))
+            .build()
+        val bitchatFilter = ScanFilter.Builder()
+            .setServiceUuid(ParcelUuid(BITCHAT_SERVICE_UUID))
             .build()
         val settings = ScanSettings.Builder()
             .setScanMode(scanMode)
             .build()
-        scanner.startScan(listOf(filter), settings, scanCallback)
+        scanner.startScan(listOf(meshFilter, bitchatFilter), settings, scanCallback)
         scanning = true
     }
 
@@ -179,16 +191,21 @@ class RelayMeshBlePlugin(private val context: Context) :
             }
         }
         for (gatt in clientGatts.values) {
-            val rx = gatt.getService(SERVICE_UUID)?.getCharacteristic(RX_CHAR_UUID) ?: continue
+            val rx = gatt.getService(SERVICE_UUID)?.getCharacteristic(RX_CHAR_UUID)
+                ?: gatt.getService(BITCHAT_SERVICE_UUID)?.getCharacteristic(BITCHAT_CHAR_UUID)
+                ?: continue
             rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             rx.value = bytes
             gatt.writeCharacteristic(rx)
         }
     }
 
-    private fun emitInboundFrame(bytes: ByteArray, rssi: Int?) {
+    private fun emitInboundFrame(bytes: ByteArray, rssi: Int?, sourceTag: String = "ble-peer") {
+        val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val payload = mapOf(
-            "frameBase64" to Base64.encodeToString(bytes, Base64.NO_WRAP),
+            "source_tag" to sourceTag,
+            "frame_b64" to encoded,
+            "frameBase64" to encoded,
             "rssi" to rssi
         )
         mainHandler.post { eventSink?.success(payload) }

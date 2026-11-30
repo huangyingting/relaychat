@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -20,7 +23,18 @@ class _ChatsViewState extends State<ChatsView> {
   final _composerCtrl = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    _composerCtrl.addListener(_onComposerChanged);
+  }
+
+  void _onComposerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
   void dispose() {
+    _composerCtrl.removeListener(_onComposerChanged);
     _searchCtrl.dispose();
     _composerCtrl.dispose();
     super.dispose();
@@ -73,6 +87,10 @@ class _ChatsViewState extends State<ChatsView> {
                         child: Text('RelayMesh 离线私聊（Noise XX 近场加密）'),
                       ),
                       const DropdownMenuItem(
+                        value: 'bitchat_dm',
+                        child: Text('BitChat 离线私聊（v1 Noise XX 二进制帧）'),
+                      ),
+                      const DropdownMenuItem(
                         value: 'mesh_channel',
                         child: Text('RelayMesh 近场公共频道（多跳中继广播）'),
                       ),
@@ -91,7 +109,10 @@ class _ChatsViewState extends State<ChatsView> {
                     controller: titleCtrl,
                     decoration: InputDecoration(
                       labelText: switch (preset) {
-                        'nip17_dm' || 'mesh_dm' => '会话备注名称（可选）',
+                        'nip17_dm' ||
+                        'mesh_dm' ||
+                        'bitchat_dm' =>
+                          '会话备注名称（可选）',
                         'mesh_channel' => '近场频道名（如 nearby-general）',
                         _ => '群组 / 频道名称',
                       },
@@ -100,7 +121,8 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                   if (preset == 'nip17_dm' ||
                       preset == 'marmot_group' ||
-                      preset == 'mesh_dm') ...[
+                      preset == 'mesh_dm' ||
+                      preset == 'bitchat_dm') ...[
                     const SizedBox(height: 12),
                     TextField(
                       key: const Key('new-conv-invitees'),
@@ -153,6 +175,7 @@ class _ChatsViewState extends State<ChatsView> {
       'marmot_group' => ('marmot', 'marmot', 'group'),
       'nip28_channel' => ('nostr', 'public', 'channel'),
       'mesh_dm' => ('relaymesh', 'noise', 'direct'),
+      'bitchat_dm' => ('bitchat', 'bitchat', 'direct'),
       'mesh_channel' => ('relaymesh', 'public', 'channel'),
       _ => ('bitchat', 'public', 'channel'),
     };
@@ -168,28 +191,61 @@ class _ChatsViewState extends State<ChatsView> {
   Future<void> _openSendAttachmentDialog() async {
     final pathCtrl = TextEditingController();
     final mimeCtrl = TextEditingController(text: 'application/octet-stream');
+    final isOfflineMesh =
+        widget.store.controller.selectedConversation?.plane == 'relaymesh';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('发送 Blossom AES-256-GCM 端到端加密附件'),
+        title: Text(
+          isOfflineMesh
+              ? '发送 RelayMesh 离线分片 AES-256-GCM 密文附件'
+              : '发送 Blossom AES-256-GCM 端到端加密附件',
+        ),
         content: SizedBox(
-          width: 440,
+          width: 460,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text(
-                '文件将在本地使用随机 256-bit 密钥与 96-bit Nonce 完成 AES-256-GCM 加密，'
-                '仅密文上传至 Blossom，解密密钥通过加密会话传输。',
+              Text(
+                isOfflineMesh
+                    ? '文件将在本地完成 AES-256-GCM 加密，并通过 RelayMesh v1 512 分片窗口无网直传对端。'
+                    : '文件将在本地使用随机 256-bit 密钥与 96-bit Nonce 完成 AES-256-GCM 加密，仅密文上传至 Blossom。',
               ),
               const SizedBox(height: 12),
-              TextField(
-                key: const Key('attachment-file-path'),
-                controller: pathCtrl,
-                decoration: const InputDecoration(
-                  labelText: '本地文件路径',
-                  hintText: '/path/to/photo.png',
-                  border: OutlineInputBorder(),
-                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const Key('attachment-file-path'),
+                      controller: pathCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '本地文件路径',
+                        hintText: '/path/to/photo.png',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final picked =
+                          await widget.store.mediaBridge.pickAttachmentFile();
+                      if (picked != null) {
+                        pathCtrl.text = picked;
+                        if (picked.endsWith('.png')) {
+                          mimeCtrl.text = 'image/png';
+                        } else if (picked.endsWith('.jpg') ||
+                            picked.endsWith('.jpeg')) {
+                          mimeCtrl.text = 'image/jpeg';
+                        } else if (picked.endsWith('.wav')) {
+                          mimeCtrl.text = 'audio/wav';
+                        }
+                      }
+                    },
+                    icon: const Icon(Icons.folder_open_outlined),
+                    label: const Text('浏览'),
+                  ),
+                ],
               ),
               const SizedBox(height: 12),
               TextField(
@@ -209,7 +265,7 @@ class _ChatsViewState extends State<ChatsView> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('加密并上传'),
+            child: const Text('加密并发送'),
           ),
         ],
       ),
@@ -225,6 +281,51 @@ class _ChatsViewState extends State<ChatsView> {
         mimeType: mime.isEmpty ? null : mime,
       );
     }
+  }
+
+  Future<void> _recordAndSendVoiceNote() async {
+    final captured = await widget.store.mediaBridge.captureVoiceNotePcm(
+      durationMs: 1800,
+    );
+    await widget.store.controller.sendVoiceNoteMessage(
+      pcmBase64: captured.pcmBase64,
+      sampleRateHz: 16000,
+      durationMs: captured.durationMs,
+    );
+  }
+
+  Future<bool> _ensurePublicBroadcastConsent(ConversationSummary conv) async {
+    final ctrl = widget.store.controller;
+    if (!conv.isPublicBroadcast || ctrl.hasAcceptedPublicBroadcastConsent) {
+      return true;
+    }
+    final agreed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('public-broadcast-consent-dialog'),
+        title: const Text('公开广播可见性安全确认'),
+        content: Text(
+          '当前会话（${conv.protocolBadge}）属于未加密公开广播频道。\n\n'
+          '消息附带您的密码学签名以确保真实性，但中继节点或附近蓝牙接收者均可阅读明文内容。确定继续发送吗？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('confirm-public-broadcast-btn'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('我已知晓并发送'),
+          ),
+        ],
+      ),
+    );
+    if (agreed == true) {
+      ctrl.acceptPublicBroadcastConsent();
+      return true;
+    }
+    return false;
   }
 
   Future<void> _openJoinCallDialog(String conversationId) async {
@@ -400,6 +501,14 @@ class _ChatsViewState extends State<ChatsView> {
   Future<void> _sendText() async {
     final text = _composerCtrl.text;
     if (text.trim().isEmpty) return;
+    final conv = widget.store.controller.selectedConversation;
+    if (conv != null) {
+      if (conv.isBitchatPublic && utf8.encode(text).length > 138) {
+        return;
+      }
+      final ok = await _ensurePublicBroadcastConsent(conv);
+      if (!ok) return;
+    }
     _composerCtrl.clear();
     await widget.store.controller.sendComposerText(text);
   }
@@ -737,50 +846,85 @@ class _ChatsViewState extends State<ChatsView> {
           ),
         Padding(
           padding: const EdgeInsets.all(10),
-          child: Row(
-            children: [
-              if (conv.supportsAttachments)
-                IconButton(
-                  tooltip: '发送 Blossom AES-256-GCM 加密文件',
-                  icon: const Icon(Icons.attach_file),
-                  onPressed: ctrl.busy ? null : _openSendAttachmentDialog,
-                ),
-              PopupMenuButton<int?>(
-                tooltip: '阅后即焚定时销毁',
-                icon: Icon(
-                  ctrl.disappearingTtlMs != null
-                      ? Icons.timer
-                      : Icons.timer_off_outlined,
-                ),
-                onSelected: ctrl.setDisappearingTtlMs,
-                itemBuilder: (_) => [
-                  for (final (ttl, label) in ttlOptions)
-                    PopupMenuItem<int?>(value: ttl, child: Text(label)),
-                ],
-              ),
-              Expanded(
-                child: TextField(
-                  key: const Key('composer-input'),
-                  controller: _composerCtrl,
-                  minLines: 1,
-                  maxLines: 4,
-                  onSubmitted: (_) => _sendText(),
-                  decoration: InputDecoration(
-                    hintText: conv.plane == 'bitchat'
-                        ? '输入 BitChat 广播消息（≤138 UTF-8 字节）…'
-                        : '输入加密消息…',
-                    border: const OutlineInputBorder(),
-                    isDense: true,
+          child: Builder(
+            builder: (context) {
+              final utf8Len = utf8.encode(_composerCtrl.text).length;
+              final overBitchatLimit = conv.isBitchatPublic && utf8Len > 138;
+              return Row(
+                children: [
+                  if (conv.supportsAttachments) ...[
+                    IconButton(
+                      tooltip: '发送 AES-256-GCM 加密文件',
+                      icon: const Icon(Icons.attach_file),
+                      onPressed: ctrl.busy ? null : _openSendAttachmentDialog,
+                    ),
+                    IconButton(
+                      key: const Key('record-voice-note-btn'),
+                      tooltip: '录制并发送端到端加密语音消息',
+                      icon: const Icon(Icons.mic_none_outlined),
+                      onPressed: ctrl.busy ? null : _recordAndSendVoiceNote,
+                    ),
+                  ],
+                  PopupMenuButton<int?>(
+                    tooltip: '阅后即焚定时销毁',
+                    icon: Icon(
+                      ctrl.disappearingTtlMs != null
+                          ? Icons.timer
+                          : Icons.timer_off_outlined,
+                    ),
+                    onSelected: ctrl.setDisappearingTtlMs,
+                    itemBuilder: (_) => [
+                      for (final (ttl, label) in ttlOptions)
+                        PopupMenuItem<int?>(value: ttl, child: Text(label)),
+                    ],
                   ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(
-                key: const Key('composer-send-btn'),
-                onPressed: ctrl.busy ? null : _sendText,
-                child: const Icon(Icons.send),
-              ),
-            ],
+                  Expanded(
+                    child: TextField(
+                      key: const Key('composer-input'),
+                      controller: _composerCtrl,
+                      minLines: 1,
+                      maxLines: 4,
+                      onSubmitted: (_) => _sendText(),
+                      decoration: InputDecoration(
+                        hintText: conv.plane == 'bitchat'
+                            ? '输入 BitChat 消息（公开广播 ≤138 UTF-8 字节）…'
+                            : '输入消息…',
+                        suffixText: conv.isBitchatPublic
+                            ? '$utf8Len / 138 B'
+                            : null,
+                        suffixStyle: TextStyle(
+                          color: overBitchatLimit
+                              ? theme.colorScheme.error
+                              : theme.colorScheme.outline,
+                        ),
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  if (conv.isBitchatPublic)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: Text(
+                        '$utf8Len/138B',
+                        key: const Key('bitchat-byte-counter'),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: overBitchatLimit
+                              ? theme.colorScheme.error
+                              : theme.colorScheme.outline,
+                        ),
+                      ),
+                    ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: const Key('composer-send-btn'),
+                    onPressed:
+                        ctrl.busy || overBitchatLimit ? null : _sendText,
+                    child: const Icon(Icons.send),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ],
@@ -974,29 +1118,7 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                 SelectableText(msg.displayText),
                 for (final att in msg.attachments)
-                  Card(
-                    margin: const EdgeInsets.only(top: 8),
-                    child: ListTile(
-                      dense: true,
-                      leading: const Icon(Icons.enhanced_encryption),
-                      title: Text('${att.fileName} (${att.bytes} B)'),
-                      subtitle: Text(
-                        att.isDownloaded
-                            ? '已解密缓存：${att.localCachePath}'
-                            : 'AES-256-GCM 密文 SHA-256: ${att.ciphertextSha256.length > 16 ? att.ciphertextSha256.substring(0, 16) : att.ciphertextSha256}…',
-                      ),
-                      trailing: att.isDownloaded
-                          ? const Icon(Icons.check_circle_outline)
-                          : OutlinedButton(
-                              onPressed: ctrl.busy
-                                  ? null
-                                  : () => ctrl.downloadAttachment(
-                                      att.attachmentId,
-                                    ),
-                              child: const Text('解密下载'),
-                            ),
-                    ),
-                  ),
+                  _buildAttachmentCard(context, att, outgoing),
                 if (msg.reactions.isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Wrap(
@@ -1020,6 +1142,136 @@ class _ChatsViewState extends State<ChatsView> {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAttachmentCard(
+    BuildContext context,
+    AttachmentSummary att,
+    bool outgoing,
+  ) {
+    final ctrl = widget.store.controller;
+    final theme = Theme.of(context);
+    final hasLocalFile =
+        att.isDownloaded && File(att.localCachePath!).existsSync();
+    final bars = att.waveform.isNotEmpty
+        ? att.waveform
+        : const [24, 52, 81, 64, 38, 90, 72, 45, 60, 33];
+
+    return Card(
+      margin: const EdgeInsets.only(top: 8),
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (att.isImage && hasLocalFile)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: Image.file(
+                      File(att.localCachePath!),
+                      key: Key('inline-image-${att.attachmentId}'),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) =>
+                          const Icon(Icons.broken_image_outlined),
+                    ),
+                  ),
+                ),
+              ),
+            if (att.isAudio)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Row(
+                  key: Key('voice-waveform-${att.attachmentId}'),
+                  children: [
+                    IconButton.filledTonal(
+                      key: Key('play-voice-${att.attachmentId}'),
+                      icon: const Icon(Icons.play_arrow, size: 18),
+                      onPressed: att.isDownloaded
+                          ? () => widget.store.mediaBridge.playAudioFile(
+                                att.localCachePath!,
+                              )
+                          : () => ctrl.downloadAttachment(att.attachmentId),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SizedBox(
+                        height: 28,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            for (final amp in bars)
+                              Expanded(
+                                child: Container(
+                                  margin:
+                                      const EdgeInsets.symmetric(horizontal: 1),
+                                  height: (6 + (amp.clamp(5, 100) * 0.2)),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primary,
+                                    borderRadius: BorderRadius.circular(2),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      att.durationMs != null
+                          ? '${(att.durationMs! / 1000).toStringAsFixed(1)}s'
+                          : '${att.bytes}B',
+                      style: theme.textTheme.labelSmall,
+                    ),
+                  ],
+                ),
+              ),
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(
+                att.isRelayMeshInline
+                    ? Icons.bluetooth_connected
+                    : Icons.enhanced_encryption,
+              ),
+              title: Text('${att.fileName} (${att.bytes} B)'),
+              subtitle: Text(
+                att.isDownloaded
+                    ? '已解密缓存：${att.localCachePath}'
+                    : 'AES-256-GCM 密文 SHA-256: ${att.ciphertextSha256.length > 16 ? att.ciphertextSha256.substring(0, 16) : att.ciphertextSha256}…',
+              ),
+              trailing: Wrap(
+                spacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (!att.isDownloaded)
+                    OutlinedButton(
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => ctrl.downloadAttachment(att.attachmentId),
+                      child: const Text('解密下载'),
+                    )
+                  else
+                    const Icon(Icons.check_circle_outline, size: 18),
+                  if (outgoing)
+                    IconButton(
+                      key: Key('delete-attachment-${att.attachmentId}'),
+                      tooltip: '销毁远端密文与本地缓存',
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => ctrl.deleteRemoteAttachment(att.attachmentId),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );

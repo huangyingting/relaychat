@@ -1,0 +1,324 @@
+import AVFoundation
+import CallKit
+import Flutter
+import LocalAuthentication
+import Security
+import UIKit
+import UniformTypeIdentifiers
+
+/// Native iOS host bridge for:
+/// - `io.relaychat.media/host` (`pickFile`, `recordVoicePcm`, `playAudio`)
+/// - `io.relaychat.media/scanner` (`scanQrCode`)
+/// - `io.relaychat.security/biometrics` (`unlockPin`, `savePin`)
+/// - `io.relaychat.rtc/callkit` (`reportIncomingCall`, `dismissIncomingCall`)
+final class RelayChatHostPlugin: NSObject,
+    UIDocumentPickerDelegate,
+    AVCaptureMetadataOutputObjectsDelegate,
+    CXProviderDelegate
+{
+    private weak var rootController: UIViewController?
+    private var audioPlayer: AVAudioPlayer?
+    private var audioRecorder: AVAudioRecorder?
+    private var pendingPickResult: FlutterResult?
+    private var pendingScanResult: FlutterResult?
+    private var scannerController: UIViewController?
+    private var captureSession: AVCaptureSession?
+
+    private lazy var callProvider: CXProvider = {
+        let config = CXProviderConfiguration(localizedName: "RelayChat")
+        config.supportsVideo = true
+        config.maximumCallsPerCallGroup = 1
+        config.supportedHandleTypes = [.generic]
+        let provider = CXProvider(configuration: config)
+        provider.setDelegate(self, queue: .main)
+        return provider
+    }()
+    private let callController = CXCallController()
+    private var activeCallUUID: UUID?
+
+    init(rootController: UIViewController?) {
+        self.rootController = rootController
+        super.init()
+    }
+
+    static func register(with messenger: FlutterBinaryMessenger, rootController: UIViewController?) -> RelayChatHostPlugin {
+        let instance = RelayChatHostPlugin(rootController: rootController)
+        FlutterMethodChannel(name: "io.relaychat.media/host", binaryMessenger: messenger)
+            .setMethodCallHandler(instance.handleMedia)
+        FlutterMethodChannel(name: "io.relaychat.media/scanner", binaryMessenger: messenger)
+            .setMethodCallHandler(instance.handleScanner)
+        FlutterMethodChannel(name: "io.relaychat.security/biometrics", binaryMessenger: messenger)
+            .setMethodCallHandler(instance.handleBiometrics)
+        FlutterMethodChannel(name: "io.relaychat.rtc/callkit", binaryMessenger: messenger)
+            .setMethodCallHandler(instance.handleCallKit)
+        return instance
+    }
+
+    // MARK: - Media / Voice / Picker
+
+    private func handleMedia(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any]
+        switch call.method {
+        case "pickFile":
+            guard let presenter = rootController, pendingPickResult == nil else {
+                result(nil)
+                return
+            }
+            pendingPickResult = result
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+            picker.delegate = self
+            presenter.present(picker, animated: true)
+
+        case "recordVoicePcm":
+            let durationMs = min(max((args?["duration_ms"] as? Int) ?? 1800, 300), 60_000)
+            let sampleRate = Double((args?["sample_rate_hz"] as? Int) ?? 16000)
+            captureVoicePcm(durationMs: durationMs, sampleRate: sampleRate, result: result)
+
+        case "playAudio":
+            guard let path = args?["path"] as? String else {
+                result(FlutterError(code: "invalid_argument", message: "path required", details: nil))
+                return
+            }
+            do {
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                try AVAudioSession.sharedInstance().setActive(true)
+                audioPlayer = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path))
+                audioPlayer?.play()
+                result(true)
+            } catch {
+                result(FlutterError(code: "playback_failed", message: error.localizedDescription, details: nil))
+            }
+
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    private func captureVoicePcm(durationMs: Int, sampleRate: Double, result: @escaping FlutterResult) {
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            guard granted, let self = self else {
+                DispatchQueue.main.async {
+                    result(FlutterError(code: "mic_denied", message: "Microphone permission denied", details: nil))
+                }
+                return
+            }
+            let tempUrl = FileManager.default.temporaryDirectory
+                .appendingPathComponent("relaychat_rec_\(UUID().uuidString).wav")
+            let settings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsFloatKey: false,
+            ]
+            do {
+                try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+                try AVAudioSession.sharedInstance().setActive(true)
+                let recorder = try AVAudioRecorder(url: tempUrl, settings: settings)
+                self.audioRecorder = recorder
+                recorder.record()
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(durationMs)) {
+                    recorder.stop()
+                    self.audioRecorder = nil
+                    if let wavData = try? Data(contentsOf: tempUrl) {
+                        try? FileManager.default.removeItem(at: tempUrl)
+                        let rawPcm = wavData.count > 44 ? wavData.subdata(in: 44..<wavData.count) : wavData
+                        result([
+                            "pcm_base64": rawPcm.base64EncodedString(),
+                            "duration_ms": durationMs,
+                        ])
+                    } else {
+                        result(FlutterError(code: "record_failed", message: "Empty capture", details: nil))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    result(FlutterError(code: "record_failed", message: error.localizedDescription, details: nil))
+                }
+            }
+        }
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let cb = pendingPickResult
+        pendingPickResult = nil
+        cb?(urls.first?.path)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        let cb = pendingPickResult
+        pendingPickResult = nil
+        cb?(nil)
+    }
+
+    // MARK: - Native QR Scanner
+
+    private func handleScanner(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard call.method == "scanQrCode" else {
+            result(FlutterMethodNotImplemented)
+            return
+        }
+        guard let presenter = rootController,
+              let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device)
+        else {
+            result(nil)
+            return
+        }
+        let session = AVCaptureSession()
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddInput(input), session.canAddOutput(output) else {
+            result(nil)
+            return
+        }
+        session.addInput(input)
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: .main)
+        output.metadataObjectTypes = [.qr]
+
+        let vc = UIViewController()
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.frame = vc.view.bounds
+        preview.videoGravity = .resizeAspectFill
+        vc.view.layer.addSublayer(preview)
+
+        let closeBtn = UIButton(type: .system)
+        closeBtn.setTitle("取消扫码", for: .normal)
+        closeBtn.frame = CGRect(x: 24, y: 56, width: 100, height: 40)
+        closeBtn.addTarget(self, action: #selector(cancelQrScan), for: .touchUpInside)
+        vc.view.addSubview(closeBtn)
+
+        pendingScanResult = result
+        scannerController = vc
+        captureSession = session
+        presenter.present(vc, animated: true) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                session.startRunning()
+            }
+        }
+    }
+
+    @objc private func cancelQrScan() {
+        finishScan(with: nil)
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let str = readable.stringValue
+        else { return }
+        finishScan(with: str)
+    }
+
+    private func finishScan(with value: String?) {
+        captureSession?.stopRunning()
+        captureSession = nil
+        scannerController?.dismiss(animated: true)
+        scannerController = nil
+        let cb = pendingScanResult
+        pendingScanResult = nil
+        cb?(value)
+    }
+
+    // MARK: - Biometrics (FaceID / TouchID + Keychain)
+
+    private func handleBiometrics(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any]
+        guard let accountId = args?["account_id"] as? String else {
+            result(nil)
+            return
+        }
+        switch call.method {
+        case "savePin":
+            guard let pin = args?["pin"] as? String, let data = pin.data(using: .utf8) else {
+                result(false)
+                return
+            }
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "io.relaychat.vault.pin",
+                kSecAttrAccount as String: accountId,
+            ]
+            SecItemDelete(query as CFDictionary)
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            result(SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess)
+
+        case "unlockPin":
+            let context = LAContext()
+            var authError: NSError?
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+                result(nil)
+                return
+            }
+            context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "验证面容 ID 或设备密码以解锁 RelayChat 加密保险箱"
+            ) { success, _ in
+                DispatchQueue.main.async {
+                    guard success else {
+                        result(nil)
+                        return
+                    }
+                    let query: [String: Any] = [
+                        kSecClass as String: kSecClassGenericPassword,
+                        kSecAttrService as String: "io.relaychat.vault.pin",
+                        kSecAttrAccount as String: accountId,
+                        kSecReturnData as String: true,
+                        kSecMatchLimit as String: kSecMatchLimitOne,
+                    ]
+                    var out: AnyObject?
+                    let status = SecItemCopyMatching(query as CFDictionary, &out)
+                    if status == errSecSuccess, let data = out as? Data, let pin = String(data: data, encoding: .utf8) {
+                        result(pin)
+                    } else {
+                        result(nil)
+                    }
+                }
+            }
+
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    // MARK: - CallKit
+
+    private func handleCallKit(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any]
+        switch call.method {
+        case "reportIncomingCall":
+            let caller = (args?["caller_pubkey"] as? String) ?? "RelayChat Peer"
+            let hasVideo = (args?["video"] as? Bool) ?? false
+            let uuid = UUID()
+            activeCallUUID = uuid
+            let update = CXCallUpdate()
+            update.remoteHandle = CXHandle(type: .generic, value: String(caller.prefix(16)))
+            update.localizedCallerName = "RelayChat (\(caller.prefix(12))…)"
+            update.hasVideo = hasVideo
+            callProvider.reportNewIncomingCall(with: uuid, update: update) { err in
+                result(err == nil)
+            }
+
+        case "dismissIncomingCall":
+            if let uuid = activeCallUUID {
+                let end = CXEndCallAction(call: uuid)
+                callController.request(CXTransaction(action: end)) { _ in }
+                activeCallUUID = nil
+            }
+            result(true)
+
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    func providerDidReset(_ provider: CXProvider) {
+        activeCallUUID = nil
+    }
+}

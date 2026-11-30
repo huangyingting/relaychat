@@ -1,0 +1,468 @@
+//! Extended Nostr protocol capabilities per `api/nostr-surface.json`:
+//! - NIP-00 (`kind 0`) profile metadata publish & parse
+//! - NIP-02 (`kind 3`) contacts / follow list publish & parse
+//! - NIP-05 (`/.well-known/nostr.json?name=<local>`) DNS identifier verification
+//! - NIP-46 (`kind 24133` + NIP-44v2) `bunker://` remote signer RPC client
+//! - NIP-65 (`kind 10002`) general read/write relay list publish & parse
+
+use std::time::Duration;
+
+use ::url::Url;
+use futures_util::StreamExt;
+use nostr_sdk::prelude::*;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::session::EngineError;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileMetadataDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lud16: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactEntryDto {
+    pub pubkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub petname: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayPolicyEntryDto {
+    pub url: String,
+    pub read: bool,
+    pub write: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Nip05VerificationResult {
+    pub identifier: String,
+    pub pubkey_hex: String,
+    pub relays: Vec<String>,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedBunkerUri {
+    pub remote_signer_pubkey: PublicKey,
+    pub relays: Vec<String>,
+    pub secret: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Nip46RpcRequest {
+    id: String,
+    method: String,
+    params: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Nip46RpcResponse {
+    id: String,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Builds a signed NIP-00 `kind 0` metadata event.
+pub fn build_kind0_metadata_event(
+    keys: &Keys,
+    meta: &ProfileMetadataDto,
+) -> Result<Event, EngineError> {
+    let json_content = serde_json::to_string(meta).map_err(|_| EngineError::InvalidRequest)?;
+    EventBuilder::new(Kind::Metadata, json_content)
+        .finalize(keys)
+        .map_err(|_| EngineError::CryptoFailure)
+}
+
+/// Parses a `kind 0` metadata event into `ProfileMetadataDto`.
+pub fn parse_kind0_metadata_event(event: &Event) -> Result<ProfileMetadataDto, EngineError> {
+    if event.kind != Kind::Metadata {
+        return Err(EngineError::InvalidRequest);
+    }
+    serde_json::from_str(&event.content).map_err(|_| EngineError::InvalidRequest)
+}
+
+/// Builds a signed NIP-02 `kind 3` contact list event.
+pub fn build_kind3_contacts_event(
+    keys: &Keys,
+    contacts: &[ContactEntryDto],
+) -> Result<Event, EngineError> {
+    let mut tags = Vec::with_capacity(contacts.len());
+    for c in contacts {
+        let pk = PublicKey::from_hex(c.pubkey.trim())
+            .or_else(|_| PublicKey::from_bech32(c.pubkey.trim()))
+            .map_err(|_| EngineError::InvalidRecipient)?;
+        let mut raw = vec!["p".to_owned(), pk.to_hex()];
+        if c.relay_url.is_some() || c.petname.is_some() {
+            raw.push(c.relay_url.clone().unwrap_or_default());
+        }
+        if let Some(ref pet) = c.petname {
+            raw.push(pet.clone());
+        }
+        tags.push(Tag::parse(raw).map_err(|_| EngineError::InvalidRequest)?);
+    }
+    EventBuilder::new(Kind::ContactList, "")
+        .tags(tags)
+        .finalize(keys)
+        .map_err(|_| EngineError::CryptoFailure)
+}
+
+/// Parses `p` tags from a NIP-02 `kind 3` contact list event.
+pub fn parse_kind3_contacts_event(event: &Event) -> Vec<ContactEntryDto> {
+    if event.kind != Kind::ContactList {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some("p")
+            && let Some(pk) = slice.get(1)
+            && PublicKey::from_hex(pk).is_ok()
+        {
+            let relay_url = slice.get(2).filter(|s| !s.is_empty()).cloned();
+            let petname = slice.get(3).filter(|s| !s.is_empty()).cloned();
+            out.push(ContactEntryDto {
+                pubkey: pk.clone(),
+                relay_url,
+                petname,
+            });
+        }
+    }
+    out
+}
+
+/// Builds a signed NIP-65 `kind 10002` relay list metadata event (`["r", url, "read"|"write"]`).
+pub fn build_kind10002_relay_list_event(
+    keys: &Keys,
+    entries: &[RelayPolicyEntryDto],
+) -> Result<Event, EngineError> {
+    let mut tags = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let u = entry.url.trim();
+        if !(u.starts_with("wss://") || u.starts_with("ws://")) {
+            return Err(EngineError::InvalidRelay);
+        }
+        if !entry.read && !entry.write {
+            continue;
+        }
+        let raw = match (entry.read, entry.write) {
+            (true, true) => vec!["r".to_owned(), u.to_owned()],
+            (true, false) => vec!["r".to_owned(), u.to_owned(), "read".to_owned()],
+            (false, true) => vec!["r".to_owned(), u.to_owned(), "write".to_owned()],
+            (false, false) => continue,
+        };
+        tags.push(Tag::parse(raw).map_err(|_| EngineError::InvalidRelay)?);
+    }
+    EventBuilder::new(Kind::Custom(10002), "")
+        .tags(tags)
+        .finalize(keys)
+        .map_err(|_| EngineError::CryptoFailure)
+}
+
+/// Parses a NIP-65 `kind 10002` relay list event.
+pub fn parse_kind10002_relay_list_event(event: &Event) -> Vec<RelayPolicyEntryDto> {
+    if event.kind.as_u16() != 10002 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some("r")
+            && let Some(url) = slice.get(1)
+        {
+            let (read, write) = match slice.get(2).map(String::as_str) {
+                Some("read") => (true, false),
+                Some("write") => (false, true),
+                None => (true, true),
+                _ => continue,
+            };
+            out.push(RelayPolicyEntryDto {
+                url: url.clone(),
+                read,
+                write,
+            });
+        }
+    }
+    out
+}
+
+/// Verifies a NIP-05 identifier (`alice@example.com` or `example.com`) against
+/// `/.well-known/nostr.json?name=<local>`. Allows `http://127.0.0.1:<port>` / `localhost`
+/// when `allow_loopback_http` is enabled for deterministic local testing.
+pub async fn verify_nip05_identifier(
+    identifier: &str,
+    expected_pubkey_hex: Option<&str>,
+    allow_loopback_http: bool,
+) -> Result<Nip05VerificationResult, EngineError> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::InvalidRequest);
+    }
+    let (local_part, domain_part) = match trimmed.split_once('@') {
+        Some((l, d)) => (l.trim(), d.trim()),
+        None => ("_", trimmed),
+    };
+    if local_part.is_empty() || domain_part.is_empty() {
+        return Err(EngineError::InvalidRequest);
+    }
+    let lower_local = local_part.to_ascii_lowercase();
+    let is_loopback = domain_part.starts_with("127.0.0.1")
+        || domain_part.starts_with("localhost")
+        || domain_part.starts_with("[::1]");
+    let scheme = if is_loopback && allow_loopback_http {
+        "http"
+    } else {
+        "https"
+    };
+    let endpoint = format!("{scheme}://{domain_part}/.well-known/nostr.json?name={lower_local}");
+    let parsed_url = Url::parse(&endpoint).map_err(|_| EngineError::InvalidRequest)?;
+    if parsed_url.scheme() != "https" && !(allow_loopback_http && is_loopback) {
+        return Err(EngineError::InvalidRequest);
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|_| EngineError::RelayRejected)?;
+    let resp = client
+        .get(parsed_url)
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let resolved_pk = body
+        .get("names")
+        .and_then(|n| n.get(&lower_local).or_else(|| n.get(local_part)))
+        .and_then(|v| v.as_str())
+        .ok_or(EngineError::InvalidRecipient)?;
+    let pk = PublicKey::from_hex(resolved_pk).map_err(|_| EngineError::InvalidRecipient)?;
+    let pk_hex = pk.to_hex();
+    let relays = body
+        .get("relays")
+        .and_then(|r| r.get(&pk_hex).or_else(|| r.get(resolved_pk)))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let verified = match expected_pubkey_hex {
+        Some(exp) => PublicKey::from_hex(exp.trim())
+            .or_else(|_| PublicKey::from_bech32(exp.trim()))
+            .map(|e| e.to_hex() == pk_hex)
+            .unwrap_or(false),
+        None => true,
+    };
+    Ok(Nip05VerificationResult {
+        identifier: trimmed.to_owned(),
+        pubkey_hex: pk_hex,
+        relays,
+        verified,
+    })
+}
+
+/// Parses a NIP-46 `bunker://<remote-signer-pubkey>?relay=wss://...&secret=...` URI.
+pub fn parse_bunker_uri(uri: &str) -> Result<ParsedBunkerUri, EngineError> {
+    let parsed = Url::parse(uri.trim()).map_err(|_| EngineError::InvalidRequest)?;
+    if parsed.scheme() != "bunker" {
+        return Err(EngineError::InvalidRequest);
+    }
+    let host_or_path = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            let p = parsed.path().trim_start_matches('/');
+            if p.is_empty() { None } else { Some(p) }
+        })
+        .ok_or(EngineError::InvalidRequest)?;
+    let remote_signer_pubkey = PublicKey::from_hex(host_or_path)
+        .or_else(|_| PublicKey::from_bech32(host_or_path))
+        .map_err(|_| EngineError::InvalidRecipient)?;
+    let mut relays = Vec::new();
+    let mut secret = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "relay" => {
+                let r = v.trim();
+                if r.starts_with("wss://") || r.starts_with("ws://") {
+                    relays.push(r.to_owned());
+                }
+            }
+            "secret" if !v.trim().is_empty() => {
+                secret = Some(v.trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+    if relays.is_empty() {
+        return Err(EngineError::InvalidRelay);
+    }
+    Ok(ParsedBunkerUri {
+        remote_signer_pubkey,
+        relays,
+        secret,
+    })
+}
+
+/// Executes a single NIP-46 RPC call (`kind 24133`, NIP-44v2 encrypted) against a remote bunker.
+pub async fn nip46_rpc_call(
+    client_keys: &Keys,
+    bunker: &ParsedBunkerUri,
+    method: &str,
+    params: Vec<String>,
+    timeout_ms: u64,
+) -> Result<String, EngineError> {
+    let client = Client::builder()
+        .authenticator(SignerAuthenticator::new(client_keys.clone()))
+        .build();
+    for r in &bunker.relays {
+        client
+            .add_relay(r.as_str())
+            .and_connect()
+            .await
+            .map_err(|_| EngineError::InvalidRelay)?;
+    }
+    client.connect().and_wait(Duration::from_secs(2)).await;
+
+    let mut notifications = client.notifications();
+    let sub_filter = Filter::new()
+        .kind(Kind::Custom(24133))
+        .pubkey(client_keys.public_key());
+    let _ = client.subscribe(sub_filter).await;
+
+    let req_id = Uuid::new_v4().to_string();
+    let req_json = serde_json::to_string(&Nip46RpcRequest {
+        id: req_id.clone(),
+        method: method.to_owned(),
+        params,
+    })
+    .map_err(|_| EngineError::InvalidRequest)?;
+    let encrypted = nip44::encrypt(
+        client_keys.secret_key(),
+        &bunker.remote_signer_pubkey,
+        &req_json,
+        nip44::Version::V2,
+    )
+    .map_err(|_| EngineError::CryptoFailure)?;
+    let req_event = EventBuilder::new(Kind::Custom(24133), encrypted)
+        .tag(Tag::public_key(bunker.remote_signer_pubkey))
+        .finalize(client_keys)
+        .map_err(|_| EngineError::CryptoFailure)?;
+    client
+        .send_event(&req_event)
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+
+    let res = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1000)), async {
+        while let Some(notif) = notifications.next().await {
+            let maybe_ev = match notif {
+                ClientNotification::Event { event, .. } => Some(*event),
+                ClientNotification::Message { message, .. } => match *message {
+                    RelayMessage::Event { event, .. } => Some(event.into_owned()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(event) = maybe_ev {
+                if event.kind.as_u16() != 24133 || event.pubkey != bunker.remote_signer_pubkey {
+                    continue;
+                }
+                if event.verify().is_err() {
+                    continue;
+                }
+                let Ok(plain) = nip44::decrypt(
+                    client_keys.secret_key(),
+                    &bunker.remote_signer_pubkey,
+                    &event.content,
+                ) else {
+                    continue;
+                };
+                let Ok(rpc_res) = serde_json::from_str::<Nip46RpcResponse>(&plain) else {
+                    continue;
+                };
+                if rpc_res.id != req_id {
+                    continue;
+                }
+                if rpc_res.error.as_ref().is_some_and(|e| !e.is_empty()) {
+                    return Err(EngineError::RelayRejected);
+                }
+                if let Some(val) = rpc_res.result {
+                    return Ok(val);
+                }
+            }
+        }
+        Err(EngineError::RelayRejected)
+    })
+    .await
+    .map_err(|_| EngineError::RelayRejected)?;
+
+    client.disconnect().await;
+    res
+}
+
+/// Connects to a NIP-46 `bunker://` remote signer, performs `connect` + `get_public_key`,
+/// and returns `(user_nostr_pubkey_hex, client_secret_hex, relays)`.
+pub async fn nip46_connect_bunker(
+    bunker_uri: &str,
+) -> Result<(String, String, Vec<String>), EngineError> {
+    let bunker = parse_bunker_uri(bunker_uri)?;
+    let client_keys = Keys::generate();
+    let mut connect_params = vec![bunker.remote_signer_pubkey.to_hex()];
+    if let Some(ref sec) = bunker.secret {
+        connect_params.push(sec.clone());
+    }
+    let _ = nip46_rpc_call(&client_keys, &bunker, "connect", connect_params, 5000).await?;
+    let user_pk_raw =
+        nip46_rpc_call(&client_keys, &bunker, "get_public_key", Vec::new(), 5000).await?;
+    let user_pk = PublicKey::from_hex(user_pk_raw.trim())
+        .or_else(|_| PublicKey::from_bech32(user_pk_raw.trim()))
+        .map_err(|_| EngineError::InvalidRecipient)?;
+    Ok((
+        user_pk.to_hex(),
+        client_keys.secret_key().to_secret_hex(),
+        bunker.relays,
+    ))
+}
+
+/// Requests a remote NIP-46 `sign_event` signature and verifies the returned `Event`.
+pub async fn nip46_sign_unsigned_event(
+    client_secret_hex: &str,
+    bunker_uri: &str,
+    unsigned_event_json: &str,
+) -> Result<Event, EngineError> {
+    let bunker = parse_bunker_uri(bunker_uri)?;
+    let sk =
+        SecretKey::from_hex(client_secret_hex.trim()).map_err(|_| EngineError::CryptoFailure)?;
+    let client_keys = Keys::new(sk);
+    let signed_json = nip46_rpc_call(
+        &client_keys,
+        &bunker,
+        "sign_event",
+        vec![unsigned_event_json.to_owned()],
+        5000,
+    )
+    .await?;
+    let ev = Event::from_json(&signed_json).map_err(|_| EngineError::CryptoFailure)?;
+    ev.verify().map_err(|_| EngineError::CryptoFailure)?;
+    Ok(ev)
+}

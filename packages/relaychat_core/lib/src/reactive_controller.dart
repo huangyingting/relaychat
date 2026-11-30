@@ -49,6 +49,16 @@ class RelayChatController {
   String? _lastKeyPackageRef;
   bool _deviceSessionRegistered = false;
 
+  IncomingCallInvitation? _incomingCall;
+  ProfileMetadata? _currentProfile;
+  Nip05Verification? _lastNip05Verification;
+  List<RelayPolicyEntry> _nip65Relays = const [];
+  List<PairedDeviceSummary> _localDevices = const [];
+  List<PairedDeviceSummary> _serviceDevices = const [];
+  String? _lastDevicePairingToken;
+  SyncedPreferences? _syncedPreferences;
+  final Set<String> _publicBroadcastConsentedAccounts = <String>{};
+
   String? _statusMessage;
   String? _errorMessage;
 
@@ -57,14 +67,28 @@ class RelayChatController {
   bool get busy => _busy;
   List<AccountSummary> get accounts => _accounts;
   AccountSummary? get activeAccount => _activeAccount;
+  bool get isAccountLocked => _activeAccount?.locked ?? false;
   EndpointConfig get endpoints => _endpoints;
   List<CapabilitySet> get capabilities => _capabilities;
   List<ConversationSummary> get allConversations => _conversations;
   List<PeerSummary> get peers => _peers;
+  List<PeerSummary> get quarantinedPeers =>
+      _peers.where((p) => p.isQuarantined).toList(growable: false);
   MeshStatus get mesh => _mesh;
   List<CallSessionView> get calls => _calls;
   CallSessionView? get activeCall =>
       _calls.where((c) => c.isActive).firstOrNull;
+  IncomingCallInvitation? get incomingCall => _incomingCall;
+  ProfileMetadata? get currentProfile => _currentProfile;
+  Nip05Verification? get lastNip05Verification => _lastNip05Verification;
+  List<RelayPolicyEntry> get nip65Relays => _nip65Relays;
+  List<PairedDeviceSummary> get localDevices => _localDevices;
+  List<PairedDeviceSummary> get serviceDevices => _serviceDevices;
+  String? get lastDevicePairingToken => _lastDevicePairingToken;
+  SyncedPreferences? get syncedPreferences => _syncedPreferences;
+  bool get hasAcceptedPublicBroadcastConsent =>
+      _activeAccount != null &&
+      _publicBroadcastConsentedAccounts.contains(_activeAccount!.accountId);
 
   String get planeFilter => _planeFilter;
   String? get selectedConversationId => _selectedConversationId;
@@ -144,9 +168,13 @@ class RelayChatController {
     await _runGuarded(() async {
       _accounts = await gateway.listAccounts();
       if (_accounts.isNotEmpty) {
-        final activated =
-            await gateway.activateAccount(_accounts.first.accountId);
-        await _applyActivatedAccount(activated);
+        final first = _accounts.first;
+        if (first.locked) {
+          _activeAccount = first;
+        } else {
+          final activated = await gateway.activateAccount(first.accountId);
+          await _applyActivatedAccount(activated);
+        }
       }
       _initialized = true;
     });
@@ -213,6 +241,15 @@ class RelayChatController {
 
   Future<void> switchAccount(String accountId) async {
     await _runGuarded(() async {
+      final target =
+          _accounts.where((a) => a.accountId == accountId).firstOrNull;
+      if (target != null && target.locked) {
+        _activeAccount = target;
+        _timelines.clear();
+        _members.clear();
+        _selectedConversationId = null;
+        return;
+      }
       final acct = await gateway.activateAccount(accountId);
       await _applyActivatedAccount(acct);
     });
@@ -737,7 +774,484 @@ class RelayChatController {
         callId: callId,
         endForAll: endForAll,
       );
+      if (_incomingCall?.callId == callId) {
+        _incomingCall = null;
+      }
       if (_isCurrentSession(acct)) await _refreshSnapshotFor(acct);
+    });
+  }
+
+  // === v2 Reactive Controller Actions ===
+
+  void acceptPublicBroadcastConsent() {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    _publicBroadcastConsentedAccounts.add(acct.accountId);
+    _notify();
+  }
+
+  void dismissIncomingCall() {
+    _incomingCall = null;
+    _notify();
+  }
+
+  Future<void> connectNip46Bunker({
+    required String bunkerUri,
+    String? displayName,
+    EndpointConfig endpoints = const EndpointConfig(),
+  }) async {
+    await _runGuarded(() async {
+      final acct = await gateway.connectNip46Account(
+        bunkerUri: bunkerUri,
+        displayName: displayName,
+        endpoints: endpoints,
+      );
+      _accounts = await gateway.listAccounts();
+      await _applyActivatedAccount(acct);
+      _statusMessage = '已连接 NIP-46 远程签名器 (bunker://) 并激活会话';
+    });
+  }
+
+  Future<void> setPinCode(String pin) async {
+    final acct = _activeAccount;
+    if (acct == null || pin.trim().isEmpty) return;
+    await _runGuarded(() async {
+      final updated = await gateway.setAccountPin(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        pin: pin.trim(),
+      );
+      _activeAccount = updated;
+      _accounts = await gateway.listAccounts();
+      _statusMessage = '已启用 Argon2id 应用锁 PIN 保护';
+    });
+  }
+
+  Future<void> clearPinCode(String currentPin) async {
+    final acct = _activeAccount;
+    if (acct == null || currentPin.trim().isEmpty) return;
+    await _runGuarded(() async {
+      final updated = await gateway.clearAccountPin(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        currentPin: currentPin.trim(),
+      );
+      _activeAccount = updated;
+      _accounts = await gateway.listAccounts();
+      _statusMessage = '已解除应用锁 PIN';
+    });
+  }
+
+  Future<void> lockCurrentAccount() async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      final locked = await gateway.lockAccount(acct.accountId);
+      _activeAccount = locked;
+      _accounts = await gateway.listAccounts();
+      _timelines.clear();
+      _members.clear();
+      _selectedConversationId = null;
+      _statusMessage = '加密保险箱已锁定';
+    });
+  }
+
+  Future<void> unlockCurrentAccount(String pin) async {
+    final acct = _activeAccount;
+    if (acct == null || pin.trim().isEmpty) return;
+    await _runGuarded(() async {
+      final unlocked = await gateway.unlockAccount(
+        accountId: acct.accountId,
+        pin: pin.trim(),
+      );
+      final activated = await gateway.activateAccount(unlocked.accountId);
+      _accounts = await gateway.listAccounts();
+      await _applyActivatedAccount(activated);
+      _statusMessage = '应用锁验证通过，已解锁本地加密库';
+    });
+  }
+
+  Future<void> publishProfileMetadata(ProfileMetadata profile) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.publishProfile(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        profile: profile,
+      );
+      if (_isCurrentSession(acct)) {
+        _currentProfile = profile;
+        await _refreshSnapshotFor(acct);
+        _statusMessage = '已签名发布 NIP-00 (kind 0) 个人资料';
+      }
+    });
+  }
+
+  Future<ProfileMetadata?> fetchPeerProfile(String pubkey) async {
+    final acct = _activeAccount;
+    if (acct == null) return null;
+    ProfileMetadata? fetched;
+    await _runGuarded(() async {
+      fetched = await gateway.fetchProfile(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        pubkey: pubkey,
+      );
+      if (pubkey == acct.nostrPublicKey && _isCurrentSession(acct)) {
+        _currentProfile = fetched;
+      }
+    });
+    return fetched;
+  }
+
+  Future<void> publishNip02Contacts() async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.publishContacts(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      if (_isCurrentSession(acct)) {
+        _statusMessage = '已发布 NIP-02 (kind 3) 联系人关注列表';
+      }
+    });
+  }
+
+  Future<void> syncNip02Contacts() async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.syncContacts(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        _statusMessage = '已从中继同步 NIP-02 (kind 3) 联系人';
+      }
+    });
+  }
+
+  Future<Nip05Verification?> verifyNip05Identifier(String identifier) async {
+    if (identifier.trim().isEmpty) return null;
+    Nip05Verification? res;
+    await _runGuarded(() async {
+      res = await gateway.resolveNip05(identifier.trim());
+      _lastNip05Verification = res;
+      _statusMessage = res!.verified
+          ? 'NIP-05 域名校验通过：${res!.identifier} -> ${res!.pubkeyHex.substring(0, 12)}…'
+          : 'NIP-05 未匹配有效公钥';
+    });
+    return res;
+  }
+
+  Future<void> publishNip65RelayPolicy(List<RelayPolicyEntry> relays) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.publishNip65Relays(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        relays: relays,
+      );
+      if (_isCurrentSession(acct)) {
+        _nip65Relays = List.unmodifiable(relays);
+        _statusMessage = '已发布 NIP-65 (kind 10002) 读写中继策略';
+      }
+    });
+  }
+
+  Future<List<RelayPolicyEntry>> fetchNip65RelayPolicy(String pubkey) async {
+    final acct = _activeAccount;
+    if (acct == null) return const [];
+    var entries = <RelayPolicyEntry>[];
+    await _runGuarded(() async {
+      entries = await gateway.fetchNip65Relays(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        pubkey: pubkey,
+      );
+      if (_isCurrentSession(acct) && pubkey == acct.nostrPublicKey) {
+        _nip65Relays = List.unmodifiable(entries);
+      }
+    });
+    return entries;
+  }
+
+  Future<void> refreshPairedDevices() async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      final local = await gateway.listLocalDevices(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      List<PairedDeviceSummary> remote = const [];
+      if (_endpoints.serviceUrl.trim().isNotEmpty && acct.isNostr) {
+        try {
+          remote = await gateway.listServiceDevices(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+          );
+        } catch (_) {}
+      }
+      if (_isCurrentSession(acct)) {
+        _localDevices = List.unmodifiable(local);
+        _serviceDevices = List.unmodifiable(remote);
+      }
+    });
+  }
+
+  Future<String?> exportMlsDevicePairing({
+    bool includeAccountKeys = true,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return null;
+    String? token;
+    await _runGuarded(() async {
+      token = await gateway.exportDevicePairing(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        includeAccountKeys: includeAccountKeys,
+      );
+      if (_isCurrentSession(acct)) {
+        _lastDevicePairingToken = token;
+        _statusMessage = '已生成 MLS 多设备配对加密二维码载荷';
+      }
+    });
+    return token;
+  }
+
+  Future<void> acceptMlsDevicePairing(String pairingToken) async {
+    if (pairingToken.trim().isEmpty) return;
+    await _runGuarded(() async {
+      final res = await gateway.acceptDevicePairing(
+        accountId: _activeAccount?.accountId,
+        pairingToken: pairingToken.trim(),
+      );
+      _accounts = await gateway.listAccounts();
+      final targetId =
+          res['account_id']?.toString() ?? _activeAccount?.accountId;
+      if (targetId != null) {
+        final activated = await gateway.activateAccount(targetId);
+        await _applyActivatedAccount(activated);
+        await refreshPairedDevices();
+      }
+      _statusMessage = '已完成 MLS 跨设备安全配对与群组叶子注册';
+    });
+  }
+
+  Future<void> sendVoiceNoteMessage({
+    String? pcmBase64,
+    String? pcmPath,
+    int sampleRateHz = 16000,
+    int durationMs = 1800,
+  }) async {
+    final acct = _activeAccount;
+    final convId = _selectedConversationId;
+    if (acct == null || convId == null) return;
+    await _runGuarded(() async {
+      await gateway.sendVoiceNote(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: convId,
+        clientId: _generateClientId(),
+        pcmBase64: pcmBase64,
+        pcmPath: pcmPath,
+        sampleRateHz: sampleRateHz,
+        durationMs: durationMs,
+      );
+      if (_isCurrentSession(acct)) {
+        await _loadConversationDetails(acct, convId);
+        await _refreshSnapshotFor(acct);
+        _statusMessage = '已加密发送端到端语音消息';
+      }
+    });
+  }
+
+  Future<void> deleteRemoteAttachment(String attachmentId) async {
+    final acct = _activeAccount;
+    final convId = _selectedConversationId;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.deleteAttachment(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        attachmentId: attachmentId,
+      );
+      if (_isCurrentSession(acct) && convId != null) {
+        await _loadConversationDetails(acct, convId);
+        _statusMessage = '已通过 BUD-02 签名鉴权删除远端密文附件与本地缓存';
+      }
+    });
+  }
+
+  Future<void> setMeshCourierOptIn(bool optIn) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      final status = await gateway.setMeshCourierPolicy(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        optIn: optIn,
+      );
+      if (_isCurrentSession(acct)) {
+        _mesh = status;
+        _statusMessage =
+            optIn ? '已开启近场离线信使存储转发 (Store-and-Forward)' : '已关闭离线信使中继存储';
+      }
+    });
+  }
+
+  Future<void> resolveQuarantinedPeer({
+    required String peerId,
+    required bool reverifyAndTrust,
+  }) async {
+    await updatePeerTrust(peerId, reverifyAndTrust ? 'verified' : 'blocked');
+    _statusMessage =
+        reverifyAndTrust ? '已确认对端新身份指纹并恢复加密通信' : '已屏蔽密钥异常变更的可疑节点';
+    _notify();
+  }
+
+  Future<void> acceptIncomingCall() async {
+    final invite = _incomingCall;
+    if (invite == null) return;
+    _incomingCall = null;
+    await selectConversation(invite.conversationId);
+    await joinCall(
+      callId: invite.callId,
+      conversationId: invite.conversationId,
+      invitationCapability: invite.invitationCapability,
+    );
+  }
+
+  Future<void> declineIncomingCall({bool busy = false}) async {
+    final acct = _activeAccount;
+    final invite = _incomingCall;
+    if (acct == null || invite == null) return;
+    _incomingCall = null;
+    await _runGuarded(() async {
+      await gateway.rejectCall(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        callId: invite.callId,
+        busy: busy,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        _statusMessage = '已拒接来电';
+      }
+    });
+  }
+
+  Future<void> renameAuxiliaryDevice({
+    required String deviceId,
+    required String label,
+    required int expectedRevision,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.renameServiceDevice(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        deviceId: deviceId,
+        label: label,
+        expectedRevision: expectedRevision,
+      );
+      await refreshPairedDevices();
+      _statusMessage = '已重命名注册设备';
+    });
+  }
+
+  Future<void> revokeAuxiliaryDevice(String deviceId) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.revokeServiceDevice(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        deviceId: deviceId,
+      );
+      await refreshPairedDevices();
+      _statusMessage = '已吊销远端设备会话';
+    });
+  }
+
+  Future<void> registerPushToken({
+    required String deviceId,
+    required String platform,
+    required String token,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.upsertPushRegistration(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        deviceId: deviceId,
+        platform: platform,
+        token: token,
+      );
+      _statusMessage = '已注册零明文唤醒推送令牌 ($platform)';
+    });
+  }
+
+  Future<void> removePushToken(String deviceId) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.deletePushRegistration(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        deviceId: deviceId,
+      );
+      _statusMessage = '已移除推送令牌';
+    });
+  }
+
+  Future<void> loadSyncedPreferences() async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      _syncedPreferences = await gateway.getServicePreferences(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+    });
+  }
+
+  Future<void> saveSyncedPreferences(Map<String, dynamic> preferences) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      final rev = _syncedPreferences?.revision ?? 0;
+      _syncedPreferences = await gateway.putServicePreferences(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        expectedRevision: rev,
+        preferences: preferences,
+      );
+      _statusMessage = '已同步加密偏好设置 (Revision #${_syncedPreferences!.revision})';
+    });
+  }
+
+  Future<void> submitDiagnosticBundle({
+    required String summary,
+    List<String> entries = const [],
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.submitDiagnostics(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        summary: summary,
+        entries: entries,
+      );
+      _statusMessage = '已提交脱敏诊断摘要';
     });
   }
 
@@ -838,12 +1352,28 @@ class RelayChatController {
         event.sessionGeneration != acct.sessionGeneration) {
       return;
     }
+    if (event.type == 'callInviteReceived' || event.type == 'incomingCall') {
+      _incomingCall = IncomingCallInvitation.fromJson(event.payload);
+      _notify();
+    } else if (event.type == 'callUpdated') {
+      final cid = event.payload['call_id']?.toString();
+      final state = event.payload['state']?.toString();
+      if (cid != null &&
+          _incomingCall?.callId == cid &&
+          (state == 'ended' || state == 'connected')) {
+        _incomingCall = null;
+      }
+    } else if (event.type == 'identityChanged') {
+      _statusMessage = '安全告警：检测到近场节点身份密钥变更，已自动隔离，请重新扫码核验！';
+    }
     unawaited(() async {
       try {
-        await _refreshSnapshotFor(acct);
-        final selected = _selectedConversationId;
-        if (selected != null) {
-          await _loadConversationDetails(acct, selected);
+        if (!acct.locked) {
+          await _refreshSnapshotFor(acct);
+          final selected = _selectedConversationId;
+          if (selected != null) {
+            await _loadConversationDetails(acct, selected);
+          }
         }
         _notify();
       } catch (_) {
@@ -884,6 +1414,14 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   final _peers = <String, List<PeerSummary>>{};
   final _members = <String, List<ParticipantSummary>>{};
   final _settings = <String, String>{};
+  final _pins = <String, String>{};
+  final _profiles = <String, ProfileMetadata>{};
+  final _nip65 = <String, List<RelayPolicyEntry>>{};
+  final _localDevices = <String, List<PairedDeviceSummary>>{};
+  final _serviceDevices = <String, List<PairedDeviceSummary>>{};
+  final _pushTokens = <String, Map<String, String>>{};
+  SyncedPreferences _syncedPrefs =
+      const SyncedPreferences(revision: 1, preferences: {});
   MeshStatus _meshStatus = const MeshStatus();
   final _calls = <String, CallSessionView>{};
   int _seq = 1;
@@ -1818,6 +2356,550 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   }) async {
     _requireAccount(accountId, sessionGeneration);
     return base64Encode(utf8.encode('enc:$frameBase64'));
+  }
+
+  @override
+  Future<String> decryptCallFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String ciphertextBase64,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final raw = utf8.decode(base64Decode(ciphertextBase64));
+    return raw.startsWith('enc:') ? raw.substring(4) : raw;
+  }
+
+  @override
+  Future<AccountSummary> connectNip46Account({
+    required String bunkerUri,
+    String? displayName,
+    EndpointConfig endpoints = const EndpointConfig(),
+  }) async {
+    if (!bunkerUri.startsWith('bunker://')) {
+      throw ArgumentError('invalid_bunker_uri');
+    }
+    final idx = _seq++;
+    final id = 'acct-nip46-$idx';
+    final pubkey = bunkerUri
+        .substring('bunker://'.length)
+        .split('?')
+        .first
+        .padRight(64, 'a')
+        .substring(0, 64);
+    final hexByte = idx.toRadixString(16).padLeft(2, '0');
+    final acct = AccountSummary(
+      accountId: id,
+      kind: 'nostr',
+      sessionGeneration: 1,
+      meshFingerprint: hexByte * 32,
+      nostrPublicKey: pubkey,
+      npub: 'npub1nip46$idx',
+      displayName: displayName ?? 'NIP-46 Bunker #$idx',
+      signerMode: 'nip46',
+    );
+    _accounts[id] = acct;
+    _endpoints[id] = endpoints;
+    _conversations[id] = <ConversationSummary>[];
+    _peers[id] = <PeerSummary>[];
+    return acct;
+  }
+
+  @override
+  Future<AccountSummary> setAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  }) async {
+    final old = _requireAccount(accountId, sessionGeneration);
+    _pins[accountId] = pin;
+    final updated = old.copyWith(locked: false, hasPin: true);
+    _accounts[accountId] = updated;
+    return updated;
+  }
+
+  @override
+  Future<AccountSummary> clearAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String currentPin,
+  }) async {
+    final old = _requireAccount(accountId, sessionGeneration);
+    if (_pins[accountId] != currentPin) {
+      throw StateError('invalid_pin');
+    }
+    _pins.remove(accountId);
+    final updated = old.copyWith(locked: false, hasPin: false);
+    _accounts[accountId] = updated;
+    return updated;
+  }
+
+  @override
+  Future<AccountSummary> lockAccount(String accountId) async {
+    final old = _accounts[accountId];
+    if (old == null) throw StateError('account_not_found');
+    final updated = old.copyWith(
+      locked: true,
+      hasPin: _pins.containsKey(accountId) || old.hasPin,
+    );
+    _accounts[accountId] = updated;
+    return updated;
+  }
+
+  @override
+  Future<AccountSummary> unlockAccount({
+    required String accountId,
+    required String pin,
+  }) async {
+    final old = _accounts[accountId];
+    if (old == null) throw StateError('account_not_found');
+    final expected = _pins[accountId];
+    if (expected != null && expected != pin) {
+      throw StateError('invalid_pin');
+    }
+    final updated = old.copyWith(
+      sessionGeneration: old.sessionGeneration + 1,
+      locked: false,
+      hasPin: _pins.containsKey(accountId) || old.hasPin,
+    );
+    _accounts[accountId] = updated;
+    return updated;
+  }
+
+  @override
+  Future<Map<String, dynamic>> publishProfile({
+    required String accountId,
+    required int sessionGeneration,
+    required ProfileMetadata profile,
+  }) async {
+    final old = _requireAccount(accountId, sessionGeneration);
+    if (old.nostrPublicKey != null) {
+      _profiles[old.nostrPublicKey!] = profile;
+    }
+    final updated = old.copyWith(
+      displayName: profile.displayName ?? profile.name ?? old.displayName,
+      nip05: profile.nip05 ?? old.nip05,
+    );
+    _accounts[accountId] = updated;
+    return {'event_id': 'evt-kind0-${_seq++}', 'accepted': 1};
+  }
+
+  @override
+  Future<ProfileMetadata> fetchProfile({
+    required String accountId,
+    required int sessionGeneration,
+    required String pubkey,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return _profiles[pubkey] ??
+        ProfileMetadata(
+          name: 'nostr-${pubkey.substring(0, 6)}',
+          displayName: 'Nostr User ${pubkey.substring(0, 6)}',
+          about: 'Sovereign RelayChat peer',
+        );
+  }
+
+  @override
+  Future<Map<String, dynamic>> publishContacts({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final count = (_peers[accountId] ?? const []).length;
+    return {'event_id': 'evt-kind3-${_seq++}', 'contacts': count};
+  }
+
+  @override
+  Future<List<PeerSummary>> syncContacts({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return List.unmodifiable(_peers[accountId] ?? const []);
+  }
+
+  @override
+  Future<Nip05Verification> resolveNip05(String identifier) async {
+    if (!identifier.contains('@')) {
+      throw ArgumentError('invalid_nip05_identifier');
+    }
+    return Nip05Verification(
+      identifier: identifier,
+      pubkeyHex: 'a1b2c3d4' * 8,
+      relays: const ['wss://relay.damus.io'],
+      verified: true,
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> publishNip65Relays({
+    required String accountId,
+    required int sessionGeneration,
+    required List<RelayPolicyEntry> relays,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    if (acct.nostrPublicKey != null) {
+      _nip65[acct.nostrPublicKey!] = List.unmodifiable(relays);
+    }
+    return {'event_id': 'evt-kind10002-${_seq++}', 'count': relays.length};
+  }
+
+  @override
+  Future<List<RelayPolicyEntry>> fetchNip65Relays({
+    required String accountId,
+    required int sessionGeneration,
+    required String pubkey,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return _nip65[pubkey] ??
+        const [
+          RelayPolicyEntry(url: 'wss://relay.damus.io', read: true, write: true),
+        ];
+  }
+
+  @override
+  Future<List<PairedDeviceSummary>> listLocalDevices({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return _localDevices.putIfAbsent(
+      accountId,
+      () => [
+        PairedDeviceSummary(
+          deviceId: 'dev-primary-$accountId',
+          label: 'Primary Workstation',
+          platform: 'linux',
+          publicKey: 'ab' * 16,
+          verified: true,
+          current: true,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<String> exportDevicePairing({
+    required String accountId,
+    required int sessionGeneration,
+    bool includeAccountKeys = true,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    return jsonEncode({
+      'version': 'relaychat.device.pair.v1',
+      'account_id': acct.accountId,
+      'nostr_public_key': acct.nostrPublicKey,
+      'mesh_fingerprint': acct.meshFingerprint,
+      'include_keys': includeAccountKeys,
+      'ephemeral_secret_b64': base64Encode(utf8.encode('pair-${_seq++}')),
+    });
+  }
+
+  @override
+  Future<Map<String, dynamic>> acceptDevicePairing({
+    String? accountId,
+    required String pairingToken,
+  }) async {
+    final decoded = jsonDecode(pairingToken) as Map<String, dynamic>;
+    final targetId =
+        accountId ?? decoded['account_id']?.toString() ?? _accounts.keys.first;
+    final devices = _localDevices.putIfAbsent(
+      targetId,
+      () => [
+        PairedDeviceSummary(
+          deviceId: 'dev-primary-$targetId',
+          label: 'Primary Workstation',
+          platform: 'linux',
+          publicKey: 'ab' * 16,
+          verified: true,
+          current: true,
+        ),
+      ],
+    );
+    devices.add(PairedDeviceSummary(
+      deviceId: 'dev-paired-${_seq++}',
+      label: 'Paired Mobile Leaf',
+      platform: 'mobile-mls',
+      publicKey: 'cd' * 16,
+      verified: true,
+    ));
+    return {'account_id': targetId, 'paired': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> deleteAttachment({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    for (final entry in _messages.entries) {
+      final list = entry.value;
+      for (var i = 0; i < list.length; i++) {
+        final msg = list[i];
+        if (msg.attachments.any((a) => a.attachmentId == attachmentId)) {
+          list[i] = MessageItem(
+            messageId: msg.messageId,
+            conversationId: msg.conversationId,
+            plane: msg.plane,
+            senderExternalId: msg.senderExternalId,
+            kind: msg.kind,
+            createdAtMs: msg.createdAtMs,
+            contentState: msg.contentState,
+            deliveryState: msg.deliveryState,
+            decryptedBody: '🗑️ 远端密文附件已销毁',
+            attachments: const [],
+          );
+        }
+      }
+    }
+    return {'deleted': true, 'attachment_id': attachmentId};
+  }
+
+  @override
+  Future<(OperationReceipt, AttachmentSummary)> sendVoiceNote({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String clientId,
+    String? pcmBase64,
+    String? pcmPath,
+    int sampleRateHz = 16000,
+    int durationMs = 1500,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    final list = _messages.putIfAbsent(conversationId, () => []);
+    final msgId = 'msg-vn-${list.length + 1}';
+    final att = AttachmentSummary(
+      attachmentId: 'att-vn-${list.length + 1}',
+      messageId: msgId,
+      fileName: 'voice_${list.length + 1}.wav',
+      mimeType: 'audio/wav',
+      url: conversationId.contains('mesh')
+          ? 'relaymesh://inline/att-vn-${list.length + 1}'
+          : 'https://blossom.local/att-vn-${list.length + 1}',
+      ciphertextSha256: 'ab' * 32,
+      bytes: (sampleRateHz * 2 * durationMs) ~/ 1000,
+      state: 'decrypted',
+      localCachePath: pcmPath ?? '/tmp/voice_${list.length + 1}.wav',
+      durationMs: durationMs,
+      waveform: const [18, 44, 76, 92, 61, 35, 80, 95, 52, 29, 67, 40],
+    );
+    list.add(MessageItem(
+      messageId: msgId,
+      conversationId: conversationId,
+      plane: conversationId.contains('mesh') ? 'relaymesh' : 'nostr',
+      senderExternalId: acct.primaryExternalId,
+      kind: 'voice_note',
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      contentState: 'decrypted',
+      deliveryState: 'accepted',
+      decryptedBody: '🎙️ 语音消息 (${(durationMs / 1000).toStringAsFixed(1)}s)',
+      attachments: [att],
+    ));
+    return (
+      OperationReceipt(
+        operationId: 'op-$msgId',
+        clientId: clientId,
+        state: 'accepted',
+        messageId: msgId,
+      ),
+      att,
+    );
+  }
+
+  @override
+  Future<MeshStatus> setMeshCourierPolicy({
+    required String accountId,
+    required int sessionGeneration,
+    required bool optIn,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    _meshStatus = MeshStatus(
+      enabled: _meshStatus.enabled,
+      mode: _meshStatus.mode,
+      bluetoothState: _meshStatus.bluetoothState,
+      nearbyPeerCount: _meshStatus.nearbyPeerCount,
+      courierQueueLen: _meshStatus.courierQueueLen,
+      courierEnabled: optIn,
+      localUdpAddr: _meshStatus.localUdpAddr,
+    );
+    return _meshStatus;
+  }
+
+  @override
+  Future<CallSessionView> rejectCall({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    bool busy = false,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final ended = CallSessionView(
+      callId: callId,
+      conversationId: _calls[callId]?.conversationId ?? 'conv-dm-1',
+      state: 'ended',
+      mediaE2ee: true,
+      muted: true,
+      cameraEnabled: false,
+      revision: 2,
+      keyEpoch: 1,
+      keyFingerprint: 'rejected-call',
+    );
+    _calls[callId] = ended;
+    return ended;
+  }
+
+  @override
+  Future<CallSessionView> updateCallMembership({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    List<String> addParticipants = const [],
+    List<String> removeParticipants = const [],
+  }) async {
+    return rotateCallKeys(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      callId: callId,
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> refreshDeviceSession({
+    required String accountId,
+    required int sessionGeneration,
+    String? refreshToken,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return {'session_token': 'refreshed-${_seq++}'};
+  }
+
+  @override
+  Future<Map<String, dynamic>> revokeCurrentDeviceSession({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return {'revoked': true};
+  }
+
+  @override
+  Future<List<PairedDeviceSummary>> listServiceDevices({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return _serviceDevices.putIfAbsent(
+      accountId,
+      () => [
+        const PairedDeviceSummary(
+          deviceId: 'srv-dev-1',
+          label: 'Linux Desktop',
+          platform: 'linux',
+          verified: true,
+          current: true,
+          revision: 1,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> renameServiceDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+    required String label,
+    required int expectedRevision,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final list = _serviceDevices[accountId] ?? [];
+    final idx = list.indexWhere((d) => d.deviceId == deviceId);
+    if (idx >= 0) {
+      final old = list[idx];
+      list[idx] = PairedDeviceSummary(
+        deviceId: old.deviceId,
+        label: label,
+        platform: old.platform,
+        publicKey: old.publicKey,
+        verified: old.verified,
+        revoked: old.revoked,
+        current: old.current,
+        revision: old.revision + 1,
+      );
+    }
+    return {'device_id': deviceId, 'label': label};
+  }
+
+  @override
+  Future<Map<String, dynamic>> revokeServiceDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    _serviceDevices[accountId]?.removeWhere((d) => d.deviceId == deviceId);
+    return {'revoked': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> upsertPushRegistration({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+    required String platform,
+    required String token,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    _pushTokens['$accountId:$deviceId'] = {'platform': platform, 'token': token};
+    return {'registered': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> deletePushRegistration({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    _pushTokens.remove('$accountId:$deviceId');
+    return {'deleted': true};
+  }
+
+  @override
+  Future<SyncedPreferences> getServicePreferences({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return _syncedPrefs;
+  }
+
+  @override
+  Future<SyncedPreferences> putServicePreferences({
+    required String accountId,
+    required int sessionGeneration,
+    required int expectedRevision,
+    required Map<String, dynamic> preferences,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    _syncedPrefs = SyncedPreferences(
+      revision: expectedRevision + 1,
+      preferences: Map.unmodifiable(preferences),
+    );
+    return _syncedPrefs;
+  }
+
+  @override
+  Future<Map<String, dynamic>> submitDiagnostics({
+    required String accountId,
+    required int sessionGeneration,
+    required String summary,
+    List<String> entries = const [],
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return {'accepted': true, 'bundle_id': 'diag-${_seq++}'};
   }
 
   @override

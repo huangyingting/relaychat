@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 
 use crate::engine::RelayChatEngine;
+use crate::nostr_ext::{ProfileMetadataDto, RelayPolicyEntryDto, verify_nip05_identifier};
 use crate::session::{EngineError, Nip17Session, SessionConfig, parse_peer};
 use crate::store::EndpointConfig;
 
@@ -443,6 +444,245 @@ enum Request {
         session_generation: Option<u64>,
         name: String,
     },
+
+    // === v2 Commands: PIN Lock, NIP-00/02/05/46/65, Device Pairing, Voice/Delete, Courier, Call Signaling, Aux API ===
+    AccountsConnectNip46 {
+        engine_handle: u64,
+        bunker_uri: String,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        endpoints: EndpointConfig,
+    },
+    AccountsSetPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        pin: String,
+    },
+    AccountsClearPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        current_pin: String,
+    },
+    AccountsLock {
+        engine_handle: u64,
+        account_id: String,
+    },
+    AccountsUnlock {
+        engine_handle: u64,
+        account_id: String,
+        pin: String,
+    },
+    ProfilePublish {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        profile: ProfileMetadataDto,
+    },
+    ProfileFetch {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        pubkey: String,
+    },
+    ContactsPublish {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    ContactsSync {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    Nip05Resolve {
+        identifier: String,
+    },
+    RelaysPublishNip65 {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        relays: Vec<RelayPolicyEntryDto>,
+    },
+    RelaysFetchNip65 {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        pubkey: String,
+    },
+    DevicesListLocal {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    DevicesPairExport {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        #[serde(default = "default_true")]
+        include_account_keys: bool,
+    },
+    DevicesPairAccept {
+        engine_handle: u64,
+        #[serde(default)]
+        account_id: Option<String>,
+        pairing_token: String,
+    },
+    AttachmentsDelete {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        attachment_id: String,
+    },
+    AttachmentsSendVoiceNote {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        client_id: String,
+        #[serde(default)]
+        pcm_b64: Option<String>,
+        #[serde(default)]
+        pcm_path: Option<String>,
+        #[serde(default = "default_sample_rate")]
+        sample_rate_hz: u32,
+        #[serde(default = "default_voice_duration_ms")]
+        duration_ms: u64,
+    },
+    MeshSetCourierPolicy {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        opt_in: bool,
+    },
+    CallsReject {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        #[serde(default)]
+        busy: bool,
+    },
+    CallsUpdateMembership {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        #[serde(default)]
+        add_participants: Vec<String>,
+        #[serde(default)]
+        remove_participants: Vec<String>,
+    },
+    CallsDecryptFrame {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        ciphertext_b64: String,
+    },
+    ServicesRefreshSession {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    ServicesRevokeCurrentSession {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    ServicesListDevices {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    ServicesRenameDevice {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        device_id: String,
+        label: String,
+        expected_revision: u64,
+    },
+    ServicesRevokeDevice {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        device_id: String,
+    },
+    ServicesUpsertPush {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        device_id: String,
+        platform: String,
+        token: String,
+    },
+    ServicesDeletePush {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        device_id: String,
+    },
+    ServicesGetPreferences {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    ServicesPutPreferences {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        expected_revision: u64,
+        preferences: Value,
+    },
+    ServicesSubmitDiagnostics {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        summary: String,
+        #[serde(default)]
+        entries: Vec<String>,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sample_rate() -> u32 {
+    16_000
+}
+
+fn default_voice_duration_ms() -> u64 {
+    1_500
 }
 
 fn default_wait_ms() -> u64 {
@@ -871,22 +1111,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             message_id,
         } => {
             let inst = engine(engine_handle)?;
-            let acct = inst.verify_generation(&account_id, session_generation)?;
-            let conv = inst.store.get_conversation(&account_id, &conversation_id)?;
-            let proof = match conv.plane.as_str() {
-                "nostr" => "nip59_seal",
-                "marmot" => "mls",
-                _ => "noise",
-            };
-            let me = acct.nostr_public_key.unwrap_or(acct.mesh_fingerprint);
-            let _ = inst.store.record_receipt(
-                &account_id,
-                &conv.plane,
-                &message_id,
-                &me,
-                "read",
-                proof,
-            )?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.mark_message_read(&account_id, &conversation_id, &message_id)
+                .await?;
             Ok(json!({}))
         }
         Request::MessagesSearch {
@@ -1192,6 +1419,353 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.verify_generation(&account_id, session_generation)?;
             let val = inst.store.get_setting(&account_id, &name)?;
             Ok(json!({"value": val}))
+        }
+        Request::AccountsConnectNip46 {
+            engine_handle,
+            bunker_uri,
+            display_name,
+            endpoints,
+        } => {
+            let inst = engine(engine_handle)?;
+            let acct = inst
+                .connect_nip46_account(&bunker_uri, display_name.as_deref(), endpoints)
+                .await?;
+            Ok(json!(acct))
+        }
+        Request::AccountsSetPin {
+            engine_handle,
+            account_id,
+            session_generation,
+            pin,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.set_account_pin(&account_id, &pin)?))
+        }
+        Request::AccountsClearPin {
+            engine_handle,
+            account_id,
+            session_generation,
+            current_pin,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.clear_account_pin(&account_id, &current_pin)?))
+        }
+        Request::AccountsLock {
+            engine_handle,
+            account_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            Ok(json!(inst.lock_account(&account_id)?))
+        }
+        Request::AccountsUnlock {
+            engine_handle,
+            account_id,
+            pin,
+        } => {
+            let inst = engine(engine_handle)?;
+            Ok(json!(inst.unlock_account(&account_id, &pin)?))
+        }
+        Request::ProfilePublish {
+            engine_handle,
+            account_id,
+            session_generation,
+            profile,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.publish_profile(&account_id, &profile).await
+        }
+        Request::ProfileFetch {
+            engine_handle,
+            account_id,
+            session_generation,
+            pubkey,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.fetch_profile(&account_id, &pubkey).await?))
+        }
+        Request::ContactsPublish {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.publish_contacts(&account_id).await
+        }
+        Request::ContactsSync {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.sync_contacts(&account_id).await?))
+        }
+        Request::Nip05Resolve { identifier } => Ok(json!(
+            verify_nip05_identifier(&identifier, None, true).await?
+        )),
+        Request::RelaysPublishNip65 {
+            engine_handle,
+            account_id,
+            session_generation,
+            relays,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.publish_nip65_relays(&account_id, &relays).await
+        }
+        Request::RelaysFetchNip65 {
+            engine_handle,
+            account_id,
+            session_generation,
+            pubkey,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.fetch_nip65_relays(&account_id, &pubkey).await?))
+        }
+        Request::DevicesListLocal {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.store.list_local_devices(&account_id)?))
+        }
+        Request::DevicesPairExport {
+            engine_handle,
+            account_id,
+            session_generation,
+            include_account_keys,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.export_device_pairing(&account_id, include_account_keys)
+        }
+        Request::DevicesPairAccept {
+            engine_handle,
+            account_id,
+            pairing_token,
+        } => {
+            let inst = engine(engine_handle)?;
+            if let Some(ref aid) = account_id {
+                inst.verify_generation(aid, None)?;
+            }
+            inst.accept_device_pairing(account_id.as_deref(), &pairing_token)
+                .await
+        }
+        Request::AttachmentsDelete {
+            engine_handle,
+            account_id,
+            session_generation,
+            attachment_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.delete_attachment(&account_id, &attachment_id).await?;
+            Ok(json!({"deleted": true, "attachment_id": attachment_id}))
+        }
+        Request::AttachmentsSendVoiceNote {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            client_id,
+            pcm_b64,
+            pcm_path,
+            sample_rate_hz,
+            duration_ms,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let pcm_or_wav = if let Some(path) = pcm_path.filter(|s| !s.trim().is_empty()) {
+                Some(std::fs::read(path.trim()).map_err(|_| EngineError::InvalidRequest)?)
+            } else if let Some(b64) = pcm_b64.filter(|s| !s.trim().is_empty()) {
+                Some(
+                    BASE64_STD
+                        .decode(b64.trim())
+                        .map_err(|_| EngineError::InvalidRequest)?,
+                )
+            } else {
+                None
+            };
+            let (op, att) = inst
+                .send_voice_note(
+                    &account_id,
+                    &conversation_id,
+                    &client_id,
+                    pcm_or_wav,
+                    sample_rate_hz,
+                    duration_ms,
+                )
+                .await?;
+            Ok(json!({"operation": op, "attachment": att}))
+        }
+        Request::MeshSetCourierPolicy {
+            engine_handle,
+            account_id,
+            session_generation,
+            opt_in,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.mesh
+                .set_courier_enabled(&inst.store, &account_id, opt_in)?;
+            Ok(json!(inst.mesh_status(&account_id).await?))
+        }
+        Request::CallsReject {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            busy,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.reject_call(&account_id, &call_id, busy).await?))
+        }
+        Request::CallsUpdateMembership {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            add_participants,
+            remove_participants,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.update_call_membership(
+                    &account_id,
+                    &call_id,
+                    &add_participants,
+                    &remove_participants,
+                )
+                .await?
+            ))
+        }
+        Request::CallsDecryptFrame {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            ciphertext_b64,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let plain = inst.calls.decrypt_media_frame(&call_id, &ciphertext_b64)?;
+            Ok(json!({"frame_b64": BASE64_STD.encode(plain)}))
+        }
+        Request::ServicesRefreshSession {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_refresh_session(&account_id).await
+        }
+        Request::ServicesRevokeCurrentSession {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_revoke_current_session(&account_id).await
+        }
+        Request::ServicesListDevices {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_list_devices(&account_id).await
+        }
+        Request::ServicesRenameDevice {
+            engine_handle,
+            account_id,
+            session_generation,
+            device_id,
+            label,
+            expected_revision,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_rename_device(&account_id, &device_id, &label, expected_revision)
+                .await
+        }
+        Request::ServicesRevokeDevice {
+            engine_handle,
+            account_id,
+            session_generation,
+            device_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_revoke_device(&account_id, &device_id).await
+        }
+        Request::ServicesUpsertPush {
+            engine_handle,
+            account_id,
+            session_generation,
+            device_id,
+            platform,
+            token,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_upsert_push(&account_id, &device_id, &platform, &token)
+                .await
+        }
+        Request::ServicesDeletePush {
+            engine_handle,
+            account_id,
+            session_generation,
+            device_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_delete_push(&account_id, &device_id).await
+        }
+        Request::ServicesGetPreferences {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_get_preferences(&account_id).await
+        }
+        Request::ServicesPutPreferences {
+            engine_handle,
+            account_id,
+            session_generation,
+            expected_revision,
+            preferences,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_put_preferences(&account_id, expected_revision, &preferences)
+                .await
+        }
+        Request::ServicesSubmitDiagnostics {
+            engine_handle,
+            account_id,
+            session_generation,
+            summary,
+            entries,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_submit_diagnostics(&account_id, &summary, &entries)
+                .await
         }
     }
 }

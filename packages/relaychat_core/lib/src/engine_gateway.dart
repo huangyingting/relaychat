@@ -296,5 +296,190 @@ abstract interface class RelayChatEngineGateway {
     required String frameBase64,
   });
 
+  // === v2 Capabilities: PIN Lock, NIP-00/02/05/46/65, Device Pairing, Voice/Delete, Courier, Call Reject/SFU, Aux Services ===
+  Future<AccountSummary> connectNip46Account({
+    required String bunkerUri,
+    String? displayName,
+    EndpointConfig endpoints = const EndpointConfig(),
+  });
+
+  Future<AccountSummary> setAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  });
+
+  Future<AccountSummary> clearAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String currentPin,
+  });
+
+  Future<AccountSummary> lockAccount(String accountId);
+
+  Future<AccountSummary> unlockAccount({
+    required String accountId,
+    required String pin,
+  });
+
+  Future<Map<String, dynamic>> publishProfile({
+    required String accountId,
+    required int sessionGeneration,
+    required ProfileMetadata profile,
+  });
+
+  Future<ProfileMetadata> fetchProfile({
+    required String accountId,
+    required int sessionGeneration,
+    required String pubkey,
+  });
+
+  Future<Map<String, dynamic>> publishContacts({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<List<PeerSummary>> syncContacts({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<Nip05Verification> resolveNip05(String identifier);
+
+  Future<Map<String, dynamic>> publishNip65Relays({
+    required String accountId,
+    required int sessionGeneration,
+    required List<RelayPolicyEntry> relays,
+  });
+
+  Future<List<RelayPolicyEntry>> fetchNip65Relays({
+    required String accountId,
+    required int sessionGeneration,
+    required String pubkey,
+  });
+
+  Future<List<PairedDeviceSummary>> listLocalDevices({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<String> exportDevicePairing({
+    required String accountId,
+    required int sessionGeneration,
+    bool includeAccountKeys = true,
+  });
+
+  Future<Map<String, dynamic>> acceptDevicePairing({
+    String? accountId,
+    required String pairingToken,
+  });
+
+  Future<void> deleteAttachment({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  });
+
+  Future<(OperationReceipt, AttachmentSummary)> sendVoiceNote({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String clientId,
+    String? pcmBase64,
+    String? pcmPath,
+    int sampleRateHz = 16000,
+    int durationMs = 1500,
+  });
+
+  Future<MeshStatus> setMeshCourierPolicy({
+    required String accountId,
+    required int sessionGeneration,
+    required bool optIn,
+  });
+
+  Future<CallSessionView> rejectCall({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    bool busy = false,
+  });
+
+  Future<CallSessionView> updateCallMembership({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    List<String> addParticipants = const [],
+    List<String> removeParticipants = const [],
+  });
+
+  Future<String> decryptCallFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String ciphertextBase64,
+  });
+
+  Future<Map<String, dynamic>> refreshDeviceSession({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<void> revokeCurrentDeviceSession({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<List<PairedDeviceSummary>> listServiceDevices({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<Map<String, dynamic>> renameServiceDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+    required String label,
+    required int expectedRevision,
+  });
+
+  Future<void> revokeServiceDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  });
+
+  Future<Map<String, dynamic>> upsertPushRegistration({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+    required String platform,
+    required String token,
+  });
+
+  Future<void> deletePushRegistration({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  });
+
+  Future<SyncedPreferences> getServicePreferences({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<SyncedPreferences> putServicePreferences({
+    required String accountId,
+    required int sessionGeneration,
+    required int expectedRevision,
+    required Map<String, dynamic> preferences,
+  });
+
+  Future<Map<String, dynamic>> submitDiagnostics({
+    required String accountId,
+    required int sessionGeneration,
+    required String summary,
+    List<String> entries = const [],
+  });
+
   Future<void> close();
 }

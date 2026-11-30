@@ -7,7 +7,7 @@ description = "RelayChat's native, standard NIP-17 private-message engine"
 
 [lib]
 name = "relaychat_nostr"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 nostr = { version = "=0.45.8", default-features = false, features = ["nip44", "nip49", "nip59"] }

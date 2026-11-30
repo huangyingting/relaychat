@@ -134,9 +134,10 @@ pub async fn encrypt_and_upload_attachment(
             return Err(EngineError::RelayRejected);
         }
 
-        // BUD-02 PUT /upload (ciphertext only!)
-        let put_resp = http
-            .put(&upload_url)
+        // BUD-02 primary PUT /<sha256> with automatic PUT /upload fallback
+        let direct_url = format!("{base}/{}", encrypted.ciphertext_sha256);
+        let mut put_resp = http
+            .put(&direct_url)
             .header("Authorization", &auth)
             .header("Content-Type", "application/octet-stream")
             .header("X-SHA-256", &encrypted.ciphertext_sha256)
@@ -144,6 +145,17 @@ pub async fn encrypt_and_upload_attachment(
             .send()
             .await
             .map_err(|_| EngineError::RelayRejected)?;
+        if matches!(put_resp.status().as_u16(), 404 | 405) {
+            put_resp = http
+                .put(&upload_url)
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/octet-stream")
+                .header("X-SHA-256", &encrypted.ciphertext_sha256)
+                .body(encrypted.ciphertext.clone())
+                .send()
+                .await
+                .map_err(|_| EngineError::RelayRejected)?;
+        }
         if !put_resp.status().is_success() {
             return Err(EngineError::RelayRejected);
         }
@@ -283,6 +295,102 @@ pub async fn delete_remote_blossom_blob(
         return Err(EngineError::RelayRejected);
     }
     Ok(())
+}
+
+/// Deletes an attachment from remote Blossom (`BUD-12` `DELETE /<sha256>`), wipes any local
+/// decrypted cache file or `file://` staging blob, and marks the SQLite row `deleted`.
+pub async fn delete_attachment_everywhere(
+    store: &ClientStore,
+    account_id: &str,
+    nostr_keys: Option<&Keys>,
+    blossom_url: &str,
+    attachment_id: &str,
+) -> Result<(), EngineError> {
+    let (_msg_id, desc, _state, local_cache) =
+        store.get_attachment_descriptor(account_id, attachment_id)?;
+    if let Some(cache_path) = local_cache {
+        let _ = fs::remove_file(cache_path);
+    }
+    if desc.url.starts_with("file://") {
+        if let Ok(u) = Url::parse(&desc.url)
+            && let Ok(p) = u.to_file_path()
+        {
+            let _ = fs::remove_file(p);
+        }
+    } else if !blossom_url.trim().is_empty()
+        && let Some(keys) = nostr_keys
+    {
+        delete_remote_blossom_blob(keys, blossom_url, &desc.ciphertext_sha256).await?;
+    }
+    store.mark_attachment_deleted(account_id, attachment_id)
+}
+
+/// Encodes a standard 16-bit mono PCM RIFF/WAVE (`audio/wav`) voice note to `out_path`.
+/// Accepts raw 16-bit LE PCM samples (or an already-valid RIFF WAVE buffer) from the platform
+/// microphone bridge, or synthesizes a clean 440Hz/660Hz acoustic chime when `pcm_or_wav` is empty.
+pub fn write_voice_note_wav(
+    out_path: &Path,
+    pcm_or_wav: Option<&[u8]>,
+    sample_rate_hz: u32,
+    duration_ms: u64,
+) -> Result<u64, EngineError> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|_| EngineError::CryptoFailure)?;
+    }
+    if let Some(raw) = pcm_or_wav
+        && raw.len() >= 44
+        && &raw[0..4] == b"RIFF"
+        && &raw[8..12] == b"WAVE"
+    {
+        fs::write(out_path, raw).map_err(|_| EngineError::CryptoFailure)?;
+        return Ok(raw.len() as u64);
+    }
+    let rate = sample_rate_hz.clamp(8_000, 48_000);
+    let pcm_bytes: Vec<u8> = match pcm_or_wav.filter(|b| !b.is_empty()) {
+        Some(raw_pcm) => {
+            let even_len = raw_pcm.len() & !1;
+            raw_pcm[..even_len].to_vec()
+        }
+        None => {
+            let clamped_ms = duration_ms.clamp(250, 30_000);
+            let total_samples = ((u64::from(rate) * clamped_ms) / 1000) as usize;
+            let mut samples = Vec::with_capacity(total_samples * 2);
+            for i in 0..total_samples {
+                let t = (i as f64) / (rate as f64);
+                let env = (1.0 - (i as f64 / total_samples.max(1) as f64) * 0.4).clamp(0.1, 1.0);
+                let wave = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.65
+                    + (2.0 * std::f64::consts::PI * 660.0 * t).sin() * 0.35)
+                    * env;
+                let sample = (wave * 12_000.0) as i16;
+                samples.extend_from_slice(&sample.to_le_bytes());
+            }
+            samples
+        }
+    };
+    let data_len = pcm_bytes.len() as u32;
+    let riff_chunk_size = 36u32.saturating_add(data_len);
+    let byte_rate = rate * 2;
+    let block_align = 2u16;
+    let bits_per_sample = 16u16;
+
+    let mut wav = Vec::with_capacity(44 + pcm_bytes.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_chunk_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM = 1
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono = 1
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm_bytes);
+
+    fs::write(out_path, &wav).map_err(|_| EngineError::CryptoFailure)?;
+    Ok(wav.len() as u64)
 }
 
 /// Builds NIP-17 `kind 15` file rumor tags for standard encrypted attachment delivery.

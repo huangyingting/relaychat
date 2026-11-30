@@ -27,20 +27,31 @@ func envOr(key, fallback string) string {
 func main() {
 	var (
 		listenAddr = flag.String("listen", envOr("RELAYCHATD_LISTEN", "127.0.0.1:8787"), "HTTP listen address")
-		dbPath     = flag.String("db", envOr("RELAYCHATD_DB", "./relaychatd.sqlite3"), "SQLite database path")
+		dbPath     = flag.String("db", envOr("RELAYCHATD_DB", "./relaychatd.sqlite3"), "SQLite database path (or postgres:// DSN)")
+		pgDSN      = flag.String("postgres-dsn", envOr("RELAYCHATD_POSTGRES_DSN", ""), "Optional PostgreSQL DSN (overrides --db when set)")
 		blobDir    = flag.String("blob-dir", envOr("RELAYCHATD_BLOBS", "./blossom_blobs"), "Blossom ciphertext directory")
 		publicURL  = flag.String("public-url", envOr("RELAYCHATD_PUBLIC_URL", ""), "Canonical public base URL for NIP-98 verification")
 		sfuURL     = flag.String("sfu-url", envOr("RELAYCHATD_SFU_URL", "wss://sfu.relaychat.example"), "LiveKit SFU WebSocket URL")
+		lkAPIURL   = flag.String("livekit-api-url", envOr("RELAYCHATD_LIVEKIT_API_URL", ""), "Optional LiveKit Twirp RoomService HTTP URL")
 		lkKey      = flag.String("livekit-key", envOr("RELAYCHATD_LIVEKIT_KEY", "relaychat-livekit"), "LiveKit API key")
 		lkSecret   = flag.String("livekit-secret", envOr("RELAYCHATD_LIVEKIT_SECRET", ""), "LiveKit API secret")
+		fcmURL     = flag.String("fcm-endpoint", envOr("RELAYCHATD_FCM_ENDPOINT", ""), "Optional FCM HTTP v1 wake push endpoint")
+		fcmToken   = flag.String("fcm-token", envOr("RELAYCHATD_FCM_TOKEN", ""), "Optional FCM HTTP v1 bearer token")
+		apnsURL    = flag.String("apns-endpoint", envOr("RELAYCHATD_APNS_ENDPOINT", ""), "Optional APNs HTTP/2 wake push base URL")
+		apnsToken  = flag.String("apns-token", envOr("RELAYCHATD_APNS_TOKEN", ""), "Optional APNs provider JWT bearer token")
+		apnsTopic  = flag.String("apns-topic", envOr("RELAYCHATD_APNS_TOPIC", ""), "Optional APNs bundle topic")
 		masterSeed = flag.String("master-key", envOr("RELAYCHATD_MASTER_KEY", "relaychatd-dev-ephemeral-seed"), "At-rest AEAD key seed")
 		relaysCSV  = flag.String("relays", envOr("RELAYCHATD_RELAYS", "wss://relay.damus.io,wss://nos.lol"), "Comma-separated bootstrap Nostr relays")
 	)
 	flag.Parse()
 
-	store, err := db.Open(*dbPath)
+	targetDSN := *dbPath
+	if strings.TrimSpace(*pgDSN) != "" {
+		targetDSN = strings.TrimSpace(*pgDSN)
+	}
+	store, err := db.Open(targetDSN)
 	if err != nil {
-		log.Fatalf("open sqlite store: %v", err)
+		log.Fatalf("open database store: %v", err)
 	}
 	defer store.Close()
 
@@ -54,8 +65,14 @@ func main() {
 	srv, err := server.New(store, server.Config{
 		PublicBaseURL:   *publicURL,
 		SFUURL:          *sfuURL,
+		LiveKitAPIURL:   *lkAPIURL,
 		LiveKitAPIKey:   *lkKey,
 		LiveKitSecret:   *lkSecret,
+		FCMEndpoint:     *fcmURL,
+		FCMBearerToken:  *fcmToken,
+		APNsEndpoint:    *apnsURL,
+		APNsAuthToken:   *apnsToken,
+		APNsTopic:       *apnsTopic,
 		AtRestMasterKey: sha256.Sum256([]byte(*masterSeed)),
 		BlobDir:         *blobDir,
 		BootstrapRelays: rels,

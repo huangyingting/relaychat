@@ -14,6 +14,8 @@ final class RelayMeshBlePlugin: NSObject,
     static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     static let rxCharUUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     static let txCharUUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+    static let bitchatServiceUUID = CBUUID(string: "F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C")
+    static let bitchatCharUUID = CBUUID(string: "A1B2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C5D")
 
     private var eventSink: FlutterEventSink?
     private var centralManager: CBCentralManager?
@@ -51,17 +53,18 @@ final class RelayMeshBlePlugin: NSObject,
 
     private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
-        case "setMode":
+        case "startMesh", "setMode":
             let args = call.arguments as? [String: Any]
-            let mode = (args?["mode"] as? String) ?? "off"
+            let mode = (args?["mode"] as? String) ?? "foreground"
             result(applyMode(mode))
+        case "stopMesh":
+            stopRadio()
+            result("off")
         case "broadcastFrame":
-            guard
-                let args = call.arguments as? [String: Any],
-                let b64 = args["frameBase64"] as? String,
-                let data = Data(base64Encoded: b64)
-            else {
-                result(FlutterError(code: "invalid_argument", message: "frameBase64 required", details: nil))
+            let args = call.arguments as? [String: Any]
+            let b64 = (args?["frame_b64"] as? String) ?? (args?["frameBase64"] as? String)
+            guard let encoded = b64, let data = Data(base64Encoded: encoded) else {
+                result(FlutterError(code: "invalid_argument", message: "frame_b64 required", details: nil))
                 return
             }
             broadcastFrame(data)
@@ -100,7 +103,7 @@ final class RelayMeshBlePlugin: NSObject,
         if centralManager?.state == .poweredOn {
             let allowDuplicates = desiredMode == "foreground"
             centralManager?.scanForPeripherals(
-                withServices: [Self.serviceUUID],
+                withServices: [Self.serviceUUID, Self.bitchatServiceUUID],
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
             )
         }
@@ -152,8 +155,13 @@ final class RelayMeshBlePlugin: NSObject,
         }
     }
 
-    private func emitInbound(_ data: Data, rssi: NSNumber?) {
-        var payload: [String: Any] = ["frameBase64": data.base64EncodedString()]
+    private func emitInbound(_ data: Data, rssi: NSNumber?, sourceTag: String = "ble-peer") {
+        let encoded = data.base64EncodedString()
+        var payload: [String: Any] = [
+            "source_tag": sourceTag,
+            "frame_b64": encoded,
+            "frameBase64": encoded,
+        ]
         if let rssi = rssi {
             payload["rssi"] = rssi.intValue
         }
@@ -202,7 +210,7 @@ final class RelayMeshBlePlugin: NSObject,
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        peripheral.discoverServices([Self.serviceUUID])
+        peripheral.discoverServices([Self.serviceUUID, Self.bitchatServiceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
@@ -214,17 +222,22 @@ final class RelayMeshBlePlugin: NSObject,
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard let services = peripheral.services else { return }
-        for svc in services where svc.uuid == Self.serviceUUID {
-            peripheral.discoverCharacteristics([Self.rxCharUUID, Self.txCharUUID], for: svc)
+        for svc in services {
+            if svc.uuid == Self.serviceUUID {
+                peripheral.discoverCharacteristics([Self.rxCharUUID, Self.txCharUUID], for: svc)
+            } else if svc.uuid == Self.bitchatServiceUUID {
+                peripheral.discoverCharacteristics([Self.bitchatCharUUID], for: svc)
+            }
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard let chars = service.characteristics else { return }
         for ch in chars {
-            if ch.uuid == Self.rxCharUUID {
+            if ch.uuid == Self.rxCharUUID || ch.uuid == Self.bitchatCharUUID {
                 rxCharacteristics[peripheral.identifier] = ch
-            } else if ch.uuid == Self.txCharUUID {
+            }
+            if ch.uuid == Self.txCharUUID || ch.uuid == Self.bitchatCharUUID {
                 peripheral.setNotifyValue(true, for: ch)
             }
         }

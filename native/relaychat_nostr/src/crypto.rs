@@ -124,6 +124,26 @@ pub fn derive_passphrase_key(
     Ok(out)
 }
 
+pub fn hash_pin_argon2id(pin: &str, salt: &[u8; 16]) -> Result<[u8; 32], EngineError> {
+    let trimmed = pin.trim();
+    if trimmed.len() < 4 || trimmed.len() > 64 {
+        return Err(EngineError::InvalidRequest);
+    }
+    let mut out = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(trimmed.as_bytes(), salt, &mut out)
+        .map_err(|_| EngineError::CryptoFailure)?;
+    Ok(out)
+}
+
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 pub fn encrypt_portable_backup(
     passphrase: &str,
     payload_json: &[u8],

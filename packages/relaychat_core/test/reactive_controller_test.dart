@@ -120,4 +120,122 @@ void main() {
     await controller.dispose();
     await gateway.close();
   });
+
+  test(
+      'QrCodeMatrix ISO 18004 encoder and v2 PIN lock, NIP-00/02/05/46/65, MLS device pair, voice notes, quarantine, and incoming calls',
+      () async {
+    // 1. Verify ISO/IEC 18004 QR Code matrix finder patterns across versions
+    final qrSmall = QrCodeMatrix.fromString('npub1relaychat');
+    expect(qrSmall.version, 1);
+    expect(qrSmall.size, 21);
+    expect(qrSmall.isDark(0, 0), isTrue);
+    expect(qrSmall.isDark(6, 6), isTrue);
+    expect(qrSmall.isDark(0, qrSmall.size - 1), isTrue);
+
+    final qrLarge = QrCodeMatrix.fromString('{"v":"relaychat.mesh.id.v1","k":"${'a' * 128}"}');
+    expect(qrLarge.version, greaterThan(4));
+    expect(qrLarge.isDark(0, 0), isTrue);
+
+    // 2. NIP-46 bunker connect + PIN lock & unlock
+    final gateway = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gateway);
+    await ctrl.initialize();
+
+    await ctrl.connectNip46Bunker(
+      bunkerUri: 'bunker://${'e' * 64}?relay=wss://relay.damus.io',
+      displayName: 'BunkerUser',
+    );
+    expect(ctrl.activeAccount!.isRemoteSigner, isTrue);
+
+    await ctrl.setPinCode('8426');
+    expect(ctrl.activeAccount!.hasPin, isTrue);
+    await ctrl.lockCurrentAccount();
+    expect(ctrl.isAccountLocked, isTrue);
+
+    await ctrl.unlockCurrentAccount('8426');
+    expect(ctrl.isAccountLocked, isFalse);
+
+    // 3. NIP-00, NIP-02, NIP-05, NIP-65, and MLS multi-device pairing
+    await ctrl.publishProfileMetadata(const ProfileMetadata(
+      name: 'alice',
+      displayName: 'Alice V2',
+      nip05: 'alice@relaychat.io',
+    ));
+    expect(ctrl.currentProfile!.nip05, 'alice@relaychat.io');
+
+    final nip05 = await ctrl.verifyNip05Identifier('alice@relaychat.io');
+    expect(nip05!.verified, isTrue);
+
+    await ctrl.publishNip65RelayPolicy(const [
+      RelayPolicyEntry(url: 'wss://relay.damus.io', read: true, write: true),
+    ]);
+    expect(ctrl.nip65Relays.length, 1);
+
+    final pairToken = await ctrl.exportMlsDevicePairing();
+    expect(pairToken, contains('relaychat.device.pair.v1'));
+    await ctrl.acceptMlsDevicePairing(pairToken!);
+    expect(ctrl.localDevices.length, greaterThanOrEqualTo(2));
+
+    // 4. Voice note send + remote attachment delete + courier opt-in
+    final dm = await ctrl.createConversation(
+      plane: 'relaymesh',
+      cryptoSuite: 'noise',
+      kind: 'direct',
+      title: 'Mesh Bob',
+      invitees: ['f' * 64],
+    );
+    await ctrl.sendVoiceNoteMessage(durationMs: 2200);
+    final vnMsg = ctrl.timelineFor(dm!.conversationId).single;
+    expect(vnMsg.attachments.single.isAudio, isTrue);
+
+    await ctrl.deleteRemoteAttachment(vnMsg.attachments.single.attachmentId);
+    expect(ctrl.timelineFor(dm.conversationId).single.attachments, isEmpty);
+
+    await ctrl.setMeshCourierOptIn(true);
+    expect(ctrl.mesh.courierEnabled, isTrue);
+
+    // 5. Quarantine resolution & incoming call ringing event
+    final peer = await gateway.upsertPeer(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      plane: 'relaymesh',
+      externalId: '9' * 64,
+      name: 'Suspicious Node',
+    );
+    await gateway.setPeerTrust(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      peerId: peer.peerId,
+      trust: 'quarantined',
+    );
+    await ctrl.refreshAll();
+    expect(ctrl.quarantinedPeers.length, 1);
+    await ctrl.resolveQuarantinedPeer(
+      peerId: peer.peerId,
+      reverifyAndTrust: true,
+    );
+    expect(ctrl.quarantinedPeers, isEmpty);
+
+    gateway.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 99,
+      type: 'callInviteReceived',
+      payload: {
+        'call_id': 'call-inc-1',
+        'conversation_id': dm.conversationId,
+        'sender_pubkey': 'f' * 64,
+        'video': false,
+        'invitation_capability': 'cap-inc-1',
+      },
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(ctrl.incomingCall?.callId, 'call-inc-1');
+    await ctrl.acceptIncomingCall();
+    expect(ctrl.incomingCall, isNull);
+    expect(ctrl.activeCall?.callId, 'call-inc-1');
+
+    await ctrl.dispose();
+    await gateway.close();
+  });
 }

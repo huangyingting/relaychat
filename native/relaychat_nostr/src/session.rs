@@ -43,6 +43,14 @@ pub enum EngineError {
     IdempotencyConflict,
     #[error("resource_limit")]
     ResourceLimit,
+    #[error("identity_changed")]
+    IdentityChanged,
+    #[error("account_locked")]
+    AccountLocked,
+    #[error("unsupported_capability")]
+    UnsupportedCapability,
+    #[error("permission_required")]
+    PermissionRequired,
 }
 
 #[derive(Clone, Deserialize)]

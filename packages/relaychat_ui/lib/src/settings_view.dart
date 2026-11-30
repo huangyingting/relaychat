@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'qr_code_view.dart';
 import 'store.dart';
 
 /// U13–U15 Multi-Account Vault, Relays/Blossom/Call Service Configuration,
@@ -27,6 +28,12 @@ class _SettingsViewState extends State<SettingsView> {
   late final TextEditingController _serviceCtrl;
   late final TextEditingController _callCtrl;
   final _backupPassCtrl = TextEditingController();
+  final _pinCtrl = TextEditingController();
+  final _profileDisplayCtrl = TextEditingController();
+  final _profileNip05Ctrl = TextEditingController();
+  final _profileAboutCtrl = TextEditingController();
+  final _pairAcceptCtrl = TextEditingController();
+  final _pushTokenCtrl = TextEditingController();
   String? _loadedForAccountId;
 
   @override
@@ -48,12 +55,19 @@ class _SettingsViewState extends State<SettingsView> {
     _serviceCtrl.dispose();
     _callCtrl.dispose();
     _backupPassCtrl.dispose();
+    _pinCtrl.dispose();
+    _profileDisplayCtrl.dispose();
+    _profileNip05Ctrl.dispose();
+    _profileAboutCtrl.dispose();
+    _pairAcceptCtrl.dispose();
+    _pushTokenCtrl.dispose();
     super.dispose();
   }
 
   void _syncFieldsFromStore() {
     final ctrl = widget.store.controller;
-    final acctId = ctrl.activeAccount?.accountId;
+    final acct = ctrl.activeAccount;
+    final acctId = acct?.accountId;
     if (_loadedForAccountId == acctId) return;
     _loadedForAccountId = acctId;
     final ep = ctrl.endpoints;
@@ -62,6 +76,8 @@ class _SettingsViewState extends State<SettingsView> {
     _blossomCtrl.text = ep.blossomUrl;
     _serviceCtrl.text = ep.serviceUrl;
     _callCtrl.text = ep.callUrl;
+    _profileDisplayCtrl.text = acct?.displayName ?? '';
+    _profileNip05Ctrl.text = acct?.nip05 ?? '';
   }
 
   List<String> _parseList(String raw) => raw
@@ -276,9 +292,339 @@ class _SettingsViewState extends State<SettingsView> {
                             icon: const Icon(Icons.vpn_key_outlined),
                             label: const Text('发布 OpenMLS KeyPackage'),
                           ),
+                          OutlinedButton.icon(
+                            key: const Key('settings-publish-nip65-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () {
+                                    final urls = _parseList(_relaysCtrl.text);
+                                    ctrl.publishNip65RelayPolicy([
+                                      for (final u in urls)
+                                        RelayPolicyEntry(
+                                          url: u,
+                                          read: true,
+                                          write: true,
+                                        ),
+                                    ]);
+                                  },
+                            icon: const Icon(Icons.route_outlined),
+                            label: const Text('发布 NIP-65 读写中继表'),
+                          ),
                         ],
                       ],
                     ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'PIN / 生物识别应用锁 (Argon2id Vault Lock)',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('settings-pin-input'),
+                            controller: _pinCtrl,
+                            obscureText: true,
+                            decoration: InputDecoration(
+                              labelText: acct.hasPin
+                                  ? '输入当前或新 PIN 口令'
+                                  : '设置应用锁 PIN 口令（推荐 ≥4 位）',
+                              border: const OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonal(
+                          key: const Key('settings-set-pin-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  final v = _pinCtrl.text.trim();
+                                  if (v.isEmpty) return;
+                                  _pinCtrl.clear();
+                                  await ctrl.setPinCode(v);
+                                },
+                          child: Text(acct.hasPin ? '更新 PIN' : '启用 PIN'),
+                        ),
+                        if (acct.hasPin) ...[
+                          const SizedBox(width: 8),
+                          OutlinedButton(
+                            key: const Key('settings-clear-pin-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () async {
+                                    final v = _pinCtrl.text.trim();
+                                    if (v.isEmpty) return;
+                                    _pinCtrl.clear();
+                                    await ctrl.clearPinCode(v);
+                                  },
+                            child: const Text('解除 PIN'),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton.icon(
+                            key: const Key('settings-lock-now-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : ctrl.lockCurrentAccount,
+                            icon: const Icon(Icons.lock_outline, size: 16),
+                            label: const Text('立即锁定'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (acct.isNostr) ...[
+              const SizedBox(height: 16),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'NIP-00 公开个人资料元数据 (kind 0)',
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              key: const Key('settings-profile-display-name'),
+                              controller: _profileDisplayCtrl,
+                              decoration: const InputDecoration(
+                                labelText: '昵称 (display_name)',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: TextField(
+                              key: const Key('settings-profile-nip05'),
+                              controller: _profileNip05Ctrl,
+                              decoration: const InputDecoration(
+                                labelText: 'NIP-05 标识 (user@domain.com)',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('settings-profile-about'),
+                        controller: _profileAboutCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '简介 (about)',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      FilledButton.tonalIcon(
+                        key: const Key('settings-publish-profile-btn'),
+                        onPressed: ctrl.busy
+                            ? null
+                            : () => ctrl.publishProfileMetadata(
+                                  ProfileMetadata(
+                                    name: _profileDisplayCtrl.text.trim(),
+                                    displayName:
+                                        _profileDisplayCtrl.text.trim(),
+                                    nip05: _profileNip05Ctrl.text.trim(),
+                                    about: _profileAboutCtrl.text.trim(),
+                                  ),
+                                ),
+                        icon: const Icon(Icons.badge_outlined),
+                        label: const Text('签名并发布 NIP-00 个人资料'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Marmot 多设备 MLS 配对与辅助推送服务',
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: ctrl.busy ? null : ctrl.refreshPairedDevices,
+                          icon: const Icon(Icons.devices_outlined, size: 18),
+                          label: const Text('刷新设备列表'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          key: const Key('settings-export-device-pair-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () => ctrl.exportMlsDevicePairing(),
+                          icon: const Icon(Icons.qr_code_2),
+                          label: const Text('生成新设备扫码配对码'),
+                        ),
+                        if (acct.isNostr &&
+                            _serviceCtrl.text.trim().isNotEmpty) ...[
+                          OutlinedButton.icon(
+                            key: const Key('settings-sync-prefs-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () => ctrl.saveSyncedPreferences({
+                                      'theme': 'system',
+                                      'courier_opt_in': ctrl.mesh.courierEnabled,
+                                    }),
+                            icon: const Icon(Icons.cloud_sync_outlined),
+                            label: const Text('同步加密偏好'),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('settings-submit-diag-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () => ctrl.submitDiagnosticBundle(
+                                      summary: 'RelayChat v2 client health ok',
+                                      entries: ['mesh=${ctrl.mesh.mode}'],
+                                    ),
+                            icon: const Icon(Icons.medical_information_outlined),
+                            label: const Text('上报脱敏诊断'),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (ctrl.lastDevicePairingToken != null) ...[
+                      const SizedBox(height: 12),
+                      Center(
+                        child: QrCodeView(
+                          key: const Key('device-pairing-qr-matrix'),
+                          data: ctrl.lastDevicePairingToken!,
+                          size: 200,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      SelectableText(
+                        ctrl.lastDevicePairingToken!,
+                        maxLines: 2,
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('settings-pair-token-input'),
+                            controller: _pairAcceptCtrl,
+                            decoration: const InputDecoration(
+                              labelText: '从另一台设备粘贴/扫码配对令牌',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonal(
+                          key: const Key('settings-accept-device-pair-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  final v = _pairAcceptCtrl.text.trim();
+                                  if (v.isEmpty) return;
+                                  _pairAcceptCtrl.clear();
+                                  await ctrl.acceptMlsDevicePairing(v);
+                                },
+                          child: const Text('配对设备'),
+                        ),
+                      ],
+                    ),
+                    if (ctrl.localDevices.isNotEmpty ||
+                        ctrl.serviceDevices.isNotEmpty) ...[
+                      const Divider(height: 20),
+                      for (final dev in [
+                        ...ctrl.localDevices,
+                        ...ctrl.serviceDevices,
+                      ])
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.smartphone_outlined),
+                          title: Text('${dev.label} (${dev.platform})'),
+                          subtitle: Text('ID: ${dev.deviceId}'),
+                          trailing: dev.current
+                              ? const Chip(label: Text('本机'))
+                              : IconButton(
+                                  tooltip: '吊销设备会话',
+                                  icon: const Icon(Icons.link_off),
+                                  onPressed: () =>
+                                      ctrl.revokeAuxiliaryDevice(dev.deviceId),
+                                ),
+                        ),
+                    ],
+                    if (acct.isNostr &&
+                        _serviceCtrl.text.trim().isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              key: const Key('settings-push-token-input'),
+                              controller: _pushTokenCtrl,
+                              decoration: const InputDecoration(
+                                labelText: '零明文唤醒推送令牌 (FCM / APNs / UnifiedPush)',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton(
+                            key: const Key('settings-register-push-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () {
+                                    final tok = _pushTokenCtrl.text.trim();
+                                    if (tok.isEmpty) return;
+                                    ctrl.registerPushToken(
+                                      deviceId: 'primary-device',
+                                      platform: 'fcm',
+                                      token: tok,
+                                    );
+                                  },
+                            child: const Text('注册推送'),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),

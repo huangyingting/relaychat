@@ -34,6 +34,24 @@ pub struct CallSessionViewDto {
     pub join_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallSignalPayload {
+    pub relaychat_call_signal: u8,
+    pub action: String,
+    pub call_id: String,
+    pub conversation_id: String,
+    pub video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfu_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_secret_b64: Option<String>,
+    pub revision: u64,
+    pub key_epoch: u64,
+    pub sender_pubkey: String,
+}
+
 struct ActiveCallState {
     view: CallSessionViewDto,
     media_secret: [u8; 32],
@@ -440,6 +458,311 @@ impl CallSubsystem {
             return Vec::new();
         };
         guard.values().map(|s| s.view.clone()).collect()
+    }
+
+    pub fn get_call(&self, call_id: &str) -> Result<CallSessionViewDto, EngineError> {
+        let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        guard
+            .get(call_id)
+            .map(|s| s.view.clone())
+            .ok_or(EngineError::InvalidRequest)
+    }
+
+    /// Builds an E2EE call signaling payload (`invite` / `ringing` / `accept` / `reject` / `busy` / `hangup` / `rekey`)
+    /// to be delivered inside NIP-17 Gift Wrap, OpenMLS `kind 445`, or Mesh Noise ciphertext.
+    pub fn build_call_signal(
+        &self,
+        call_id: &str,
+        action: &str,
+        sender_pubkey: &str,
+    ) -> Result<CallSignalPayload, EngineError> {
+        let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
+        let include_secret = matches!(action, "invite" | "rekey");
+        Ok(CallSignalPayload {
+            relaychat_call_signal: 1,
+            action: action.to_owned(),
+            call_id: st.view.call_id.clone(),
+            conversation_id: st.view.conversation_id.clone(),
+            video: st.view.camera_enabled,
+            sfu_url: st.view.sfu_url.clone(),
+            invitation_capability: if action == "invite" {
+                st.view.invitation_capability.clone()
+            } else {
+                None
+            },
+            media_secret_b64: include_secret.then(|| BASE64_STD.encode(st.media_secret)),
+            revision: st.view.revision,
+            key_epoch: st.view.key_epoch,
+            sender_pubkey: sender_pubkey.to_owned(),
+        })
+    }
+
+    /// Processes an authenticated inbound E2EE call signal (`invite`, `ringing`, `accept`, `reject`, `busy`, `hangup`, `rekey`).
+    pub fn ingest_call_signal(
+        &self,
+        signal: &CallSignalPayload,
+        override_conversation_id: Option<&str>,
+    ) -> Result<CallSessionViewDto, EngineError> {
+        if signal.relaychat_call_signal != 1 {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        let conv_id = override_conversation_id
+            .unwrap_or(&signal.conversation_id)
+            .to_owned();
+
+        match signal.action.as_str() {
+            "invite" => {
+                // If another call is already connected or dialing, keep existing call untouched and report busy view
+                let already_busy = guard.values().any(|c| {
+                    c.view.call_id != signal.call_id
+                        && matches!(c.view.state.as_str(), "connected" | "dialing")
+                });
+                let mut media_secret = random_bytes::<32>();
+                if let Some(ref sec_b64) = signal.media_secret_b64
+                    && let Ok(decoded) = BASE64_STD.decode(sec_b64.trim())
+                    && decoded.len() == 32
+                {
+                    media_secret.copy_from_slice(&decoded);
+                }
+                let initial_state = if already_busy { "busy" } else { "ringing" };
+                let view = CallSessionViewDto {
+                    call_id: signal.call_id.clone(),
+                    conversation_id: conv_id,
+                    state: initial_state.into(),
+                    media_e2ee: true,
+                    muted: false,
+                    camera_enabled: signal.video,
+                    revision: signal.revision.max(1),
+                    key_epoch: signal.key_epoch.max(1),
+                    key_fingerprint: sha256_hex(&media_secret),
+                    participant_id: None,
+                    invitation_capability: signal.invitation_capability.clone(),
+                    sfu_url: signal.sfu_url.clone(),
+                    join_token: None,
+                };
+                if !already_busy {
+                    guard.insert(
+                        signal.call_id.clone(),
+                        ActiveCallState {
+                            view: view.clone(),
+                            media_secret,
+                        },
+                    );
+                }
+                Ok(view)
+            }
+            "ringing" => {
+                let st = guard
+                    .get_mut(&signal.call_id)
+                    .ok_or(EngineError::InvalidRequest)?;
+                if st.view.state == "dialing" {
+                    st.view.state = "ringing".into();
+                }
+                Ok(st.view.clone())
+            }
+            "accept" => {
+                let st = guard
+                    .get_mut(&signal.call_id)
+                    .ok_or(EngineError::InvalidRequest)?;
+                st.view.state = "connected".into();
+                st.view.revision = st.view.revision.max(signal.revision);
+                Ok(st.view.clone())
+            }
+            "reject" | "busy" | "hangup" => {
+                if let Some(mut st) = guard.remove(&signal.call_id) {
+                    st.view.state = match signal.action.as_str() {
+                        "reject" => "rejected".into(),
+                        "busy" => "busy".into(),
+                        _ => "ended".into(),
+                    };
+                    Ok(st.view)
+                } else {
+                    Ok(CallSessionViewDto {
+                        call_id: signal.call_id.clone(),
+                        conversation_id: conv_id,
+                        state: "ended".into(),
+                        media_e2ee: true,
+                        muted: false,
+                        camera_enabled: false,
+                        revision: signal.revision,
+                        key_epoch: signal.key_epoch,
+                        key_fingerprint: String::new(),
+                        participant_id: None,
+                        invitation_capability: None,
+                        sfu_url: None,
+                        join_token: None,
+                    })
+                }
+            }
+            "rekey" => {
+                let st = guard
+                    .get_mut(&signal.call_id)
+                    .ok_or(EngineError::InvalidRequest)?;
+                if let Some(ref sec_b64) = signal.media_secret_b64 {
+                    let decoded = BASE64_STD
+                        .decode(sec_b64.trim())
+                        .map_err(|_| EngineError::InvalidRequest)?;
+                    if decoded.len() != 32 {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    st.media_secret.copy_from_slice(&decoded);
+                    st.view.key_epoch = signal.key_epoch.max(st.view.key_epoch + 1);
+                    st.view.revision = signal.revision.max(st.view.revision);
+                    st.view.key_fingerprint = sha256_hex(&st.media_secret);
+                }
+                Ok(st.view.clone())
+            }
+            _ => Err(EngineError::InvalidRequest),
+        }
+    }
+
+    pub fn reject_or_busy_call(
+        &self,
+        call_id: &str,
+        busy: bool,
+    ) -> Result<CallSessionViewDto, EngineError> {
+        let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
+        st.view.state = if busy {
+            "busy".into()
+        } else {
+            "rejected".into()
+        };
+        Ok(st.view)
+    }
+
+    /// Updates call membership via `PATCH /v1/calls/{call_id}` (optimistic revision CAS)
+    /// and automatically ratchets the client-held E2EE media key epoch.
+    pub async fn update_call_membership(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        call_id: &str,
+        add_participants: &[String],
+        remove_participants: &[String],
+    ) -> Result<CallSessionViewDto, EngineError> {
+        let (current_rev, current_epoch) = {
+            let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+            let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
+            (st.view.revision, st.view.key_epoch)
+        };
+        let secrets = store.load_account_secrets(account_id)?;
+        let endpoints = store.get_endpoints(account_id)?;
+        let mut new_rev = current_rev + 1;
+        let next_epoch = current_epoch.max(1) + 1;
+        let fresh_cap = BASE64_URL.encode(random_bytes::<32>());
+        let fresh_cap_digest = sha256_hex(fresh_cap.as_bytes());
+        let mut new_cap: Option<String> = Some(fresh_cap);
+
+        if !endpoints.call_url.trim().is_empty()
+            && let Some(keys) = secrets.nostr_keys()?
+        {
+            let base = endpoints.call_url.trim().trim_end_matches('/');
+            let mut http_builder = reqwest::Client::builder();
+            if base.contains("127.0.0.1") || base.contains("localhost") {
+                http_builder = http_builder.no_proxy();
+            }
+            let http = http_builder
+                .build()
+                .map_err(|_| EngineError::RelayRejected)?;
+
+            // Fetch current call state (`invitees`, `revision`) first.
+            let get_url = format!("{base}/v1/calls/{call_id}");
+            let get_auth = build_nip98_authorization(&keys, &get_url, "GET", b"")?;
+            let get_resp = http
+                .get(&get_url)
+                .header("Authorization", get_auth)
+                .send()
+                .await
+                .map_err(|_| EngineError::RelayRejected)?;
+            if !get_resp.status().is_success() {
+                return Err(EngineError::RelayRejected);
+            }
+            let call_json: serde_json::Value = get_resp
+                .json()
+                .await
+                .map_err(|_| EngineError::RelayRejected)?;
+            let server_rev = call_json
+                .get("revision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(current_rev);
+
+            let mut invitees: Vec<String> = call_json
+                .get("invitees")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for p in add_participants {
+                let norm = p.trim().to_ascii_lowercase();
+                if norm.len() == 64
+                    && norm.chars().all(|c| c.is_ascii_hexdigit())
+                    && !invitees.contains(&norm)
+                {
+                    invitees.push(norm);
+                }
+            }
+            for rem in remove_participants {
+                let norm = rem.trim().to_ascii_lowercase();
+                invitees.retain(|x| x != &norm);
+            }
+            if invitees.is_empty() {
+                invitees.push(keys.public_key().to_hex());
+            }
+            invitees.sort();
+            invitees.dedup();
+            invitees.truncate(31);
+
+            let patch_url = format!("{base}/v1/calls/{call_id}");
+            let body = serde_json::to_vec(&serde_json::json!({
+                "invitees": invitees,
+                "join_capability_digest": fresh_cap_digest,
+                "key_epoch": next_epoch,
+            }))
+            .map_err(|_| EngineError::CryptoFailure)?;
+            let auth = build_nip98_authorization(&keys, &patch_url, "PATCH", &body)?;
+            let resp = http
+                .patch(&patch_url)
+                .header("Authorization", auth)
+                .header("If-Match", format!("\"{server_rev}\""))
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .map_err(|_| EngineError::RelayRejected)?;
+            if resp.status().as_u16() == 412 {
+                return Err(EngineError::IdempotencyConflict);
+            }
+            if !resp.status().is_success() {
+                return Err(EngineError::RelayRejected);
+            }
+            let json: serde_json::Value =
+                resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+            new_rev = json
+                .get("revision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(server_rev + 1);
+            if let Some(cap) = json.get("invitation_capability").and_then(|v| v.as_str()) {
+                new_cap = Some(cap.to_owned());
+            }
+        }
+
+        let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
+        let next = derive_subkey(&st.media_secret, b"relaychat-media-ratchet-v1")?;
+        st.media_secret.copy_from_slice(next.as_ref());
+        st.view.revision = new_rev;
+        st.view.key_epoch += 1;
+        st.view.key_fingerprint = sha256_hex(&st.media_secret);
+        if let Some(cap) = new_cap {
+            st.view.invitation_capability = Some(cap);
+        }
+        Ok(st.view.clone())
     }
 }
 

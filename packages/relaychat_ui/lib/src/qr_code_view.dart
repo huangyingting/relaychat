@@ -1,0 +1,164 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:relaychat_core/relaychat_core.dart';
+
+import 'store.dart';
+
+/// Pure-Dart ISO/IEC 18004 QR Code widget rendered via [CustomPaint].
+class QrCodeView extends StatelessWidget {
+  const QrCodeView({
+    super.key,
+    required this.data,
+    this.size = 200,
+    this.quietZoneModules = 3,
+  });
+
+  final String data;
+  final double size;
+  final int quietZoneModules;
+
+  @override
+  Widget build(BuildContext context) {
+    QrCodeMatrix? matrix;
+    try {
+      if (data.isNotEmpty) {
+        matrix = QrCodeMatrix.fromString(data);
+      }
+    } catch (_) {
+      matrix = null;
+    }
+
+    if (matrix == null) {
+      return Container(
+        width: size,
+        height: size,
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Text(
+          '载荷超过单张 QR 容量，请复制文本传输',
+          textAlign: TextAlign.center,
+        ),
+      );
+    }
+
+    return Container(
+      width: size,
+      height: size,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFFFFF),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: Theme.of(context).colorScheme.outlineVariant,
+        ),
+      ),
+      child: CustomPaint(
+        key: const Key('rendered-qr-custom-paint'),
+        size: Size.square(size - 16),
+        painter: _QrMatrixPainter(
+          matrix: matrix,
+          quietZone: quietZoneModules,
+        ),
+      ),
+    );
+  }
+}
+
+class _QrMatrixPainter extends CustomPainter {
+  const _QrMatrixPainter({
+    required this.matrix,
+    required this.quietZone,
+  });
+
+  final QrCodeMatrix matrix;
+  final int quietZone;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final total = matrix.size + quietZone * 2;
+    final cell = size.shortestSide / total;
+    final bgPaint = Paint()..color = const Color(0xFFFFFFFF);
+    final fgPaint = Paint()
+      ..color = const Color(0xFF000000)
+      ..style = PaintingStyle.fill;
+
+    canvas.drawRect(Offset.zero & size, bgPaint);
+
+    for (var r = 0; r < matrix.size; r++) {
+      for (var c = 0; c < matrix.size; c++) {
+        if (matrix.isDark(r, c)) {
+          final rect = Rect.fromLTWH(
+            (c + quietZone) * cell,
+            (r + quietZone) * cell,
+            cell + 0.35,
+            cell + 0.35,
+          );
+          canvas.drawRect(rect, fgPaint);
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _QrMatrixPainter oldDelegate) =>
+      oldDelegate.matrix != matrix || oldDelegate.quietZone != quietZone;
+}
+
+/// Opens native camera QR scanner when available or allows pasting QR payload.
+Future<String?> showQrScannerOrPasteDialog({
+  required BuildContext context,
+  required RelayChatStore store,
+  required String title,
+  String hintText = '粘贴扫描到的二维码载荷…',
+}) async {
+  final scanned = await store.mediaBridge.scanQrCode();
+  if (scanned != null && scanned.trim().isNotEmpty) {
+    return scanned.trim();
+  }
+  if (!context.mounted) return null;
+
+  final textCtrl = TextEditingController();
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('当前桌面环境未接入摄像头扫码器，可直接粘贴二维码数据：'),
+            const SizedBox(height: 12),
+            TextField(
+              controller: textCtrl,
+              minLines: 2,
+              maxLines: 5,
+              decoration: InputDecoration(
+                hintText: hintText,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('确认导入'),
+        ),
+      ],
+    ),
+  );
+  final value = textCtrl.text.trim();
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  textCtrl.dispose();
+  if (ok == true && value.isNotEmpty) return value;
+  return null;
+}

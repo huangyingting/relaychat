@@ -17,20 +17,34 @@ use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::aux_client::{
+    aux_delete_push_registration, aux_get_preferences, aux_list_devices, aux_put_preferences,
+    aux_refresh_session, aux_rename_device, aux_revoke_current_session, aux_revoke_device,
+    aux_submit_diagnostics, aux_upsert_push_registration,
+};
+use crate::bitchat_wire::{BITCHAT_MAX_CONTENT_UTF8_BYTES, BitchatWirePacket};
 use crate::calls::{
-    CallSessionViewDto, CallSubsystem, fetch_bootstrap_relays, register_device_with_auxiliary,
+    CallSessionViewDto, CallSignalPayload, CallSubsystem, fetch_bootstrap_relays,
+    register_device_with_auxiliary,
 };
 use crate::media::{
-    MAX_ATTACHMENT_BYTES, build_nip17_kind15_tags, download_and_decrypt_attachment,
-    encrypt_and_upload_attachment, message_kind_for_mime, parse_nip17_kind15_rumor,
+    MAX_ATTACHMENT_BYTES, build_nip17_kind15_tags, delete_attachment_everywhere,
+    download_and_decrypt_attachment, encrypt_and_upload_attachment, infer_mime_type,
+    message_kind_for_mime, parse_nip17_kind15_rumor, write_voice_note_wav,
 };
 use crate::mesh::{
-    BITCHAT_MAX_FRAME_BYTES, DEFAULT_GATT_MTU_PAYLOAD, MeshIngestOutcome, MeshStatusDto,
-    MeshSubsystem,
+    BITCHAT_MAX_FRAME_BYTES, DEFAULT_GATT_MTU_PAYLOAD, MAX_OFFLINE_ATTACHMENT_BYTES,
+    MeshIngestOutcome, MeshStatusDto, MeshSubsystem,
 };
 use crate::mls::{
     KIND_MLS_GROUP_MESSAGE, KIND_MLS_KEYPACKAGE, KIND_MLS_WELCOME_RUMOR, MarmotApplicationPayload,
     MarmotEngine, MarmotWelcomeEnvelope, ProcessedMarmotOutcome,
+};
+use crate::nostr_ext::{
+    ContactEntryDto, ProfileMetadataDto, RelayPolicyEntryDto, build_kind0_metadata_event,
+    build_kind3_contacts_event, build_kind10002_relay_list_event, nip46_connect_bunker,
+    nip46_sign_unsigned_event, parse_kind0_metadata_event, parse_kind3_contacts_event,
+    parse_kind10002_relay_list_event, verify_nip05_identifier,
 };
 use crate::session::{EngineError, parse_peer};
 use crate::store::{
@@ -168,6 +182,7 @@ pub struct RelayChatEngine {
     events: Arc<EventBus>,
     nostr_runtimes: RwLock<HashMap<String, ActiveNostrRuntime>>,
     mesh_udp_runtimes: RwLock<HashMap<String, ActiveMeshUdpRuntime>>,
+    mesh_tx_lock: tokio::sync::Mutex<()>,
 }
 
 impl RelayChatEngine {
@@ -187,6 +202,7 @@ impl RelayChatEngine {
             events: Arc::new(EventBus::new()),
             nostr_runtimes: RwLock::new(HashMap::new()),
             mesh_udp_runtimes: RwLock::new(HashMap::new()),
+            mesh_tx_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -208,6 +224,9 @@ impl RelayChatEngine {
         account_id: &str,
         expected_generation: Option<u64>,
     ) -> Result<AccountView, EngineError> {
+        if self.store.is_account_locked(account_id) {
+            return Err(EngineError::AccountLocked);
+        }
         let acct = self.store.get_account(account_id)?;
         if let Some(exp) = expected_generation
             && exp != acct.session_generation
@@ -215,6 +234,78 @@ impl RelayChatEngine {
             return Err(EngineError::SessionClosed);
         }
         Ok(acct)
+    }
+
+    pub fn set_account_pin(&self, account_id: &str, pin: &str) -> Result<AccountView, EngineError> {
+        self.store.set_account_pin(account_id, pin)?;
+        let acct = self.store.get_account(account_id)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "accountState",
+            json!({"state": "pin_configured", "account": &acct}),
+        );
+        Ok(acct)
+    }
+
+    pub fn clear_account_pin(
+        &self,
+        account_id: &str,
+        current_pin: &str,
+    ) -> Result<AccountView, EngineError> {
+        self.store.clear_account_pin(account_id, current_pin)?;
+        let acct = self.store.get_account(account_id)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "accountState",
+            json!({"state": "pin_cleared", "account": &acct}),
+        );
+        Ok(acct)
+    }
+
+    pub fn lock_account(&self, account_id: &str) -> Result<AccountView, EngineError> {
+        self.store.lock_account(account_id)?;
+        let acct = self.store.get_account(account_id)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "accountState",
+            json!({"state": "locked", "account": &acct}),
+        );
+        Ok(acct)
+    }
+
+    pub fn unlock_account(&self, account_id: &str, pin: &str) -> Result<AccountView, EngineError> {
+        let acct = self.store.unlock_account(account_id, Some(pin))?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "accountState",
+            json!({"state": "unlocked", "account": &acct}),
+        );
+        Ok(acct)
+    }
+
+    pub async fn connect_nip46_account(
+        self: &Arc<Self>,
+        bunker_uri: &str,
+        display_name: Option<&str>,
+        mut endpoints: EndpointConfig,
+    ) -> Result<AccountView, EngineError> {
+        let (remote_user_pk_hex, client_secret_hex, relays) =
+            nip46_connect_bunker(bunker_uri).await?;
+        if endpoints.relays.is_empty() {
+            endpoints.relays = relays;
+        }
+        let acct = self.store.import_nip46_bunker_account(
+            &remote_user_pk_hex,
+            bunker_uri,
+            &client_secret_hex,
+            display_name,
+            endpoints,
+        )?;
+        self.activate_account(&acct.account_id).await
     }
 
     pub async fn wait_events(
@@ -236,14 +327,21 @@ impl RelayChatEngine {
                 authenticated: has_nostr,
                 features: if has_nostr {
                     vec![
+                        "nip00_profile".into(),
+                        "nip02_contacts".into(),
+                        "nip05_dns".into(),
                         "nip17_dm".into(),
                         "nip28_public_channel".into(),
+                        "nip46_remote_signer".into(),
+                        "nip65_relay_list".into(),
                         "reactions".into(),
                         "replies".into(),
                         "edit".into(),
                         "redact".into(),
+                        "read_receipts".into(),
                         "disappearing_ttl".into(),
                         "blossom_e2ee_attachments".into(),
+                        "voice_notes".into(),
                         "calls_e2ee".into(),
                     ]
                 } else {
@@ -259,10 +357,14 @@ impl RelayChatEngine {
                     vec![
                         "openmls_rfc9420".into(),
                         "member_add_remove_ratchet".into(),
+                        "device_pairing".into(),
                         "replies".into(),
                         "reactions".into(),
+                        "read_receipts".into(),
                         "blossom_e2ee_attachments".into(),
+                        "voice_notes".into(),
                         "disappearing_ttl".into(),
+                        "calls_e2ee".into(),
                     ]
                 } else {
                     vec![]
@@ -274,21 +376,31 @@ impl RelayChatEngine {
                 plane: "relaymesh".into(),
                 authenticated: true,
                 features: vec![
+                    "rcm1_binary_frame".into(),
                     "noise_xx_direct".into(),
                     "ed25519_public_channel".into(),
-                    "gatt_mtu_fragmentation".into(),
+                    "gatt_mtu_fragmentation_64kib".into(),
                     "multihop_3".into(),
                     "store_and_forward_courier".into(),
+                    "courier_opt_in".into(),
+                    "offline_inline_attachments".into(),
+                    "voice_notes".into(),
+                    "read_receipts".into(),
                     "qr_verification".into(),
                 ],
                 max_text_utf8_bytes: RELAYMESH_MAX_TEXT_BYTES,
-                max_attachment_bytes: 0,
+                max_attachment_bytes: MAX_OFFLINE_ATTACHMENT_BYTES as u64,
             },
             CapabilitySetDto {
                 plane: "bitchat".into(),
                 authenticated: true,
-                features: vec!["public_255b_compat".into(), "ed25519_signed".into()],
-                max_text_utf8_bytes: BITCHAT_MAX_FRAME_BYTES - 117,
+                features: vec![
+                    "bitchat_v1_binary_tlv".into(),
+                    "public_255b_compat".into(),
+                    "noise_private_255b".into(),
+                    "ed25519_signed".into(),
+                ],
+                max_text_utf8_bytes: BITCHAT_MAX_CONTENT_UTF8_BYTES,
                 max_attachment_bytes: 0,
             },
         ]
@@ -363,9 +475,23 @@ impl RelayChatEngine {
                 return Ok((existing.client.clone(), existing.keys.clone()));
             }
         }
+        let acct = self.store.get_account(account_id)?;
         let secrets = self.store.load_account_secrets(account_id)?;
-        let keys = secrets.nostr_keys()?.ok_or(EngineError::InvalidRequest)?;
-        let my_pubkey = keys.public_key();
+        let keys = match secrets.nostr_keys()? {
+            Some(k) => k,
+            None => {
+                // NIP-46 bunker account: use dedicated NIP-46 client key for WebSocket transport
+                if let Some(ref csec) = secrets.nip46_client_secret_hex {
+                    Keys::new(SecretKey::from_hex(csec).map_err(|_| EngineError::CryptoFailure)?)
+                } else {
+                    return Err(EngineError::InvalidRequest);
+                }
+            }
+        };
+        let my_pubkey = match &acct.nostr_public_key {
+            Some(hex_pk) => PublicKey::from_hex(hex_pk).map_err(|_| EngineError::CryptoFailure)?,
+            None => keys.public_key(),
+        };
         let client = Client::builder()
             .authenticator(SignerAuthenticator::new(keys.clone()))
             .build();
@@ -407,20 +533,36 @@ impl RelayChatEngine {
             )
             .await;
 
-        // Publish NIP-17 DM relay list (`kind 10050`) if dm_relays configured
-        if !endpoints.dm_relays.is_empty() {
-            let mut tags = Vec::new();
-            for r in &endpoints.dm_relays {
-                if let Ok(t) = Tag::parse(["relay", r]) {
-                    tags.push(t);
+        // Publish NIP-17 DM relay list (`kind 10050`) + NIP-65 relay list (`kind 10002`) when local keys exist
+        if secrets.nostr_secret_hex.is_some() {
+            if !endpoints.dm_relays.is_empty() {
+                let mut tags = Vec::new();
+                for r in &endpoints.dm_relays {
+                    if let Ok(t) = Tag::parse(["relay", r]) {
+                        tags.push(t);
+                    }
+                }
+                if !tags.is_empty()
+                    && let Ok(ev) = EventBuilder::new(Kind::InboxRelays, "")
+                        .tags(tags)
+                        .finalize(&keys)
+                {
+                    let _ = client.send_event(&ev).await;
                 }
             }
-            if !tags.is_empty()
-                && let Ok(ev) = EventBuilder::new(Kind::InboxRelays, "")
-                    .tags(tags)
-                    .finalize(&keys)
-            {
-                let _ = client.send_event(&ev).await;
+            if !endpoints.relays.is_empty() {
+                let entries: Vec<RelayPolicyEntryDto> = endpoints
+                    .relays
+                    .iter()
+                    .map(|u| RelayPolicyEntryDto {
+                        url: u.clone(),
+                        read: true,
+                        write: true,
+                    })
+                    .collect();
+                if let Ok(ev) = build_kind10002_relay_list_event(&keys, &entries) {
+                    let _ = client.send_event(&ev).await;
+                }
             }
         }
 
@@ -489,7 +631,7 @@ impl RelayChatEngine {
     }
 
     async fn handle_inbound_nostr_event(
-        &self,
+        self: &Arc<Self>,
         account_id: &str,
         keys: &Keys,
         event: Event,
@@ -592,6 +734,12 @@ impl RelayChatEngine {
                             "operationChanged",
                             json!({"message_id": mid, "state": r_kind}),
                         );
+                        self.events.emit(
+                            account_id,
+                            acct.session_generation,
+                            "deliveryUpdated",
+                            json!({"message_id": mid, "peer": sender_hex, "state": r_kind}),
+                        );
                     }
                     return Ok(());
                 }
@@ -678,6 +826,19 @@ impl RelayChatEngine {
                         "timelineChanged",
                         json!({"conversation_id": conv.conversation_id, "message": refreshed}),
                     );
+                    return Ok(());
+                }
+
+                if let Some(sig) = try_parse_call_signal(&rumor.content) {
+                    if sender_hex != my_pubkey_hex {
+                        self.process_inbound_call_signal(
+                            account_id,
+                            acct.session_generation,
+                            &conv.conversation_id,
+                            &sig,
+                        )
+                        .await;
+                    }
                     return Ok(());
                 }
 
@@ -798,6 +959,49 @@ impl RelayChatEngine {
                             "timelineChanged",
                             json!({"conversation_id": conversation_id, "message": redacted}),
                         );
+                        return Ok(());
+                    }
+                    if payload.kind == "receipt"
+                        && let Some(ref target) = payload.target_id
+                    {
+                        let r_kind = if payload.text == "delivered" {
+                            "delivered"
+                        } else {
+                            "read"
+                        };
+                        if let Some(mid) = self.store.record_receipt(
+                            account_id,
+                            "marmot",
+                            target,
+                            &sender_nostr_pubkey,
+                            r_kind,
+                            "mls",
+                        )? {
+                            self.events.emit(
+                                account_id,
+                                acct.session_generation,
+                                "operationChanged",
+                                json!({"message_id": mid, "state": r_kind}),
+                            );
+                            self.events.emit(
+                                account_id,
+                                acct.session_generation,
+                                "deliveryUpdated",
+                                json!({"message_id": mid, "peer": sender_nostr_pubkey, "state": r_kind}),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if payload.kind == "call_signal"
+                        && let Some(sig) = try_parse_call_signal(&payload.text)
+                    {
+                        self.process_inbound_call_signal(
+                            account_id,
+                            acct.session_generation,
+                            &conversation_id,
+                            &sig,
+                        )
+                        .await;
                         return Ok(());
                     }
 
@@ -1109,6 +1313,14 @@ impl RelayChatEngine {
                     title.trim()
                 },
             ),
+            ("bitchat", "bitchat" | "noise", "direct") => {
+                let target_fp = invitees_or_peer
+                    .first()
+                    .ok_or(EngineError::InvalidRecipient)?;
+                self.store.upsert_conversation(
+                    account_id, "bitchat", target_fp, "bitchat", "direct", "private", title,
+                )
+            }
             _ => Err(EngineError::InvalidRequest),
         }
     }
@@ -1586,18 +1798,22 @@ impl RelayChatEngine {
                     trimmed,
                     expires_at_ms,
                 )?;
-                let (msg, packets) = self.mesh.send_private_direct_message(
-                    &self.store,
-                    account_id,
-                    &conv.external_id,
-                    client_id,
-                    trimmed,
-                    reply_to,
-                    expires_at_ms,
-                )?;
-                for pkt in &packets {
-                    self.broadcast_mesh_udp(account_id, pkt).await;
-                }
+                let msg = {
+                    let _tx_guard = self.mesh_tx_lock.lock().await;
+                    let (msg, packets) = self.mesh.send_private_direct_message(
+                        &self.store,
+                        account_id,
+                        &conv.external_id,
+                        client_id,
+                        trimmed,
+                        reply_to,
+                        expires_at_ms,
+                    )?;
+                    for pkt in &packets {
+                        self.broadcast_mesh_udp(account_id, pkt).await;
+                    }
+                    msg
+                };
                 self.store.record_outbox_attempt(
                     account_id,
                     &outbox.operation_id,
@@ -1677,13 +1893,60 @@ impl RelayChatEngine {
                     trimmed,
                     None,
                 )?;
-                let (msg, raw) = self.mesh.send_bitchat_compat_message(
+                let (msg, packets) = self.mesh.send_bitchat_compat_message(
                     &self.store,
                     account_id,
                     client_id,
                     trimmed,
                 )?;
-                self.broadcast_mesh_udp(account_id, &raw).await;
+                for pkt in &packets {
+                    self.broadcast_mesh_udp(account_id, pkt).await;
+                }
+                self.store.record_outbox_attempt(
+                    account_id,
+                    &outbox.operation_id,
+                    "carried",
+                    "accepted",
+                    msg.provider_event_id.as_deref(),
+                    None,
+                )?;
+                self.events.emit(
+                    account_id,
+                    acct.session_generation,
+                    "timelineChanged",
+                    json!({"conversation_id": conversation_id, "message": msg}),
+                );
+                Ok(OperationDto {
+                    operation_id: outbox.operation_id,
+                    client_id: client_id.to_owned(),
+                    state: "carried".into(),
+                    message_id: Some(msg.message_id),
+                    provider_event_id: msg.provider_event_id,
+                })
+            }
+            ("bitchat", "bitchat" | "noise") => {
+                let outbox = self.store.enqueue_or_load_outbox(
+                    account_id,
+                    "bitchat",
+                    conversation_id,
+                    client_id,
+                    trimmed,
+                    None,
+                )?;
+                let msg = {
+                    let _tx_guard = self.mesh_tx_lock.lock().await;
+                    let (msg, packets) = self.mesh.send_bitchat_private_message(
+                        &self.store,
+                        account_id,
+                        &conv.external_id,
+                        client_id,
+                        trimmed,
+                    )?;
+                    for pkt in &packets {
+                        self.broadcast_mesh_udp(account_id, pkt).await;
+                    }
+                    msg
+                };
                 self.store.record_outbox_attempt(
                     account_id,
                     &outbox.operation_id,
@@ -1912,6 +2175,62 @@ impl RelayChatEngine {
     ) -> Result<(OperationDto, AttachmentView), EngineError> {
         let acct = self.store.get_account(account_id)?;
         let conv = self.store.get_conversation(account_id, conversation_id)?;
+        if conv.plane == "relaymesh" && conv.crypto_suite == "noise" {
+            let p = Path::new(file_path);
+            let raw_bytes = std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?;
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment.bin");
+            let resolved_mime = infer_mime_type(p, mime_type);
+            let (msg, att_view) = {
+                let _tx_guard = self.mesh_tx_lock.lock().await;
+                let (msg, packets) = self.mesh.send_private_attachment(
+                    &self.store,
+                    account_id,
+                    &conv.external_id,
+                    client_id,
+                    None,
+                    fname,
+                    &resolved_mime,
+                    &raw_bytes,
+                    None,
+                    None,
+                    None,
+                )?;
+                let att_view = msg
+                    .attachments
+                    .first()
+                    .cloned()
+                    .ok_or(EngineError::CryptoFailure)?;
+                for pkt in &packets {
+                    self.broadcast_mesh_udp(account_id, pkt).await;
+                }
+                (msg, att_view)
+            };
+            self.events.emit(
+                account_id,
+                acct.session_generation,
+                "attachmentProgress",
+                json!({"attachment_id": att_view.attachment_id, "state": "available"}),
+            );
+            self.events.emit(
+                account_id,
+                acct.session_generation,
+                "timelineChanged",
+                json!({"conversation_id": conversation_id, "message": msg}),
+            );
+            return Ok((
+                OperationDto {
+                    operation_id: Uuid::new_v4().to_string(),
+                    client_id: client_id.to_owned(),
+                    state: "carried".into(),
+                    message_id: Some(msg.message_id),
+                    provider_event_id: None,
+                },
+                att_view,
+            ));
+        }
         if !matches!(conv.plane.as_str(), "nostr" | "marmot") {
             return Err(EngineError::InvalidRequest);
         }
@@ -2066,6 +2385,160 @@ impl RelayChatEngine {
         Ok(view)
     }
 
+    pub async fn delete_attachment(
+        &self,
+        account_id: &str,
+        attachment_id: &str,
+    ) -> Result<(), EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let secrets = self.store.load_account_secrets(account_id)?;
+        let keys = secrets.nostr_keys()?;
+        let endpoints = self.store.get_endpoints(account_id)?;
+        delete_attachment_everywhere(
+            &self.store,
+            account_id,
+            keys.as_ref(),
+            &endpoints.blossom_url,
+            attachment_id,
+        )
+        .await?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "attachmentProgress",
+            json!({"attachment_id": attachment_id, "state": "deleted"}),
+        );
+        Ok(())
+    }
+
+    pub async fn send_voice_note(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        client_id: &str,
+        pcm_or_wav: Option<Vec<u8>>,
+        sample_rate_hz: u32,
+        duration_ms: u64,
+    ) -> Result<(OperationDto, AttachmentView), EngineError> {
+        let voice_dir = self.store.data_dir().join("voice_staging").join(account_id);
+        let file_path = voice_dir.join(format!(
+            "voice_{}_{}.wav",
+            now_ms(),
+            &client_id[..client_id.len().min(12)]
+        ));
+        write_voice_note_wav(
+            &file_path,
+            pcm_or_wav.as_deref(),
+            sample_rate_hz,
+            duration_ms,
+        )?;
+        let path_str = file_path.to_string_lossy().into_owned();
+        let res = self
+            .send_encrypted_attachment(
+                account_id,
+                conversation_id,
+                client_id,
+                &path_str,
+                Some("audio/wav"),
+            )
+            .await;
+        let _ = std::fs::remove_file(&file_path);
+        res
+    }
+
+    pub async fn mark_message_read(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<(), EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let conv = self.store.get_conversation(account_id, conversation_id)?;
+        let msg = self.store.get_message(account_id, message_id)?;
+        let proof = match conv.plane.as_str() {
+            "nostr" => "nip59_seal",
+            "marmot" => "mls",
+            _ => "noise",
+        };
+        let me = acct
+            .nostr_public_key
+            .clone()
+            .unwrap_or_else(|| acct.mesh_fingerprint.clone());
+        let _ =
+            self.store
+                .record_receipt(account_id, &conv.plane, message_id, &me, "read", proof)?;
+
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let wire_target = msg
+            .provider_event_id
+            .clone()
+            .unwrap_or_else(|| message_id.to_owned());
+
+        match (conv.plane.as_str(), conv.crypto_suite.as_str()) {
+            ("nostr", "nip17") if !endpoints.relays.is_empty() => {
+                if let Some(ref my_hex) = acct.nostr_public_key
+                    && let Ok((client, keys)) =
+                        self.ensure_nostr_connected(account_id, &endpoints).await
+                    && let (Ok(my_pk), Ok(peer_pk)) = (
+                        PublicKey::from_hex(my_hex),
+                        PublicKey::from_hex(&conv.external_id),
+                    )
+                    && let Ok(rtag) = Tag::parse(["receipt", "read", &wire_target])
+                {
+                    let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "")
+                        .tags([Tag::public_key(peer_pk), rtag])
+                        .finalize_unsigned(my_pk);
+                    let _ = publish_gift_wrap(&client, &keys, peer_pk, rumor).await;
+                }
+            }
+            ("marmot", "marmot") if !endpoints.relays.is_empty() => {
+                if let Some(ref my_hex) = acct.nostr_public_key {
+                    let payload = MarmotApplicationPayload {
+                        client_id: Uuid::new_v4().to_string(),
+                        kind: "receipt".into(),
+                        text: "read".into(),
+                        reply_to: None,
+                        target_id: Some(wire_target),
+                        attachment: None,
+                        expires_at_ms: None,
+                        created_at_ms: now_ms(),
+                    };
+                    if let Ok((routing_id, cipher_b64, _)) = self.mls.encrypt_group_application(
+                        &self.store,
+                        account_id,
+                        my_hex,
+                        conversation_id,
+                        &payload,
+                    ) && let Ok((client, keys)) =
+                        self.ensure_nostr_connected(account_id, &endpoints).await
+                        && let Ok(h_tag) = Tag::parse(["h", &routing_id])
+                    {
+                        let _ = publish_signed(
+                            &client,
+                            &keys,
+                            EventBuilder::new(Kind::Custom(KIND_MLS_GROUP_MESSAGE), cipher_b64)
+                                .tag(h_tag),
+                        )
+                        .await;
+                    }
+                }
+            }
+            ("relaymesh", "noise") | ("bitchat", "bitchat" | "noise") => {
+                let _tx_guard = self.mesh_tx_lock.lock().await;
+                if let Ok(Some(pkt)) = self.mesh.send_read_receipt(
+                    &self.store,
+                    account_id,
+                    &conv.external_id,
+                    &wire_target,
+                ) {
+                    self.broadcast_mesh_udp(account_id, &pkt).await;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     // === Nearby Mesh Runtime (UDP local mesh bus + GATT frame ABI) ===
 
     pub async fn start_mesh(
@@ -2107,8 +2580,18 @@ impl RelayChatEngine {
                 let peers_rx = peers.clone();
                 let weak_engine = Arc::downgrade(self);
                 let aid = account_id.to_owned();
+                let (frame_tx, mut frame_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(u16, Vec<u8>)>();
+                let ingest_worker = tokio::spawn(async move {
+                    while let Some((src_port, frame_bytes)) = frame_rx.recv().await {
+                        let Some(engine) = weak_engine.upgrade() else {
+                            break;
+                        };
+                        let _ = engine.ingest_mesh_frame(&aid, src_port, &frame_bytes).await;
+                    }
+                });
                 let listener_task = tokio::spawn(async move {
-                    let mut buf = vec![0u8; 2048];
+                    let mut buf = vec![0u8; 4096];
                     loop {
                         let Ok((n, src_addr)) = sock_rx.recv_from(&mut buf).await else {
                             break;
@@ -2119,13 +2602,11 @@ impl RelayChatEngine {
                                 pw.push(src_addr);
                             }
                         }
-                        let Some(engine) = weak_engine.upgrade() else {
+                        if frame_tx.send((src_addr.port(), buf[..n].to_vec())).is_err() {
                             break;
-                        };
-                        let _ = engine
-                            .ingest_mesh_frame(&aid, src_addr.port(), &buf[..n])
-                            .await;
+                        }
                     }
+                    ingest_worker.abort();
                 });
                 map.insert(
                     account_id.to_owned(),
@@ -2203,19 +2684,27 @@ impl RelayChatEngine {
         if peers.is_empty() {
             return;
         }
-        if packet.len() <= BITCHAT_MAX_FRAME_BYTES && packet.starts_with(b"BCM1") {
+        if (packet.len() <= BITCHAT_MAX_FRAME_BYTES && packet.starts_with(b"BCM1"))
+            || (packet.len() <= 2048
+                && packet.first() == Some(&1)
+                && !packet.starts_with(b"RCM1")
+                && BitchatWirePacket::decode(packet).is_ok())
+        {
             for p in &peers {
                 let _ = socket.send_to(packet, p).await;
             }
             return;
         }
-        let seq = (now_ms() & 0xFFFF) as u16;
+        let seq = self.mesh.next_seq();
         if let Ok(frames) =
-            MeshSubsystem::fragment_gatt_packet(packet, seq.max(1), DEFAULT_GATT_MTU_PAYLOAD)
+            MeshSubsystem::fragment_gatt_packet(packet, seq, DEFAULT_GATT_MTU_PAYLOAD)
         {
-            for frame in frames {
+            for (idx, frame) in frames.iter().enumerate() {
                 for p in &peers {
-                    let _ = socket.send_to(&frame, p).await;
+                    let _ = socket.send_to(frame, p).await;
+                }
+                if idx % 16 == 15 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
             }
         }
@@ -2223,7 +2712,7 @@ impl RelayChatEngine {
 
     /// Entry point for BOTH local UDP mesh frames AND mobile BLE GATT characteristic writes!
     pub async fn ingest_mesh_frame(
-        &self,
+        self: &Arc<Self>,
         account_id: &str,
         source_tag: u16,
         frame: &[u8],
@@ -2232,17 +2721,40 @@ impl RelayChatEngine {
             return Ok(());
         };
         let acct = self.store.get_account(account_id)?;
+        let tx_guard = self.mesh_tx_lock.lock().await;
         let outcome = self
             .mesh
             .ingest_packet(&self.store, account_id, &complete_packet)?;
         match outcome {
-            MeshIngestOutcome::PeerDiscovered(peer) => {
+            MeshIngestOutcome::PeerDiscovered {
+                peer,
+                identity_changed,
+                relay_frames,
+            } => {
+                for pkt in relay_frames {
+                    self.broadcast_mesh_udp(account_id, &pkt).await;
+                }
+                drop(tx_guard);
                 self.events.emit(
                     account_id,
                     acct.session_generation,
                     "peerChanged",
-                    json!({"peer": peer}),
+                    json!({"peer": &peer, "identity_changed": identity_changed}),
                 );
+                self.events.emit(
+                    account_id,
+                    acct.session_generation,
+                    "peerDiscovered",
+                    json!({"peer": &peer}),
+                );
+                if identity_changed {
+                    self.events.emit(
+                        account_id,
+                        acct.session_generation,
+                        "identityChanged",
+                        json!({"peer": &peer, "quarantined": true}),
+                    );
+                }
             }
             MeshIngestOutcome::HandshakeProgress {
                 peer_fingerprint,
@@ -2251,6 +2763,7 @@ impl RelayChatEngine {
                 for pkt in outbound_frames {
                     self.broadcast_mesh_udp(account_id, &pkt).await;
                 }
+                drop(tx_guard);
                 self.events.emit(
                     account_id,
                     acct.session_generation,
@@ -2265,6 +2778,21 @@ impl RelayChatEngine {
                 for pkt in relay_frames {
                     self.broadcast_mesh_udp(account_id, &pkt).await;
                 }
+                drop(tx_guard);
+                if let Some(sig) = message
+                    .decrypted_body
+                    .as_deref()
+                    .and_then(try_parse_call_signal)
+                {
+                    self.process_inbound_call_signal(
+                        account_id,
+                        acct.session_generation,
+                        &message.conversation_id,
+                        &sig,
+                    )
+                    .await;
+                    return Ok(());
+                }
                 self.events.emit(
                     account_id,
                     acct.session_generation,
@@ -2275,20 +2803,31 @@ impl RelayChatEngine {
             MeshIngestOutcome::AckReceived {
                 message_id,
                 peer_fingerprint,
+                kind,
             } => {
+                drop(tx_guard);
                 self.events.emit(
                     account_id,
                     acct.session_generation,
                     "operationChanged",
-                    json!({"message_id": message_id, "peer": peer_fingerprint, "state": "delivered"}),
+                    json!({"message_id": &message_id, "peer": &peer_fingerprint, "state": &kind}),
+                );
+                self.events.emit(
+                    account_id,
+                    acct.session_generation,
+                    "deliveryUpdated",
+                    json!({"message_id": message_id, "peer": peer_fingerprint, "state": kind}),
                 );
             }
             MeshIngestOutcome::ForwardedOnly { relay_frames } => {
                 for pkt in relay_frames {
                     self.broadcast_mesh_udp(account_id, &pkt).await;
                 }
+                drop(tx_guard);
             }
-            MeshIngestOutcome::DuplicateOrIgnored => {}
+            MeshIngestOutcome::DuplicateOrIgnored => {
+                drop(tx_guard);
+            }
         }
         Ok(())
     }
@@ -2303,34 +2842,211 @@ impl RelayChatEngine {
 
     // === Calls & Auxiliary Services ===
 
+    async fn get_connected_nostr(&self, account_id: &str) -> Option<(Client, Keys)> {
+        let map = self.nostr_runtimes.read().await;
+        map.get(account_id)
+            .map(|existing| (existing.client.clone(), existing.keys.clone()))
+    }
+
+    async fn prewarm_nostr_for_conversation(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+    ) {
+        if let Ok(conv) = self.store.get_conversation(account_id, conversation_id)
+            && matches!(conv.plane.as_str(), "nostr" | "marmot")
+            && let Ok(endpoints) = self.store.get_endpoints(account_id)
+            && !endpoints.relays.is_empty()
+        {
+            let _ = self.ensure_nostr_connected(account_id, &endpoints).await;
+        }
+    }
+
+    async fn send_call_signal_to_conversation(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        signal: &CallSignalPayload,
+    ) {
+        let Ok(acct) = self.store.get_account(account_id) else {
+            return;
+        };
+        let Ok(conv) = self.store.get_conversation(account_id, conversation_id) else {
+            return;
+        };
+        let Ok(sig_json) = serde_json::to_string(signal) else {
+            return;
+        };
+        let encoded = format!("__relaychat_call_signal_v1__:{sig_json}");
+        let endpoints = self.store.get_endpoints(account_id).unwrap_or_default();
+
+        match (conv.plane.as_str(), conv.crypto_suite.as_str()) {
+            ("nostr", "nip17") if !endpoints.relays.is_empty() => {
+                if let Some(ref my_hex) = acct.nostr_public_key
+                    && let Some((client, keys)) = self.get_connected_nostr(account_id).await
+                    && let (Ok(my_pk), Ok(peer_pk)) = (
+                        PublicKey::from_hex(my_hex),
+                        PublicKey::from_hex(&conv.external_id),
+                    )
+                {
+                    let rumor = EventBuilder::new(Kind::PrivateDirectMessage, encoded)
+                        .tag(Tag::public_key(peer_pk))
+                        .finalize_unsigned(my_pk);
+                    let _ = publish_gift_wrap(&client, &keys, peer_pk, rumor).await;
+                }
+            }
+            ("marmot", "marmot") if !endpoints.relays.is_empty() => {
+                if let Some(ref my_hex) = acct.nostr_public_key {
+                    let payload = MarmotApplicationPayload {
+                        client_id: format!("call-sig-{}", Uuid::new_v4()),
+                        kind: "call_signal".into(),
+                        text: encoded,
+                        reply_to: None,
+                        target_id: None,
+                        attachment: None,
+                        expires_at_ms: None,
+                        created_at_ms: now_ms(),
+                    };
+                    if let Ok((routing_id, cipher_b64, _)) = self.mls.encrypt_group_application(
+                        &self.store,
+                        account_id,
+                        my_hex,
+                        conversation_id,
+                        &payload,
+                    ) && let Some((client, keys)) = self.get_connected_nostr(account_id).await
+                        && let Ok(h_tag) = Tag::parse(["h", &routing_id])
+                    {
+                        let _ = publish_signed(
+                            &client,
+                            &keys,
+                            EventBuilder::new(Kind::Custom(KIND_MLS_GROUP_MESSAGE), cipher_b64)
+                                .tag(h_tag),
+                        )
+                        .await;
+                    }
+                }
+            }
+            ("relaymesh", "noise") => {
+                let _tx_guard = self.mesh_tx_lock.lock().await;
+                if let Ok((_, packets)) = self.mesh.send_private_direct_message(
+                    &self.store,
+                    account_id,
+                    &conv.external_id,
+                    &format!("call-sig-{}", Uuid::new_v4()),
+                    &encoded,
+                    None,
+                    None,
+                ) {
+                    for pkt in &packets {
+                        self.broadcast_mesh_udp(account_id, pkt).await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn process_inbound_call_signal(
+        self: &Arc<Self>,
+        account_id: &str,
+        session_generation: u64,
+        conversation_id: &str,
+        signal: &CallSignalPayload,
+    ) {
+        let Ok(view) = self.calls.ingest_call_signal(signal, Some(conversation_id)) else {
+            return;
+        };
+        self.events.emit(
+            account_id,
+            session_generation,
+            "callState",
+            json!({"call": &view, "action": &signal.action, "sender": &signal.sender_pubkey}),
+        );
+        self.events.emit(
+            account_id,
+            session_generation,
+            "callStateChanged",
+            json!({"call": &view, "action": &signal.action, "sender": &signal.sender_pubkey}),
+        );
+        if signal.action == "invite" {
+            let me = self
+                .store
+                .get_account(account_id)
+                .ok()
+                .map(|a| a.nostr_public_key.unwrap_or(a.mesh_fingerprint))
+                .unwrap_or_default();
+            let auto_action = if view.state == "busy" {
+                "busy"
+            } else {
+                "ringing"
+            };
+            let reply = CallSignalPayload {
+                relaychat_call_signal: 1,
+                action: auto_action.into(),
+                call_id: signal.call_id.clone(),
+                conversation_id: conversation_id.to_owned(),
+                video: signal.video,
+                sfu_url: None,
+                invitation_capability: None,
+                media_secret_b64: None,
+                revision: view.revision,
+                key_epoch: view.key_epoch,
+                sender_pubkey: me,
+            };
+            self.send_call_signal_to_conversation(account_id, conversation_id, &reply)
+                .await;
+        }
+    }
+
     pub async fn start_call(
-        &self,
+        self: &Arc<Self>,
         account_id: &str,
         conversation_id: &str,
         video: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
         let acct = self.store.get_account(account_id)?;
+        self.prewarm_nostr_for_conversation(account_id, conversation_id)
+            .await;
         let view = self
             .calls
             .start_call(&self.store, account_id, conversation_id, video)
             .await?;
+        let sender = acct
+            .nostr_public_key
+            .clone()
+            .unwrap_or_else(|| acct.mesh_fingerprint.clone());
+        if let Ok(sig) = self
+            .calls
+            .build_call_signal(&view.call_id, "invite", &sender)
+        {
+            self.send_call_signal_to_conversation(account_id, conversation_id, &sig)
+                .await;
+        }
         self.events.emit(
             account_id,
             acct.session_generation,
             "callState",
             json!({"call": &view}),
         );
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "callStateChanged",
+            json!({"call": &view}),
+        );
         Ok(view)
     }
 
     pub async fn join_call(
-        &self,
+        self: &Arc<Self>,
         account_id: &str,
         call_id: &str,
         conversation_id: &str,
         invitation_capability: Option<&str>,
     ) -> Result<CallSessionViewDto, EngineError> {
         let acct = self.store.get_account(account_id)?;
+        self.prewarm_nostr_for_conversation(account_id, conversation_id)
+            .await;
         let view = self
             .calls
             .join_call(
@@ -2341,33 +3057,461 @@ impl RelayChatEngine {
                 invitation_capability,
             )
             .await?;
+        let sender = acct
+            .nostr_public_key
+            .clone()
+            .unwrap_or_else(|| acct.mesh_fingerprint.clone());
+        if let Ok(sig) = self.calls.build_call_signal(call_id, "accept", &sender) {
+            self.send_call_signal_to_conversation(account_id, conversation_id, &sig)
+                .await;
+        }
         self.events.emit(
             account_id,
             acct.session_generation,
             "callState",
+            json!({"call": &view}),
+        );
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "callStateChanged",
+            json!({"call": &view}),
+        );
+        Ok(view)
+    }
+
+    pub async fn reject_call(
+        self: &Arc<Self>,
+        account_id: &str,
+        call_id: &str,
+        busy: bool,
+    ) -> Result<CallSessionViewDto, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let sender = acct
+            .nostr_public_key
+            .clone()
+            .unwrap_or_else(|| acct.mesh_fingerprint.clone());
+        let sig_opt = self
+            .calls
+            .build_call_signal(call_id, if busy { "busy" } else { "reject" }, &sender)
+            .ok();
+        let view = self.calls.reject_or_busy_call(call_id, busy)?;
+        if let Some(sig) = sig_opt {
+            self.send_call_signal_to_conversation(account_id, &view.conversation_id, &sig)
+                .await;
+        }
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "callState",
+            json!({"call": &view}),
+        );
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "callStateChanged",
+            json!({"call": &view}),
+        );
+        Ok(view)
+    }
+
+    pub async fn update_call_membership(
+        self: &Arc<Self>,
+        account_id: &str,
+        call_id: &str,
+        add_participants: &[String],
+        remove_participants: &[String],
+    ) -> Result<CallSessionViewDto, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let view = self
+            .calls
+            .update_call_membership(
+                &self.store,
+                account_id,
+                call_id,
+                add_participants,
+                remove_participants,
+            )
+            .await?;
+        let sender = acct
+            .nostr_public_key
+            .clone()
+            .unwrap_or_else(|| acct.mesh_fingerprint.clone());
+        if let Ok(sig) = self.calls.build_call_signal(call_id, "rekey", &sender) {
+            self.send_call_signal_to_conversation(account_id, &view.conversation_id, &sig)
+                .await;
+        }
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "callState",
+            json!({"call": &view}),
+        );
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "callStateChanged",
             json!({"call": &view}),
         );
         Ok(view)
     }
 
     pub async fn end_call(
-        &self,
+        self: &Arc<Self>,
         account_id: &str,
         call_id: &str,
         end_for_all: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
         let acct = self.store.get_account(account_id)?;
+        let sender = acct
+            .nostr_public_key
+            .clone()
+            .unwrap_or_else(|| acct.mesh_fingerprint.clone());
+        let sig_opt = self
+            .calls
+            .build_call_signal(call_id, "hangup", &sender)
+            .ok();
         let view = self
             .calls
             .end_or_leave_call(&self.store, account_id, call_id, end_for_all)
             .await?;
+        if let Some(sig) = sig_opt {
+            self.send_call_signal_to_conversation(account_id, &view.conversation_id, &sig)
+                .await;
+        }
         self.events.emit(
             account_id,
             acct.session_generation,
             "callState",
             json!({"call": &view}),
         );
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "callStateChanged",
+            json!({"call": &view}),
+        );
         Ok(view)
+    }
+
+    // === NIP-00 / NIP-02 / NIP-05 / NIP-65 / NIP-46 & Device Pairing & Auxiliary API ===
+
+    pub async fn publish_profile(
+        self: &Arc<Self>,
+        account_id: &str,
+        profile: &ProfileMetadataDto,
+    ) -> Result<Value, EngineError> {
+        if let Some(name) = profile.display_name.as_deref().or(profile.name.as_deref())
+            && !name.trim().is_empty()
+        {
+            let _ = self.store.update_account_display_name(account_id, name);
+        }
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let secrets = self.store.load_account_secrets(account_id)?;
+        if endpoints.relays.is_empty() {
+            let _ = self.store.put_setting(
+                account_id,
+                "nostr.profile",
+                &serde_json::to_string(profile).unwrap_or_default(),
+            );
+            return Ok(json!({"state": "queued_local", "profile": profile}));
+        }
+        let (client, keys) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        if secrets.nostr_secret_hex.is_some() {
+            let ev = build_kind0_metadata_event(&keys, profile)?;
+            let out = client
+                .send_event(&ev)
+                .await
+                .map_err(|_| EngineError::RelayRejected)?;
+            if out.success.is_empty() {
+                return Err(EngineError::RelayRejected);
+            }
+            Ok(json!({"state": "published", "event_id": ev.id.to_hex(), "profile": profile}))
+        } else if let (Some(buri), Some(csec), Some(upk)) = (
+            &secrets.bunker_uri,
+            &secrets.nip46_client_secret_hex,
+            self.store.get_account(account_id)?.nostr_public_key,
+        ) {
+            let content =
+                serde_json::to_string(profile).map_err(|_| EngineError::InvalidRequest)?;
+            let unsigned = EventBuilder::new(Kind::Metadata, content).finalize_unsigned(
+                PublicKey::from_hex(&upk).map_err(|_| EngineError::CryptoFailure)?,
+            );
+            let signed = nip46_sign_unsigned_event(csec, buri, &unsigned.as_json()).await?;
+            let out = client
+                .send_event(&signed)
+                .await
+                .map_err(|_| EngineError::RelayRejected)?;
+            if out.success.is_empty() {
+                return Err(EngineError::RelayRejected);
+            }
+            Ok(
+                json!({"state": "published_nip46", "event_id": signed.id.to_hex(), "profile": profile}),
+            )
+        } else {
+            Err(EngineError::InvalidRequest)
+        }
+    }
+
+    pub async fn fetch_profile(
+        self: &Arc<Self>,
+        account_id: &str,
+        pubkey_or_npub: &str,
+    ) -> Result<ProfileMetadataDto, EngineError> {
+        let target_pk = parse_peer(pubkey_or_npub)?;
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let (client, _) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        let events = client
+            .fetch_events(
+                Filter::new()
+                    .author(target_pk)
+                    .kind(Kind::Metadata)
+                    .limit(5),
+            )
+            .timeout(Duration::from_secs(4))
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        let latest = events
+            .into_iter()
+            .max_by_key(|e| e.created_at)
+            .ok_or(EngineError::InvalidRecipient)?;
+        let profile = parse_kind0_metadata_event(&latest)?;
+        let display = profile.display_name.as_deref().or(profile.name.as_deref());
+        let _ = self.store.upsert_peer(
+            account_id,
+            "nostr",
+            &target_pk.to_hex(),
+            None,
+            display,
+            None,
+        );
+        Ok(profile)
+    }
+
+    pub async fn publish_contacts(
+        self: &Arc<Self>,
+        account_id: &str,
+    ) -> Result<Value, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let my_pk = acct.nostr_public_key.as_deref().unwrap_or("");
+        let peers = self.store.list_peers(account_id, Some("nostr"))?;
+        let contacts: Vec<ContactEntryDto> = peers
+            .into_iter()
+            .filter(|p| p.trust != "blocked" && p.external_id != my_pk)
+            .map(|p| ContactEntryDto {
+                pubkey: p.external_id,
+                relay_url: None,
+                petname: p.name,
+            })
+            .collect();
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let (client, keys) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        let ev = build_kind3_contacts_event(&keys, &contacts)?;
+        let out = client
+            .send_event(&ev)
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        if out.success.is_empty() {
+            return Err(EngineError::RelayRejected);
+        }
+        Ok(json!({"event_id": ev.id.to_hex(), "count": contacts.len()}))
+    }
+
+    pub async fn sync_contacts(
+        self: &Arc<Self>,
+        account_id: &str,
+    ) -> Result<Vec<PeerView>, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let my_hex = acct.nostr_public_key.ok_or(EngineError::InvalidRequest)?;
+        let my_pk = PublicKey::from_hex(&my_hex).map_err(|_| EngineError::CryptoFailure)?;
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let (client, _) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        let events = client
+            .fetch_events(Filter::new().author(my_pk).kind(Kind::ContactList).limit(5))
+            .timeout(Duration::from_secs(4))
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+            for entry in parse_kind3_contacts_event(&latest) {
+                let _ = self.store.upsert_peer(
+                    account_id,
+                    "nostr",
+                    &entry.pubkey,
+                    None,
+                    entry.petname.as_deref(),
+                    None,
+                );
+            }
+        }
+        self.store.list_peers(account_id, Some("nostr"))
+    }
+
+    pub async fn resolve_nip05_identity(&self, identifier: &str) -> Result<Value, EngineError> {
+        let v = verify_nip05_identifier(identifier, None, true).await?;
+        Ok(json!(v))
+    }
+
+    pub async fn publish_nip65_relays(
+        self: &Arc<Self>,
+        account_id: &str,
+        relays: &[RelayPolicyEntryDto],
+    ) -> Result<Value, EngineError> {
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let (client, keys) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        let ev = build_kind10002_relay_list_event(&keys, relays)?;
+        let out = client
+            .send_event(&ev)
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        if out.success.is_empty() {
+            return Err(EngineError::RelayRejected);
+        }
+        Ok(json!({"event_id": ev.id.to_hex()}))
+    }
+
+    pub async fn fetch_nip65_relays(
+        self: &Arc<Self>,
+        account_id: &str,
+        pubkey_or_npub: &str,
+    ) -> Result<Vec<RelayPolicyEntryDto>, EngineError> {
+        let pk = parse_peer(pubkey_or_npub)?;
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let (client, _) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        let events = client
+            .fetch_events(Filter::new().author(pk).kind(Kind::Custom(10002)).limit(5))
+            .timeout(Duration::from_secs(4))
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        let latest = events
+            .into_iter()
+            .max_by_key(|e| e.created_at)
+            .ok_or(EngineError::InvalidRecipient)?;
+        Ok(parse_kind10002_relay_list_event(&latest))
+    }
+
+    pub fn export_device_pairing(
+        &self,
+        account_id: &str,
+        include_account_keys: bool,
+    ) -> Result<Value, EngineError> {
+        let token =
+            self.mls
+                .export_device_pairing_bundle(&self.store, account_id, include_account_keys)?;
+        Ok(json!({"pairing_token": token}))
+    }
+
+    pub async fn accept_device_pairing(
+        self: &Arc<Self>,
+        existing_account_id: Option<&str>,
+        pairing_token: &str,
+    ) -> Result<Value, EngineError> {
+        let res = self.mls.accept_device_pairing_bundle(
+            &self.store,
+            existing_account_id,
+            pairing_token,
+        )?;
+        if existing_account_id.is_none()
+            && let Some(aid) = res.get("account_id").and_then(|v| v.as_str())
+        {
+            let _ = self.activate_account(aid).await;
+        }
+        Ok(res)
+    }
+
+    pub async fn aux_refresh_session(&self, account_id: &str) -> Result<Value, EngineError> {
+        aux_refresh_session(&self.store, account_id).await
+    }
+
+    pub async fn aux_revoke_current_session(&self, account_id: &str) -> Result<Value, EngineError> {
+        aux_revoke_current_session(&self.store, account_id).await?;
+        Ok(json!({"revoked": true}))
+    }
+
+    pub async fn aux_list_devices(&self, account_id: &str) -> Result<Value, EngineError> {
+        aux_list_devices(&self.store, account_id).await
+    }
+
+    pub async fn aux_rename_device(
+        &self,
+        account_id: &str,
+        device_id: &str,
+        label: &str,
+        expected_revision: u64,
+    ) -> Result<Value, EngineError> {
+        aux_rename_device(&self.store, account_id, device_id, label, expected_revision).await
+    }
+
+    pub async fn aux_revoke_device(
+        &self,
+        account_id: &str,
+        device_id: &str,
+    ) -> Result<Value, EngineError> {
+        aux_revoke_device(&self.store, account_id, device_id).await?;
+        Ok(json!({"revoked": true, "device_id": device_id}))
+    }
+
+    pub async fn aux_upsert_push(
+        &self,
+        account_id: &str,
+        device_id: &str,
+        platform: &str,
+        token: &str,
+    ) -> Result<Value, EngineError> {
+        let endpoints = self.store.get_endpoints(account_id).unwrap_or_default();
+        aux_upsert_push_registration(
+            &self.store,
+            account_id,
+            (!device_id.trim().is_empty()).then_some(device_id),
+            platform,
+            token,
+            true,
+            &endpoints.relays,
+        )
+        .await
+    }
+
+    pub async fn aux_delete_push(
+        &self,
+        account_id: &str,
+        device_id: &str,
+    ) -> Result<Value, EngineError> {
+        aux_delete_push_registration(
+            &self.store,
+            account_id,
+            (!device_id.trim().is_empty()).then_some(device_id),
+        )
+        .await?;
+        Ok(json!({"deleted": true, "device_id": device_id}))
+    }
+
+    pub async fn aux_get_preferences(&self, account_id: &str) -> Result<Value, EngineError> {
+        aux_get_preferences(&self.store, account_id).await
+    }
+
+    pub async fn aux_put_preferences(
+        &self,
+        account_id: &str,
+        expected_revision: u64,
+        preferences: &Value,
+    ) -> Result<Value, EngineError> {
+        aux_put_preferences(&self.store, account_id, expected_revision, preferences).await
+    }
+
+    pub async fn aux_submit_diagnostics(
+        &self,
+        account_id: &str,
+        summary: &str,
+        entries: &[String],
+    ) -> Result<Value, EngineError> {
+        aux_submit_diagnostics(
+            &self.store,
+            account_id,
+            "2.0.0",
+            std::env::consts::OS,
+            summary,
+            &json!({"entries": entries}),
+        )
+        .await
     }
 
     pub async fn register_device(
@@ -2556,4 +3700,19 @@ fn resolve_dm_counterparty(rumor: &UnsignedEvent, my_pubkey_hex: &str) -> Option
             .find(|p| p != my_pubkey_hex)
             .or(Some(sender))
     }
+}
+
+fn try_parse_call_signal(text: &str) -> Option<CallSignalPayload> {
+    let trimmed = text.trim();
+    let json_part = trimmed
+        .strip_prefix("__relaychat_call_signal_v1__:")
+        .or_else(|| {
+            if trimmed.starts_with('{') && trimmed.contains("\"relaychat_call_signal\"") {
+                Some(trimmed)
+            } else {
+                None
+            }
+        })?;
+    let sig: CallSignalPayload = serde_json::from_str(json_part).ok()?;
+    (sig.relaychat_call_signal == 1).then_some(sig)
 }

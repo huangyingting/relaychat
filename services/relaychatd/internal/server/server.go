@@ -43,8 +43,15 @@ var (
 type Config struct {
 	PublicBaseURL   string
 	SFUURL          string
+	LiveKitAPIURL   string
 	LiveKitAPIKey   string
 	LiveKitSecret   string
+	FCMEndpoint     string
+	FCMBearerToken  string
+	APNsEndpoint    string
+	APNsAuthToken   string
+	APNsTopic       string
+	HTTPClient      *http.Client
 	AtRestMasterKey [32]byte
 	BlobDir         string
 	BootstrapRelays []string
@@ -52,9 +59,10 @@ type Config struct {
 }
 
 type Server struct {
-	store *db.Store
-	cfg   Config
-	mux   *http.ServeMux
+	store      *db.Store
+	cfg        Config
+	httpClient *http.Client
+	mux        *http.ServeMux
 }
 
 func New(store *db.Store, cfg Config) (*Server, error) {
@@ -85,11 +93,16 @@ func New(store *db.Store, cfg Config) (*Server, error) {
 	if len(cfg.BootstrapRelays) == 0 {
 		cfg.BootstrapRelays = []string{"wss://relay.damus.io", "wss://nos.lol"}
 	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 5 * time.Second}
+	}
 
 	s := &Server{
-		store: store,
-		cfg:   cfg,
-		mux:   http.NewServeMux(),
+		store:      store,
+		cfg:        cfg,
+		httpClient: hc,
+		mux:        http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -120,6 +133,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/preferences", s.handleGetPreferences)
 	s.mux.HandleFunc("PUT /v1/preferences", s.handlePutPreferences)
 	s.mux.HandleFunc("POST /v1/diagnostics", s.handleDiagnostics)
+	s.mux.HandleFunc("POST /v1/push/wake", s.handleWakePush)
 
 	// Call Admission (api/relaychat-calls.openapi.yaml)
 	s.mux.HandleFunc("POST /v1/calls", s.handleCreateCall)
@@ -133,6 +147,7 @@ func (s *Server) registerRoutes() {
 	// Note: In Go net/http ServeMux, "GET /{sha256}" automatically serves both GET and HEAD.
 	s.mux.HandleFunc("HEAD /upload", s.handleBlossomPreflight)
 	s.mux.HandleFunc("PUT /upload", s.handleBlossomUpload)
+	s.mux.HandleFunc("PUT /{sha256}", s.handleBlossomUpload)
 	s.mux.HandleFunc("GET /{sha256}", s.handleBlossomGet)
 	s.mux.HandleFunc("DELETE /{sha256}", s.handleBlossomDelete)
 }
@@ -278,7 +293,7 @@ func (s *Server) requireBearerSession(r *http.Request) (*authSession, error) {
 	var sess authSession
 	var accessExpStr, refreshExpStr string
 	var sessRevoked, famRevoked, devRevoked, userDisabled sql.NullString
-	err := s.store.SQL.QueryRow(`
+	err := s.store.QueryRow(`
 		SELECT ss.session_id, ss.family_id, ss.user_id, ss.device_id, u.nostr_public_key,
 		       ss.access_expires_at, ss.refresh_expires_at,
 		       ss.revoked_at, sf.revoked_at, sd.revoked_at, u.disabled_at
@@ -310,7 +325,7 @@ func (s *Server) requireBearerSession(r *http.Request) (*authSession, error) {
 func (s *Server) checkServiceIdempotency(userID, deviceID, op, idemKey string, reqDigest [32]byte) (bool, int, []byte, error) {
 	var storedDigest, cipherBlob []byte
 	var status int
-	err := s.store.SQL.QueryRow(`
+	err := s.store.QueryRow(`
 		SELECT request_digest, response_cipher, response_status
 		FROM service_idempotency
 		WHERE user_id = ? AND device_id = ? AND operation = ? AND idempotency_key = ? AND expires_at > ?`,
@@ -340,11 +355,17 @@ func (s *Server) storeServiceIdempotency(userID, deviceID, op, idemKey string, r
 		return err
 	}
 	now := s.now()
-	_, err = s.store.SQL.Exec(`
-		INSERT OR REPLACE INTO service_idempotency(
+	_, err = s.store.Exec(`
+		INSERT INTO service_idempotency(
 			user_id, device_id, operation, idempotency_key, request_digest,
 			response_cipher, response_status, created_at, expires_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, device_id, operation, idempotency_key) DO UPDATE SET
+			request_digest = excluded.request_digest,
+			response_cipher = excluded.response_cipher,
+			response_status = excluded.response_status,
+			created_at = excluded.created_at,
+			expires_at = excluded.expires_at`,
 		userID, deviceID, op, idemKey, reqDigest[:],
 		cipherBlob, status, now.Format(time.RFC3339Nano), now.Add(24*time.Hour).Format(time.RFC3339Nano),
 	)
@@ -388,7 +409,7 @@ func (s *Server) handleIssueChallenge(w http.ResponseWriter, r *http.Request) {
 	exp := now.Add(ChallengeTTL)
 	audience := s.serverOrigin(r) + "/v1/sessions"
 
-	if _, err := s.store.SQL.Exec(`
+	if _, err := s.store.Exec(`
 		INSERT INTO service_auth_challenges(
 			challenge_id, claimed_nostr_public_key, device_public_key, nonce_digest, audience, created_at, expires_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -456,7 +477,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 
 	// Check existing user/device for idempotent duplicate before consuming challenge
 	var existingUserID, existingDeviceID string
-	if err := s.store.SQL.QueryRow(`
+	if err := s.store.QueryRow(`
 		SELECT u.user_id, d.device_id
 		FROM service_users u
 		JOIN service_devices d ON d.user_id = u.user_id
@@ -479,7 +500,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 
 	// Prevent NIP-98 event replay under another idempotency key
 	var replayExists int
-	if err := s.store.SQL.QueryRow(`SELECT 1 FROM service_auth_replays WHERE event_id = ?`, ev.ID).Scan(&replayExists); err == nil {
+	if err := s.store.QueryRow(`SELECT 1 FROM service_auth_replays WHERE event_id = ?`, ev.ID).Scan(&replayExists); err == nil {
 		writeError(w, http.StatusConflict, "replay_detected", "NIP-98 proof already used", false)
 		return
 	}
@@ -487,7 +508,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	var claimedNostr, audience, expStr string
 	var storedDevPub, nonceDigestSlice []byte
 	var consumedAt sql.NullString
-	err = s.store.SQL.QueryRow(`
+	err = s.store.QueryRow(`
 		SELECT claimed_nostr_public_key, device_public_key, nonce_digest, audience, expires_at, consumed_at
 		FROM service_auth_challenges WHERE challenge_id = ?`,
 		req.ChallengeID,
@@ -518,7 +539,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	tx, err := s.store.SQL.Begin()
+	tx, err := s.store.Begin()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "tx failed", true)
 		return
@@ -643,7 +664,7 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 
 	var oldSessID, familyID, userID, deviceID, famExpStr, refExpStr string
 	var sessRevoked, famRevoked, replacedBy sql.NullString
-	err = s.store.SQL.QueryRow(`
+	err = s.store.QueryRow(`
 		SELECT ss.session_id, ss.family_id, ss.user_id, ss.device_id, sf.expires_at, ss.refresh_expires_at,
 		       ss.revoked_at, sf.revoked_at, ss.replaced_by
 		FROM service_sessions ss
@@ -672,8 +693,8 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 
 	// Replay under another key revokes the ENTIRE session family!
 	if replacedBy.Valid || sessRevoked.Valid || famRevoked.Valid {
-		_, _ = s.store.SQL.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
-		_, _ = s.store.SQL.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
+		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
+		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
 		writeError(w, http.StatusConflict, "replay_detected", "refresh token replay revoked session family", false)
 		return
 	}
@@ -694,7 +715,7 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 	// Do not extend original family lifetime
 	newRefreshExp := famExp
 
-	tx, err := s.store.SQL.Begin()
+	tx, err := s.store.Begin()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "tx failed", true)
 		return
@@ -763,8 +784,8 @@ func (s *Server) handleRevokeCurrentSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	now := s.now().Format(time.RFC3339Nano)
-	_, _ = s.store.SQL.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now, sess.FamilyID)
-	_, _ = s.store.SQL.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now, sess.FamilyID)
+	_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now, sess.FamilyID)
+	_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now, sess.FamilyID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -774,7 +795,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid session", false)
 		return
 	}
-	rows, err := s.store.SQL.Query(`
+	rows, err := s.store.Query(`
 		SELECT device_id, label, revision, created_at, revoked_at
 		FROM service_devices WHERE user_id = ? ORDER BY created_at ASC LIMIT 100`, sess.UserID)
 	if err != nil {
@@ -837,7 +858,7 @@ func (s *Server) handleRenameDevice(w http.ResponseWriter, r *http.Request) {
 	var curRev int64
 	var created string
 	var revoked sql.NullString
-	err = s.store.SQL.QueryRow(`SELECT revision, created_at, revoked_at FROM service_devices WHERE user_id = ? AND device_id = ?`,
+	err = s.store.QueryRow(`SELECT revision, created_at, revoked_at FROM service_devices WHERE user_id = ? AND device_id = ?`,
 		sess.UserID, targetID).Scan(&curRev, &created, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not_found", "device not found", false)
@@ -848,7 +869,7 @@ func (s *Server) handleRenameDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newRev := curRev + 1
-	if _, err := s.store.SQL.Exec(`UPDATE service_devices SET label = ?, revision = ? WHERE user_id = ? AND device_id = ? AND revision = ?`,
+	if _, err := s.store.Exec(`UPDATE service_devices SET label = ?, revision = ? WHERE user_id = ? AND device_id = ? AND revision = ?`,
 		strings.TrimSpace(req.Label), newRev, sess.UserID, targetID, expectedRev); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "update device failed", true)
 		return
@@ -872,7 +893,7 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	targetID := r.PathValue("device_id")
 	now := s.now().Format(time.RFC3339Nano)
-	res, err := s.store.SQL.Exec(`UPDATE service_devices SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND device_id = ?`,
+	res, err := s.store.Exec(`UPDATE service_devices SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND device_id = ?`,
 		now, sess.UserID, targetID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "revoke failed", true)
@@ -882,8 +903,8 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "device not found", false)
 		return
 	}
-	_, _ = s.store.SQL.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE user_id = ? AND device_id = ?`, now, sess.UserID, targetID)
-	_, _ = s.store.SQL.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE user_id = ? AND device_id = ?`, now, sess.UserID, targetID)
+	_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE user_id = ? AND device_id = ?`, now, sess.UserID, targetID)
+	_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE user_id = ? AND device_id = ?`, now, sess.UserID, targetID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -907,13 +928,13 @@ func (s *Server) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
 	}
 	var valJSON, updated string
 	var rev int64
-	err = s.store.SQL.QueryRow(`SELECT value_json, revision, updated_at FROM service_preferences WHERE user_id = ?`, sess.UserID).
+	err = s.store.QueryRow(`SELECT value_json, revision, updated_at FROM service_preferences WHERE user_id = ?`, sess.UserID).
 		Scan(&valJSON, &rev, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		def := prefPayload{Locale: "zh-CN", Theme: "system", PushPreview: "none"}
 		defBytes, _ := json.Marshal(def)
 		now := s.now()
-		_, _ = s.store.SQL.Exec(`INSERT OR IGNORE INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 1, ?)`,
+		_, _ = s.store.Exec(`INSERT INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 1, ?) ON CONFLICT(user_id) DO NOTHING`,
 			sess.UserID, string(defBytes), now.Format(time.RFC3339Nano))
 		w.Header().Set("ETag", `"1"`)
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -959,13 +980,13 @@ func (s *Server) handlePutPreferences(w http.ResponseWriter, r *http.Request) {
 	valBytes, _ := json.Marshal(req)
 
 	var curRev int64
-	err = s.store.SQL.QueryRow(`SELECT revision FROM service_preferences WHERE user_id = ?`, sess.UserID).Scan(&curRev)
+	err = s.store.QueryRow(`SELECT revision FROM service_preferences WHERE user_id = ?`, sess.UserID).Scan(&curRev)
 	if errors.Is(err, sql.ErrNoRows) {
 		if expectedRev != 1 {
 			writeError(w, http.StatusPreconditionFailed, "stale_revision", "revision mismatch", false)
 			return
 		}
-		_, _ = s.store.SQL.Exec(`INSERT INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 2, ?)`,
+		_, _ = s.store.Exec(`INSERT INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 2, ?)`,
 			sess.UserID, string(valBytes), now.Format(time.RFC3339Nano))
 		w.Header().Set("ETag", `"2"`)
 		writeJSON(w, http.StatusOK, map[string]any{"value": req, "revision": 2, "updated_at": now.Format(time.RFC3339)})
@@ -976,7 +997,7 @@ func (s *Server) handlePutPreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newRev := curRev + 1
-	_, _ = s.store.SQL.Exec(`UPDATE service_preferences SET value_json = ?, revision = ?, updated_at = ? WHERE user_id = ? AND revision = ?`,
+	_, _ = s.store.Exec(`UPDATE service_preferences SET value_json = ?, revision = ?, updated_at = ? WHERE user_id = ? AND revision = ?`,
 		string(valBytes), newRev, now.Format(time.RFC3339Nano), sess.UserID, expectedRev)
 	w.Header().Set("ETag", fmt.Sprintf(`"%d"`, newRev))
 	writeJSON(w, http.StatusOK, map[string]any{"value": req, "revision": newRev, "updated_at": now.Format(time.RFC3339)})
@@ -1039,7 +1060,7 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "encrypt push token failed", true)
 		return
 	}
-	_, err = s.store.SQL.Exec(`
+	_, err = s.store.Exec(`
 		INSERT INTO service_push_subscriptions(subscription_id, user_id, device_id, provider, token_cipher, consented_at, created_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, device_id, provider) DO UPDATE SET
@@ -1075,8 +1096,167 @@ func (s *Server) handleDeletePush(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "device mismatch", false)
 		return
 	}
-	_, _ = s.store.SQL.Exec(`DELETE FROM service_push_subscriptions WHERE user_id = ? AND device_id = ?`, sess.UserID, targetDevice)
+	_, _ = s.store.Exec(`DELETE FROM service_push_subscriptions WHERE user_id = ? AND device_id = ?`, sess.UserID, targetDevice)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// dispatchWakePushForPubKeys sends strictly wake-only notifications (zero message plaintext, zero sender identity)
+// to all active push subscriptions registered for the given Nostr public keys via FCM HTTP v1 / APNs HTTP/2.
+func (s *Server) dispatchWakePushForPubKeys(pubKeys []string, wakeReason string) int {
+	if s.cfg.FCMEndpoint == "" && s.cfg.APNsEndpoint == "" {
+		return 0
+	}
+	if wakeReason != "call" {
+		wakeReason = "sync"
+	}
+	nowStr := s.now().Format(time.RFC3339Nano)
+	dispatched := 0
+	seen := map[string]struct{}{}
+	for _, rawPK := range pubKeys {
+		pk := strings.ToLower(strings.TrimSpace(rawPK))
+		if !reHex64.MatchString(pk) {
+			continue
+		}
+		if _, dup := seen[pk]; dup {
+			continue
+		}
+		seen[pk] = struct{}{}
+		rows, err := s.store.Query(`
+			SELECT ps.user_id, ps.device_id, ps.provider, ps.token_cipher
+			FROM service_push_subscriptions ps
+			JOIN service_users u ON u.user_id = ps.user_id
+			JOIN service_devices d ON d.user_id = ps.user_id AND d.device_id = ps.device_id
+			WHERE u.nostr_public_key = ? AND u.disabled_at IS NULL AND d.revoked_at IS NULL AND ps.expires_at > ?`,
+			pk, nowStr,
+		)
+		if err != nil {
+			continue
+		}
+		type subRow struct {
+			userID   string
+			deviceID string
+			provider string
+			cipher   []byte
+		}
+		var subs []subRow
+		for rows.Next() {
+			var sr subRow
+			if rows.Scan(&sr.userID, &sr.deviceID, &sr.provider, &sr.cipher) == nil {
+				subs = append(subs, sr)
+			}
+		}
+		_ = rows.Close()
+
+		for _, sr := range subs {
+			aad := []byte("push:" + sr.userID + ":" + sr.deviceID + ":" + sr.provider)
+			tokenBytes, err := nostrauth.OpenGCM(s.cfg.AtRestMasterKey, aad, sr.cipher)
+			if err != nil {
+				continue
+			}
+			token := string(tokenBytes)
+			switch sr.provider {
+			case "fcm":
+				if s.cfg.FCMEndpoint == "" {
+					continue
+				}
+				body, _ := json.Marshal(map[string]any{
+					"message": map[string]any{
+						"token": token,
+						"data": map[string]string{
+							"wake":   "1",
+							"reason": wakeReason,
+						},
+						"android": map[string]string{
+							"priority": "high",
+						},
+					},
+				})
+				req, err := http.NewRequest(http.MethodPost, s.cfg.FCMEndpoint, bytes.NewReader(body))
+				if err != nil {
+					continue
+				}
+				req.Header.Set("Content-Type", "application/json")
+				if s.cfg.FCMBearerToken != "" {
+					req.Header.Set("Authorization", "Bearer "+s.cfg.FCMBearerToken)
+				}
+				if resp, err := s.httpClient.Do(req); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						dispatched++
+					}
+				}
+			case "apns":
+				if s.cfg.APNsEndpoint == "" {
+					continue
+				}
+				url := strings.TrimRight(s.cfg.APNsEndpoint, "/") + "/3/device/" + token
+				body, _ := json.Marshal(map[string]any{
+					"aps": map[string]any{
+						"content-available": 1,
+					},
+					"wake":   1,
+					"reason": wakeReason,
+				})
+				req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+				if err != nil {
+					continue
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("apns-push-type", "background")
+				req.Header.Set("apns-priority", "5")
+				if s.cfg.APNsTopic != "" {
+					req.Header.Set("apns-topic", s.cfg.APNsTopic)
+				}
+				if s.cfg.APNsAuthToken != "" {
+					req.Header.Set("authorization", "bearer "+s.cfg.APNsAuthToken)
+				}
+				if resp, err := s.httpClient.Do(req); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						dispatched++
+					}
+				}
+			}
+		}
+	}
+	return dispatched
+}
+
+func (s *Server) handleWakePush(w http.ResponseWriter, r *http.Request) {
+	raw, codeStatus, codeName, err := readBoundedBody(r, MaxJSONBodyBytes)
+	if err != nil {
+		writeError(w, codeStatus, codeName, err.Error(), false)
+		return
+	}
+	ev, err := nostrauth.VerifyNIP98(r.Header.Get("Authorization"), s.exactURL(r), r.Method, raw, s.now())
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid NIP-98 proof", false)
+		return
+	}
+	if err := s.recordCallAuthReplay(ev, "wakePush"); err != nil {
+		writeError(w, http.StatusConflict, "replay_detected", "replayed NIP-98 event", false)
+		return
+	}
+	var req struct {
+		Recipients []string `json:"recipients"`
+		Reason     string   `json:"reason,omitempty"`
+	}
+	if err := decodeStrictJSON(raw, &req); err != nil || len(req.Recipients) < 1 || len(req.Recipients) > 32 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "recipients must be 1..32 hex pubkeys", false)
+		return
+	}
+	for _, pk := range req.Recipients {
+		if !reHex64.MatchString(strings.ToLower(strings.TrimSpace(pk))) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid recipient pubkey", false)
+			return
+		}
+	}
+	n := s.dispatchWakePushForPubKeys(req.Recipients, req.Reason)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"dispatched": n,
+	})
 }
 
 func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
@@ -1143,7 +1323,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	diagID := uuid.NewString()
 	now := s.now()
 	countersJSON, _ := json.Marshal(req.Counters)
-	_, err = s.store.SQL.Exec(`
+	_, err = s.store.Exec(`
 		INSERT INTO service_diagnostics(diagnostic_id, user_id, device_id, platform, app_version, counters_json, consented_at, received_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		diagID, sess.UserID, sess.DeviceID, req.Platform, req.AppVersion, string(countersJSON),
@@ -1161,10 +1341,47 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 
 // === Call Admission Endpoints (api/relaychat-calls.openapi.yaml) ===
 
+// invokeLiveKitRoomService calls LiveKit's Twirp HTTP RoomService API using a short-lived
+// HS256 roomAdmin JWT so removed/departing participants or ended calls are immediately enforced at the SFU.
+func (s *Server) invokeLiveKitRoomService(roomID, method string, payload map[string]any) {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.LiveKitAPIURL), "/")
+	if base == "" {
+		return
+	}
+	jwt, err := nostrauth.MintLiveKitAdminJWT(s.cfg.LiveKitAPIKey, s.cfg.LiveKitSecret, roomID, 30, s.now())
+	if err != nil {
+		return
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, base+"/twirp/livekit.RoomService/"+method, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	if resp, err := s.httpClient.Do(req); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}
+
+func (s *Server) kickLiveKitParticipant(callID, participantID string) {
+	s.invokeLiveKitRoomService(callID, "RemoveParticipant", map[string]any{
+		"room":     callID,
+		"identity": participantID,
+	})
+}
+
+func (s *Server) deleteLiveKitRoom(callID string) {
+	s.invokeLiveKitRoomService(callID, "DeleteRoom", map[string]any{
+		"room": callID,
+	})
+}
+
 func (s *Server) checkCallIdempotency(pubKey, op, idemKey string, reqDigest [32]byte) (bool, int, []byte, error) {
 	var storedDigest, cipherBlob []byte
 	var status int
-	err := s.store.SQL.QueryRow(`
+	err := s.store.QueryRow(`
 		SELECT request_digest, response_cipher, response_status
 		FROM call_idempotency
 		WHERE public_key = ? AND operation = ? AND idempotency_key = ? AND expires_at > ?`,
@@ -1194,16 +1411,22 @@ func (s *Server) storeCallIdempotency(pubKey, op, idemKey string, reqDigest [32]
 		return err
 	}
 	now := s.now()
-	_, err = s.store.SQL.Exec(`
-		INSERT OR REPLACE INTO call_idempotency(public_key, operation, idempotency_key, request_digest, response_cipher, response_status, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = s.store.Exec(`
+		INSERT INTO call_idempotency(public_key, operation, idempotency_key, request_digest, response_cipher, response_status, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(public_key, operation, idempotency_key) DO UPDATE SET
+			request_digest = excluded.request_digest,
+			response_cipher = excluded.response_cipher,
+			response_status = excluded.response_status,
+			created_at = excluded.created_at,
+			expires_at = excluded.expires_at`,
 		pubKey, op, idemKey, reqDigest[:], cipherBlob, status, now.Format(time.RFC3339Nano), now.Add(8*time.Hour).Format(time.RFC3339Nano))
 	return err
 }
 
 func (s *Server) recordCallAuthReplay(ev *nostrauth.NostrEvent, op string) error {
 	now := s.now()
-	_, err := s.store.SQL.Exec(`
+	_, err := s.store.Exec(`
 		INSERT INTO call_auth_replays(event_id, public_key, operation, applied_at, expires_at)
 		VALUES (?, ?, ?, ?, ?)`,
 		ev.ID, ev.PubKey, op, now.Format(time.RFC3339Nano), now.Add(5*time.Minute).Format(time.RFC3339Nano))
@@ -1214,7 +1437,7 @@ func (s *Server) loadCallResponse(callID string) (map[string]any, int64, string,
 	var owner, state, expStr string
 	var rev, epoch int64
 	var capDigest []byte
-	err := s.store.SQL.QueryRow(`
+	err := s.store.QueryRow(`
 		SELECT owner_public_key, state, revision, key_epoch, join_capability_digest, expires_at
 		FROM call_sessions WHERE call_id = ?`, callID).
 		Scan(&owner, &state, &rev, &epoch, &capDigest, &expStr)
@@ -1222,7 +1445,7 @@ func (s *Server) loadCallResponse(callID string) (map[string]any, int64, string,
 		return nil, 0, "", nil, time.Time{}, err
 	}
 	expTime, _ := time.Parse(time.RFC3339Nano, expStr)
-	rows, err := s.store.SQL.Query(`SELECT public_key FROM call_allowlist WHERE call_id = ? AND revoked_at IS NULL AND public_key <> ? ORDER BY public_key ASC`, callID, owner)
+	rows, err := s.store.Query(`SELECT public_key FROM call_allowlist WHERE call_id = ? AND revoked_at IS NULL AND public_key <> ? ORDER BY public_key ASC`, callID, owner)
 	if err != nil {
 		return nil, 0, "", nil, time.Time{}, err
 	}
@@ -1340,7 +1563,7 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		videoInt = 1
 	}
 
-	tx, err := s.store.SQL.Begin()
+	tx, err := s.store.Begin()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "tx failed", true)
 		return
@@ -1359,14 +1582,17 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Owner + invitees in allowlist so FK on call_participants(call_id, public_key) succeeds cleanly
-	_, _ = tx.Exec(`INSERT OR IGNORE INTO call_allowlist(call_id, public_key) VALUES (?, ?)`, callID, ev.PubKey)
+	_, _ = tx.Exec(`INSERT INTO call_allowlist(call_id, public_key) VALUES (?, ?) ON CONFLICT(call_id, public_key) DO NOTHING`, callID, ev.PubKey)
 	for _, inv := range cleanInvitees {
-		_, _ = tx.Exec(`INSERT OR IGNORE INTO call_allowlist(call_id, public_key) VALUES (?, ?)`, callID, inv)
+		_, _ = tx.Exec(`INSERT INTO call_allowlist(call_id, public_key) VALUES (?, ?) ON CONFLICT(call_id, public_key) DO NOTHING`, callID, inv)
 	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "commit failed", true)
 		return
 	}
+
+	// Best-effort wake-only push notification for invited mobile devices
+	s.dispatchWakePushForPubKeys(cleanInvitees, "call")
 
 	respObj, _, _, _, _, err := s.loadCallResponse(callID)
 	if err != nil {
@@ -1396,7 +1622,7 @@ func (s *Server) handleGetCall(w http.ResponseWriter, r *http.Request) {
 	}
 	if ev.PubKey != owner {
 		var allowed int
-		if err := s.store.SQL.QueryRow(`SELECT 1 FROM call_allowlist WHERE call_id = ? AND public_key = ? AND revoked_at IS NULL`, callID, ev.PubKey).Scan(&allowed); err != nil {
+		if err := s.store.QueryRow(`SELECT 1 FROM call_allowlist WHERE call_id = ? AND public_key = ? AND revoked_at IS NULL`, callID, ev.PubKey).Scan(&allowed); err != nil {
 			writeError(w, http.StatusNotFound, "not_found", "call unavailable", false)
 			return
 		}
@@ -1444,7 +1670,7 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 	callID := r.PathValue("call_id")
 	var owner, state string
 	var curRev, curEpoch int64
-	if err := s.store.SQL.QueryRow(`SELECT owner_public_key, state, revision, key_epoch FROM call_sessions WHERE call_id = ?`, callID).
+	if err := s.store.QueryRow(`SELECT owner_public_key, state, revision, key_epoch FROM call_sessions WHERE call_id = ?`, callID).
 		Scan(&owner, &state, &curRev, &curEpoch); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "call not found", false)
 		return
@@ -1476,9 +1702,21 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 		newSet[norm] = true
 	}
 
+	// Capture active participant_ids that are about to be evicted so we can kick them from LiveKit SFU
+	var evictedParticipants []string
+	if pRows, err := s.store.Query(`SELECT participant_id, public_key FROM call_participants WHERE call_id = ? AND disconnected_at IS NULL`, callID); err == nil {
+		for pRows.Next() {
+			var pid, pk string
+			if pRows.Scan(&pid, &pk) == nil && !newSet[strings.ToLower(pk)] {
+				evictedParticipants = append(evictedParticipants, pid)
+			}
+		}
+		_ = pRows.Close()
+	}
+
 	nowStr := s.now().Format(time.RFC3339Nano)
 	newRev := curRev + 1
-	tx, err := s.store.SQL.Begin()
+	tx, err := s.store.Begin()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "tx failed", true)
 		return
@@ -1503,6 +1741,10 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for _, pid := range evictedParticipants {
+		s.kickLiveKitParticipant(callID, pid)
+	}
+
 	respObj, _, _, _, _, _ := s.loadCallResponse(callID)
 	w.Header().Set("ETag", fmt.Sprintf(`"%d"`, newRev))
 	writeJSON(w, http.StatusOK, respObj)
@@ -1520,7 +1762,7 @@ func (s *Server) handleEndCall(w http.ResponseWriter, r *http.Request) {
 	}
 	callID := r.PathValue("call_id")
 	var owner string
-	if err := s.store.SQL.QueryRow(`SELECT owner_public_key FROM call_sessions WHERE call_id = ?`, callID).Scan(&owner); err != nil {
+	if err := s.store.QueryRow(`SELECT owner_public_key FROM call_sessions WHERE call_id = ?`, callID).Scan(&owner); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "call not found", false)
 		return
 	}
@@ -1529,8 +1771,9 @@ func (s *Server) handleEndCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowStr := s.now().Format(time.RFC3339Nano)
-	_, _ = s.store.SQL.Exec(`UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ?`, callID)
-	_, _ = s.store.SQL.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ?`, nowStr, callID)
+	_, _ = s.store.Exec(`UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ?`, callID)
+	_, _ = s.store.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ?`, nowStr, callID)
+	s.deleteLiveKitRoom(callID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1596,7 +1839,7 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 	}
 	if ev.PubKey != owner {
 		var allowed int
-		if err := s.store.SQL.QueryRow(`SELECT 1 FROM call_allowlist WHERE call_id = ? AND public_key = ? AND revoked_at IS NULL`, callID, ev.PubKey).Scan(&allowed); err != nil {
+		if err := s.store.QueryRow(`SELECT 1 FROM call_allowlist WHERE call_id = ? AND public_key = ? AND revoked_at IS NULL`, callID, ev.PubKey).Scan(&allowed); err != nil {
 			writeError(w, http.StatusForbidden, "forbidden", "pubkey not admitted to call", false)
 			return
 		}
@@ -1613,21 +1856,21 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 
 	// Bind participant_id to proof pubkey; reject another identity claiming it
 	var existingPub string
-	err = s.store.SQL.QueryRow(`SELECT public_key FROM call_participants WHERE call_id = ? AND participant_id = ?`, callID, req.ParticipantID).Scan(&existingPub)
+	err = s.store.QueryRow(`SELECT public_key FROM call_participants WHERE call_id = ? AND participant_id = ?`, callID, req.ParticipantID).Scan(&existingPub)
 	if err == nil && existingPub != ev.PubKey {
 		writeError(w, http.StatusForbidden, "forbidden", "participant_id already bound to another identity", false)
 		return
 	}
 
 	var activeCount int
-	_ = s.store.SQL.QueryRow(`SELECT COUNT(*) FROM call_participants WHERE call_id = ? AND disconnected_at IS NULL AND participant_id <> ?`, callID, req.ParticipantID).Scan(&activeCount)
+	_ = s.store.QueryRow(`SELECT COUNT(*) FROM call_participants WHERE call_id = ? AND disconnected_at IS NULL AND participant_id <> ?`, callID, req.ParticipantID).Scan(&activeCount)
 	if activeCount >= 32 {
 		writeError(w, http.StatusConflict, "capacity_exceeded", "maximum 32 active call participants", false)
 		return
 	}
 
 	nowStr := now.Format(time.RFC3339Nano)
-	_, err = s.store.SQL.Exec(`
+	_, err = s.store.Exec(`
 		INSERT INTO call_participants(call_id, participant_id, public_key, joined_at, disconnected_at)
 		VALUES (?, ?, ?, ?, NULL)
 		ON CONFLICT(call_id, participant_id) DO UPDATE SET disconnected_at = NULL`,
@@ -1636,7 +1879,7 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "record participant failed", true)
 		return
 	}
-	_, _ = s.store.SQL.Exec(`UPDATE call_sessions SET state = 'active' WHERE call_id = ? AND state = 'inviting'`, callID)
+	_, _ = s.store.Exec(`UPDATE call_sessions SET state = 'active' WHERE call_id = ? AND state = 'inviting'`, callID)
 
 	keyEpoch := respObj["key_epoch"].(int64)
 	jwt, err := nostrauth.MintLiveKitJWT(s.cfg.LiveKitAPIKey, s.cfg.LiveKitSecret, callID, req.ParticipantID, 60, now)
@@ -1675,7 +1918,7 @@ func (s *Server) handleLeaveCall(w http.ResponseWriter, r *http.Request) {
 	callID := r.PathValue("call_id")
 	partID := r.PathValue("participant_id")
 	var boundPub string
-	if err := s.store.SQL.QueryRow(`SELECT public_key FROM call_participants WHERE call_id = ? AND participant_id = ?`, callID, partID).Scan(&boundPub); err != nil {
+	if err := s.store.QueryRow(`SELECT public_key FROM call_participants WHERE call_id = ? AND participant_id = ?`, callID, partID).Scan(&boundPub); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "participant not found", false)
 		return
 	}
@@ -1683,8 +1926,9 @@ func (s *Server) handleLeaveCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "identity mismatch", false)
 		return
 	}
-	_, _ = s.store.SQL.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ? AND participant_id = ?`,
+	_, _ = s.store.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ? AND participant_id = ?`,
 		s.now().Format(time.RFC3339Nano), callID, partID)
+	s.kickLiveKitParticipant(callID, partID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1718,8 +1962,24 @@ func (s *Server) handleBlossomPreflight(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
+	pathSHA := strings.ToLower(strings.TrimSpace(r.PathValue("sha256")))
+	if idx := strings.IndexByte(pathSHA, '.'); idx != -1 {
+		pathSHA = pathSHA[:idx]
+	}
+	if pathSHA != "" && !reHex64.MatchString(pathSHA) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sha256 path parameter", false)
+		return
+	}
 	xHeader := strings.ToLower(strings.TrimSpace(r.Header.Get("X-SHA-256")))
-	ev, err := nostrauth.VerifyBUD11(r.Header.Get("Authorization"), "upload", s.serverOrigin(r), xHeader, s.now())
+	if pathSHA != "" && xHeader != "" && pathSHA != xHeader {
+		writeError(w, http.StatusBadRequest, "invalid_request", "path sha256 does not match X-SHA-256", false)
+		return
+	}
+	expectedHeaderSHA := xHeader
+	if expectedHeaderSHA == "" {
+		expectedHeaderSHA = pathSHA
+	}
+	ev, err := nostrauth.VerifyBUD11(r.Header.Get("Authorization"), "upload", s.serverOrigin(r), expectedHeaderSHA, s.now())
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid BUD-11 upload authorization", false)
 		return
@@ -1734,8 +1994,8 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actualSHA := nostrauth.SHA256Hex(raw)
-	if xHeader != "" && actualSHA != xHeader {
-		writeError(w, http.StatusBadRequest, "invalid_request", "X-SHA-256 mismatch with uploaded ciphertext", false)
+	if (xHeader != "" && actualSHA != xHeader) || (pathSHA != "" && actualSHA != pathSHA) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "SHA-256 mismatch with uploaded ciphertext", false)
 		return
 	}
 	// Verify BUD-11 `x` tag matches actualSHA as well
@@ -1754,9 +2014,10 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	_, _ = s.store.SQL.Exec(`
-		INSERT OR IGNORE INTO blossom_blobs(sha256, uploader_pubkey, size_bytes, mime_type, uploaded_unix)
-		VALUES (?, ?, ?, ?, ?)`,
+	_, _ = s.store.Exec(`
+		INSERT INTO blossom_blobs(sha256, uploader_pubkey, size_bytes, mime_type, uploaded_unix)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(sha256) DO NOTHING`,
 		actualSHA, ev.PubKey, len(raw), mime, uploadedUnix)
 
 	blobURL := s.serverOrigin(r) + "/" + actualSHA
@@ -1819,7 +2080,7 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var uploader string
-	if err := s.store.SQL.QueryRow(`SELECT uploader_pubkey FROM blossom_blobs WHERE sha256 = ?`, shaParam).Scan(&uploader); err != nil {
+	if err := s.store.QueryRow(`SELECT uploader_pubkey FROM blossom_blobs WHERE sha256 = ?`, shaParam).Scan(&uploader); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "blob not found", false)
 		return
 	}
@@ -1828,6 +2089,6 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = os.Remove(s.blobFilePath(shaParam))
-	_, _ = s.store.SQL.Exec(`DELETE FROM blossom_blobs WHERE sha256 = ?`, shaParam)
+	_, _ = s.store.Exec(`DELETE FROM blossom_blobs WHERE sha256 = ?`, shaParam)
 	w.WriteHeader(http.StatusNoContent)
 }

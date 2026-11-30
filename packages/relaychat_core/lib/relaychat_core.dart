@@ -1,5 +1,6 @@
 export 'src/engine_gateway.dart';
 export 'src/models.dart';
+export 'src/qr_matrix.dart';
 export 'src/reactive_controller.dart';
 
 enum DeliveryState { pending, relayAccepted, failed, unknown }

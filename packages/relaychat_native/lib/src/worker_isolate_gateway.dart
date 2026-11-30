@@ -876,9 +876,10 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String sourceTag,
     required String frameBase64,
   }) async {
+    final numericTag = int.tryParse(sourceTag) ?? (sourceTag.hashCode & 0xffff);
     await _invoke('mesh_ingest_gatt_frame', {
       'account_id': accountId,
-      'source_tag': sourceTag,
+      'source_tag': numericTag & 0xffff,
       'frame_b64': frameBase64,
     });
   }
@@ -1052,6 +1053,456 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       'frame_b64': frameBase64,
     }) as Map<String, dynamic>;
     return map['ciphertext_b64'] as String;
+  }
+
+  // === v2 Capabilities ===
+  @override
+  Future<AccountSummary> connectNip46Account({
+    required String bunkerUri,
+    String? displayName,
+    EndpointConfig endpoints = const EndpointConfig(),
+  }) async {
+    final map = await _invoke('accounts_connect_nip46', {
+      'bunker_uri': bunkerUri.trim(),
+      if (displayName != null && displayName.trim().isNotEmpty)
+        'display_name': displayName.trim(),
+      'endpoints': endpoints.toJson(),
+    }) as Map<String, dynamic>;
+    return AccountSummary.fromJson(map);
+  }
+
+  @override
+  Future<AccountSummary> setAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  }) async {
+    final map = await _invoke('accounts_set_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'pin': pin,
+    }) as Map<String, dynamic>;
+    return AccountSummary.fromJson(map);
+  }
+
+  @override
+  Future<AccountSummary> clearAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String currentPin,
+  }) async {
+    final map = await _invoke('accounts_clear_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'current_pin': currentPin,
+    }) as Map<String, dynamic>;
+    return AccountSummary.fromJson(map);
+  }
+
+  @override
+  Future<AccountSummary> lockAccount(String accountId) async {
+    final map = await _invoke('accounts_lock', {
+      'account_id': accountId,
+    }) as Map<String, dynamic>;
+    return AccountSummary.fromJson(map);
+  }
+
+  @override
+  Future<AccountSummary> unlockAccount({
+    required String accountId,
+    required String pin,
+  }) async {
+    final map = await _invoke('accounts_unlock', {
+      'account_id': accountId,
+      'pin': pin,
+    }) as Map<String, dynamic>;
+    return AccountSummary.fromJson(map);
+  }
+
+  @override
+  Future<Map<String, dynamic>> publishProfile({
+    required String accountId,
+    required int sessionGeneration,
+    required ProfileMetadata profile,
+  }) async {
+    final map = await _invoke('profile_publish', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'profile': profile.toJson(),
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<ProfileMetadata> fetchProfile({
+    required String accountId,
+    required int sessionGeneration,
+    required String pubkey,
+  }) async {
+    final map = await _invoke('profile_fetch', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'pubkey': pubkey.trim(),
+    }) as Map<String, dynamic>;
+    return ProfileMetadata.fromJson(map);
+  }
+
+  @override
+  Future<Map<String, dynamic>> publishContacts({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final map = await _invoke('contacts_publish', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<List<PeerSummary>> syncContacts({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final list = await _invoke('contacts_sync', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as List<dynamic>;
+    return list
+        .map((e) => PeerSummary.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false);
+  }
+
+  @override
+  Future<Nip05Verification> resolveNip05(String identifier) async {
+    final map = await _invoke(
+      'nip05_resolve',
+      {'identifier': identifier.trim()},
+      false,
+    ) as Map<String, dynamic>;
+    return Nip05Verification.fromJson(map);
+  }
+
+  @override
+  Future<Map<String, dynamic>> publishNip65Relays({
+    required String accountId,
+    required int sessionGeneration,
+    required List<RelayPolicyEntry> relays,
+  }) async {
+    final map = await _invoke('relays_publish_nip65', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'relays': relays.map((r) => r.toJson()).toList(growable: false),
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<List<RelayPolicyEntry>> fetchNip65Relays({
+    required String accountId,
+    required int sessionGeneration,
+    required String pubkey,
+  }) async {
+    final list = await _invoke('relays_fetch_nip65', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'pubkey': pubkey.trim(),
+    }) as List<dynamic>;
+    return list
+        .map((e) => RelayPolicyEntry.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false);
+  }
+
+  @override
+  Future<List<PairedDeviceSummary>> listLocalDevices({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final list = await _invoke('devices_list_local', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as List<dynamic>;
+    return list
+        .map((e) => PairedDeviceSummary.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false);
+  }
+
+  @override
+  Future<String> exportDevicePairing({
+    required String accountId,
+    required int sessionGeneration,
+    bool includeAccountKeys = true,
+  }) async {
+    final map = await _invoke('devices_pair_export', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'include_account_keys': includeAccountKeys,
+    }) as Map<String, dynamic>;
+    return map['pairing_token'] as String? ?? '';
+  }
+
+  @override
+  Future<Map<String, dynamic>> acceptDevicePairing({
+    String? accountId,
+    required String pairingToken,
+  }) async {
+    final map = await _invoke('devices_pair_accept', {
+      if (accountId != null && accountId.isNotEmpty) 'account_id': accountId,
+      'pairing_token': pairingToken.trim(),
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<void> deleteAttachment({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    await _invoke('attachments_delete', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'attachment_id': attachmentId,
+    });
+  }
+
+  @override
+  Future<(OperationReceipt, AttachmentSummary)> sendVoiceNote({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String clientId,
+    String? pcmBase64,
+    String? pcmPath,
+    int sampleRateHz = 16000,
+    int durationMs = 1500,
+  }) async {
+    final map = await _invoke('attachments_send_voice_note', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'conversation_id': conversationId,
+      'client_id': clientId,
+      if (pcmBase64 != null && pcmBase64.isNotEmpty) 'pcm_b64': pcmBase64,
+      if (pcmPath != null && pcmPath.isNotEmpty) 'pcm_path': pcmPath,
+      'sample_rate_hz': sampleRateHz,
+      'duration_ms': durationMs,
+    }) as Map<String, dynamic>;
+    return (
+      OperationReceipt.fromJson(map['operation'] as Map<String, dynamic>),
+      AttachmentSummary.fromJson(map['attachment'] as Map<String, dynamic>),
+    );
+  }
+
+  @override
+  Future<MeshStatus> setMeshCourierPolicy({
+    required String accountId,
+    required int sessionGeneration,
+    required bool optIn,
+  }) async {
+    final map = await _invoke('mesh_set_courier_policy', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'opt_in': optIn,
+    }) as Map<String, dynamic>;
+    return MeshStatus.fromJson(map);
+  }
+
+  @override
+  Future<CallSessionView> rejectCall({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    bool busy = false,
+  }) async {
+    final map = await _invoke('calls_reject', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'call_id': callId,
+      'busy': busy,
+    }) as Map<String, dynamic>;
+    return CallSessionView.fromJson(map);
+  }
+
+  @override
+  Future<CallSessionView> updateCallMembership({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    List<String> addParticipants = const [],
+    List<String> removeParticipants = const [],
+  }) async {
+    final map = await _invoke('calls_update_membership', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'call_id': callId,
+      'add_participants': addParticipants,
+      'remove_participants': removeParticipants,
+    }) as Map<String, dynamic>;
+    return CallSessionView.fromJson(map);
+  }
+
+  @override
+  Future<String> decryptCallFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String ciphertextBase64,
+  }) async {
+    final map = await _invoke('calls_decrypt_frame', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'call_id': callId,
+      'ciphertext_b64': ciphertextBase64,
+    }) as Map<String, dynamic>;
+    return map['frame_b64'] as String;
+  }
+
+  @override
+  Future<Map<String, dynamic>> refreshDeviceSession({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final map = await _invoke('services_refresh_session', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<void> revokeCurrentDeviceSession({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    await _invoke('services_revoke_current_session', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    });
+  }
+
+  @override
+  Future<List<PairedDeviceSummary>> listServiceDevices({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final res = await _invoke('services_list_devices', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    });
+    final list = res is List<dynamic>
+        ? res
+        : (res is Map<String, dynamic>
+            ? (res['devices'] as List<dynamic>? ?? const [])
+            : const <dynamic>[]);
+    return list
+        .map((e) => PairedDeviceSummary.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false);
+  }
+
+  @override
+  Future<Map<String, dynamic>> renameServiceDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+    required String label,
+    required int expectedRevision,
+  }) async {
+    final map = await _invoke('services_rename_device', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'device_id': deviceId,
+      'label': label,
+      'expected_revision': expectedRevision,
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<void> revokeServiceDevice({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  }) async {
+    await _invoke('services_revoke_device', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'device_id': deviceId,
+    });
+  }
+
+  @override
+  Future<Map<String, dynamic>> upsertPushRegistration({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+    required String platform,
+    required String token,
+  }) async {
+    final map = await _invoke('services_upsert_push', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'device_id': deviceId,
+      'platform': platform,
+      'token': token,
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<void> deletePushRegistration({
+    required String accountId,
+    required int sessionGeneration,
+    required String deviceId,
+  }) async {
+    await _invoke('services_delete_push', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'device_id': deviceId,
+    });
+  }
+
+  @override
+  Future<SyncedPreferences> getServicePreferences({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final map = await _invoke('services_get_preferences', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as Map<String, dynamic>;
+    return SyncedPreferences.fromJson(map);
+  }
+
+  @override
+  Future<SyncedPreferences> putServicePreferences({
+    required String accountId,
+    required int sessionGeneration,
+    required int expectedRevision,
+    required Map<String, dynamic> preferences,
+  }) async {
+    final map = await _invoke('services_put_preferences', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'expected_revision': expectedRevision,
+      'preferences': preferences,
+    }) as Map<String, dynamic>;
+    return SyncedPreferences.fromJson(map);
+  }
+
+  @override
+  Future<Map<String, dynamic>> submitDiagnostics({
+    required String accountId,
+    required int sessionGeneration,
+    required String summary,
+    List<String> entries = const [],
+  }) async {
+    final map = await _invoke('services_submit_diagnostics', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'summary': summary,
+      'entries': entries,
+    }) as Map<String, dynamic>;
+    return map;
   }
 
   @override

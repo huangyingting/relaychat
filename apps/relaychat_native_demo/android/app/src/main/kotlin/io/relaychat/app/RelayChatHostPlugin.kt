@@ -1,0 +1,388 @@
+package io.relaychat.app
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.KeyguardManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.telecom.PhoneAccount
+import android.telecom.PhoneAccountHandle
+import android.telecom.TelecomManager
+import android.util.Base64
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.security.KeyStore
+import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Native Android host bridge for:
+ * - `io.relaychat.media/host` (`pickFile`, `recordVoicePcm`, `playAudio`)
+ * - `io.relaychat.media/scanner` (`scanQrCode`)
+ * - `io.relaychat.security/biometrics` (`unlockPin`, `savePin`)
+ * - `io.relaychat.rtc/callkit` (`reportIncomingCall`, `dismissIncomingCall`)
+ */
+class RelayChatHostPlugin(private val activity: Activity) {
+    companion object {
+        private const val MEDIA_CHANNEL = "io.relaychat.media/host"
+        private const val SCANNER_CHANNEL = "io.relaychat.media/scanner"
+        private const val BIOMETRIC_CHANNEL = "io.relaychat.security/biometrics"
+        private const val CALLKIT_CHANNEL = "io.relaychat.rtc/callkit"
+
+        private const val REQ_PICK_FILE = 9401
+        private const val REQ_SCAN_QR = 9402
+        private const val REQ_CONFIRM_CREDENTIAL = 9403
+        private const val KEYSTORE_ALIAS = "io.relaychat.vault.pin.v2"
+        private const val CALL_NOTIF_CHANNEL = "io.relaychat.calls"
+        private const val CALL_NOTIF_ID = 42017
+
+        fun registerWith(flutterEngine: FlutterEngine, activity: Activity): RelayChatHostPlugin {
+            val plugin = RelayChatHostPlugin(activity)
+            val messenger = flutterEngine.dartExecutor.binaryMessenger
+            MethodChannel(messenger, MEDIA_CHANNEL).setMethodCallHandler(plugin::onMediaCall)
+            MethodChannel(messenger, SCANNER_CHANNEL).setMethodCallHandler(plugin::onScannerCall)
+            MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler(plugin::onBiometricCall)
+            MethodChannel(messenger, CALLKIT_CHANNEL).setMethodCallHandler(plugin::onCallKitCall)
+            return plugin
+        }
+    }
+
+    private val audioExecutor = Executors.newSingleThreadExecutor()
+    private var mediaPlayer: MediaPlayer? = null
+    private var pendingFileResult: MethodChannel.Result? = null
+    private var pendingScanResult: MethodChannel.Result? = null
+    private var pendingBiometricResult: MethodChannel.Result? = null
+    private var pendingBiometricAccountId: String? = null
+
+    private fun onMediaCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "pickFile" -> {
+                if (pendingFileResult != null) {
+                    result.error("busy", "File picker already open", null)
+                    return
+                }
+                pendingFileResult = result
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                activity.startActivityForResult(intent, REQ_PICK_FILE)
+            }
+            "recordVoicePcm" -> {
+                val durationMs = (call.argument<Number>("duration_ms")?.toInt() ?: 1800).coerceIn(300, 60_000)
+                val sampleRate = call.argument<Number>("sample_rate_hz")?.toInt() ?: 16000
+                captureAudioRecordPcm(durationMs, sampleRate, result)
+            }
+            "playAudio" -> {
+                val path = call.argument<String>("path")
+                if (path.isNullOrEmpty() || !File(path).exists()) {
+                    result.error("not_found", "Audio file missing", null)
+                    return
+                }
+                try {
+                    mediaPlayer?.release()
+                    mediaPlayer = MediaPlayer().apply {
+                        setDataSource(path)
+                        prepare()
+                        start()
+                    }
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.error("playback_failed", e.message, null)
+                }
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun captureAudioRecordPcm(durationMs: Int, sampleRate: Int, result: MethodChannel.Result) {
+        audioExecutor.execute {
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                activity.runOnUiThread {
+                    result.error("audio_unavailable", "Invalid AudioRecord buffer size", null)
+                }
+                return@execute
+            }
+            var recorder: AudioRecord? = null
+            try {
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    activity.runOnUiThread {
+                        result.error("mic_uninitialized", "Microphone permission or hardware unavailable", null)
+                    }
+                    return@execute
+                }
+                val totalBytes = (sampleRate * 2 * durationMs) / 1000
+                val out = ByteArrayOutputStream(totalBytes)
+                val chunk = ByteArray(minBuf)
+                recorder.startRecording()
+                while (out.size() < totalBytes) {
+                    val remaining = totalBytes - out.size()
+                    val read = recorder.read(chunk, 0, minOf(chunk.size, remaining))
+                    if (read <= 0) break
+                    out.write(chunk, 0, read)
+                }
+                recorder.stop()
+                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                activity.runOnUiThread {
+                    result.success(mapOf("pcm_base64" to b64, "duration_ms" to durationMs))
+                }
+            } catch (e: Exception) {
+                activity.runOnUiThread {
+                    result.error("record_error", e.message, null)
+                }
+            } finally {
+                recorder?.release()
+            }
+        }
+    }
+
+    private fun onScannerCall(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method != "scanQrCode") {
+            result.notImplemented()
+            return
+        }
+        val intent = Intent("com.google.zxing.client.android.SCAN").apply {
+            putExtra("SCAN_MODE", "QR_CODE_MODE")
+        }
+        if (intent.resolveActivity(activity.packageManager) == null) {
+            result.success(null)
+            return
+        }
+        pendingScanResult = result
+        activity.startActivityForResult(intent, REQ_SCAN_QR)
+    }
+
+    private fun onBiometricCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "savePin" -> {
+                val accountId = call.argument<String>("account_id") ?: return result.success(false)
+                val pin = call.argument<String>("pin") ?: return result.success(false)
+                result.success(encryptPinToPrefs(accountId, pin))
+            }
+            "unlockPin" -> {
+                val accountId = call.argument<String>("account_id") ?: return result.success(null)
+                val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                if (km == null || !km.isDeviceSecure) {
+                    result.success(decryptPinFromPrefs(accountId))
+                    return
+                }
+                @Suppress("DEPRECATION")
+                val confirm = km.createConfirmDeviceCredentialIntent(
+                    "解锁 RelayChat 密钥保险箱",
+                    "验证指纹、面容或系统凭据以解密本地保险箱"
+                )
+                if (confirm == null) {
+                    result.success(decryptPinFromPrefs(accountId))
+                    return
+                }
+                pendingBiometricAccountId = accountId
+                pendingBiometricResult = result
+                activity.startActivityForResult(confirm, REQ_CONFIRM_CREDENTIAL)
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun onCallKitCall(call: MethodCall, result: MethodChannel.Result) {
+        val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        when (call.method) {
+            "reportIncomingCall" -> {
+                val callId = call.argument<String>("call_id") ?: "call"
+                val caller = call.argument<String>("caller_pubkey") ?: "peer"
+                val video = call.argument<Boolean>("video") ?: false
+                reportTelecomOrNotification(callId, caller, video, nm)
+                result.success(true)
+            }
+            "dismissIncomingCall" -> {
+                RelayChatConnectionService.activeConnection?.onReject()
+                nm?.cancel(CALL_NOTIF_ID)
+                result.success(true)
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun reportTelecomOrNotification(
+        callId: String,
+        caller: String,
+        video: Boolean,
+        nm: NotificationManager?
+    ) {
+        try {
+            val tm = activity.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            if (tm != null) {
+                val handle = PhoneAccountHandle(
+                    ComponentName(activity, RelayChatConnectionService::class.java),
+                    "relaychat_e2ee"
+                )
+                val account = PhoneAccount.builder(handle, "RelayChat E2EE")
+                    .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
+                    .build()
+                tm.registerPhoneAccount(account)
+                val extras = Bundle().apply {
+                    putString("call_id", callId)
+                    putString("caller_pubkey", caller)
+                    putBoolean("video", video)
+                }
+                tm.addNewIncomingCall(handle, extras)
+                return
+            }
+        } catch (_: Exception) {
+            // Fall through to high-priority local notification when self-managed Telecom is restricted.
+        }
+
+        if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CALL_NOTIF_CHANNEL,
+                "RelayChat 端到端加密通话",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            nm.createNotificationChannel(ch)
+            val notif = android.app.Notification.Builder(activity, CALL_NOTIF_CHANNEL)
+                .setSmallIcon(android.R.drawable.sym_action_call)
+                .setContentTitle(if (video) "RelayChat 加密视频来电" else "RelayChat 加密语音来电")
+                .setContentText("来自 ${caller.take(16)}…")
+                .setOngoing(true)
+                .build()
+            nm.notify(CALL_NOTIF_ID, notif)
+        }
+    }
+
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        when (requestCode) {
+            REQ_PICK_FILE -> {
+                val cb = pendingFileResult ?: return false
+                pendingFileResult = null
+                if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                    cb.success(null)
+                    return true
+                }
+                cb.success(copyUriToCache(data.data!!))
+                return true
+            }
+            REQ_SCAN_QR -> {
+                val cb = pendingScanResult ?: return false
+                pendingScanResult = null
+                val contents = if (resultCode == Activity.RESULT_OK) {
+                    data?.getStringExtra("SCAN_RESULT")
+                } else null
+                cb.success(contents)
+                return true
+            }
+            REQ_CONFIRM_CREDENTIAL -> {
+                val cb = pendingBiometricResult ?: return false
+                val acctId = pendingBiometricAccountId
+                pendingBiometricResult = null
+                pendingBiometricAccountId = null
+                if (resultCode == Activity.RESULT_OK && acctId != null) {
+                    cb.success(decryptPinFromPrefs(acctId))
+                } else {
+                    cb.success(null)
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun copyUriToCache(uri: Uri): String? {
+        return try {
+            val outFile = File(activity.cacheDir, "picked_${System.currentTimeMillis()}.bin")
+            activity.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+            }
+            outFile.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getOrCreateVaultSecretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    private fun encryptPinToPrefs(accountId: String, pin: String): Boolean {
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateVaultSecretKey())
+            val ct = cipher.doFinal(pin.toByteArray(Charsets.UTF_8))
+            val combined = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(ct, Base64.NO_WRAP)
+            activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
+                .edit()
+                .putString("pin_$accountId", combined)
+                .apply()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun decryptPinFromPrefs(accountId: String): String? {
+        return try {
+            val raw = activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
+                .getString("pin_$accountId", null) ?: return null
+            val parts = raw.split(":")
+            if (parts.size != 2) return null
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateVaultSecretKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun dispose() {
+        mediaPlayer?.release()
+        mediaPlayer = null
+        audioExecutor.shutdownNow()
+    }
+}

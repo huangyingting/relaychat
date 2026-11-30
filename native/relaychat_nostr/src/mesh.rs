@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -8,19 +9,204 @@ use serde::{Deserialize, Serialize};
 use snow::{HandshakeState, TransportState};
 use uuid::Uuid;
 
-use crate::crypto::{
-    decrypt_field, derive_subkey, encrypt_field, random_bytes, sha256_bytes, sha256_hex,
-    sign_ed25519_detached, verify_ed25519_detached,
+use crate::bitchat_wire::{
+    BITCHAT_MAX_CONTENT_UTF8_BYTES, BITCHAT_TYPE_ANNOUNCE, BITCHAT_TYPE_LEAVE,
+    BITCHAT_TYPE_NOISE_ENCRYPTED, BITCHAT_TYPE_NOISE_HANDSHAKE, BITCHAT_TYPE_PUBLIC_MESSAGE,
+    BITCHAT_WIRE_VERSION_V1, BitchatAnnouncement, BitchatNoisePayload, BitchatPrivateMessage,
+    BitchatWirePacket, bitchat_peer_id_from_noise_pub, build_signed_bitchat_announcement,
 };
+use crate::crypto::{
+    decrypt_field, derive_subkey, encrypt_attachment_aes256gcm, encrypt_field, random_bytes,
+    sha256_bytes, sha256_hex, sign_ed25519_detached, verify_ed25519_detached,
+};
+use crate::media::message_kind_for_mime;
 use crate::session::EngineError;
-use crate::store::{ClientStore, MessageBodyEnvelope, MessageViewDto, PeerView, now_ms};
+use crate::store::{
+    AttachmentDescriptor, ClientStore, MessageBodyEnvelope, MessageViewDto, PeerView, now_ms,
+};
 
 pub const RELAYMESH_MAGIC: &[u8; 4] = b"RCM1";
+pub const RELAYMESH_BINARY_HEADER_LEN: usize = 100;
+pub const RELAYMESH_GATT_STREAM_PREFIX: &[u8; 2] = b"RF";
 pub const BITCHAT_MAGIC: &[u8; 4] = b"BCM1";
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 pub const DEFAULT_GATT_MTU_PAYLOAD: usize = 180;
 pub const BITCHAT_MAX_FRAME_BYTES: usize = 255;
 pub const DEFAULT_MESH_HOPS: u8 = 3;
+pub const MAX_MESH_HOPS: u8 = 7;
+pub const MAX_GATT_FRAGMENTS: usize = 512;
+pub const MAX_REASSEMBLED_PACKET_BYTES: usize = 65_536;
+pub const MAX_STREAMS_PER_SOURCE: usize = 32;
+pub const MAX_OFFLINE_ATTACHMENT_BYTES: usize = 49_152;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rcm1BinaryHeader {
+    pub version: u8,
+    pub frame_type: u8,
+    pub flags: u8,
+    pub hops_remaining: u8,
+    pub network_id: [u8; 16],
+    pub sender_route_id: [u8; 8],
+    pub recipient_route_id: [u8; 8],
+    pub message_id: [u8; 16],
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub session_id: [u8; 16],
+    pub sequence: u64,
+    pub payload_len: u32,
+}
+
+impl Rcm1BinaryHeader {
+    pub fn from_envelope(env: &MeshWireEnvelope, sequence: u64, payload_len: usize) -> Self {
+        let frame_type = match env.kind.as_str() {
+            "announce" => 0x01,
+            "noise_xx_1" => 0x02,
+            "noise_xx_2" => 0x03,
+            "noise_xx_3" => 0x04,
+            "noise_msg" => 0x05,
+            "public_msg" => 0x06,
+            "noise_ack" => 0x07,
+            "courier" => 0x08,
+            "noise_read" => 0x09,
+            _ => 0x7f,
+        };
+        let mut flags = 0u8;
+        if env.target_fingerprint.is_some() {
+            flags |= 0x01;
+        }
+        if env.signature_b64.is_some() {
+            flags |= 0x02;
+        }
+        if env.kind == "courier" {
+            flags |= 0x04;
+        }
+        let mut network_id = [0u8; 16];
+        network_id.copy_from_slice(&sha256_bytes(b"relaymesh-v1-mainnet")[..16]);
+        let sender_route_id = route_id_from_hex(&env.sender_fingerprint);
+        let recipient_route_id = env
+            .target_fingerprint
+            .as_deref()
+            .map(route_id_from_hex)
+            .unwrap_or([0u8; 8]);
+        let message_id = Uuid::parse_str(&env.envelope_id)
+            .map(|u| *u.as_bytes())
+            .unwrap_or_else(|_| {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&sha256_bytes(env.envelope_id.as_bytes())[..16]);
+                arr
+            });
+        let mut session_id = [0u8; 16];
+        session_id.copy_from_slice(&sha256_bytes(env.channel.as_bytes())[..16]);
+        Self {
+            version: 1,
+            frame_type,
+            flags,
+            hops_remaining: env.hop_ttl.min(MAX_MESH_HOPS),
+            network_id,
+            sender_route_id,
+            recipient_route_id,
+            message_id,
+            created_at_ms: env.created_at_ms,
+            expires_at_ms: env.created_at_ms.saturating_add(3_600_000),
+            session_id,
+            sequence,
+            payload_len: payload_len as u32,
+        }
+    }
+
+    pub fn encode_with_payload(&self, payload: &[u8]) -> Result<Vec<u8>, EngineError> {
+        if payload.len() > MAX_REASSEMBLED_PACKET_BYTES.saturating_sub(RELAYMESH_BINARY_HEADER_LEN)
+        {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let mut out = Vec::with_capacity(RELAYMESH_BINARY_HEADER_LEN + payload.len());
+        out.extend_from_slice(RELAYMESH_MAGIC);
+        out.push(self.version);
+        out.push(self.frame_type);
+        out.push(self.flags);
+        out.push(self.hops_remaining.min(MAX_MESH_HOPS));
+        out.extend_from_slice(&self.network_id);
+        out.extend_from_slice(&self.sender_route_id);
+        out.extend_from_slice(&self.recipient_route_id);
+        out.extend_from_slice(&self.message_id);
+        out.extend_from_slice(&self.created_at_ms.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        out.extend_from_slice(&self.session_id);
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        Ok(out)
+    }
+
+    pub fn decode_with_payload(packet: &[u8]) -> Result<(Self, &[u8]), EngineError> {
+        if packet.len() < RELAYMESH_BINARY_HEADER_LEN || &packet[0..4] != RELAYMESH_MAGIC {
+            return Err(EngineError::InvalidRequest);
+        }
+        let version = packet[4];
+        if version != 1 {
+            return Err(EngineError::InvalidRequest);
+        }
+        let frame_type = packet[5];
+        let flags = packet[6];
+        let hops_remaining = packet[7];
+        if hops_remaining > MAX_MESH_HOPS {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut network_id = [0u8; 16];
+        network_id.copy_from_slice(&packet[8..24]);
+        let mut sender_route_id = [0u8; 8];
+        sender_route_id.copy_from_slice(&packet[24..32]);
+        let mut recipient_route_id = [0u8; 8];
+        recipient_route_id.copy_from_slice(&packet[32..40]);
+        let mut message_id = [0u8; 16];
+        message_id.copy_from_slice(&packet[40..56]);
+        let mut created_arr = [0u8; 8];
+        created_arr.copy_from_slice(&packet[56..64]);
+        let mut expires_arr = [0u8; 8];
+        expires_arr.copy_from_slice(&packet[64..72]);
+        let mut session_id = [0u8; 16];
+        session_id.copy_from_slice(&packet[72..88]);
+        let mut seq_arr = [0u8; 8];
+        seq_arr.copy_from_slice(&packet[88..96]);
+        let mut len_arr = [0u8; 4];
+        len_arr.copy_from_slice(&packet[96..100]);
+        let payload_len = u32::from_be_bytes(len_arr) as usize;
+        if RELAYMESH_BINARY_HEADER_LEN + payload_len != packet.len() {
+            return Err(EngineError::InvalidRequest);
+        }
+        Ok((
+            Self {
+                version,
+                frame_type,
+                flags,
+                hops_remaining,
+                network_id,
+                sender_route_id,
+                recipient_route_id,
+                message_id,
+                created_at_ms: u64::from_be_bytes(created_arr),
+                expires_at_ms: u64::from_be_bytes(expires_arr),
+                session_id,
+                sequence: u64::from_be_bytes(seq_arr),
+                payload_len: payload_len as u32,
+            },
+            &packet[RELAYMESH_BINARY_HEADER_LEN..],
+        ))
+    }
+}
+
+fn route_id_from_hex(fp_hex: &str) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    if fp_hex.len() >= 16
+        && let Ok(bytes) = hex::decode(&fp_hex[..16])
+        && bytes.len() == 8
+    {
+        out.copy_from_slice(&bytes);
+        return out;
+    }
+    out.copy_from_slice(&sha256_bytes(fp_hex.as_bytes())[..8]);
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshStatusDto {
@@ -29,6 +215,8 @@ pub struct MeshStatusDto {
     pub bluetooth_state: String,
     pub nearby_peer_count: usize,
     pub courier_queue_len: usize,
+    #[serde(default)]
+    pub courier_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_udp_addr: Option<String>,
 }
@@ -56,6 +244,16 @@ pub struct MeshWireEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshInlineAttachment {
+    pub file_name: String,
+    pub mime_type: String,
+    pub sha256_hex: String,
+    pub data_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct MeshApplicationCleartext {
     pub client_id: String,
     pub kind: String,
@@ -64,6 +262,8 @@ struct MeshApplicationCleartext {
     pub reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<MeshInlineAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,8 +278,8 @@ pub struct QrIdentityProof {
 }
 
 struct ReassemblySlot {
-    total_chunks: u8,
-    chunks: HashMap<u8, Vec<u8>>,
+    total_chunks: u16,
+    chunks: HashMap<u16, Vec<u8>>,
     started_at_ms: u64,
 }
 
@@ -91,7 +291,11 @@ enum PeerNoiseState {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum MeshIngestOutcome {
-    PeerDiscovered(PeerView),
+    PeerDiscovered {
+        peer: PeerView,
+        identity_changed: bool,
+        relay_frames: Vec<Vec<u8>>,
+    },
     HandshakeProgress {
         peer_fingerprint: String,
         outbound_frames: Vec<Vec<u8>>,
@@ -103,6 +307,7 @@ pub enum MeshIngestOutcome {
     AckReceived {
         message_id: String,
         peer_fingerprint: String,
+        kind: String,
     },
     ForwardedOnly {
         relay_frames: Vec<Vec<u8>>,
@@ -117,13 +322,18 @@ pub struct MeshSubsystem {
     state: Mutex<MeshRuntimeState>,
 }
 
+type BitchatPendingQueue = HashMap<(String, [u8; 8]), Vec<(String, String)>>;
+type RelayMeshPendingQueue = HashMap<(String, String), Vec<(String, MeshApplicationCleartext)>>;
+
 struct MeshRuntimeState {
     enabled: bool,
     mode: String,
     bluetooth_state: String,
-    reassembly: HashMap<(u16, u16), ReassemblySlot>,
+    reassembly: HashMap<(u16, u32), ReassemblySlot>,
     sessions: HashMap<(String, String), PeerNoiseState>,
-    pending_private_cleartext: HashMap<(String, String), Vec<(String, MeshApplicationCleartext)>>,
+    bitchat_sessions: HashMap<(String, [u8; 8]), PeerNoiseState>,
+    bitchat_pending: BitchatPendingQueue,
+    pending_private_cleartext: RelayMeshPendingQueue,
     outbound_gatt_queue: Vec<Vec<u8>>,
     next_msg_seq: u16,
 }
@@ -143,6 +353,8 @@ impl MeshSubsystem {
                 bluetooth_state: "ready".into(),
                 reassembly: HashMap::new(),
                 sessions: HashMap::new(),
+                bitchat_sessions: HashMap::new(),
+                bitchat_pending: HashMap::new(),
                 pending_private_cleartext: HashMap::new(),
                 outbound_gatt_queue: Vec::new(),
                 next_msg_seq: 1,
@@ -150,55 +362,82 @@ impl MeshSubsystem {
         }
     }
 
-    /// Splits an arbitrary `RelayMesh v1` wire packet into GATT MTU-bounded frames with an
-    /// 8-byte reassembly header: `[b"RCM1"(4) || seq_be(2) || idx(1) || total(1) || chunk]`.
+    /// Splits a `RelayMesh v1` wire packet (`<= 64 KiB`) into up to `512` GATT MTU-bounded frames
+    /// with an 8-byte reassembly header:
+    /// `[stream_id: u32 (0x5246_0000 | seq) || index: u16 || count: u16 || chunk]`.
     pub fn fragment_gatt_packet(
         packet: &[u8],
         seq: u16,
         mtu_payload: usize,
     ) -> Result<Vec<Vec<u8>>, EngineError> {
-        let chunk_cap = mtu_payload.clamp(32, 504).saturating_sub(8).max(24);
-        let total = packet.len().div_ceil(chunk_cap);
-        if total == 0 || total > usize::from(u8::MAX) {
+        if packet.is_empty() || packet.len() > MAX_REASSEMBLED_PACKET_BYTES {
             return Err(EngineError::PayloadTooLarge);
         }
+        let chunk_cap = mtu_payload.clamp(32, 504).saturating_sub(8).max(24);
+        let total = packet.len().div_ceil(chunk_cap);
+        if total == 0 || total > MAX_GATT_FRAGMENTS {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let stream_id: u32 = 0x5246_0000 | u32::from(seq);
+        let total_u16 = total as u16;
         let mut frames = Vec::with_capacity(total);
         for (idx, slice) in packet.chunks(chunk_cap).enumerate() {
             let mut frame = Vec::with_capacity(8 + slice.len());
-            frame.extend_from_slice(RELAYMESH_MAGIC);
-            frame.extend_from_slice(&seq.to_be_bytes());
-            frame.push(idx as u8);
-            frame.push(total as u8);
+            frame.extend_from_slice(&stream_id.to_be_bytes());
+            frame.extend_from_slice(&(idx as u16).to_be_bytes());
+            frame.extend_from_slice(&total_u16.to_be_bytes());
             frame.extend_from_slice(slice);
             frames.push(frame);
         }
         Ok(frames)
     }
 
-    /// Reassembles incoming 8-byte-header GATT frames or accepts a complete CBOR/BitChat packet.
+    /// Reassembles incoming 8-byte-header GATT frames (`<= 512` chunks, `<= 64 KiB`, `<= 32`
+    /// streams per `source_tag`, `30s` timeout) or accepts a single-frame `RCM1` / `BitChat` packet.
     pub fn push_gatt_frame(
         &self,
         source_tag: u16,
         frame: &[u8],
     ) -> Result<Option<Vec<u8>>, EngineError> {
-        if frame.len() >= 8 && &frame[0..4] == RELAYMESH_MAGIC {
-            let seq = u16::from_be_bytes([frame[4], frame[5]]);
-            let idx = frame[6];
-            let total = frame[7];
-            if total == 0 || idx >= total {
+        if frame.len() >= 8 && &frame[0..2] == RELAYMESH_GATT_STREAM_PREFIX {
+            let stream_id = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let idx = u16::from_be_bytes([frame[4], frame[5]]);
+            let total = u16::from_be_bytes([frame[6], frame[7]]);
+            if total == 0 || usize::from(total) > MAX_GATT_FRAGMENTS || idx >= total {
                 return Err(EngineError::InvalidRequest);
             }
+            let chunk = &frame[8..];
             if total == 1 {
-                return Ok(Some(frame[8..].to_vec()));
+                if chunk.len() > MAX_REASSEMBLED_PACKET_BYTES {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                return Ok(Some(chunk.to_vec()));
             }
             let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
             let now = now_ms();
             guard
                 .reassembly
                 .retain(|_, slot| now.saturating_sub(slot.started_at_ms) < 30_000);
+            if !guard.reassembly.contains_key(&(source_tag, stream_id)) {
+                let active_for_source = guard
+                    .reassembly
+                    .keys()
+                    .filter(|(src, _)| *src == source_tag)
+                    .count();
+                if active_for_source >= MAX_STREAMS_PER_SOURCE
+                    && let Some(oldest_key) = guard
+                        .reassembly
+                        .iter()
+                        .filter(|((src, _), _)| *src == source_tag)
+                        .min_by_key(|(_, s)| s.started_at_ms)
+                        .map(|(k, _)| *k)
+                {
+                    guard.reassembly.remove(&oldest_key);
+                }
+            }
             let slot = guard
                 .reassembly
-                .entry((source_tag, seq))
+                .entry((source_tag, stream_id))
                 .or_insert_with(|| ReassemblySlot {
                     total_chunks: total,
                     chunks: HashMap::new(),
@@ -207,13 +446,16 @@ impl MeshSubsystem {
             if slot.total_chunks != total {
                 return Err(EngineError::InvalidRequest);
             }
-            slot.chunks.insert(idx, frame[8..].to_vec());
+            slot.chunks.insert(idx, chunk.to_vec());
             if slot.chunks.len() == usize::from(total) {
-                let completed = guard.reassembly.remove(&(source_tag, seq)).unwrap();
+                let completed = guard.reassembly.remove(&(source_tag, stream_id)).unwrap();
                 let mut joined = Vec::new();
                 for i in 0..total {
                     if let Some(part) = completed.chunks.get(&i) {
                         joined.extend_from_slice(part);
+                        if joined.len() > MAX_REASSEMBLED_PACKET_BYTES {
+                            return Err(EngineError::PayloadTooLarge);
+                        }
                     } else {
                         return Err(EngineError::InvalidRequest);
                     }
@@ -221,6 +463,9 @@ impl MeshSubsystem {
                 return Ok(Some(joined));
             }
             return Ok(None);
+        }
+        if frame.len() > MAX_REASSEMBLED_PACKET_BYTES {
+            return Err(EngineError::PayloadTooLarge);
         }
         Ok(Some(frame.to_vec()))
     }
@@ -241,6 +486,72 @@ impl MeshSubsystem {
         Ok(())
     }
 
+    pub fn set_courier_enabled(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        let _ = store.put_setting(
+            account_id,
+            "mesh.courier_enabled",
+            if enabled { "true" } else { "false" },
+        )?;
+        Ok(())
+    }
+
+    pub fn is_courier_enabled(&self, store: &ClientStore, account_id: &str) -> bool {
+        store
+            .get_setting(account_id, "mesh.courier_enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true")
+    }
+
+    /// Seals an opaque store-and-forward courier packet addressed to `target_fingerprint`
+    /// using ephemeral+static X25519 DH (`seal_courier_box`) so intermediate courier nodes
+    /// cannot read plaintext or forge authorship.
+    pub fn seal_courier_envelope(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        target_fingerprint: &str,
+        target_noise_pub_b64: &str,
+        plaintext: &[u8],
+    ) -> Result<(String, Vec<u8>), EngineError> {
+        let (noise_sk, fp, noise_pub_b64, _, sign_pub_b64, name) =
+            Self::local_identity_material(store, account_id)?;
+        let raw_pk = BASE64_STD
+            .decode(target_noise_pub_b64.trim())
+            .map_err(|_| EngineError::InvalidRequest)?;
+        if raw_pk.len() != 32 {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut recip_pk = [0u8; 32];
+        recip_pk.copy_from_slice(&raw_pk);
+        let sealed = seal_courier_box(&noise_sk, &recip_pk, target_fingerprint, plaintext)?;
+        let env_id = Uuid::new_v4().to_string();
+        let env = MeshWireEnvelope {
+            magic: "RCM1".into(),
+            version: 1,
+            plane: "relaymesh".into(),
+            kind: "courier".into(),
+            envelope_id: env_id.clone(),
+            sender_fingerprint: fp,
+            sender_noise_pub_b64: noise_pub_b64,
+            sender_sign_pub_b64: sign_pub_b64,
+            sender_name: name,
+            target_fingerprint: Some(target_fingerprint.to_owned()),
+            channel: "courier".into(),
+            hop_ttl: DEFAULT_MESH_HOPS,
+            created_at_ms: now_ms(),
+            payload_b64: BASE64_STD.encode(&sealed),
+            signature_b64: None,
+        };
+        let (pkt, _) = self.encode_and_fragment(&env)?;
+        Ok((env_id, pkt))
+    }
+
     pub fn status(
         &self,
         store: &ClientStore,
@@ -253,6 +564,7 @@ impl MeshSubsystem {
         let bitchat_peers = store
             .list_peers(account_id, Some("bitchat"))
             .unwrap_or_default();
+        let courier_enabled = self.is_courier_enabled(store, account_id);
         let guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
         Ok(MeshStatusDto {
             enabled: guard.enabled,
@@ -260,6 +572,7 @@ impl MeshSubsystem {
             bluetooth_state: guard.bluetooth_state.clone(),
             nearby_peer_count: peers.len() + bitchat_peers.len(),
             courier_queue_len: guard.outbound_gatt_queue.len(),
+            courier_enabled,
             local_udp_addr,
         })
     }
@@ -271,7 +584,7 @@ impl MeshSubsystem {
         std::mem::take(&mut guard.outbound_gatt_queue)
     }
 
-    fn next_seq(&self) -> u16 {
+    pub fn next_seq(&self) -> u16 {
         let Ok(mut guard) = self.state.lock() else {
             return 1;
         };
@@ -287,11 +600,13 @@ impl MeshSubsystem {
         let mut cbor = Vec::new();
         ciborium::into_writer(env, &mut cbor).map_err(|_| EngineError::CryptoFailure)?;
         let seq = self.next_seq();
-        let frames = Self::fragment_gatt_packet(&cbor, seq, DEFAULT_GATT_MTU_PAYLOAD)?;
+        let header = Rcm1BinaryHeader::from_envelope(env, u64::from(seq), cbor.len());
+        let binary_packet = header.encode_with_payload(&cbor)?;
+        let frames = Self::fragment_gatt_packet(&binary_packet, seq, DEFAULT_GATT_MTU_PAYLOAD)?;
         if let Ok(mut guard) = self.state.lock() {
             guard.outbound_gatt_queue.extend(frames.clone());
         }
-        Ok((cbor, frames))
+        Ok((binary_packet, frames))
     }
 
     fn local_identity_material(
@@ -318,8 +633,8 @@ impl MeshSubsystem {
         ))
     }
 
-    /// Generates an announcement beacon (`RCM1` CBOR + GATT fragments) advertising our local
-    /// pseudonymous Noise static public key and Ed25519 signing key (never leaking Nostr `npub`).
+    /// Generates an announcement beacon (`RCM1` 100-byte binary frame + GATT fragments) advertising
+    /// our local pseudonymous Noise static public key and Ed25519 signing key (never leaking `npub`).
     pub fn build_announce_beacon(
         &self,
         store: &ClientStore,
@@ -349,6 +664,27 @@ impl MeshSubsystem {
             signature_b64: Some(BASE64_STD.encode(sig)),
         };
         self.encode_and_fragment(&env)
+    }
+
+    /// Builds an authentic `permissionlesstech/bitchat` v1 `AnnouncementPacket` (`type = 0x01`)
+    /// with TLV `0x01` nickname, `0x02` X25519 Noise key, and `0x03` Ed25519 signing key.
+    pub fn build_bitchat_announce_packet(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+    ) -> Result<Vec<u8>, EngineError> {
+        let (noise_sk, fp, _, sign_sk, _, name) = Self::local_identity_material(store, account_id)?;
+        let noise_static = x25519_dalek::StaticSecret::from(noise_sk);
+        let noise_pub = *x25519_dalek::PublicKey::from(&noise_static).as_bytes();
+        let nick = name.unwrap_or_else(|| format!("anon-{}", &fp[..6]));
+        let pkt = build_signed_bitchat_announcement(
+            &nick,
+            &noise_pub,
+            &sign_sk,
+            now_ms(),
+            DEFAULT_MESH_HOPS,
+        )?;
+        pkt.encode(false)
     }
 
     /// Generates a signed QR verification payload (optionally binding our Nostr pubkey when the
@@ -384,8 +720,8 @@ impl MeshSubsystem {
         serde_json::to_string(&proof).map_err(|_| EngineError::CryptoFailure)
     }
 
-    /// Verifies a scanned `QrIdentityProof`, marks the `relaymesh` peer as `verified`, and if a
-    /// Nostr key was included + consented, stores a verified `identity_bindings` record.
+    /// Verifies a scanned `QrIdentityProof`, marks the `relaymesh` peer as `verified` (clearing any
+    /// `changed` quarantine), and if a Nostr key was included + consented, stores `identity_bindings`.
     pub fn verify_qr_proof(
         &self,
         store: &ClientStore,
@@ -479,6 +815,7 @@ impl MeshSubsystem {
             text: text.to_owned(),
             reply_to: reply_to.map(str::to_owned),
             expires_at_ms,
+            attachment: None,
         };
         let payload_bytes =
             serde_json::to_vec(&cleartext).map_err(|_| EngineError::CryptoFailure)?;
@@ -526,50 +863,60 @@ impl MeshSubsystem {
             payload_b64,
             signature_b64: Some(BASE64_STD.encode(sig)),
         };
-        let (cbor, frames) = self.encode_and_fragment(&env)?;
-        Ok((msg, cbor, frames))
+        let (packet, frames) = self.encode_and_fragment(&env)?;
+        Ok((msg, packet, frames))
     }
 
-    /// Sends a `BitChat` compatibility frame (`<= 255` bytes strict budget, isolated `bitchat` plane).
+    /// Sends a `BitChat` v1 public compatibility message (`<= 255` UTF-8 content bytes, isolated
+    /// `bitchat` plane), emitting the authentic `permissionlesstech/bitchat` v1 binary packets
+    /// (`0x01` `AnnouncementPacket` TLV + `0x02` `PublicMessage` signed with `ttl = 0`).
     pub fn send_bitchat_compat_message(
         &self,
         store: &ClientStore,
         account_id: &str,
         client_id: &str,
         text: &str,
-    ) -> Result<(MessageViewDto, Vec<u8>), EngineError> {
+    ) -> Result<(MessageViewDto, Vec<Vec<u8>>), EngineError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(EngineError::EmptyMessage);
         }
-        let (_, fp, _, sign_sk, sign_pub_b64, _) =
+        let body_bytes = trimmed.as_bytes();
+        if body_bytes.len() > BITCHAT_MAX_CONTENT_UTF8_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let (noise_sk, fp, _, sign_sk, sign_pub_b64, name) =
             Self::local_identity_material(store, account_id)?;
+        let noise_static = x25519_dalek::StaticSecret::from(noise_sk);
+        let noise_pub = *x25519_dalek::PublicKey::from(&noise_static).as_bytes();
         let sign_pub = BASE64_STD
             .decode(&sign_pub_b64)
             .map_err(|_| EngineError::CryptoFailure)?;
-        // Compact binary BitChat frame:
-        // [b"BCM1"(4) || ttl(1) || msg_id(16) || ed25519_pub(32) || ed25519_sig(64) || utf8_body(<=138)]
-        let body_bytes = trimmed.as_bytes();
-        if 4 + 1 + 16 + 32 + 64 + body_bytes.len() > BITCHAT_MAX_FRAME_BYTES {
-            return Err(EngineError::PayloadTooLarge);
-        }
-        let msg_uuid = *Uuid::new_v4().as_bytes();
-        let mut sign_data = Vec::with_capacity(16 + body_bytes.len());
-        sign_data.extend_from_slice(&msg_uuid);
-        sign_data.extend_from_slice(body_bytes);
-        let sig = sign_ed25519_detached(&sign_sk, &sign_data);
+        let ts = now_ms();
 
-        let mut raw = Vec::with_capacity(117 + body_bytes.len());
-        raw.extend_from_slice(BITCHAT_MAGIC);
-        raw.push(DEFAULT_MESH_HOPS);
-        raw.extend_from_slice(&msg_uuid);
-        raw.extend_from_slice(&sign_pub);
-        raw.extend_from_slice(&sig);
-        raw.extend_from_slice(body_bytes);
+        // 1. Authentic BitChat v1 `AnnouncementPacket` (`0x01`) + `BitchatWirePacket` (`0x02`)
+        let nick = name.unwrap_or_else(|| format!("anon-{}", &fp[..6]));
+        let ann_pkt =
+            build_signed_bitchat_announcement(&nick, &noise_pub, &sign_sk, ts, DEFAULT_MESH_HOPS)?;
+        let ann_raw = ann_pkt.encode(false)?;
 
-        let env_id = hex::encode(msg_uuid);
-        let sender_fp = sha256_hex(&sign_pub);
-        let _ = store.mark_mesh_seen(account_id, "bitchat", &sender_fp, &env_id, 600_000);
+        let mut msg_pkt = BitchatWirePacket {
+            version: BITCHAT_WIRE_VERSION_V1,
+            msg_type: BITCHAT_TYPE_PUBLIC_MESSAGE,
+            ttl: DEFAULT_MESH_HOPS,
+            timestamp_ms: ts,
+            sender_id: bitchat_peer_id_from_noise_pub(&noise_pub),
+            recipient_id: None,
+            payload: body_bytes.to_vec(),
+            signature: None,
+            is_compressed: false,
+        };
+        msg_pkt.sign(&sign_sk)?;
+        let v1_signing_bytes = msg_pkt.to_binary_for_signing()?;
+        let env_id = sha256_hex(&v1_signing_bytes);
+        let msg_raw = msg_pkt.encode(false)?;
+
+        let _ = store.mark_mesh_seen(account_id, "bitchat", &fp, &env_id, 600_000);
         let conv = store.upsert_conversation(
             account_id,
             "bitchat",
@@ -579,7 +926,6 @@ impl MeshSubsystem {
             "public",
             "BitChat Public Mesh",
         )?;
-        let ts = now_ms();
         let msg = store.insert_or_get_message(
             account_id,
             "bitchat",
@@ -600,15 +946,228 @@ impl MeshSubsystem {
             None,
             "carried",
         )?;
+
         if let Ok(mut guard) = self.state.lock() {
-            guard.outbound_gatt_queue.push(raw.clone());
+            guard.outbound_gatt_queue.push(ann_raw.clone());
+            guard.outbound_gatt_queue.push(msg_raw.clone());
+            // Also queue compact <=255B `BCM1` compatibility frame when body fits single-MTU budget
+            if 117 + body_bytes.len() <= BITCHAT_MAX_FRAME_BYTES {
+                let mut msg_uuid = [0u8; 16];
+                msg_uuid.copy_from_slice(&sha256_bytes(&v1_signing_bytes)[..16]);
+                let mut sign_data = Vec::with_capacity(16 + body_bytes.len());
+                sign_data.extend_from_slice(&msg_uuid);
+                sign_data.extend_from_slice(body_bytes);
+                let sig = sign_ed25519_detached(&sign_sk, &sign_data);
+                let mut bcm = Vec::with_capacity(117 + body_bytes.len());
+                bcm.extend_from_slice(BITCHAT_MAGIC);
+                bcm.push(DEFAULT_MESH_HOPS);
+                bcm.extend_from_slice(&msg_uuid);
+                bcm.extend_from_slice(&sign_pub);
+                bcm.extend_from_slice(&sig);
+                bcm.extend_from_slice(body_bytes);
+                let sender_fp = sha256_hex(&sign_pub);
+                let _ = store.mark_mesh_seen(
+                    account_id,
+                    "bitchat",
+                    &sender_fp,
+                    &hex::encode(msg_uuid),
+                    600_000,
+                );
+                guard.outbound_gatt_queue.push(bcm);
+            }
         }
-        Ok((msg, raw))
+        Ok((msg, vec![ann_raw, msg_raw]))
+    }
+
+    /// Sends an authentic `BitChat v1` private Noise-encrypted message (`type = 0x11`,
+    /// `PrivateMessagePacket` TLV `0x00`/`0x01`, `maxContentUTF8Bytes = 255`).
+    pub fn send_bitchat_private_message(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        peer_fingerprint: &str,
+        client_id: &str,
+        text: &str,
+    ) -> Result<(MessageViewDto, Vec<Vec<u8>>), EngineError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::EmptyMessage);
+        }
+        if trimmed.len() > BITCHAT_MAX_CONTENT_UTF8_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        if store.is_peer_identity_changed(account_id, "bitchat", peer_fingerprint) {
+            return Err(EngineError::IdentityChanged);
+        }
+        let (noise_sk, fp, _, sign_sk, _, name) = Self::local_identity_material(store, account_id)?;
+        let noise_static = x25519_dalek::StaticSecret::from(noise_sk);
+        let noise_pub = *x25519_dalek::PublicKey::from(&noise_static).as_bytes();
+        let sender_id = bitchat_peer_id_from_noise_pub(&noise_pub);
+        let recip_id = route_id_from_hex(peer_fingerprint);
+        let ts = now_ms();
+
+        let conv = store.upsert_conversation(
+            account_id,
+            "bitchat",
+            peer_fingerprint,
+            "bitchat",
+            "direct",
+            "private",
+            &format!(
+                "BitChat {}",
+                &peer_fingerprint[..12.min(peer_fingerprint.len())]
+            ),
+        )?;
+        let msg = store.insert_or_get_message(
+            account_id,
+            "bitchat",
+            &conv.conversation_id,
+            None,
+            Some(client_id),
+            &fp,
+            "text",
+            Some(&MessageBodyEnvelope {
+                text: trimmed.to_owned(),
+                reply_to: None,
+                reactions: Default::default(),
+                edited: false,
+            }),
+            "available",
+            None,
+            ts,
+            None,
+            "carried",
+        )?;
+
+        let mut packets = Vec::new();
+        let nick = name.unwrap_or_else(|| format!("anon-{}", &fp[..6]));
+        let ann =
+            build_signed_bitchat_announcement(&nick, &noise_pub, &sign_sk, ts, DEFAULT_MESH_HOPS)?;
+        packets.push(ann.encode(false)?);
+
+        let key = (account_id.to_owned(), recip_id);
+        let (maybe_cipher, already_handshaking) = {
+            let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+            match guard.bitchat_sessions.get_mut(&key) {
+                Some(PeerNoiseState::Transport(tp)) => {
+                    let inner = BitchatNoisePayload::PrivateMessage(BitchatPrivateMessage {
+                        message_id: msg.message_id.clone(),
+                        content: trimmed.to_owned(),
+                    })
+                    .encode()?;
+                    let mut buf = vec![0u8; inner.len() + 64];
+                    let n = tp
+                        .write_message(&inner, &mut buf)
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    buf.truncate(n);
+                    (Some(buf), false)
+                }
+                Some(PeerNoiseState::InitiatorStage1(_)) => {
+                    guard
+                        .bitchat_pending
+                        .entry(key.clone())
+                        .or_default()
+                        .push((msg.message_id.clone(), trimmed.to_owned()));
+                    (None, true)
+                }
+                None => {
+                    guard
+                        .bitchat_pending
+                        .entry(key.clone())
+                        .or_default()
+                        .push((msg.message_id.clone(), trimmed.to_owned()));
+                    (None, false)
+                }
+            }
+        };
+
+        if let Some(cipher) = maybe_cipher {
+            let pkt = BitchatWirePacket {
+                version: BITCHAT_WIRE_VERSION_V1,
+                msg_type: BITCHAT_TYPE_NOISE_ENCRYPTED,
+                ttl: DEFAULT_MESH_HOPS,
+                timestamp_ms: ts,
+                sender_id,
+                recipient_id: Some(recip_id),
+                payload: cipher,
+                signature: None,
+                is_compressed: false,
+            };
+            let raw = pkt.encode(true)?;
+            if let Ok(mut guard) = self.state.lock() {
+                guard.outbound_gatt_queue.extend(packets.clone());
+                guard.outbound_gatt_queue.push(raw.clone());
+            }
+            packets.push(raw);
+        } else if !already_handshaking {
+            let builder = snow::Builder::new(
+                NOISE_PATTERN
+                    .parse()
+                    .map_err(|_| EngineError::CryptoFailure)?,
+            );
+            let mut initiator = builder
+                .local_private_key(&noise_sk)
+                .map_err(|_| EngineError::CryptoFailure)?
+                .build_initiator()
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mut msg1 = vec![0u8; 128];
+            let n = initiator
+                .write_message(&[], &mut msg1)
+                .map_err(|_| EngineError::CryptoFailure)?;
+            msg1.truncate(n);
+            {
+                let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                guard
+                    .bitchat_sessions
+                    .insert(key, PeerNoiseState::InitiatorStage1(Box::new(initiator)));
+            }
+            let hs_pkt = BitchatWirePacket {
+                version: BITCHAT_WIRE_VERSION_V1,
+                msg_type: BITCHAT_TYPE_NOISE_HANDSHAKE,
+                ttl: DEFAULT_MESH_HOPS,
+                timestamp_ms: ts,
+                sender_id,
+                recipient_id: Some(recip_id),
+                payload: msg1,
+                signature: None,
+                is_compressed: false,
+            };
+            let raw = hs_pkt.encode(true)?;
+            if let Ok(mut guard) = self.state.lock() {
+                guard.outbound_gatt_queue.extend(packets.clone());
+                guard.outbound_gatt_queue.push(raw.clone());
+            }
+            packets.push(raw);
+        }
+        Ok((msg, packets))
+    }
+
+    fn ensure_peer_not_quarantined_or_blocked(
+        store: &ClientStore,
+        account_id: &str,
+        peer_fingerprint: &str,
+    ) -> Result<Option<PeerView>, EngineError> {
+        let peer_record = store
+            .list_peers(account_id, Some("relaymesh"))?
+            .into_iter()
+            .find(|p| {
+                p.fingerprint.as_deref() == Some(peer_fingerprint)
+                    || p.external_id == peer_fingerprint
+            });
+        if peer_record.as_ref().is_some_and(|p| p.trust == "blocked") {
+            return Err(EngineError::InvalidRecipient);
+        }
+        if peer_record.as_ref().is_some_and(|p| p.trust == "changed")
+            || store.is_peer_identity_changed(account_id, "relaymesh", peer_fingerprint)
+        {
+            return Err(EngineError::IdentityChanged);
+        }
+        Ok(peer_record)
     }
 
     /// Sends a private E2EE `RelayMesh v1` direct message over `Noise_XX_25519_ChaChaPoly_SHA256`
     /// (initiating Noise XX handshake automatically if no transport session is active, plus sealed
-    /// X25519 courier fallback when the peer has a pinned Noise static public key).
+    /// X25519 courier fallback when courier consent is opted-in or mode is `emergency`).
     #[allow(clippy::too_many_arguments)]
     pub fn send_private_direct_message(
         &self,
@@ -620,18 +1179,132 @@ impl MeshSubsystem {
         reply_to: Option<&str>,
         expires_at_ms: Option<u64>,
     ) -> Result<(MessageViewDto, Vec<Vec<u8>>), EngineError> {
+        self.send_private_cleartext_internal(
+            store,
+            account_id,
+            peer_fingerprint,
+            MeshApplicationCleartext {
+                client_id: client_id.to_owned(),
+                kind: "text".into(),
+                text: text.to_owned(),
+                reply_to: reply_to.map(str::to_owned),
+                expires_at_ms,
+                attachment: None,
+            },
+            None,
+        )
+    }
+
+    /// Sends an offline small file or push-to-talk voice note (`<= 48 KiB`) encrypted end-to-end
+    /// over `Noise_XX_25519_ChaChaPoly_SHA256` and fragmented across up to 512 GATT frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_private_attachment(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        peer_fingerprint: &str,
+        client_id: &str,
+        caption: Option<&str>,
+        file_name: &str,
+        mime_type: &str,
+        plaintext_bytes: &[u8],
+        duration_ms: Option<u64>,
+        reply_to: Option<&str>,
+        expires_at_ms: Option<u64>,
+    ) -> Result<(MessageViewDto, Vec<Vec<u8>>), EngineError> {
+        if plaintext_bytes.is_empty() || plaintext_bytes.len() > MAX_OFFLINE_ATTACHMENT_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let sha_hex = sha256_hex(plaintext_bytes);
+        let msg_kind = message_kind_for_mime(mime_type);
+        let inline = MeshInlineAttachment {
+            file_name: file_name.to_owned(),
+            mime_type: mime_type.to_owned(),
+            sha256_hex: sha_hex,
+            data_b64: BASE64_STD.encode(plaintext_bytes),
+            duration_ms,
+        };
+        let display_text = caption
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(file_name)
+            .to_owned();
+        self.send_private_cleartext_internal(
+            store,
+            account_id,
+            peer_fingerprint,
+            MeshApplicationCleartext {
+                client_id: client_id.to_owned(),
+                kind: msg_kind.to_owned(),
+                text: display_text,
+                reply_to: reply_to.map(str::to_owned),
+                expires_at_ms,
+                attachment: Some(inline),
+            },
+            Some(plaintext_bytes),
+        )
+    }
+
+    /// Sends an authenticated Noise `read` receipt for a message received over `relaymesh`.
+    pub fn send_read_receipt(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        peer_fingerprint: &str,
+        message_id: &str,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let (_, fp, noise_pub_b64, _, sign_pub_b64, name) =
+            Self::local_identity_material(store, account_id)?;
+        let session_key = (account_id.to_owned(), peer_fingerprint.to_owned());
+        let maybe_cipher = {
+            let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+            if let Some(PeerNoiseState::Transport(tp)) = guard.sessions.get_mut(&session_key) {
+                let mut buf = vec![0u8; message_id.len() + 64];
+                let n = tp
+                    .write_message(message_id.as_bytes(), &mut buf)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                buf.truncate(n);
+                Some(buf)
+            } else {
+                None
+            }
+        };
+        let Some(cipher) = maybe_cipher else {
+            return Ok(None);
+        };
+        let env = MeshWireEnvelope {
+            magic: "RCM1".into(),
+            version: 1,
+            plane: "relaymesh".into(),
+            kind: "noise_read".into(),
+            envelope_id: Uuid::new_v4().to_string(),
+            sender_fingerprint: fp,
+            sender_noise_pub_b64: noise_pub_b64,
+            sender_sign_pub_b64: sign_pub_b64,
+            sender_name: name,
+            target_fingerprint: Some(peer_fingerprint.to_owned()),
+            channel: "direct".into(),
+            hop_ttl: DEFAULT_MESH_HOPS,
+            created_at_ms: now_ms(),
+            payload_b64: BASE64_STD.encode(cipher),
+            signature_b64: None,
+        };
+        let (raw, _) = self.encode_and_fragment(&env)?;
+        Ok(Some(raw))
+    }
+
+    fn send_private_cleartext_internal(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        peer_fingerprint: &str,
+        cleartext: MeshApplicationCleartext,
+        raw_attachment_bytes: Option<&[u8]>,
+    ) -> Result<(MessageViewDto, Vec<Vec<u8>>), EngineError> {
         let (noise_sk, fp, noise_pub_b64, _, sign_pub_b64, name) =
             Self::local_identity_material(store, account_id)?;
-        let peer_record = store
-            .list_peers(account_id, Some("relaymesh"))?
-            .into_iter()
-            .find(|p| {
-                p.fingerprint.as_deref() == Some(peer_fingerprint)
-                    || p.external_id == peer_fingerprint
-            });
-        if peer_record.as_ref().is_some_and(|p| p.trust == "blocked") {
-            return Err(EngineError::InvalidRecipient);
-        }
+        let peer_record =
+            Self::ensure_peer_not_quarantined_or_blocked(store, account_id, peer_fingerprint)?;
         let title = peer_record
             .as_ref()
             .and_then(|p| p.name.clone())
@@ -651,55 +1324,64 @@ impl MeshSubsystem {
             &title,
         )?;
         let ts = now_ms();
-        let cleartext = MeshApplicationCleartext {
-            client_id: client_id.to_owned(),
-            kind: "text".into(),
-            text: text.to_owned(),
-            reply_to: reply_to.map(str::to_owned),
-            expires_at_ms,
-        };
-        let msg = store.insert_or_get_message(
+        let mut msg = store.insert_or_get_message(
             account_id,
             "relaymesh",
             &conv.conversation_id,
             None,
-            Some(client_id),
+            Some(&cleartext.client_id),
             &fp,
-            "text",
+            &cleartext.kind,
             Some(&MessageBodyEnvelope {
-                text: text.to_owned(),
-                reply_to: reply_to.map(str::to_owned),
+                text: cleartext.text.clone(),
+                reply_to: cleartext.reply_to.clone(),
                 reactions: Default::default(),
                 edited: false,
             }),
             "available",
-            reply_to,
+            cleartext.reply_to.as_deref(),
             ts,
-            expires_at_ms,
+            cleartext.expires_at_ms,
             "carried",
         )?;
+        if let (Some(inline), Some(raw_bytes)) = (&cleartext.attachment, raw_attachment_bytes)
+            && msg.attachments.is_empty()
+        {
+            persist_mesh_inline_attachment(store, account_id, &msg.message_id, inline, raw_bytes)?;
+            msg = store.get_message(account_id, &msg.message_id)?;
+        }
 
         let mut packets_out = Vec::new();
         let session_key = (account_id.to_owned(), peer_fingerprint.to_owned());
-        let maybe_transport_cipher: Option<Vec<u8>> = {
+        let (maybe_transport_cipher, already_handshaking): (Option<Vec<u8>>, bool) = {
             let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
-            if let Some(PeerNoiseState::Transport(transport)) = guard.sessions.get_mut(&session_key)
-            {
-                let plain = serde_json::to_vec(&(msg.message_id.clone(), cleartext.clone()))
-                    .map_err(|_| EngineError::CryptoFailure)?;
-                let mut out_buf = vec![0u8; plain.len() + 64];
-                let len = transport
-                    .write_message(&plain, &mut out_buf)
-                    .map_err(|_| EngineError::CryptoFailure)?;
-                out_buf.truncate(len);
-                Some(out_buf)
-            } else {
-                guard
-                    .pending_private_cleartext
-                    .entry(session_key.clone())
-                    .or_default()
-                    .push((msg.message_id.clone(), cleartext.clone()));
-                None
+            match guard.sessions.get_mut(&session_key) {
+                Some(PeerNoiseState::Transport(transport)) => {
+                    let plain = serde_json::to_vec(&(msg.message_id.clone(), cleartext.clone()))
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    let mut out_buf = vec![0u8; plain.len() + 64];
+                    let len = transport
+                        .write_message(&plain, &mut out_buf)
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    out_buf.truncate(len);
+                    (Some(out_buf), false)
+                }
+                Some(PeerNoiseState::InitiatorStage1(_)) => {
+                    guard
+                        .pending_private_cleartext
+                        .entry(session_key.clone())
+                        .or_default()
+                        .push((msg.message_id.clone(), cleartext.clone()));
+                    (None, true)
+                }
+                None => {
+                    guard
+                        .pending_private_cleartext
+                        .entry(session_key.clone())
+                        .or_default()
+                        .push((msg.message_id.clone(), cleartext.clone()));
+                    (None, false)
+                }
             }
         };
 
@@ -723,56 +1405,58 @@ impl MeshSubsystem {
                 payload_b64: BASE64_STD.encode(noise_cipher),
                 signature_b64: None,
             };
-            let (cbor, _) = self.encode_and_fragment(&env)?;
-            packets_out.push(cbor);
+            let (pkt, _) = self.encode_and_fragment(&env)?;
+            packets_out.push(pkt);
         } else {
-            // Start Noise XX handshake (`-> e`)
-            let builder = snow::Builder::new(
-                NOISE_PATTERN
-                    .parse()
-                    .map_err(|_| EngineError::CryptoFailure)?,
-            );
-            let mut initiator = builder
-                .local_private_key(&noise_sk)
-                .map_err(|_| EngineError::CryptoFailure)?
-                .build_initiator()
-                .map_err(|_| EngineError::CryptoFailure)?;
-            let mut msg1 = vec![0u8; 128];
-            let len = initiator
-                .write_message(&[], &mut msg1)
-                .map_err(|_| EngineError::CryptoFailure)?;
-            msg1.truncate(len);
-            {
-                let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
-                guard.sessions.insert(
-                    session_key,
-                    PeerNoiseState::InitiatorStage1(Box::new(initiator)),
+            if !already_handshaking {
+                let builder = snow::Builder::new(
+                    NOISE_PATTERN
+                        .parse()
+                        .map_err(|_| EngineError::CryptoFailure)?,
                 );
+                let mut initiator = builder
+                    .local_private_key(&noise_sk)
+                    .map_err(|_| EngineError::CryptoFailure)?
+                    .build_initiator()
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                let mut msg1 = vec![0u8; 128];
+                let len = initiator
+                    .write_message(&[], &mut msg1)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                msg1.truncate(len);
+                {
+                    let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    guard.sessions.insert(
+                        session_key,
+                        PeerNoiseState::InitiatorStage1(Box::new(initiator)),
+                    );
+                }
+                let hs_id = Uuid::new_v4().to_string();
+                let _ = store.mark_mesh_seen(account_id, "relaymesh", &fp, &hs_id, 60_000);
+                let env = MeshWireEnvelope {
+                    magic: "RCM1".into(),
+                    version: 1,
+                    plane: "relaymesh".into(),
+                    kind: "noise_xx_1".into(),
+                    envelope_id: hs_id,
+                    sender_fingerprint: fp.clone(),
+                    sender_noise_pub_b64: noise_pub_b64.clone(),
+                    sender_sign_pub_b64: sign_pub_b64.clone(),
+                    sender_name: name.clone(),
+                    target_fingerprint: Some(peer_fingerprint.to_owned()),
+                    channel: "direct".into(),
+                    hop_ttl: DEFAULT_MESH_HOPS,
+                    created_at_ms: ts,
+                    payload_b64: BASE64_STD.encode(msg1),
+                    signature_b64: None,
+                };
+                let (pkt, _) = self.encode_and_fragment(&env)?;
+                packets_out.push(pkt);
             }
-            let hs_id = Uuid::new_v4().to_string();
-            let _ = store.mark_mesh_seen(account_id, "relaymesh", &fp, &hs_id, 60_000);
-            let env = MeshWireEnvelope {
-                magic: "RCM1".into(),
-                version: 1,
-                plane: "relaymesh".into(),
-                kind: "noise_xx_1".into(),
-                envelope_id: hs_id,
-                sender_fingerprint: fp.clone(),
-                sender_noise_pub_b64: noise_pub_b64.clone(),
-                sender_sign_pub_b64: sign_pub_b64.clone(),
-                sender_name: name.clone(),
-                target_fingerprint: Some(peer_fingerprint.to_owned()),
-                channel: "direct".into(),
-                hop_ttl: DEFAULT_MESH_HOPS,
-                created_at_ms: ts,
-                payload_b64: BASE64_STD.encode(msg1),
-                signature_b64: None,
-            };
-            let (cbor, _) = self.encode_and_fragment(&env)?;
-            packets_out.push(cbor);
 
-            // Also enqueue an encrypted store-and-forward courier if we already know peer's X25519 key!
-            if let Some(ref peer) = peer_record
+            // Enqueue encrypted store-and-forward courier only when peer key is known and courier is opted in!
+            if self.is_courier_enabled(store, account_id)
+                && let Some(ref peer) = peer_record
                 && let Some(peer_noise_pub) = parse_peer_noise_pub(&peer.external_id)
             {
                 let sealed = seal_courier_box(
@@ -799,38 +1483,55 @@ impl MeshSubsystem {
                     payload_b64: BASE64_STD.encode(&sealed),
                     signature_b64: None,
                 };
-                let (courier_cbor, _) = self.encode_and_fragment(&courier_env)?;
+                let (courier_pkt, _) = self.encode_and_fragment(&courier_env)?;
                 let routing_tag = &sha256_bytes(peer_fingerprint.as_bytes())[..8];
                 let _ = store.store_mesh_courier(
                     account_id,
                     "relaymesh",
                     &msg.message_id,
                     routing_tag,
-                    &courier_cbor,
+                    &courier_pkt,
                     4,
                     3_600_000,
                 );
-                packets_out.push(courier_cbor);
+                packets_out.push(courier_pkt);
             }
         }
         Ok((msg, packets_out))
     }
 
-    /// Processes a complete reassembled packet (`RCM1` CBOR or `BCM1` BitChat <= 255B frame).
+    /// Processes a complete reassembled packet (`RCM1` 100-byte binary + CBOR, raw CBOR,
+    /// authentic `BitChat v1` binary TLV packet, or compact `BCM1` frame).
     pub fn ingest_packet(
         &self,
         store: &ClientStore,
         account_id: &str,
         packet: &[u8],
     ) -> Result<MeshIngestOutcome, EngineError> {
+        if packet.first() == Some(&BITCHAT_WIRE_VERSION_V1)
+            && let Ok(bc_pkt) = BitchatWirePacket::decode(packet)
+        {
+            return self.ingest_bitchat_v1_packet(store, account_id, bc_pkt);
+        }
         if packet.len() >= 117
             && packet.len() <= BITCHAT_MAX_FRAME_BYTES
             && &packet[0..4] == BITCHAT_MAGIC
         {
-            return self.ingest_bitchat_packet(store, account_id, packet);
+            return self.ingest_bitchat_bcm1_packet(store, account_id, packet);
         }
-        let mut env: MeshWireEnvelope =
-            ciborium::from_reader(packet).map_err(|_| EngineError::InvalidRequest)?;
+        let (mut env, cbor_slice) =
+            if packet.len() >= RELAYMESH_BINARY_HEADER_LEN && &packet[0..4] == RELAYMESH_MAGIC {
+                let (hdr, inner_cbor) = Rcm1BinaryHeader::decode_with_payload(packet)?;
+                let mut decoded: MeshWireEnvelope =
+                    ciborium::from_reader(inner_cbor).map_err(|_| EngineError::InvalidRequest)?;
+                decoded.hop_ttl = hdr.hops_remaining;
+                (decoded, inner_cbor)
+            } else {
+                let decoded: MeshWireEnvelope =
+                    ciborium::from_reader(packet).map_err(|_| EngineError::InvalidRequest)?;
+                (decoded, packet)
+            };
+        let _ = cbor_slice;
         if env.magic != "RCM1" || env.version != 1 {
             return Err(EngineError::InvalidRequest);
         }
@@ -868,13 +1569,12 @@ impl MeshSubsystem {
             return Ok(MeshIngestOutcome::DuplicateOrIgnored);
         }
 
-        let peer = store.upsert_peer(
+        let (peer, identity_changed) = store.upsert_mesh_peer_checked(
             account_id,
             "relaymesh",
             &peer_ext,
-            Some(&env.sender_fingerprint),
+            &env.sender_fingerprint,
             env.sender_name.as_deref(),
-            None,
         )?;
 
         // Prepare bounded multi-hop relay packet if TTL > 1 and not addressed solely to us
@@ -882,14 +1582,17 @@ impl MeshSubsystem {
         let addressed_to_us = env.target_fingerprint.as_deref() == Some(our_fp.as_str());
         if env.hop_ttl > 1 && !addressed_to_us && env.kind != "announce" {
             env.hop_ttl -= 1;
-            let (forwarded_cbor, _) = self.encode_and_fragment(&env)?;
-            relay_packets.push(forwarded_cbor);
+            let (forwarded_pkt, _) = self.encode_and_fragment(&env)?;
+            relay_packets.push(forwarded_pkt);
         }
 
         if let Some(ref target_fp) = env.target_fingerprint
             && target_fp != &our_fp
         {
-            if env.kind == "courier" && packet.len() <= 16_384 {
+            if env.kind == "courier"
+                && packet.len() <= 16_384
+                && self.is_courier_enabled(store, account_id)
+            {
                 let routing_tag = &sha256_bytes(target_fp.as_bytes())[..8];
                 let _ = store.store_mesh_courier(
                     account_id,
@@ -928,7 +1631,11 @@ impl MeshSubsystem {
                         verify_ed25519_detached(&pk, sig_input.as_bytes(), &sig)?;
                     }
                 }
-                Ok(MeshIngestOutcome::PeerDiscovered(peer))
+                Ok(MeshIngestOutcome::PeerDiscovered {
+                    peer,
+                    identity_changed,
+                    relay_frames: relay_packets,
+                })
             }
             "public_msg" => {
                 let sig_b64 = env
@@ -976,7 +1683,7 @@ impl MeshSubsystem {
                     Some(&env.envelope_id),
                     Some(&cleartext.client_id),
                     &env.sender_fingerprint,
-                    "text",
+                    &cleartext.kind,
                     Some(&MessageBodyEnvelope {
                         text: cleartext.text,
                         reply_to: cleartext.reply_to.clone(),
@@ -1041,10 +1748,10 @@ impl MeshSubsystem {
                     payload_b64: BASE64_STD.encode(msg2),
                     signature_b64: None,
                 };
-                let (cbor, _) = self.encode_and_fragment(&reply_env)?;
+                let (pkt, _) = self.encode_and_fragment(&reply_env)?;
                 Ok(MeshIngestOutcome::HandshakeProgress {
                     peer_fingerprint: env.sender_fingerprint,
-                    outbound_frames: vec![cbor],
+                    outbound_frames: vec![pkt],
                 })
             }
             "noise_xx_2" => {
@@ -1069,7 +1776,6 @@ impl MeshSubsystem {
                         .write_message(&[], &mut m3)
                         .map_err(|_| EngineError::CryptoFailure)?;
                     m3.truncate(len);
-                    // Verify remote static key matches `sender_fingerprint`!
                     let remote_s = hs.get_remote_static().ok_or(EngineError::CryptoFailure)?;
                     if sha256_hex(remote_s) != env.sender_fingerprint {
                         return Err(EngineError::CryptoFailure);
@@ -1104,10 +1810,9 @@ impl MeshSubsystem {
                     payload_b64: BASE64_STD.encode(msg3),
                     signature_b64: None,
                 };
-                let (cbor3, _) = self.encode_and_fragment(&hs3_env)?;
-                outbound.push(cbor3);
+                let (pkt3, _) = self.encode_and_fragment(&hs3_env)?;
+                outbound.push(pkt3);
 
-                // Flush queued private messages immediately over the new Noise XX transport!
                 for (mid, clear) in queued {
                     let cipher = {
                         let mut guard =
@@ -1145,8 +1850,8 @@ impl MeshSubsystem {
                             payload_b64: BASE64_STD.encode(c),
                             signature_b64: None,
                         };
-                        let (app_cbor, _) = self.encode_and_fragment(&app_env)?;
-                        outbound.push(app_cbor);
+                        let (app_pkt, _) = self.encode_and_fragment(&app_env)?;
+                        outbound.push(app_pkt);
                     }
                 }
                 Ok(MeshIngestOutcome::HandshakeProgress {
@@ -1220,14 +1925,14 @@ impl MeshSubsystem {
                     "private",
                     &title,
                 )?;
-                let msg = store.insert_or_get_message(
+                let mut msg = store.insert_or_get_message(
                     account_id,
                     "relaymesh",
                     &conv.conversation_id,
                     Some(&remote_msg_id),
                     Some(&clear.client_id),
                     &env.sender_fingerprint,
-                    "text",
+                    &clear.kind,
                     Some(&MessageBodyEnvelope {
                         text: clear.text,
                         reply_to: clear.reply_to.clone(),
@@ -1240,6 +1945,25 @@ impl MeshSubsystem {
                     clear.expires_at_ms,
                     "delivered",
                 )?;
+                if let Some(ref inline) = clear.attachment
+                    && msg.attachments.is_empty()
+                {
+                    let raw_bytes = BASE64_STD
+                        .decode(&inline.data_b64)
+                        .map_err(|_| EngineError::InvalidRequest)?;
+                    if sha256_hex(&raw_bytes) != inline.sha256_hex {
+                        return Err(EngineError::CryptoFailure);
+                    }
+                    persist_mesh_inline_attachment(
+                        store,
+                        account_id,
+                        &msg.message_id,
+                        inline,
+                        &raw_bytes,
+                    )?;
+                    msg = store.get_message(account_id, &msg.message_id)?;
+                }
+
                 // Emit authenticated Noise delivery receipt back to sender!
                 let ack_cipher = {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
@@ -1274,15 +1998,20 @@ impl MeshSubsystem {
                         payload_b64: BASE64_STD.encode(ack_bytes),
                         signature_b64: None,
                     };
-                    let (ack_cbor, _) = self.encode_and_fragment(&ack_env)?;
-                    relay_packets.push(ack_cbor);
+                    let (ack_pkt, _) = self.encode_and_fragment(&ack_env)?;
+                    relay_packets.push(ack_pkt);
                 }
                 Ok(MeshIngestOutcome::MessageReceived {
                     message: msg,
                     relay_frames: relay_packets,
                 })
             }
-            "noise_ack" => {
+            "noise_ack" | "noise_read" => {
+                let receipt_kind = if env.kind == "noise_read" {
+                    "read"
+                } else {
+                    "delivered"
+                };
                 let cipher = BASE64_STD
                     .decode(&env.payload_b64)
                     .map_err(|_| EngineError::InvalidRequest)?;
@@ -1305,12 +2034,13 @@ impl MeshSubsystem {
                     "relaymesh",
                     &acked_id,
                     &env.sender_fingerprint,
-                    "delivered",
+                    receipt_kind,
                     "noise",
                 );
                 Ok(MeshIngestOutcome::AckReceived {
                     message_id: acked_id,
                     peer_fingerprint: env.sender_fingerprint,
+                    kind: receipt_kind.to_owned(),
                 })
             }
             "courier" => {
@@ -1334,14 +2064,14 @@ impl MeshSubsystem {
                     "private",
                     &title,
                 )?;
-                let msg = store.insert_or_get_message(
+                let mut msg = store.insert_or_get_message(
                     account_id,
                     "relaymesh",
                     &conv.conversation_id,
                     Some(&remote_msg_id),
                     Some(&clear.client_id),
                     &env.sender_fingerprint,
-                    "text",
+                    &clear.kind,
                     Some(&MessageBodyEnvelope {
                         text: clear.text,
                         reply_to: clear.reply_to.clone(),
@@ -1354,6 +2084,24 @@ impl MeshSubsystem {
                     clear.expires_at_ms,
                     "delivered",
                 )?;
+                if let Some(ref inline) = clear.attachment
+                    && msg.attachments.is_empty()
+                {
+                    let raw_bytes = BASE64_STD
+                        .decode(&inline.data_b64)
+                        .map_err(|_| EngineError::InvalidRequest)?;
+                    if sha256_hex(&raw_bytes) != inline.sha256_hex {
+                        return Err(EngineError::CryptoFailure);
+                    }
+                    persist_mesh_inline_attachment(
+                        store,
+                        account_id,
+                        &msg.message_id,
+                        inline,
+                        &raw_bytes,
+                    )?;
+                    msg = store.get_message(account_id, &msg.message_id)?;
+                }
                 Ok(MeshIngestOutcome::MessageReceived {
                     message: msg,
                     relay_frames: Vec::new(),
@@ -1363,7 +2111,399 @@ impl MeshSubsystem {
         }
     }
 
-    fn ingest_bitchat_packet(
+    fn ingest_bitchat_v1_packet(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        mut pkt: BitchatWirePacket,
+    ) -> Result<MeshIngestOutcome, EngineError> {
+        let (noise_sk, our_fp, _, _, _, _) = Self::local_identity_material(store, account_id)?;
+        let our_noise_static = x25519_dalek::StaticSecret::from(noise_sk);
+        let our_noise_pub = *x25519_dalek::PublicKey::from(&our_noise_static).as_bytes();
+        let our_sender_id = bitchat_peer_id_from_noise_pub(&our_noise_pub);
+        if pkt.sender_id == our_sender_id {
+            return Ok(MeshIngestOutcome::DuplicateOrIgnored);
+        }
+
+        let env_id = sha256_hex(&pkt.to_binary_for_signing()?);
+        let sender_route_hex = hex::encode(pkt.sender_id);
+        let sender_seen_key = sha256_hex(&pkt.sender_id);
+        if !store.mark_mesh_seen(account_id, "bitchat", &sender_seen_key, &env_id, 600_000)? {
+            return Ok(MeshIngestOutcome::DuplicateOrIgnored);
+        }
+
+        let addressed_to_other = pkt
+            .recipient_id
+            .is_some_and(|recip| recip != our_sender_id && recip != [0xff; 8]);
+        let mut relay_frames = Vec::new();
+        if pkt.ttl > 1 && (pkt.recipient_id.is_none() || addressed_to_other) {
+            pkt.ttl -= 1;
+            let forwarded = pkt.encode(pkt.recipient_id.is_some())?;
+            if let Ok(mut guard) = self.state.lock() {
+                guard.outbound_gatt_queue.push(forwarded.clone());
+            }
+            relay_frames.push(forwarded);
+        }
+        if addressed_to_other {
+            return Ok(MeshIngestOutcome::ForwardedOnly { relay_frames });
+        }
+
+        match pkt.msg_type {
+            BITCHAT_TYPE_ANNOUNCE => {
+                let ann = BitchatAnnouncement::decode_tlv(&pkt.payload)?;
+                if bitchat_peer_id_from_noise_pub(&ann.noise_public_key) != pkt.sender_id {
+                    return Err(EngineError::CryptoFailure);
+                }
+                pkt.verify_signature(&ann.signing_public_key)?;
+                let fp = sha256_hex(&ann.noise_public_key);
+                let ext = format!(
+                    "bitchat:{}:{}",
+                    BASE64_STD.encode(ann.noise_public_key),
+                    BASE64_STD.encode(ann.signing_public_key)
+                );
+                let (peer, identity_changed) = store.upsert_mesh_peer_checked(
+                    account_id,
+                    "bitchat",
+                    &ext,
+                    &fp,
+                    if ann.nickname.is_empty() {
+                        None
+                    } else {
+                        Some(ann.nickname.as_str())
+                    },
+                )?;
+                Ok(MeshIngestOutcome::PeerDiscovered {
+                    peer,
+                    identity_changed,
+                    relay_frames,
+                })
+            }
+            BITCHAT_TYPE_PUBLIC_MESSAGE => {
+                if pkt.payload.is_empty() || pkt.payload.len() > BITCHAT_MAX_CONTENT_UTF8_BYTES {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                let text =
+                    std::str::from_utf8(&pkt.payload).map_err(|_| EngineError::InvalidRequest)?;
+                // Verify Ed25519 signature against announced peer signing key if discovered
+                let known_peer = store
+                    .list_peers(account_id, Some("bitchat"))?
+                    .into_iter()
+                    .find(|p| {
+                        p.fingerprint
+                            .as_deref()
+                            .is_some_and(|f| f.starts_with(&sender_route_hex))
+                    });
+                let sender_fp = if let Some(ref p) = known_peer {
+                    if let Some(sign_pk) = parse_bitchat_peer_sign_pub(&p.external_id) {
+                        pkt.verify_signature(&sign_pk)?;
+                    }
+                    p.fingerprint.clone().unwrap_or(sender_route_hex)
+                } else {
+                    if pkt.signature.is_none() {
+                        return Err(EngineError::CryptoFailure);
+                    }
+                    let _ = store.upsert_peer(
+                        account_id,
+                        "bitchat",
+                        &sender_route_hex,
+                        Some(&sender_route_hex),
+                        None,
+                        None,
+                    )?;
+                    sender_route_hex
+                };
+                let conv = store.upsert_conversation(
+                    account_id,
+                    "bitchat",
+                    "bitchat:broadcast",
+                    "public",
+                    "channel",
+                    "public",
+                    "BitChat Public Mesh",
+                )?;
+                let msg = store.insert_or_get_message(
+                    account_id,
+                    "bitchat",
+                    &conv.conversation_id,
+                    Some(&env_id),
+                    Some(&env_id),
+                    &sender_fp,
+                    "text",
+                    Some(&MessageBodyEnvelope {
+                        text: text.to_owned(),
+                        reply_to: None,
+                        reactions: Default::default(),
+                        edited: false,
+                    }),
+                    "available",
+                    None,
+                    pkt.timestamp_ms,
+                    None,
+                    "delivered",
+                )?;
+                Ok(MeshIngestOutcome::MessageReceived {
+                    message: msg,
+                    relay_frames,
+                })
+            }
+            BITCHAT_TYPE_NOISE_HANDSHAKE => {
+                let key = (account_id.to_owned(), pkt.sender_id);
+                let mut outbound = Vec::new();
+                let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                match guard.bitchat_sessions.remove(&key) {
+                    None => {
+                        // Act as responder: read msg1 -> write msg2
+                        let builder = snow::Builder::new(
+                            NOISE_PATTERN
+                                .parse()
+                                .map_err(|_| EngineError::CryptoFailure)?,
+                        );
+                        let mut responder = builder
+                            .local_private_key(&noise_sk)
+                            .map_err(|_| EngineError::CryptoFailure)?
+                            .build_responder()
+                            .map_err(|_| EngineError::CryptoFailure)?;
+                        let mut tmp = [0u8; 128];
+                        responder
+                            .read_message(&pkt.payload, &mut tmp)
+                            .map_err(|_| EngineError::CryptoFailure)?;
+                        let mut msg2 = vec![0u8; 256];
+                        let n = responder
+                            .write_message(&[], &mut msg2)
+                            .map_err(|_| EngineError::CryptoFailure)?;
+                        msg2.truncate(n);
+                        guard
+                            .bitchat_sessions
+                            .insert(key, PeerNoiseState::InitiatorStage1(Box::new(responder)));
+                        let reply = BitchatWirePacket {
+                            version: BITCHAT_WIRE_VERSION_V1,
+                            msg_type: BITCHAT_TYPE_NOISE_HANDSHAKE,
+                            ttl: DEFAULT_MESH_HOPS,
+                            timestamp_ms: now_ms(),
+                            sender_id: our_sender_id,
+                            recipient_id: Some(pkt.sender_id),
+                            payload: msg2,
+                            signature: None,
+                            is_compressed: false,
+                        }
+                        .encode(true)?;
+                        guard.outbound_gatt_queue.push(reply.clone());
+                        outbound.push(reply);
+                    }
+                    Some(PeerNoiseState::InitiatorStage1(mut hs)) => {
+                        if hs.is_initiator() {
+                            // Initiator reading msg2 -> write msg3 -> transport + flush pending!
+                            let mut tmp = [0u8; 256];
+                            hs.read_message(&pkt.payload, &mut tmp)
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            let mut msg3 = vec![0u8; 256];
+                            let n = hs
+                                .write_message(&[], &mut msg3)
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            msg3.truncate(n);
+                            let mut tp = hs
+                                .into_transport_mode()
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            let hs3_raw = BitchatWirePacket {
+                                version: BITCHAT_WIRE_VERSION_V1,
+                                msg_type: BITCHAT_TYPE_NOISE_HANDSHAKE,
+                                ttl: DEFAULT_MESH_HOPS,
+                                timestamp_ms: now_ms(),
+                                sender_id: our_sender_id,
+                                recipient_id: Some(pkt.sender_id),
+                                payload: msg3,
+                                signature: None,
+                                is_compressed: false,
+                            }
+                            .encode(true)?;
+                            guard.outbound_gatt_queue.push(hs3_raw.clone());
+                            outbound.push(hs3_raw);
+
+                            let pending = guard.bitchat_pending.remove(&key).unwrap_or_default();
+                            for (mid, content) in pending {
+                                let inner =
+                                    BitchatNoisePayload::PrivateMessage(BitchatPrivateMessage {
+                                        message_id: mid,
+                                        content,
+                                    })
+                                    .encode()?;
+                                let mut buf = vec![0u8; inner.len() + 64];
+                                let len = tp
+                                    .write_message(&inner, &mut buf)
+                                    .map_err(|_| EngineError::CryptoFailure)?;
+                                buf.truncate(len);
+                                let enc_raw = BitchatWirePacket {
+                                    version: BITCHAT_WIRE_VERSION_V1,
+                                    msg_type: BITCHAT_TYPE_NOISE_ENCRYPTED,
+                                    ttl: DEFAULT_MESH_HOPS,
+                                    timestamp_ms: now_ms(),
+                                    sender_id: our_sender_id,
+                                    recipient_id: Some(pkt.sender_id),
+                                    payload: buf,
+                                    signature: None,
+                                    is_compressed: false,
+                                }
+                                .encode(true)?;
+                                guard.outbound_gatt_queue.push(enc_raw.clone());
+                                outbound.push(enc_raw);
+                            }
+                            guard
+                                .bitchat_sessions
+                                .insert(key, PeerNoiseState::Transport(Box::new(tp)));
+                        } else {
+                            // Responder reading msg3 -> transport!
+                            let mut tmp = [0u8; 256];
+                            hs.read_message(&pkt.payload, &mut tmp)
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            let tp = hs
+                                .into_transport_mode()
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            guard
+                                .bitchat_sessions
+                                .insert(key, PeerNoiseState::Transport(Box::new(tp)));
+                        }
+                    }
+                    Some(tp) => {
+                        guard.bitchat_sessions.insert(key, tp);
+                    }
+                }
+                let _ = our_fp;
+                Ok(MeshIngestOutcome::HandshakeProgress {
+                    peer_fingerprint: sender_route_hex,
+                    outbound_frames: outbound,
+                })
+            }
+            BITCHAT_TYPE_NOISE_ENCRYPTED => {
+                let key = (account_id.to_owned(), pkt.sender_id);
+                let plain = {
+                    let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    let Some(PeerNoiseState::Transport(tp)) = guard.bitchat_sessions.get_mut(&key)
+                    else {
+                        return Err(EngineError::CryptoFailure);
+                    };
+                    let mut buf = vec![0u8; pkt.payload.len() + 64];
+                    let n = tp
+                        .read_message(&pkt.payload, &mut buf)
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    buf.truncate(n);
+                    buf
+                };
+                match BitchatNoisePayload::decode(&plain)? {
+                    BitchatNoisePayload::PrivateMessage(pm) => {
+                        let peer_fp = store
+                            .list_peers(account_id, Some("bitchat"))?
+                            .into_iter()
+                            .find_map(|p| {
+                                p.fingerprint.filter(|f| f.starts_with(&sender_route_hex))
+                            })
+                            .unwrap_or_else(|| sender_route_hex.clone());
+                        let conv = store.upsert_conversation(
+                            account_id,
+                            "bitchat",
+                            &peer_fp,
+                            "bitchat",
+                            "direct",
+                            "private",
+                            &format!("BitChat {}", &peer_fp[..12.min(peer_fp.len())]),
+                        )?;
+                        let msg = store.insert_or_get_message(
+                            account_id,
+                            "bitchat",
+                            &conv.conversation_id,
+                            Some(&pm.message_id),
+                            Some(&pm.message_id),
+                            &peer_fp,
+                            "text",
+                            Some(&MessageBodyEnvelope {
+                                text: pm.content,
+                                reply_to: None,
+                                reactions: Default::default(),
+                                edited: false,
+                            }),
+                            "available",
+                            None,
+                            pkt.timestamp_ms,
+                            None,
+                            "delivered",
+                        )?;
+                        // Reply with `Delivered` (`0x03`) over Noise
+                        let ack_raw = {
+                            let mut guard =
+                                self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                            if let Some(PeerNoiseState::Transport(tp)) =
+                                guard.bitchat_sessions.get_mut(&key)
+                            {
+                                let ack_plain =
+                                    BitchatNoisePayload::Delivered(pm.message_id).encode()?;
+                                let mut buf = vec![0u8; ack_plain.len() + 64];
+                                let n = tp
+                                    .write_message(&ack_plain, &mut buf)
+                                    .map_err(|_| EngineError::CryptoFailure)?;
+                                buf.truncate(n);
+                                let raw = BitchatWirePacket {
+                                    version: BITCHAT_WIRE_VERSION_V1,
+                                    msg_type: BITCHAT_TYPE_NOISE_ENCRYPTED,
+                                    ttl: DEFAULT_MESH_HOPS,
+                                    timestamp_ms: now_ms(),
+                                    sender_id: our_sender_id,
+                                    recipient_id: Some(pkt.sender_id),
+                                    payload: buf,
+                                    signature: None,
+                                    is_compressed: false,
+                                }
+                                .encode(true)?;
+                                guard.outbound_gatt_queue.push(raw.clone());
+                                Some(raw)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(r) = ack_raw {
+                            relay_frames.push(r);
+                        }
+                        Ok(MeshIngestOutcome::MessageReceived {
+                            message: msg,
+                            relay_frames,
+                        })
+                    }
+                    BitchatNoisePayload::Delivered(mid) => {
+                        let _ = store.record_receipt(
+                            account_id,
+                            "bitchat",
+                            &mid,
+                            &sender_route_hex,
+                            "delivered",
+                            "noise",
+                        );
+                        Ok(MeshIngestOutcome::AckReceived {
+                            message_id: mid,
+                            peer_fingerprint: sender_route_hex,
+                            kind: "delivered".into(),
+                        })
+                    }
+                    BitchatNoisePayload::ReadReceipt(mid) => {
+                        let _ = store.record_receipt(
+                            account_id,
+                            "bitchat",
+                            &mid,
+                            &sender_route_hex,
+                            "read",
+                            "noise",
+                        );
+                        Ok(MeshIngestOutcome::AckReceived {
+                            message_id: mid,
+                            peer_fingerprint: sender_route_hex,
+                            kind: "read".into(),
+                        })
+                    }
+                }
+            }
+            BITCHAT_TYPE_LEAVE => Ok(MeshIngestOutcome::DuplicateOrIgnored),
+            _ => Ok(MeshIngestOutcome::DuplicateOrIgnored),
+        }
+    }
+
+    fn ingest_bitchat_bcm1_packet(
         &self,
         store: &ClientStore,
         account_id: &str,
@@ -1448,10 +2588,62 @@ impl MeshSubsystem {
     }
 }
 
+fn persist_mesh_inline_attachment(
+    store: &ClientStore,
+    account_id: &str,
+    message_id: &str,
+    inline: &MeshInlineAttachment,
+    raw_bytes: &[u8],
+) -> Result<(), EngineError> {
+    let encrypted = encrypt_attachment_aes256gcm(raw_bytes)?;
+    let cache_dir = store.data_dir().join("attachments").join(account_id);
+    fs::create_dir_all(&cache_dir).map_err(|_| EngineError::CryptoFailure)?;
+    let safe_name: String = inline
+        .file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cached_plain_path = cache_dir.join(format!("{}_{}", &inline.sha256_hex[..16], safe_name));
+    fs::write(&cached_plain_path, raw_bytes).map_err(|_| EngineError::CryptoFailure)?;
+    let cache_str = cached_plain_path.to_string_lossy().into_owned();
+    let desc = AttachmentDescriptor {
+        url: format!("mesh://inline/{}", inline.sha256_hex),
+        mime_type: inline.mime_type.clone(),
+        file_name: inline.file_name.clone(),
+        algorithm: "aes-gcm".into(),
+        key_hex: encrypted.key_hex,
+        nonce_hex: encrypted.nonce_hex,
+        ciphertext_sha256: encrypted.ciphertext_sha256,
+        plaintext_sha256: encrypted.plaintext_sha256,
+        bytes: raw_bytes.len() as u64,
+    };
+    let _ =
+        store.insert_attachment(account_id, message_id, &desc, Some(&cache_str), "available")?;
+    Ok(())
+}
+
 fn parse_peer_noise_pub(external_id: &str) -> Option<[u8; 32]> {
     let rest = external_id.strip_prefix("mesh:")?;
     let (noise_b64, _) = rest.split_once(':')?;
     let bytes = BASE64_STD.decode(noise_b64).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+fn parse_bitchat_peer_sign_pub(external_id: &str) -> Option<[u8; 32]> {
+    let rest = external_id.strip_prefix("bitchat:")?;
+    let (_, sign_b64) = rest.split_once(':')?;
+    let bytes = BASE64_STD.decode(sign_b64).ok()?;
     if bytes.len() != 32 {
         return None;
     }

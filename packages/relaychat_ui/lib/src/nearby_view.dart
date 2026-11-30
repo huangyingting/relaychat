@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'qr_code_view.dart';
 import 'store.dart';
 
 /// U10–U11 Nearby Offline Mesh Radar, Duty-Cycle Power Selector,
@@ -45,6 +46,7 @@ class _NearbyViewState extends State<NearbyView> {
     final meshPeers = ctrl.peers
         .where((p) => p.plane == 'relaymesh' || p.plane == 'bitchat')
         .toList(growable: false);
+    final quarantined = ctrl.quarantinedPeers;
     final theme = Theme.of(context);
 
     return Center(
@@ -53,6 +55,79 @@ class _NearbyViewState extends State<NearbyView> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            if (quarantined.isNotEmpty) ...[
+              Card(
+                key: const Key('quarantine-alert-card'),
+                color: theme.colorScheme.errorContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.gpp_maybe_outlined,
+                            color: theme.colorScheme.onErrorContainer,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '安全隔离告警：检测到 ${quarantined.length} 个近场节点静态密钥发生变更！',
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                color: theme.colorScheme.onErrorContainer,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      for (final qp in quarantined)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            qp.displayName,
+                            style: TextStyle(
+                              color: theme.colorScheme.onErrorContainer,
+                            ),
+                          ),
+                          subtitle: Text(
+                            '新指纹: ${qp.externalId}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: theme.colorScheme.onErrorContainer,
+                            ),
+                          ),
+                          trailing: Wrap(
+                            spacing: 6,
+                            children: [
+                              OutlinedButton(
+                                key: Key('quarantine-block-${qp.peerId}'),
+                                onPressed: () => ctrl.resolveQuarantinedPeer(
+                                  peerId: qp.peerId,
+                                  reverifyAndTrust: false,
+                                ),
+                                child: const Text('永久屏蔽'),
+                              ),
+                              FilledButton(
+                                key: Key('quarantine-trust-${qp.peerId}'),
+                                onPressed: () => ctrl.resolveQuarantinedPeer(
+                                  peerId: qp.peerId,
+                                  reverifyAndTrust: true,
+                                ),
+                                child: const Text('已当面核验放行'),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -147,7 +222,15 @@ class _NearbyViewState extends State<NearbyView> {
                           ),
                       ],
                     ),
-                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      key: const Key('mesh-courier-switch'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('启用离线信使存储转发 (Store-and-Forward Courier)'),
+                      subtitle: const Text('暂存不可达节点的 Noise XX 密文包并在偶遇时自动投递（最多 256 帧 / 8 MiB）'),
+                      value: mesh.courierEnabled,
+                      onChanged: ctrl.busy ? null : ctrl.setMeshCourierOptIn,
+                    ),
+                    const SizedBox(height: 8),
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
@@ -178,7 +261,7 @@ class _NearbyViewState extends State<NearbyView> {
                             widget.onJumpToChats();
                           },
                           icon: const Icon(Icons.bluetooth_audio),
-                          label: const Text('打开 BitChat ≤255B 兼容频道'),
+                          label: const Text('打开 BitChat v1 二进制兼容频道'),
                         ),
                       ],
                     ),
@@ -234,6 +317,14 @@ class _NearbyViewState extends State<NearbyView> {
                       ],
                     ),
                     if (ctrl.lastMeshQr != null) ...[
+                      const SizedBox(height: 12),
+                      Center(
+                        child: QrCodeView(
+                          key: const Key('mesh-identity-qr-matrix'),
+                          data: ctrl.lastMeshQr!,
+                          size: 210,
+                        ),
+                      ),
                       const SizedBox(height: 8),
                       Container(
                         width: double.infinity,
@@ -256,11 +347,28 @@ class _NearbyViewState extends State<NearbyView> {
                             key: const Key('verify-mesh-qr-input'),
                             controller: _verifyQrInputCtrl,
                             decoration: const InputDecoration(
-                              labelText: '粘贴扫描到的对端签名二维码 JSON',
+                              labelText: '粘贴或扫描对端签名二维码 JSON',
                               border: OutlineInputBorder(),
                               isDense: true,
                             ),
                           ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton.outlined(
+                          tooltip: '打开摄像头扫描二维码',
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  final raw = await showQrScannerOrPasteDialog(
+                                    context: context,
+                                    store: widget.store,
+                                    title: '扫描对端近场二维码',
+                                  );
+                                  if (raw != null && raw.isNotEmpty) {
+                                    await ctrl.verifyPeerMeshQr(raw);
+                                  }
+                                },
+                          icon: const Icon(Icons.qr_code_scanner),
                         ),
                         const SizedBox(width: 8),
                         FilledButton.tonal(
@@ -316,19 +424,37 @@ class _NearbyViewState extends State<NearbyView> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          trailing: FilledButton.tonalIcon(
-                            onPressed: () async {
-                              await ctrl.createConversation(
-                                plane: 'relaymesh',
-                                cryptoSuite: 'noise',
-                                kind: 'direct',
-                                title: peer.displayName,
-                                invitees: [peer.externalId],
-                              );
-                              widget.onJumpToChats();
-                            },
-                            icon: const Icon(Icons.lock_outline, size: 16),
-                            label: const Text('Noise XX 私聊'),
+                          trailing: Wrap(
+                            spacing: 6,
+                            children: [
+                              OutlinedButton(
+                                onPressed: () async {
+                                  await ctrl.createConversation(
+                                    plane: 'bitchat',
+                                    cryptoSuite: 'bitchat',
+                                    kind: 'direct',
+                                    title: '${peer.displayName} (BitChat)',
+                                    invitees: [peer.externalId],
+                                  );
+                                  widget.onJumpToChats();
+                                },
+                                child: const Text('BitChat私聊'),
+                              ),
+                              FilledButton.tonalIcon(
+                                onPressed: () async {
+                                  await ctrl.createConversation(
+                                    plane: 'relaymesh',
+                                    cryptoSuite: 'noise',
+                                    kind: 'direct',
+                                    title: peer.displayName,
+                                    invitees: [peer.externalId],
+                                  );
+                                  widget.onJumpToChats();
+                                },
+                                icon: const Icon(Icons.lock_outline, size: 16),
+                                label: const Text('Noise XX 私聊'),
+                              ),
+                            ],
                           ),
                         ),
                   ],

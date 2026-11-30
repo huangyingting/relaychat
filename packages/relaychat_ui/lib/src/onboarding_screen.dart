@@ -1,9 +1,17 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'qr_code_view.dart';
 import 'store.dart';
 
-enum _OnboardingMode { createNostr, importKey, localMesh, restoreBackup }
+enum _OnboardingMode {
+  createNostr,
+  importKey,
+  nip46Bunker,
+  localMesh,
+  pairDevice,
+  restoreBackup,
+}
 
 /// U01–U03 Onboarding & Encrypted Vault Setup Screen.
 class OnboardingScreen extends StatefulWidget {
@@ -35,6 +43,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   );
   final _secretInputCtrl = TextEditingController();
   final _nip49PassCtrl = TextEditingController();
+  final _bunkerUriCtrl = TextEditingController();
+  final _pairTokenCtrl = TextEditingController();
   final _backupBundleCtrl = TextEditingController();
   final _backupPassCtrl = TextEditingController();
 
@@ -45,6 +55,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _serviceUrlCtrl.dispose();
     _secretInputCtrl.dispose();
     _nip49PassCtrl.dispose();
+    _bunkerUriCtrl.dispose();
+    _pairTokenCtrl.dispose();
     _backupBundleCtrl.dispose();
     _backupPassCtrl.dispose();
     super.dispose();
@@ -92,8 +104,16 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           displayName: _nameCtrl.text,
           endpoints: _buildEndpoints(),
         );
+      case _OnboardingMode.nip46Bunker:
+        await ctrl.connectNip46Bunker(
+          bunkerUri: _bunkerUriCtrl.text.trim(),
+          displayName: _nameCtrl.text,
+          endpoints: _buildEndpoints(),
+        );
       case _OnboardingMode.localMesh:
         await ctrl.createLocalMeshAccount(displayName: _nameCtrl.text);
+      case _OnboardingMode.pairDevice:
+        await ctrl.acceptMlsDevicePairing(_pairTokenCtrl.text.trim());
       case _OnboardingMode.restoreBackup:
         await ctrl.restoreBackup(
           passphrase: _backupPassCtrl.text,
@@ -159,32 +179,45 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 ],
               ),
               const SizedBox(height: 24),
-              SegmentedButton<_OnboardingMode>(
-                key: const Key('onboarding-mode-selector'),
-                segments: const [
-                  ButtonSegment(
-                    value: _OnboardingMode.createNostr,
-                    label: Text('创建身份'),
-                    icon: Icon(Icons.person_add_alt_1),
-                  ),
-                  ButtonSegment(
-                    value: _OnboardingMode.importKey,
-                    label: Text('导入密钥'),
-                    icon: Icon(Icons.key),
-                  ),
-                  ButtonSegment(
-                    value: _OnboardingMode.localMesh,
-                    label: Text('纯离线Mesh'),
-                    icon: Icon(Icons.radar),
-                  ),
-                  ButtonSegment(
-                    value: _OnboardingMode.restoreBackup,
-                    label: Text('恢复备份'),
-                    icon: Icon(Icons.restore),
-                  ),
-                ],
-                selected: {_mode},
-                onSelectionChanged: (s) => setState(() => _mode = s.first),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SegmentedButton<_OnboardingMode>(
+                  key: const Key('onboarding-mode-selector'),
+                  segments: const [
+                    ButtonSegment(
+                      value: _OnboardingMode.createNostr,
+                      label: Text('创建身份'),
+                      icon: Icon(Icons.person_add_alt_1),
+                    ),
+                    ButtonSegment(
+                      value: _OnboardingMode.importKey,
+                      label: Text('导入密钥'),
+                      icon: Icon(Icons.key),
+                    ),
+                    ButtonSegment(
+                      value: _OnboardingMode.nip46Bunker,
+                      label: Text('远程签名(NIP-46)'),
+                      icon: Icon(Icons.vpn_key_outlined),
+                    ),
+                    ButtonSegment(
+                      value: _OnboardingMode.localMesh,
+                      label: Text('纯离线Mesh'),
+                      icon: Icon(Icons.radar),
+                    ),
+                    ButtonSegment(
+                      value: _OnboardingMode.pairDevice,
+                      label: Text('扫码配对设备'),
+                      icon: Icon(Icons.phonelink_setup),
+                    ),
+                    ButtonSegment(
+                      value: _OnboardingMode.restoreBackup,
+                      label: Text('恢复备份'),
+                      icon: Icon(Icons.restore),
+                    ),
+                  ],
+                  selected: {_mode},
+                  onSelectionChanged: (s) => setState(() => _mode = s.first),
+                ),
               ),
               const SizedBox(height: 24),
               if (ctrl.errorMessage != null)
@@ -201,7 +234,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     ),
                   ),
                 ),
-              if (_mode != _OnboardingMode.restoreBackup) ...[
+              if (_mode != _OnboardingMode.restoreBackup &&
+                  _mode != _OnboardingMode.pairDevice) ...[
                 TextField(
                   key: const Key('onboarding-display-name'),
                   controller: _nameCtrl,
@@ -209,6 +243,49 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     labelText: '显示昵称（可选，本地加密保存）',
                     border: OutlineInputBorder(),
                   ),
+                ),
+                const SizedBox(height: 16),
+              ],
+              if (_mode == _OnboardingMode.nip46Bunker) ...[
+                TextField(
+                  key: const Key('onboarding-bunker-uri'),
+                  controller: _bunkerUriCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'NIP-46 远程签名器 URI (bunker://<pubkey>?relay=wss://...)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 16),
+              ],
+              if (_mode == _OnboardingMode.pairDevice) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('onboarding-pair-token'),
+                        controller: _pairTokenCtrl,
+                        minLines: 2,
+                        maxLines: 4,
+                        decoration: const InputDecoration(
+                          labelText: '主设备生成的 MLS 多设备配对二维码载荷',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final scanned = await showQrScannerOrPasteDialog(
+                          context: context,
+                          store: widget.store,
+                          title: '扫描主设备配对二维码',
+                        );
+                        if (scanned != null) _pairTokenCtrl.text = scanned;
+                      },
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('扫码'),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 16),
               ],
@@ -236,7 +313,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 const SizedBox(height: 16),
               ],
               if (_mode == _OnboardingMode.createNostr ||
-                  _mode == _OnboardingMode.importKey) ...[
+                  _mode == _OnboardingMode.importKey ||
+                  _mode == _OnboardingMode.nip46Bunker) ...[
                 TextField(
                   key: const Key('onboarding-relays'),
                   controller: _relaysCtrl,
@@ -318,7 +396,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 label: Text(switch (_mode) {
                   _OnboardingMode.createNostr => '生成本地加密身份并进入 RelayChat',
                   _OnboardingMode.importKey => '导入私钥并解锁加密保险箱',
+                  _OnboardingMode.nip46Bunker => '连接 NIP-46 远程签名器',
                   _OnboardingMode.localMesh => '创建纯离线 Mesh 身份',
+                  _OnboardingMode.pairDevice => '配对并注册 MLS 设备叶子',
                   _OnboardingMode.restoreBackup => '解密恢复账户',
                 }),
               ),

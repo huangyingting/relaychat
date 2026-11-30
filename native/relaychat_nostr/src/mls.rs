@@ -698,3 +698,191 @@ fn extract_credential_identity(cred: &Credential) -> String {
         .and_then(|bc| String::from_utf8(bc.identity().to_vec()).ok())
         .unwrap_or_else(|| hex::encode(cred.serialized_content()))
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevicePairingPayload {
+    pub format: String,
+    pub nostr_public_key: Option<String>,
+    pub nostr_secret_hex: Option<String>,
+    pub bunker_uri: Option<String>,
+    pub nip46_client_secret_hex: Option<String>,
+    pub display_name: Option<String>,
+    pub origin_device_id: String,
+    pub origin_device_pub_b64: String,
+    pub mls_keypackage_b64: Option<String>,
+    pub endpoints: crate::store::EndpointConfig,
+    pub issued_at_ms: u64,
+    pub device_signature_b64: String,
+}
+
+impl MarmotEngine {
+    /// Exports a one-time AEAD-encrypted multi-device pairing package (`devices.pair` `export`)
+    /// containing an OpenMLS KeyPackage + signed device attestation + endpoint configuration.
+    pub fn export_device_pairing_bundle(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        include_account_keys: bool,
+    ) -> Result<String, EngineError> {
+        let acct = store.get_account(account_id)?;
+        let secrets = store.load_account_secrets(account_id)?;
+        let endpoints = store.get_endpoints(account_id)?;
+        let device_pub_b64 = store.device_public_b64(account_id)?;
+        let device_sk = secrets.device_ed25519_secret()?;
+        let mls_kp_b64 = if let Some(ref npk) = acct.nostr_public_key {
+            self.generate_key_package_b64(store, account_id, npk)
+                .ok()
+                .map(|(_, b64)| b64)
+        } else {
+            None
+        };
+        let ts = crate::store::now_ms();
+        let canonical = format!(
+            "pair-v1:{}:{}:{}:{}",
+            acct.nostr_public_key.as_deref().unwrap_or("local"),
+            secrets.device_id,
+            device_pub_b64,
+            ts
+        );
+        let sig = crate::crypto::sign_ed25519_detached(&device_sk, canonical.as_bytes());
+        let payload = DevicePairingPayload {
+            format: "relaychat-device-pair-v1".into(),
+            nostr_public_key: acct.nostr_public_key,
+            nostr_secret_hex: if include_account_keys {
+                secrets.nostr_secret_hex.clone()
+            } else {
+                None
+            },
+            bunker_uri: if include_account_keys {
+                secrets.bunker_uri.clone()
+            } else {
+                None
+            },
+            nip46_client_secret_hex: if include_account_keys {
+                secrets.nip46_client_secret_hex.clone()
+            } else {
+                None
+            },
+            display_name: acct.display_name,
+            origin_device_id: secrets.device_id.clone(),
+            origin_device_pub_b64: device_pub_b64,
+            mls_keypackage_b64: mls_kp_b64,
+            endpoints,
+            issued_at_ms: ts,
+            device_signature_b64: BASE64_STD.encode(sig),
+        };
+        let otp_secret = random_bytes::<32>();
+        let aead_key = crate::crypto::derive_subkey(&otp_secret, b"relaychat-pair-bundle-v1")?;
+        let plain = serde_json::to_vec(&payload).map_err(|_| EngineError::CryptoFailure)?;
+        let cipher = crate::crypto::encrypt_field(&aead_key, "pair", "bundle", "v1", &plain)?;
+        Ok(format!(
+            "relaychat-pair-v1:{}:{}",
+            BASE64_STD.encode(otp_secret),
+            BASE64_STD.encode(cipher)
+        ))
+    }
+
+    /// Accepts a `relaychat-pair-v1:...` bundle (`devices.pair` `accept`), verifying the Ed25519
+    /// device attestation and either registering the verified sibling device on an existing
+    /// account or provisioning the paired account on the new device!
+    pub fn accept_device_pairing_bundle(
+        &self,
+        store: &ClientStore,
+        existing_account_id: Option<&str>,
+        pairing_token: &str,
+    ) -> Result<serde_json::Value, EngineError> {
+        let rest = pairing_token
+            .trim()
+            .strip_prefix("relaychat-pair-v1:")
+            .ok_or(EngineError::InvalidRequest)?;
+        let (sec_b64, cip_b64) = rest.split_once(':').ok_or(EngineError::InvalidRequest)?;
+        let sec_vec = BASE64_STD
+            .decode(sec_b64)
+            .map_err(|_| EngineError::InvalidRequest)?;
+        if sec_vec.len() != 32 {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut otp_secret = [0u8; 32];
+        otp_secret.copy_from_slice(&sec_vec);
+        let cipher = BASE64_STD
+            .decode(cip_b64)
+            .map_err(|_| EngineError::InvalidRequest)?;
+        let aead_key = crate::crypto::derive_subkey(&otp_secret, b"relaychat-pair-bundle-v1")?;
+        let plain = crate::crypto::decrypt_field(&aead_key, "pair", "bundle", "v1", &cipher)?;
+        let payload: DevicePairingPayload =
+            serde_json::from_slice(&plain).map_err(|_| EngineError::InvalidRequest)?;
+        if payload.format != "relaychat-device-pair-v1" {
+            return Err(EngineError::InvalidRequest);
+        }
+        let dev_pub = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&payload.origin_device_pub_b64)
+            .or_else(|_| BASE64_STD.decode(&payload.origin_device_pub_b64))
+            .map_err(|_| EngineError::InvalidRequest)?;
+        if dev_pub.len() != 32 {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut dev_pk_arr = [0u8; 32];
+        dev_pk_arr.copy_from_slice(&dev_pub);
+        let sig = BASE64_STD
+            .decode(&payload.device_signature_b64)
+            .map_err(|_| EngineError::InvalidRequest)?;
+        let canonical = format!(
+            "pair-v1:{}:{}:{}:{}",
+            payload.nostr_public_key.as_deref().unwrap_or("local"),
+            payload.origin_device_id,
+            payload.origin_device_pub_b64,
+            payload.issued_at_ms
+        );
+        crate::crypto::verify_ed25519_detached(&dev_pk_arr, canonical.as_bytes(), &sig)?;
+
+        let target_account_id = match existing_account_id {
+            Some(aid) => aid.to_owned(),
+            None => {
+                let acct = if let Some(ref sk_hex) = payload.nostr_secret_hex {
+                    store.import_nostr_account(
+                        sk_hex,
+                        None,
+                        payload.display_name.as_deref(),
+                        payload.endpoints.clone(),
+                    )?
+                } else if let (Some(npk), Some(buri), Some(csec)) = (
+                    &payload.nostr_public_key,
+                    &payload.bunker_uri,
+                    &payload.nip46_client_secret_hex,
+                ) {
+                    store.import_nip46_bunker_account(
+                        npk,
+                        buri,
+                        csec,
+                        payload.display_name.as_deref(),
+                        payload.endpoints.clone(),
+                    )?
+                } else {
+                    store.create_local_account(payload.display_name.as_deref())?
+                };
+                acct.account_id
+            }
+        };
+        let mdk_ref = match &payload.mls_keypackage_b64 {
+            Some(kp) => format!(
+                "openmls:{}:kp:{}",
+                payload.origin_device_id,
+                &sha256_hex(kp.as_bytes())[..16]
+            ),
+            None => format!("openmls:{}", payload.origin_device_id),
+        };
+        let device_rec = store.record_paired_device(
+            &target_account_id,
+            &payload.origin_device_id,
+            &mdk_ref,
+            &payload.origin_device_pub_b64,
+        )?;
+        let account_view = store.get_account(&target_account_id)?;
+        Ok(serde_json::json!({
+            "account_id": target_account_id,
+            "account": account_view,
+            "paired_device": device_rec,
+            "has_mls_keypackage": payload.mls_keypackage_b64.is_some(),
+        }))
+    }
+}

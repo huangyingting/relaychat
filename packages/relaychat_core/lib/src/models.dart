@@ -9,6 +9,10 @@ class AccountSummary {
     this.nostrPublicKey,
     this.npub,
     this.displayName,
+    this.locked = false,
+    this.hasPin = false,
+    this.nip05,
+    this.signerMode,
   });
 
   factory AccountSummary.fromJson(Map<String, dynamic> json) => AccountSummary(
@@ -19,6 +23,10 @@ class AccountSummary {
         nostrPublicKey: json['nostr_public_key'] as String?,
         npub: json['npub'] as String?,
         displayName: json['display_name'] as String?,
+        locked: json['locked'] as bool? ?? false,
+        hasPin: json['has_pin'] as bool? ?? false,
+        nip05: json['nip05'] as String?,
+        signerMode: json['signer_mode'] as String?,
       );
 
   final String accountId;
@@ -28,8 +36,35 @@ class AccountSummary {
   final String? nostrPublicKey;
   final String? npub;
   final String? displayName;
+  final bool locked;
+  final bool hasPin;
+  final String? nip05;
+  final String? signerMode;
 
   bool get isNostr => kind == 'nostr' && nostrPublicKey != null;
+  bool get isRemoteSigner => signerMode == 'nip46';
+
+  AccountSummary copyWith({
+    int? sessionGeneration,
+    String? displayName,
+    bool? locked,
+    bool? hasPin,
+    String? nip05,
+    String? signerMode,
+  }) =>
+      AccountSummary(
+        accountId: accountId,
+        kind: kind,
+        sessionGeneration: sessionGeneration ?? this.sessionGeneration,
+        meshFingerprint: meshFingerprint,
+        nostrPublicKey: nostrPublicKey,
+        npub: npub,
+        displayName: displayName ?? this.displayName,
+        locked: locked ?? this.locked,
+        hasPin: hasPin ?? this.hasPin,
+        nip05: nip05 ?? this.nip05,
+        signerMode: signerMode ?? this.signerMode,
+      );
 
   String get title {
     if (displayName != null && displayName!.trim().isNotEmpty) {
@@ -51,9 +86,13 @@ class AccountSummary {
         'kind': kind,
         'session_generation': sessionGeneration,
         'mesh_fingerprint': meshFingerprint,
+        'locked': locked,
+        'has_pin': hasPin,
         if (nostrPublicKey != null) 'nostr_public_key': nostrPublicKey,
         if (npub != null) 'npub': npub,
         if (displayName != null) 'display_name': displayName,
+        if (nip05 != null) 'nip05': nip05,
+        if (signerMode != null) 'signer_mode': signerMode,
       };
 }
 
@@ -195,16 +234,23 @@ class ConversationSummary {
         ('relaymesh', 'noise_xx_25519_chachapoly') =>
           'RelayMesh · Noise XX',
         ('relaymesh', _) => 'RelayMesh 离线广播',
-        ('bitchat', _) => 'BitChat ≤255B 兼容',
+        ('bitchat', 'bitchat') ||
+        ('bitchat', 'noise') =>
+          'BitChat · Noise XX 私聊',
+        ('bitchat', _) => 'BitChat ≤255B 公开广播',
         _ => '$plane · $cryptoSuite',
       };
 
   bool get supportsAttachments =>
-      encryptionEnabled && (plane == 'nostr' || plane == 'marmot');
+      encryptionEnabled &&
+      (plane == 'nostr' || plane == 'marmot' || plane == 'relaymesh');
 
   bool get supportsCalls =>
-      encryptionEnabled && (plane == 'nostr' || plane == 'marmot');
+      encryptionEnabled &&
+      (plane == 'nostr' || plane == 'marmot' || plane == 'relaymesh');
 
+  bool get isPublicBroadcast => !encryptionEnabled;
+  bool get isBitchatPublic => plane == 'bitchat' && !encryptionEnabled;
   bool get isMarmotGroup => plane == 'marmot';
 }
 
@@ -257,10 +303,12 @@ class PeerSummary {
   final String peerId;
   final String plane;
   final String externalId;
-  final String trust; // 'unknown' | 'unverified' | 'verified' | 'blocked'
+  final String trust; // 'unknown' | 'unverified' | 'verified' | 'quarantined' | 'blocked'
   final String? fingerprint;
   final String? name;
   final int? lastSeenMs;
+
+  bool get isQuarantined => trust == 'quarantined';
 
   String get displayName {
     if (name != null && name!.trim().isNotEmpty) return name!.trim();
@@ -282,6 +330,8 @@ class AttachmentSummary {
     required this.bytes,
     required this.state,
     this.localCachePath,
+    this.durationMs,
+    this.waveform = const [],
   });
 
   factory AttachmentSummary.fromJson(Map<String, dynamic> json) =>
@@ -295,6 +345,10 @@ class AttachmentSummary {
         bytes: (json['bytes'] as num?)?.toInt() ?? 0,
         state: json['state'] as String? ?? 'remote',
         localCachePath: json['local_cache_path'] as String?,
+        durationMs: (json['duration_ms'] as num?)?.toInt(),
+        waveform: (json['waveform'] as List<dynamic>? ?? const [])
+            .map((e) => (e as num).toInt())
+            .toList(growable: false),
       );
 
   final String attachmentId;
@@ -306,8 +360,14 @@ class AttachmentSummary {
   final int bytes;
   final String state;
   final String? localCachePath;
+  final int? durationMs;
+  final List<int> waveform;
 
   bool get isDownloaded => localCachePath != null && localCachePath!.isNotEmpty;
+  bool get isImage => mimeType.startsWith('image/');
+  bool get isVideo => mimeType.startsWith('video/');
+  bool get isAudio => mimeType.startsWith('audio/');
+  bool get isRelayMeshInline => url.startsWith('relaymesh://');
 }
 
 class MessageItem {
@@ -440,6 +500,7 @@ class MeshStatus {
     this.bluetoothState = 'ready',
     this.nearbyPeerCount = 0,
     this.courierQueueLen = 0,
+    this.courierEnabled = false,
     this.localUdpAddr,
   });
 
@@ -449,6 +510,7 @@ class MeshStatus {
         bluetoothState: json['bluetooth_state'] as String? ?? 'ready',
         nearbyPeerCount: (json['nearby_peer_count'] as num?)?.toInt() ?? 0,
         courierQueueLen: (json['courier_queue_len'] as num?)?.toInt() ?? 0,
+        courierEnabled: json['courier_enabled'] as bool? ?? false,
         localUdpAddr: json['local_udp_addr'] as String?,
       );
 
@@ -457,6 +519,7 @@ class MeshStatus {
   final String bluetoothState;
   final int nearbyPeerCount;
   final int courierQueueLen;
+  final bool courierEnabled;
   final String? localUdpAddr;
 }
 
@@ -600,3 +663,179 @@ class EngineStateSnapshot {
   final List<CallSessionView> calls;
   final int sequence;
 }
+
+class ProfileMetadata {
+  const ProfileMetadata({
+    this.name,
+    this.displayName,
+    this.about,
+    this.picture,
+    this.nip05,
+    this.lud16,
+  });
+
+  factory ProfileMetadata.fromJson(Map<String, dynamic> json) =>
+      ProfileMetadata(
+        name: json['name'] as String?,
+        displayName: json['display_name'] as String?,
+        about: json['about'] as String?,
+        picture: json['picture'] as String?,
+        nip05: json['nip05'] as String?,
+        lud16: json['lud16'] as String?,
+      );
+
+  final String? name;
+  final String? displayName;
+  final String? about;
+  final String? picture;
+  final String? nip05;
+  final String? lud16;
+
+  Map<String, Object?> toJson() => {
+        if (name != null && name!.isNotEmpty) 'name': name,
+        if (displayName != null && displayName!.isNotEmpty)
+          'display_name': displayName,
+        if (about != null && about!.isNotEmpty) 'about': about,
+        if (picture != null && picture!.isNotEmpty) 'picture': picture,
+        if (nip05 != null && nip05!.isNotEmpty) 'nip05': nip05,
+        if (lud16 != null && lud16!.isNotEmpty) 'lud16': lud16,
+      };
+}
+
+class RelayPolicyEntry {
+  const RelayPolicyEntry({
+    required this.url,
+    this.read = true,
+    this.write = true,
+  });
+
+  factory RelayPolicyEntry.fromJson(Map<String, dynamic> json) =>
+      RelayPolicyEntry(
+        url: json['url'] as String? ?? '',
+        read: json['read'] as bool? ?? true,
+        write: json['write'] as bool? ?? true,
+      );
+
+  final String url;
+  final bool read;
+  final bool write;
+
+  Map<String, Object?> toJson() => {
+        'url': url,
+        'read': read,
+        'write': write,
+      };
+}
+
+class Nip05Verification {
+  const Nip05Verification({
+    required this.identifier,
+    required this.pubkeyHex,
+    required this.relays,
+    required this.verified,
+  });
+
+  factory Nip05Verification.fromJson(Map<String, dynamic> json) =>
+      Nip05Verification(
+        identifier: json['identifier'] as String? ?? '',
+        pubkeyHex: json['pubkey_hex'] as String? ?? '',
+        relays: (json['relays'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false),
+        verified: json['verified'] as bool? ?? false,
+      );
+
+  final String identifier;
+  final String pubkeyHex;
+  final List<String> relays;
+  final bool verified;
+}
+
+class PairedDeviceSummary {
+  const PairedDeviceSummary({
+    required this.deviceId,
+    required this.label,
+    this.platform = 'unknown',
+    this.publicKey = '',
+    this.verified = false,
+    this.revoked = false,
+    this.current = false,
+    this.revision = 1,
+  });
+
+  factory PairedDeviceSummary.fromJson(Map<String, dynamic> json) =>
+      PairedDeviceSummary(
+        deviceId: json['device_id'] as String? ?? '',
+        label: (json['label'] ??
+                json['mdk_device_ref'] ??
+                json['device_id'] ??
+                'Device')
+            .toString(),
+        platform: json['platform'] as String? ?? 'local-mls',
+        publicKey:
+            (json['public_key'] ?? json['device_pubkey'] ?? '').toString(),
+        verified: json['verified'] as bool? ?? true,
+        revoked: json['revoked'] as bool? ?? false,
+        current: json['current'] as bool? ?? false,
+        revision: (json['revision'] as num?)?.toInt() ?? 1,
+      );
+
+  final String deviceId;
+  final String label;
+  final String platform;
+  final String publicKey;
+  final bool verified;
+  final bool revoked;
+  final bool current;
+  final int revision;
+}
+
+class SyncedPreferences {
+  const SyncedPreferences({
+    required this.revision,
+    required this.preferences,
+  });
+
+  factory SyncedPreferences.fromJson(Map<String, dynamic> json) {
+    final raw = json['preferences'];
+    return SyncedPreferences(
+      revision: (json['revision'] as num?)?.toInt() ?? 0,
+      preferences: raw is Map<String, dynamic>
+          ? Map<String, dynamic>.unmodifiable(raw)
+          : const {},
+    );
+  }
+
+  final int revision;
+  final Map<String, dynamic> preferences;
+}
+
+class IncomingCallInvitation {
+  const IncomingCallInvitation({
+    required this.callId,
+    required this.conversationId,
+    required this.callerPubkey,
+    required this.video,
+    this.invitationCapability,
+    this.sfuUrl,
+  });
+
+  factory IncomingCallInvitation.fromJson(Map<String, dynamic> json) =>
+      IncomingCallInvitation(
+        callId: json['call_id'] as String? ?? '',
+        conversationId: json['conversation_id'] as String? ?? '',
+        callerPubkey:
+            (json['sender_pubkey'] ?? json['caller'] ?? '').toString(),
+        video: json['video'] as bool? ?? false,
+        invitationCapability: json['invitation_capability'] as String?,
+        sfuUrl: json['sfu_url'] as String?,
+      );
+
+  final String callId;
+  final String conversationId;
+  final String callerPubkey;
+  final bool video;
+  final String? invitationCapability;
+  final String? sfuUrl;
+}
+

@@ -19,6 +19,13 @@ class ContactsView extends StatefulWidget {
 
 class _ContactsViewState extends State<ContactsView> {
   String _planeFilter = 'all';
+  final _nip05Ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _nip05Ctrl.dispose();
+    super.dispose();
+  }
 
   Future<void> _openAddContactDialog() async {
     var plane = (widget.store.controller.activeAccount?.isNostr ?? false)
@@ -116,14 +123,20 @@ class _ContactsViewState extends State<ContactsView> {
               .where((p) => p.plane == _planeFilter)
               .toList(growable: false);
 
+    final isNostr = ctrl.activeAccount?.isNostr ?? false;
+    final nip05Res = ctrl.lastNip05Verification;
+
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 880),
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.all(16),
-              child: Row(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   SegmentedButton<String>(
                     segments: const [
@@ -135,13 +148,82 @@ class _ContactsViewState extends State<ContactsView> {
                     onSelectionChanged: (s) =>
                         setState(() => _planeFilter = s.first),
                   ),
-                  const Spacer(),
+                  if (isNostr) ...[
+                    OutlinedButton.icon(
+                      key: const Key('nip02-sync-btn'),
+                      onPressed: ctrl.busy ? null : ctrl.syncNip02Contacts,
+                      icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                      label: const Text('同步 NIP-02'),
+                    ),
+                    OutlinedButton.icon(
+                      key: const Key('nip02-publish-btn'),
+                      onPressed: ctrl.busy ? null : ctrl.publishNip02Contacts,
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+                      label: const Text('发布 NIP-02'),
+                    ),
+                  ],
                   FilledButton.icon(
                     key: const Key('open-add-contact-btn'),
                     onPressed: _openAddContactDialog,
                     icon: const Icon(Icons.person_add_outlined),
                     label: const Text('添加联系人'),
                   ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          key: const Key('nip05-input'),
+                          controller: _nip05Ctrl,
+                          decoration: const InputDecoration(
+                            labelText: 'NIP-05 域名身份核验 (如 alice@domain.com)',
+                            prefixIcon: Icon(Icons.alternate_email),
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.tonal(
+                        key: const Key('nip05-verify-btn'),
+                        onPressed: ctrl.busy
+                            ? null
+                            : () => ctrl.verifyNip05Identifier(_nip05Ctrl.text),
+                        child: const Text('核验 NIP-05'),
+                      ),
+                    ],
+                  ),
+                  if (nip05Res != null && nip05Res.verified)
+                    Card(
+                      margin: const EdgeInsets.only(top: 8),
+                      child: ListTile(
+                        dense: true,
+                        leading: const Icon(Icons.verified_outlined),
+                        title: Text('已验证: ${nip05Res.identifier}'),
+                        subtitle: Text(
+                          '公钥: ${nip05Res.pubkeyHex}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: FilledButton.tonal(
+                          key: const Key('nip05-add-verified-btn'),
+                          onPressed: () async {
+                            await ctrl.addOrUpdateContact(
+                              plane: 'nostr',
+                              externalId: nip05Res.pubkeyHex,
+                              name: nip05Res.identifier,
+                            );
+                          },
+                          child: const Text('存为联系人'),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -180,6 +262,7 @@ class _ContactsViewState extends State<ContactsView> {
                                       'unknown',
                                       'unverified',
                                       'verified',
+                                      'quarantined',
                                       'blocked',
                                     }.contains(p.trust)
                                     ? p.trust
@@ -197,6 +280,10 @@ class _ContactsViewState extends State<ContactsView> {
                                   DropdownMenuItem(
                                     value: 'verified',
                                     child: Text('已核验'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: 'quarantined',
+                                    child: Text('隔离待核验'),
                                   ),
                                   DropdownMenuItem(
                                     value: 'blocked',

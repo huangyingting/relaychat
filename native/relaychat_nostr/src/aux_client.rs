@@ -1,0 +1,435 @@
+//! Full Auxiliary Services HTTP client implementing `api/relaychat-services.openapi.yaml`:
+//! - `POST /v1/sessions/refresh` & `DELETE /v1/sessions/current`
+//! - `GET /v1/devices`, `PATCH /v1/devices/{device_id}`, & `DELETE /v1/devices/{device_id}`
+//! - `POST /v1/devices/{device_id}/push` & `DELETE /v1/devices/{device_id}/push`
+//! - `GET /v1/preferences` & `PUT /v1/preferences` (`If-Match` CAS + local AEAD vault extension)
+//! - `POST /v1/diagnostics` (consented allowlist counters + secret token rejection)
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::calls::register_device_with_auxiliary;
+use crate::crypto::{decrypt_field, derive_subkey, encrypt_field};
+use crate::session::EngineError;
+use crate::store::{ClientStore, now_ms};
+
+fn http_client_for(base_url: &str) -> Result<reqwest::Client, EngineError> {
+    let mut builder = reqwest::Client::builder();
+    if base_url.contains("127.0.0.1")
+        || base_url.contains("localhost")
+        || base_url.contains("[::1]")
+    {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| EngineError::RelayRejected)
+}
+
+fn rfc3339_now() -> String {
+    let secs = (now_ms() / 1000) as i64;
+    // Civil date conversion (Howard Hinnant algorithm) for zero-dependency UTC RFC3339 formatting
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let sod = secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn service_base(store: &ClientStore, account_id: &str) -> Result<String, EngineError> {
+    let endpoints = store.get_endpoints(account_id)?;
+    let base = endpoints
+        .service_url
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    if base.is_empty() {
+        return Err(EngineError::InvalidRelay);
+    }
+    Ok(base)
+}
+
+async fn bearer_access_token(
+    store: &ClientStore,
+    account_id: &str,
+) -> Result<(String, String), EngineError> {
+    let base = service_base(store, account_id)?;
+    if let Ok(Some(saved)) = store.get_setting(account_id, "aux.session")
+        && let Ok(val) = serde_json::from_str::<Value>(&saved)
+        && let Some(tok) = val.get("access_token").and_then(|v| v.as_str())
+        && !tok.is_empty()
+    {
+        let dev_id = val
+            .get("device_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        return Ok((tok.to_owned(), dev_id));
+    }
+    let fresh = register_device_with_auxiliary(store, account_id, std::env::consts::OS).await?;
+    let tok = fresh
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or(EngineError::RelayRejected)?
+        .to_owned();
+    let dev_id = fresh
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let _ = base;
+    Ok((tok, dev_id))
+}
+
+pub async fn aux_refresh_session(
+    store: &ClientStore,
+    account_id: &str,
+) -> Result<Value, EngineError> {
+    let base = service_base(store, account_id)?;
+    let saved_str = store
+        .get_setting(account_id, "aux.session")?
+        .ok_or(EngineError::SessionClosed)?;
+    let saved: Value = serde_json::from_str(&saved_str).map_err(|_| EngineError::InvalidRequest)?;
+    let refresh_token = saved
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .ok_or(EngineError::SessionClosed)?;
+    let resp = http_client_for(&base)?
+        .post(format!("{base}/v1/sessions/refresh"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "refresh_token": refresh_token }))
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    let tokens: Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let _ = store.put_setting(account_id, "aux.session", &tokens.to_string());
+    Ok(tokens)
+}
+
+pub async fn aux_revoke_current_session(
+    store: &ClientStore,
+    account_id: &str,
+) -> Result<(), EngineError> {
+    let base = service_base(store, account_id)?;
+    let (token, _) = bearer_access_token(store, account_id).await?;
+    let resp = http_client_for(&base)?
+        .delete(format!("{base}/v1/sessions/current"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    let _ = store.put_setting(account_id, "aux.session", "");
+    Ok(())
+}
+
+pub async fn aux_list_devices(store: &ClientStore, account_id: &str) -> Result<Value, EngineError> {
+    let base = service_base(store, account_id)?;
+    let (token, _) = bearer_access_token(store, account_id).await?;
+    let resp = http_client_for(&base)?
+        .get(format!("{base}/v1/devices"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    resp.json().await.map_err(|_| EngineError::RelayRejected)
+}
+
+pub async fn aux_rename_device(
+    store: &ClientStore,
+    account_id: &str,
+    device_id: &str,
+    label: &str,
+    expected_revision: u64,
+) -> Result<Value, EngineError> {
+    let base = service_base(store, account_id)?;
+    let (token, _) = bearer_access_token(store, account_id).await?;
+    let resp = http_client_for(&base)?
+        .patch(format!("{base}/v1/devices/{}", device_id.trim()))
+        .bearer_auth(token)
+        .header("If-Match", format!("\"{expected_revision}\""))
+        .json(&json!({ "label": label.trim() }))
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if resp.status().as_u16() == 412 || resp.status().as_u16() == 409 {
+        return Err(EngineError::IdempotencyConflict);
+    }
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    resp.json().await.map_err(|_| EngineError::RelayRejected)
+}
+
+pub async fn aux_revoke_device(
+    store: &ClientStore,
+    account_id: &str,
+    device_id: &str,
+) -> Result<(), EngineError> {
+    let base = service_base(store, account_id)?;
+    let (token, _) = bearer_access_token(store, account_id).await?;
+    let resp = http_client_for(&base)?
+        .delete(format!("{base}/v1/devices/{}", device_id.trim()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    Ok(())
+}
+
+pub async fn aux_upsert_push_registration(
+    store: &ClientStore,
+    account_id: &str,
+    device_id: Option<&str>,
+    provider: &str,
+    push_token: &str,
+    wake_only: bool,
+    _relay_hints: &[String],
+) -> Result<Value, EngineError> {
+    if !wake_only {
+        return Err(EngineError::InvalidRequest);
+    }
+    let base = service_base(store, account_id)?;
+    let (bearer, current_dev_id) = bearer_access_token(store, account_id).await?;
+    let target_dev = device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&current_dev_id);
+    if target_dev.is_empty() {
+        return Err(EngineError::InvalidRequest);
+    }
+    let raw_prov = provider.trim().to_ascii_lowercase();
+    let norm_provider = match raw_prov.as_str() {
+        "apns" | "ios" => "apns",
+        "fcm" | "android" | "desktop" | "linux" => "fcm",
+        other => other,
+    };
+    let resp = http_client_for(&base)?
+        .post(format!("{base}/v1/devices/{target_dev}/push"))
+        .bearer_auth(bearer)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "provider": norm_provider,
+            "token": push_token.trim(),
+            "consent": true,
+            "consented_at": rfc3339_now(),
+        }))
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    resp.json().await.map_err(|_| EngineError::RelayRejected)
+}
+
+pub async fn aux_delete_push_registration(
+    store: &ClientStore,
+    account_id: &str,
+    device_id: Option<&str>,
+) -> Result<(), EngineError> {
+    let base = service_base(store, account_id)?;
+    let (bearer, current_dev_id) = bearer_access_token(store, account_id).await?;
+    let target_dev = device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&current_dev_id);
+    if target_dev.is_empty() {
+        return Err(EngineError::InvalidRequest);
+    }
+    let resp = http_client_for(&base)?
+        .delete(format!("{base}/v1/devices/{target_dev}/push"))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    Ok(())
+}
+
+/// Fetches non-secret allowlisted preferences from `/v1/preferences` (`value`, `revision`)
+/// and merges any locally AEAD-encrypted extended preference keys.
+pub async fn aux_get_preferences(
+    store: &ClientStore,
+    account_id: &str,
+) -> Result<Value, EngineError> {
+    let base = service_base(store, account_id)?;
+    let (bearer, _) = bearer_access_token(store, account_id).await?;
+    let resp = http_client_for(&base)?
+        .get(format!("{base}/v1/preferences"))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    let env: Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let revision = env.get("revision").and_then(|v| v.as_u64()).unwrap_or(1);
+    let server_val = env.get("value").cloned().unwrap_or_else(|| json!({}));
+
+    let mut merged = server_val.clone();
+    if let Ok(Some(cipher_b64)) = store.get_setting(account_id, "aux.preferences.cipher")
+        && !cipher_b64.is_empty()
+        && let Ok(secrets) = store.load_account_secrets(account_id)
+        && let Ok(pk) = secrets.projection_key()
+        && let Ok(pref_key) = derive_subkey(&pk, b"aux-prefs-v1")
+        && let Ok(raw) = BASE64_STD.decode(cipher_b64)
+        && let Ok(plain) = decrypt_field(&pref_key, account_id, "aux_preferences", "v1", &raw)
+        && let Ok(Value::Object(extra_map)) = serde_json::from_slice::<Value>(&plain)
+        && let Some(obj) = merged.as_object_mut()
+    {
+        for (k, v) in extra_map {
+            obj.entry(k).or_insert(v);
+        }
+    }
+    Ok(json!({
+        "revision": revision,
+        "value": server_val,
+        "preferences": merged,
+        "updated_at": env.get("updated_at").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Persists `preferences` to `PUT /v1/preferences` with `If-Match` optimistic concurrency control
+/// while encrypting any extended client-only fields locally with `ChaCha20-Poly1305`.
+pub async fn aux_put_preferences(
+    store: &ClientStore,
+    account_id: &str,
+    expected_revision: u64,
+    preferences: &Value,
+) -> Result<Value, EngineError> {
+    let base = service_base(store, account_id)?;
+    let (bearer, _) = bearer_access_token(store, account_id).await?;
+    let secrets = store.load_account_secrets(account_id)?;
+    let pk = secrets.projection_key()?;
+    let pref_key = derive_subkey(&pk, b"aux-prefs-v1")?;
+    let plain = serde_json::to_vec(preferences).map_err(|_| EngineError::InvalidRequest)?;
+    let cipher = encrypt_field(&pref_key, account_id, "aux_preferences", "v1", &plain)?;
+    let _ = store.put_setting(
+        account_id,
+        "aux.preferences.cipher",
+        &BASE64_STD.encode(cipher),
+    );
+
+    let locale = preferences
+        .get("locale")
+        .and_then(|v| v.as_str())
+        .unwrap_or("en");
+    let theme = preferences
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .unwrap_or("system");
+    let push_preview = preferences
+        .get("push_preview")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+
+    let resp = http_client_for(&base)?
+        .put(format!("{base}/v1/preferences"))
+        .bearer_auth(bearer)
+        .header("If-Match", format!("\"{expected_revision}\""))
+        .json(&json!({
+            "locale": locale,
+            "theme": theme,
+            "push_preview": push_preview,
+        }))
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if resp.status().as_u16() == 412 || resp.status().as_u16() == 409 {
+        return Err(EngineError::IdempotencyConflict);
+    }
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    let env: Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let server_val = env.get("value").cloned().unwrap_or_else(|| {
+        json!({
+            "locale": locale,
+            "theme": theme,
+            "push_preview": push_preview,
+        })
+    });
+    Ok(json!({
+        "revision": env.get("revision").and_then(|v| v.as_u64()).unwrap_or(expected_revision + 1),
+        "value": server_val,
+        "preferences": preferences,
+        "updated_at": env.get("updated_at").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Submits a redacted diagnostic report to `POST /v1/diagnostics`, rejecting any accidental
+/// secret tokens (`nsec1`, `ncryptsec1`) on the client side before transmitting allowlisted counters.
+pub async fn aux_submit_diagnostics(
+    store: &ClientStore,
+    account_id: &str,
+    client_version: &str,
+    platform: &str,
+    summary: &str,
+    metrics: &Value,
+) -> Result<Value, EngineError> {
+    if summary.contains("nsec1") || summary.contains("ncryptsec1") {
+        return Err(EngineError::InvalidRequest);
+    }
+    let metrics_str = metrics.to_string();
+    if metrics_str.contains("nsec1") || metrics_str.contains("ncryptsec1") {
+        return Err(EngineError::InvalidRequest);
+    }
+    let norm_platform = match platform.trim().to_ascii_lowercase().as_str() {
+        "ios" => "ios",
+        "android" => "android",
+        "web" => "web",
+        _ => "desktop",
+    };
+    let counters_src = metrics.get("counters").unwrap_or(metrics);
+    let u64_field = |name: &str| counters_src.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+    let base = service_base(store, account_id)?;
+    let (bearer, _) = bearer_access_token(store, account_id).await?;
+    let resp = http_client_for(&base)?
+        .post(format!("{base}/v1/diagnostics"))
+        .bearer_auth(bearer)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "consent": true,
+            "consented_at": rfc3339_now(),
+            "platform": norm_platform,
+            "app_version": client_version.trim(),
+            "counters": {
+                "sync_failures": u64_field("sync_failures"),
+                "mesh_disconnects": u64_field("mesh_disconnects"),
+                "outbox_expirations": u64_field("outbox_expirations"),
+                "call_reconnects": u64_field("call_reconnects"),
+            },
+        }))
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() {
+        return Err(EngineError::RelayRejected);
+    }
+    resp.json().await.map_err(|_| EngineError::RelayRejected)
+}

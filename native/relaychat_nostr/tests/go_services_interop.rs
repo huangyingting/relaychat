@@ -77,24 +77,39 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
         .arg("wss://sfu.relaychat.local")
         .arg("--relays")
         .arg(&relay.url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn relaychatd");
 
     // Wait for /health
+    let health_http = reqwest::Client::builder().no_proxy().build().unwrap();
     let start = Instant::now();
     let mut ready = false;
-    while start.elapsed() < Duration::from_secs(5) {
-        if let Ok(resp) = reqwest::get(format!("{svc_url}/health")).await
-            && resp.status().is_success()
-        {
-            ready = true;
-            break;
+    let mut last_err = String::new();
+    while start.elapsed() < Duration::from_secs(15) {
+        match health_http.get(format!("{svc_url}/health")).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                ready = true;
+                break;
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {}", resp.status());
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+        if let Ok(Some(status)) = daemon.try_wait() {
+            let out = daemon.wait_with_output().unwrap();
+            panic!(
+                "relaychatd exited early ({status}): stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ready, "relaychatd failed to become healthy");
+    assert!(ready, "relaychatd failed to become healthy: {last_err}");
 
     let dir_alice = std::env::temp_dir().join(format!("rc_go_alice_{}", Uuid::new_v4()));
     let dir_bob = std::env::temp_dir().join(format!("rc_go_bob_{}", Uuid::new_v4()));

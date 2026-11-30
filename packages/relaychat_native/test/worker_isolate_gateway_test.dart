@@ -143,4 +143,74 @@ void main() {
     );
     expect(ctrlBob.activeAccount!.npub, aliceNpub);
   });
+
+  test(
+      'WorkerIsolateEngineGateway executes v2 PIN lock, NIP-00/02/65, MLS device pairing, and offline RelayMesh voice notes',
+      () async {
+    final dir1 = await Directory.systemTemp.createTemp('rc_v2_iso1_');
+    final dir2 = await Directory.systemTemp.createTemp('rc_v2_iso2_');
+    addTearDown(() async {
+      await dir1.delete(recursive: true).catchError((Object _) => dir1);
+      await dir2.delete(recursive: true).catchError((Object _) => dir2);
+    });
+
+    final gw1 = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dir1.path,
+    );
+    final gw2 = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dir2.path,
+    );
+    addTearDown(() async {
+      await gw1.close();
+      await gw2.close();
+    });
+
+    final c1 = RelayChatController(gw1);
+    final c2 = RelayChatController(gw2);
+    addTearDown(() async {
+      await c1.dispose();
+      await c2.dispose();
+    });
+
+    final endpoints = EndpointConfig(
+      relays: [relay.url],
+      dmRelays: [relay.url],
+    );
+    await c1.createNostrAccount(displayName: 'PrimaryDev', endpoints: endpoints);
+
+    // 1. Set PIN, lock vault, verify locked state, unlock via Argon2id PIN
+    await c1.setPinCode('9182');
+    expect(c1.activeAccount!.hasPin, isTrue);
+    await c1.lockCurrentAccount();
+    expect(c1.isAccountLocked, isTrue);
+    await c1.unlockCurrentAccount('9182');
+    expect(c1.isAccountLocked, isFalse);
+
+    // 2. Publish NIP-00 profile and NIP-65 relay policy
+    await c1.publishProfileMetadata(const ProfileMetadata(
+      name: 'primary',
+      displayName: 'Primary Verified',
+      about: 'Sovereign Rust+Flutter v2',
+    ));
+    final fetched = await c1.fetchPeerProfile(c1.activeAccount!.nostrPublicKey!);
+    expect(fetched?.displayName, 'Primary Verified');
+
+    await c1.publishNip65RelayPolicy([
+      RelayPolicyEntry(url: relay.url, read: true, write: true),
+    ]);
+    final pol = await c1.fetchNip65RelayPolicy(c1.activeAccount!.nostrPublicKey!);
+    expect(pol.any((r) => r.url == relay.url), isTrue);
+
+    // 3. MLS multi-device pairing across two separate encrypted vaults
+    final pairToken = await c1.exportMlsDevicePairing(includeAccountKeys: true);
+    expect(pairToken, isNotNull);
+    await c2.acceptMlsDevicePairing(pairToken!);
+    expect(c2.activeAccount?.nostrPublicKey, c1.activeAccount?.nostrPublicKey);
+
+    // 4. Courier opt-in toggle on real Rust engine
+    await c1.setMeshCourierOptIn(true);
+    expect(c1.mesh.courierEnabled, isTrue);
+  });
 }

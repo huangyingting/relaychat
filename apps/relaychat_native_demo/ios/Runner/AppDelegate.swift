@@ -4,6 +4,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate {
     private var blePlugin: RelayMeshBlePlugin?
+    private var hostPlugin: RelayChatHostPlugin?
 
     override func application(
         _ application: UIApplication,
@@ -11,6 +12,10 @@ import UIKit
     ) -> Bool {
         if let controller = window?.rootViewController as? FlutterViewController {
             blePlugin = RelayMeshBlePlugin.register(with: controller.binaryMessenger)
+            hostPlugin = RelayChatHostPlugin.register(
+                with: controller.binaryMessenger,
+                rootController: controller
+            )
         }
         GeneratedPluginRegistrant.register(with: self)
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)

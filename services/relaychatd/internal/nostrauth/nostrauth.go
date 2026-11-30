@@ -381,3 +381,35 @@ func MintLiveKitJWT(apiKey, apiSecret, roomID, participantID string, ttlSeconds 
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return signingInput + "." + sig, nil
 }
+
+// MintLiveKitAdminJWT issues a short-lived (<=60s) server-side LiveKit RoomService HS256 JWT
+// scoped exclusively to room administration (RemoveParticipant / DeleteRoom) for a single room.
+func MintLiveKitAdminJWT(apiKey, apiSecret, roomID string, ttlSeconds int, now time.Time) (string, error) {
+	if ttlSeconds < 1 || ttlSeconds > 60 {
+		ttlSeconds = 30
+	}
+	hdrJSON, err := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
+	if err != nil {
+		return "", err
+	}
+	claims := map[string]any{
+		"iss": apiKey,
+		"iat": now.Unix(),
+		"nbf": now.Unix(),
+		"exp": now.Add(time.Duration(ttlSeconds) * time.Second).Unix(),
+		"video": map[string]any{
+			"room":       roomID,
+			"roomAdmin":  true,
+			"roomCreate": true,
+		},
+	}
+	claimsJSON, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
+	mac := hmac.New(sha256.New, []byte(apiSecret))
+	mac.Write([]byte(signingInput))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return signingInput + "." + sig, nil
+}
