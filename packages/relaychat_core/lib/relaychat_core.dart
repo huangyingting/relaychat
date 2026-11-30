@@ -1,4 +1,4 @@
-enum DeliveryState { pending, relayAccepted, failed }
+enum DeliveryState { pending, relayAccepted, failed, unknown }
 
 enum MessagingFailure {
   sessionRequired,
@@ -7,6 +7,12 @@ enum MessagingFailure {
   emptyMessage,
   relayRejected,
   deliveryUnknown,
+  recipientNotReady,
+  payloadTooLarge,
+  invalidRelay,
+  nativeUnavailable,
+  resourceLimit,
+  protocolFailure,
 }
 
 class MessagingException implements Exception {
@@ -28,6 +34,18 @@ class MessagingException implements Exception {
         MessagingFailure.deliveryUnknown =>
           'Relay confirmation timed out. The message may still arrive; check '
               'history before sending it again.',
+        MessagingFailure.recipientNotReady =>
+          'No usable NIP-17 inbox relay list (kind 10050) was found for this peer.',
+        MessagingFailure.payloadTooLarge =>
+          'This prototype supports at most 4096 UTF-8 bytes per message.',
+        MessagingFailure.invalidRelay =>
+          'Use wss:// relay URLs, or ws:// with a loopback IP for local testing.',
+        MessagingFailure.nativeUnavailable =>
+          'The native engine could not be loaded. Build it and check the library path.',
+        MessagingFailure.resourceLimit =>
+          'This in-memory demo reached its resource limit. Do not use it for important conversations.',
+        MessagingFailure.protocolFailure =>
+          'The native protocol operation failed.',
       };
 }
 

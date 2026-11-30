@@ -5,6 +5,7 @@
 __pycache__/
 .venv/
 .venv-design/
+**/target/
 *.apk
 *.aab
 *.swp
@@ -107,6 +108,7 @@ build/
 .idea/libraries/Dart_SDK.xml
 .idea/workspace.xml
 pubspec.lock
+!apps/relaychat_native_demo/pubspec.lock
 !/pubspec.lock
 !/packages/relaychat_core/pubspec.lock
 Podfile.lock

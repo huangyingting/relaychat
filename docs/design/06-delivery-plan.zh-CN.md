@@ -9,6 +9,10 @@ Matrix 不进入当前产品，Mosavi 私有后端不作为必须兼容的目标
 
 ## 2. P0：2–3 周技术门槛
 
+已开始：[NIP-17 原生切片](../implementation/nip17-p0.zh-CN.md)建立了实际
+WebSocket、AUTH、私密路由、self-copy、ACK/unknown、重试和跨语言验证。
+这是 memory-only Linux 切片，未通过下面的全部手机/持久化/MDK/BLE 门槛。
+
 | 验证 | 必须产出的证据 | 未通过时 |
 | --- | --- | --- |
 | 0xchat 实际 wire | 两端发信捕获 event kind/封装/relay route，确认 NIP-17 或标 legacy | 不宣传标准；先补 adapter capability |
@@ -91,6 +95,8 @@ Nostr 相较 Matrix 的额外协议组合工作已经计入，而不是说趋势
 本地秘密/WAL/temp/log、call admission/revocation、BLE 权限。
 应用包名、签名、APNs/FCM、隐私政策与原型分离。
 
-本次提供文档、OpenAPI、native DTO、SQLite/PG DDL 和线框图；
+设计阶段提供文档、OpenAPI、native DTO、SQLite/PG DDL 和线框图；
 一致性/SQL/schema 检查不证明 endpoint、手机无线或真实 E2EE 已运行。
+实施阶段已有独立 NIP-17 引擎与真实 WebSocket/跨语言测试，但仍无生产存储、
+移动 packaging、MLS/BLE/call，不能把第一切片当完整产品验收。
 静态 Mosavi 研究仍不能等同完整服务端/运行时恢复。

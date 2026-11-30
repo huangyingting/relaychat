@@ -14,6 +14,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Native protocol, relay and ABI checks
+        run: |
+          cargo fmt --manifest-path native/relaychat_nostr/Cargo.toml --check
+          cargo test --manifest-path native/relaychat_nostr/Cargo.toml --locked
+          cargo clippy --manifest-path native/relaychat_nostr/Cargo.toml --all-targets --locked -- -D warnings
+          cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --lib --example local_relay
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.38.10'
@@ -30,11 +39,33 @@ jobs:
           dart analyze
       - name: Own shell and adapter checks
         run: |
-          dart format --output=none --set-exit-if-changed lib/relaychat lib/relaychat_preview.dart test/relaychat_home_test.dart test/relaychat_gateway_test.dart packages/relaychat_core
-          flutter analyze lib/relaychat lib/relaychat_preview.dart test/relaychat_home_test.dart test/relaychat_gateway_test.dart
-          flutter test test/relaychat_home_test.dart test/relaychat_gateway_test.dart
+          dart format --output=none --set-exit-if-changed lib/relaychat lib/relaychat_preview.dart lib/relaychat_native.dart test/relaychat_home_test.dart test/relaychat_gateway_test.dart test/relaychat_native_interop_test.dart packages/relaychat_core packages/relaychat_native packages/relaychat_ui apps/relaychat_native_demo/lib apps/relaychat_native_demo/test
+          flutter analyze lib/relaychat lib/relaychat_preview.dart lib/relaychat_native.dart packages/relaychat_ui/lib test/relaychat_home_test.dart test/relaychat_gateway_test.dart test/relaychat_native_interop_test.dart
+          flutter test test/relaychat_home_test.dart test/relaychat_gateway_test.dart test/relaychat_native_interop_test.dart
           python3 -m unittest discover -s tools/tests
           python3 tools/validate_design.py
+      - name: Native Dart gateway checks
+        working-directory: packages/relaychat_native
+        run: |
+          dart pub get
+          dart test
+          dart analyze
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libgtk-3-dev
+      - name: Build native NIP-17 Linux demo
+        working-directory: apps/relaychat_native_demo
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build linux
+          cp ../../native/relaychat_nostr/target/debug/librelaychat_nostr.so build/linux/x64/release/bundle/lib/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaychat-nip17-linux-p0
+          path: apps/relaychat_native_demo/build/linux/x64/release/bundle
       - name: Build offline browser preview
         run: flutter build web --target lib/relaychat_preview.dart --no-wasm-dry-run
       - uses: actions/upload-artifact@v4

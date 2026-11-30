@@ -44,6 +44,10 @@ dependencies:
     path: packages/nostr-dart
   relaychat_core:
     path: packages/relaychat_core
+  relaychat_native:
+    path: packages/relaychat_native
+  relaychat_ui:
+    path: packages/relaychat_ui
 
   # base framework
   ox_module_service:

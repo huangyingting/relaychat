@@ -2009,6 +2009,20 @@ packages:
       relative: true
     source: path
     version: "0.1.0"
+  relaychat_native:
+    dependency: "direct main"
+    description:
+      path: "packages/relaychat_native"
+      relative: true
+    source: path
+    version: "0.1.0"
+  relaychat_ui:
+    dependency: "direct main"
+    description:
+      path: "packages/relaychat_ui"
+      relative: true
+    source: path
+    version: "0.1.0"
   rich_text_widget:
     dependency: transitive
     description:

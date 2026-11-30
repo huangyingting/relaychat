@@ -2,6 +2,9 @@
 
 设计基线：2026-11-29。状态：**可进入技术验证的设计，不是已实现的生产系统**。
 
+已开始实现：[自有原生 NIP-17 P0 实施记录](../implementation/nip17-p0.zh-CN.md)。
+原生收发与 Dart/Flutter 桥已建立验证；内存模式不等于整个 P0 或产品完成。
+
 ## 已确定的产品方向
 
 **Nostr 为在线主协议：NIP-17 私聊、Marmot/MLS 加密群聊；
@@ -46,8 +49,9 @@ BitChat 兼容也是独立能力；用了 Nostr 不代表与 Mosavi/BitChat 私�
 `docs/architecture.zh-CN.md` 是早期 Nostr 方案；
 本设计包补齐协议选择、API、数据、UI 和离线规划，不改写逆向事实。
 
-当前代码仍是 0xchat/Nostr 原型。没有集成 MDK、Bluetooth mesh、
-自有通话/辅助服务或本设计包的数据库；尚未证明现有 adapter 是 NIP-17。
+当前保留 0xchat 原型，另有自有原生 NIP-17 内存模式入口。没有集成 MDK、
+Bluetooth mesh、自有通话/辅助服务或本设计包的数据库；
+尚未证明原有 0xchat adapter 的实际 wire 是 NIP-17。
 不能根据本次契约校验结果宣称已经验证设备无线通信或 E2EE。
 
 ## 决策假设

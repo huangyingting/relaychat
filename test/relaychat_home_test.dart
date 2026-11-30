@@ -10,6 +10,21 @@ class RejectingGateway extends PreviewGateway {
       throw const MessagingException(MessagingFailure.deliveryUnknown);
 }
 
+class UnknownGateway extends PreviewGateway {
+  @override
+  Future<List<DirectMessage>> loadMessages(String peer,
+          {int limit = 100}) async =>
+      [
+        DirectMessage(
+            id: 'uncertain',
+            sender: currentPublicKey,
+            recipient: peer,
+            text: 'uncertain message',
+            createdAt: DateTime.utc(2026),
+            delivery: DeliveryState.unknown)
+      ];
+}
+
 Future<void> openChat(WidgetTester tester, MessagingGateway gateway) async {
   await tester.pumpWidget(
       MaterialApp(home: RelayChatHome(gateway: gateway, preview: true)));
@@ -19,6 +34,26 @@ Future<void> openChat(WidgetTester tester, MessagingGateway gateway) async {
 }
 
 void main() {
+  testWidgets('the native session can be closed from the inbox app bar',
+      (tester) async {
+    var closed = false;
+    await tester.pumpWidget(MaterialApp(
+        home: RelayChatHome(
+            gateway: PreviewGateway(),
+            notice: 'Memory-only native session',
+            onCloseSession: () => closed = true)));
+    await tester.pump();
+    await tester.tap(find.byTooltip('End demo session'));
+    expect(closed, isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+  testWidgets('unknown delivery is not presented as acceptance',
+      (tester) async {
+    await openChat(tester, UnknownGateway());
+    expect(find.text('Confirmation unknown; may still arrive'), findsOneWidget);
+    expect(find.text('Accepted by relay'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets('opens our inbox and sends through the injected gateway',
       (tester) async {
     await openChat(tester, PreviewGateway());

@@ -1,0 +1,24 @@
+[package]
+name = "relaychat-nostr"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "RelayChat's native, standard NIP-17 private-message engine"
+
+[lib]
+name = "relaychat_nostr"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+nostr = { version = "=0.45.8", default-features = false, features = ["nip44", "nip59"] }
+nostr-sdk = { version = "=0.45.7", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util"] }
+tokio-tungstenite = "0.28"

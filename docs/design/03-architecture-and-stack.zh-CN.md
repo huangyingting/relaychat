@@ -18,7 +18,7 @@ Marmot 的 direct conversation 也是 MLS 群，不伪装成 NIP-17。
 | --- | --- | --- |
 | UI/domain | Flutter/Dart，自有 MIT package | 延续原型，隔离上游单例/实体 |
 | NIP-17 起步 | 0xchat adapter，先验证实际 wire，再替换 Nostr engine | 未验证不能贴 NIP-17 标准标签 |
-| 自有 Nostr 引擎 | rust-nostr SDK 0.45.0 + 自有原生 binding | MIT；已有 NIP-17 构造器，不自写 BIP-340/NIP-44；signer 单独验收 |
+| 自有 Nostr 引擎 | nostr-sdk 0.45.7 / nostr 0.45.8 + 自有原生 binding | MIT；已有 NIP-17 构造器，不自写 BIP-340/NIP-44；signer 单独验收 |
 | MLS 引擎 | MDK 0.19.0 / MarmotKit 原生 runtime | MIT，OpenMLS、收敛、Swift/Kotlin/C 绑定 |
 | Flutter/native 桥 | 自有 typed channel/Pigeon 风格 | 秘密和原始 crypto state 不暴露给 widgets |
 | iOS BLE | Swift + CoreBluetooth central/peripheral | 恢复/后台/权限必须真机测试 |
@@ -37,8 +37,12 @@ MDK 源码固定 `v0.19.0`，commit
 `3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e`；MarmotKit 对应同 cohort。
 Flutter 暂沿用已验证原型 3.38.10。其余库/服务在 P0 build-lock 固定，
 不编造这次尚未验证的构建版本。
-rust-nostr 固定 `v0.45.0` / `9ad7b273e7f4c460d07feea0077b3a4491dcbc6a`；
-自有 binding 不等于现成 Flutter 插件，P0 同样验证双平台构建。
+rust-nostr 的历史研究来源为 `v0.45.0` /
+`9ad7b273e7f4c460d07feea0077b3a4491dcbc6a`；该 crate 已 yanked。
+当前实际构建固定 nostr-sdk 0.45.7 / nostr 0.45.8 和 Cargo.lock，
+见[实施记录](../implementation/nip17-p0.zh-CN.md)。
+Linux P0 使用 C JSON ABI + Dart Isolate FFI，不是完整的 typed mobile bridge；
+自有 binding 不等于现成 Flutter 插件，P0 仍须验证双平台构建。
 
 ### MDK 集成门槛
 

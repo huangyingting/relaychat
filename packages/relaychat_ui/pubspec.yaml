@@ -1,0 +1,18 @@
+name: relaychat_ui
+description: RelayChat's independent Flutter inbox and native NIP-17 demo.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  relaychat_core:
+    path: ../relaychat_core
+  relaychat_native:
+    path: ../relaychat_native
+
+dev_dependencies:
+  flutter_lints: ^3.0.2
