@@ -1,18 +1,21 @@
 name: relaychat_ui
-description: RelayChat's independent Flutter inbox and native NIP-17 demo.
+description: Full multi-plane Material 3 Flutter UI (U01-U15) and BLE host bridge for RelayChat.
 publish_to: none
-version: 0.1.0
+version: 0.2.0
 
 environment:
-  sdk: '>=3.4.0 <4.0.0'
+  sdk: ^3.14.0
 
 dependencies:
   flutter:
     sdk: flutter
+  material_ui: ^1.1.0
   relaychat_core:
     path: ../relaychat_core
   relaychat_native:
     path: ../relaychat_native
 
 dev_dependencies:
-  flutter_lints: ^3.0.2
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

@@ -1,0 +1,306 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:relaychat_core/relaychat_core.dart';
+import 'package:relaychat_native/relaychat_native.dart';
+
+import 'src/chats_view.dart';
+import 'src/contacts_view.dart';
+import 'src/nearby_view.dart';
+import 'src/onboarding_screen.dart';
+import 'src/settings_view.dart';
+import 'src/store.dart';
+
+export 'src/store.dart';
+
+String _defaultVaultDirectory() {
+  const envDir = String.fromEnvironment('RELAYCHAT_DATA_DIR');
+  if (envDir.isNotEmpty) return envDir;
+  final rtEnv = Platform.environment['RELAYCHAT_DATA_DIR'];
+  if (rtEnv != null && rtEnv.trim().isNotEmpty) return rtEnv.trim();
+
+  if (Platform.isWindows) {
+    final appData =
+        Platform.environment['APPDATA'] ?? Directory.systemTemp.path;
+    return '$appData/RelayChat';
+  }
+  if (Platform.isMacOS) {
+    final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+    return '$home/Library/Application Support/RelayChat';
+  }
+  final xdg = Platform.environment['XDG_DATA_HOME'];
+  if (xdg != null && xdg.isNotEmpty) return '$xdg/relaychat';
+  final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+  return '$home/.local/share/relaychat';
+}
+
+/// Launches the full multi-plane RelayChat application backed by the persistent
+/// Worker Isolate FFI bridge (`WorkerIsolateEngineGateway`) and encrypted SQLite vault.
+Future<void> runRelayChatApp({
+  RelayChatEngineGateway? gatewayOverride,
+  String? dataDir,
+}) async {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(RelayChatRootApp(gatewayOverride: gatewayOverride, dataDir: dataDir));
+}
+
+class RelayChatRootApp extends StatefulWidget {
+  const RelayChatRootApp({super.key, this.gatewayOverride, this.dataDir});
+
+  final RelayChatEngineGateway? gatewayOverride;
+  final String? dataDir;
+
+  @override
+  State<RelayChatRootApp> createState() => _RelayChatRootAppState();
+}
+
+class _RelayChatRootAppState extends State<RelayChatRootApp> {
+  RelayChatEngineGateway? _gateway;
+  RelayChatController? _controller;
+  RelayChatStore? _store;
+  String? _bootError;
+  bool _ownsGateway = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_boot());
+  }
+
+  Future<void> _boot() async {
+    try {
+      final gw =
+          widget.gatewayOverride ??
+          await WorkerIsolateEngineGateway.open(
+            dataDir: widget.dataDir ?? _defaultVaultDirectory(),
+          );
+      _ownsGateway = widget.gatewayOverride == null;
+      final ctrl = RelayChatController(gw);
+      final store = RelayChatStore(ctrl);
+      await ctrl.initialize();
+      if (!mounted) {
+        store.dispose();
+        await ctrl.dispose();
+        if (_ownsGateway) await gw.close();
+        return;
+      }
+      setState(() {
+        _gateway = gw;
+        _controller = ctrl;
+        _store = store;
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _bootError = e.toString());
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _store?.dispose();
+    unawaited(_controller?.dispose() ?? Future<void>.value());
+    if (_ownsGateway) {
+      unawaited(_gateway?.close() ?? Future<void>.value());
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final seed = const Color(0xFF0F6B58);
+    return MaterialApp(
+      title: 'RelayChat',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: seed,
+          brightness: Brightness.light,
+        ),
+        useMaterial3: true,
+      ),
+      darkTheme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: seed,
+          brightness: Brightness.dark,
+        ),
+        useMaterial3: true,
+      ),
+      home: _bootError != null
+          ? Scaffold(
+              appBar: AppBar(title: const Text('RelayChat 启动异常')),
+              body: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: SelectableText('无法加载原生加密引擎：\n$_bootError'),
+                ),
+              ),
+            )
+          : _store == null
+          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+          : RelayChatAdaptiveShell(store: _store!),
+    );
+  }
+}
+
+/// Adaptive 4-tab Material 3 shell (`聊天 / 附近 / 联系人 / 设置`).
+class RelayChatAdaptiveShell extends StatefulWidget {
+  const RelayChatAdaptiveShell({super.key, required this.store});
+
+  final RelayChatStore store;
+
+  @override
+  State<RelayChatAdaptiveShell> createState() => _RelayChatAdaptiveShellState();
+}
+
+class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
+  int _tabIndex = 0;
+  bool _addingAccount = false;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.store,
+    builder: (context, _) {
+      final ctrl = widget.store.controller;
+      final acct = ctrl.activeAccount;
+      if (acct == null || _addingAccount) {
+        return OnboardingScreen(
+          store: widget.store,
+          onCancelAddAccount: acct != null
+              ? () => setState(() => _addingAccount = false)
+              : null,
+        );
+      }
+
+      final body = switch (_tabIndex) {
+        0 => ChatsView(store: widget.store),
+        1 => NearbyView(
+          store: widget.store,
+          onJumpToChats: () => setState(() => _tabIndex = 0),
+        ),
+        2 => ContactsView(
+          store: widget.store,
+          onJumpToChats: () => setState(() => _tabIndex = 0),
+        ),
+        _ => SettingsView(
+          store: widget.store,
+          onAddAnotherAccount: () => setState(() => _addingAccount = true),
+        ),
+      };
+
+      final bannerText = ctrl.errorMessage ?? ctrl.statusMessage;
+      final isError = ctrl.errorMessage != null;
+
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final useRail = constraints.maxWidth >= 860;
+          return Scaffold(
+            appBar: AppBar(
+              title: Text('RelayChat · ${acct.title}'),
+              actions: [
+                if (ctrl.mesh.enabled)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Chip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: const Icon(Icons.radar, size: 16),
+                      label: Text('Mesh: ${ctrl.mesh.mode}'),
+                    ),
+                  ),
+                IconButton(
+                  tooltip: '同步最新快照',
+                  onPressed: ctrl.busy ? null : ctrl.refreshAll,
+                  icon: const Icon(Icons.sync),
+                ),
+              ],
+            ),
+            body: Column(
+              children: [
+                if (bannerText != null)
+                  MaterialBanner(
+                    backgroundColor: isError
+                        ? Theme.of(context).colorScheme.errorContainer
+                        : Theme.of(context).colorScheme.secondaryContainer,
+                    content: Text(bannerText),
+                    actions: [
+                      TextButton(
+                        onPressed: ctrl.clearNotifications,
+                        child: const Text('知道了'),
+                      ),
+                    ],
+                  ),
+                Expanded(
+                  child: useRail
+                      ? Row(
+                          children: [
+                            NavigationRail(
+                              selectedIndex: _tabIndex,
+                              onDestinationSelected: (i) =>
+                                  setState(() => _tabIndex = i),
+                              labelType: NavigationRailLabelType.all,
+                              destinations: const [
+                                NavigationRailDestination(
+                                  icon: Icon(Icons.chat_outlined),
+                                  selectedIcon: Icon(Icons.chat),
+                                  label: Text('聊天'),
+                                ),
+                                NavigationRailDestination(
+                                  icon: Icon(Icons.radar_outlined),
+                                  selectedIcon: Icon(Icons.radar),
+                                  label: Text('附近'),
+                                ),
+                                NavigationRailDestination(
+                                  icon: Icon(Icons.contacts_outlined),
+                                  selectedIcon: Icon(Icons.contacts),
+                                  label: Text('联系人'),
+                                ),
+                                NavigationRailDestination(
+                                  icon: Icon(Icons.settings_outlined),
+                                  selectedIcon: Icon(Icons.settings),
+                                  label: Text('设置'),
+                                ),
+                              ],
+                            ),
+                            const VerticalDivider(width: 1),
+                            Expanded(child: body),
+                          ],
+                        )
+                      : body,
+                ),
+              ],
+            ),
+            bottomNavigationBar: useRail
+                ? null
+                : NavigationBar(
+                    selectedIndex: _tabIndex,
+                    onDestinationSelected: (i) => setState(() => _tabIndex = i),
+                    destinations: const [
+                      NavigationDestination(
+                        icon: Icon(Icons.chat_outlined),
+                        selectedIcon: Icon(Icons.chat),
+                        label: '聊天',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.radar_outlined),
+                        selectedIcon: Icon(Icons.radar),
+                        label: '附近',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.contacts_outlined),
+                        selectedIcon: Icon(Icons.contacts),
+                        label: '联系人',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.settings_outlined),
+                        selectedIcon: Icon(Icons.settings),
+                        label: '设置',
+                      ),
+                    ],
+                  ),
+          );
+        },
+      );
+    },
+  );
+}

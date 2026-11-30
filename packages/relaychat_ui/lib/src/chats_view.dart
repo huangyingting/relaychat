@@ -1,0 +1,1027 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:relaychat_core/relaychat_core.dart';
+
+import 'store.dart';
+
+/// U04–U09 Unified Multi-Plane Inbox, Rich Timeline, Marmot MLS Inspector,
+/// Blossom E2EE Attachments, and E2EE Voice/Video Call Overlay.
+class ChatsView extends StatefulWidget {
+  const ChatsView({super.key, required this.store});
+
+  final RelayChatStore store;
+
+  @override
+  State<ChatsView> createState() => _ChatsViewState();
+}
+
+class _ChatsViewState extends State<ChatsView> {
+  final _searchCtrl = TextEditingController();
+  final _composerCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    _composerCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _openCreateDialog() async {
+    final ctrl = widget.store.controller;
+    final hasNostr = ctrl.activeAccount?.isNostr ?? false;
+    var preset = hasNostr ? 'nip17_dm' : 'mesh_dm';
+    final titleCtrl = TextEditingController();
+    final targetCtrl = TextEditingController();
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => AlertDialog(
+          title: const Text('新建多平面会话'),
+          content: SizedBox(
+            width: 480,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  DropdownButtonFormField<String>(
+                    key: const Key('new-conv-preset-dropdown'),
+                    isExpanded: true,
+                    initialValue: preset,
+                    decoration: const InputDecoration(
+                      labelText: '通信平面与加密协议',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: [
+                      if (hasNostr) ...const [
+                        DropdownMenuItem(
+                          value: 'nip17_dm',
+                          child: Text('NIP-17 礼物封装私聊（端到端加密 1:1）'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'marmot_group',
+                          child: Text('Marmot OpenMLS 群组（RFC 9420 前向安全）'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'nip28_channel',
+                          child: Text('NIP-28 公共频道（公开签名广播）'),
+                        ),
+                      ],
+                      const DropdownMenuItem(
+                        value: 'mesh_dm',
+                        child: Text('RelayMesh 离线私聊（Noise XX 近场加密）'),
+                      ),
+                      const DropdownMenuItem(
+                        value: 'mesh_channel',
+                        child: Text('RelayMesh 近场公共频道（多跳中继广播）'),
+                      ),
+                      const DropdownMenuItem(
+                        value: 'bitchat_channel',
+                        child: Text('BitChat ≤255B 兼容频道（极简近场广播）'),
+                      ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setModalState(() => preset = v);
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    key: const Key('new-conv-title'),
+                    controller: titleCtrl,
+                    decoration: InputDecoration(
+                      labelText: switch (preset) {
+                        'nip17_dm' || 'mesh_dm' => '会话备注名称（可选）',
+                        'mesh_channel' => '近场频道名（如 nearby-general）',
+                        _ => '群组 / 频道名称',
+                      },
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  if (preset == 'nip17_dm' ||
+                      preset == 'marmot_group' ||
+                      preset == 'mesh_dm') ...[
+                    const SizedBox(height: 12),
+                    TextField(
+                      key: const Key('new-conv-invitees'),
+                      controller: targetCtrl,
+                      minLines: 1,
+                      maxLines: 3,
+                      decoration: InputDecoration(
+                        labelText: switch (preset) {
+                          'nip17_dm' => '对端 npub1... 或 64位公钥 Hex',
+                          'marmot_group' =>
+                            '初始成员（逗号分隔 npub/64位Hex 或 KeyPackage Base64，可留空先建群）',
+                          _ => '对端 64位 Mesh 指纹（从“附近”二维码核验或发现列表获取）',
+                        },
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('new-conv-confirm'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('创建'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final title = titleCtrl.text.trim();
+    final invitees = targetCtrl.text
+        .split(RegExp(r'[\s,]+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    titleCtrl.dispose();
+    targetCtrl.dispose();
+
+    if (confirmed != true || !mounted) return;
+    final (plane, suite, kind) = switch (preset) {
+      'nip17_dm' => ('nostr', 'nip17', 'direct'),
+      'marmot_group' => ('marmot', 'marmot', 'group'),
+      'nip28_channel' => ('nostr', 'public', 'channel'),
+      'mesh_dm' => ('relaymesh', 'noise', 'direct'),
+      'mesh_channel' => ('relaymesh', 'public', 'channel'),
+      _ => ('bitchat', 'public', 'channel'),
+    };
+    await ctrl.createConversation(
+      plane: plane,
+      cryptoSuite: suite,
+      kind: kind,
+      title: title,
+      invitees: invitees,
+    );
+  }
+
+  Future<void> _openSendAttachmentDialog() async {
+    final pathCtrl = TextEditingController();
+    final mimeCtrl = TextEditingController(text: 'application/octet-stream');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('发送 Blossom AES-256-GCM 端到端加密附件'),
+        content: SizedBox(
+          width: 440,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                '文件将在本地使用随机 256-bit 密钥与 96-bit Nonce 完成 AES-256-GCM 加密，'
+                '仅密文上传至 Blossom，解密密钥通过加密会话传输。',
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('attachment-file-path'),
+                controller: pathCtrl,
+                decoration: const InputDecoration(
+                  labelText: '本地文件路径',
+                  hintText: '/path/to/photo.png',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: mimeCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'MIME 类型',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('加密并上传'),
+          ),
+        ],
+      ),
+    );
+    final filePath = pathCtrl.text.trim();
+    final mime = mimeCtrl.text.trim();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    pathCtrl.dispose();
+    mimeCtrl.dispose();
+    if (ok == true && filePath.isNotEmpty) {
+      await widget.store.controller.sendEncryptedAttachment(
+        filePath: filePath,
+        mimeType: mime.isEmpty ? null : mime,
+      );
+    }
+  }
+
+  Future<void> _openJoinCallDialog(String conversationId) async {
+    final callIdCtrl = TextEditingController();
+    final capCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('加入端到端加密音视频通话'),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: callIdCtrl,
+                decoration: const InputDecoration(
+                  labelText: '通话 ID (Call ID)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: capCtrl,
+                decoration: const InputDecoration(
+                  labelText: '邀请能力令牌 (Invitation Capability)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('加入通话'),
+          ),
+        ],
+      ),
+    );
+    final callId = callIdCtrl.text.trim();
+    final cap = capCtrl.text.trim();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    callIdCtrl.dispose();
+    capCtrl.dispose();
+    if (ok == true && callId.isNotEmpty) {
+      await widget.store.controller.joinCall(
+        callId: callId,
+        conversationId: conversationId,
+        invitationCapability: cap.isEmpty ? null : cap,
+      );
+    }
+  }
+
+  Future<void> _openMlsInspector(ConversationSummary conv) async {
+    final ctrl = widget.store.controller;
+    final addPeerCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => ListenableBuilder(
+        listenable: widget.store,
+        builder: (ctx, _) {
+          final latestConv = ctrl.selectedConversation ?? conv;
+          final members = ctrl.membersFor(conv.conversationId);
+          return AlertDialog(
+            title: Text(
+              'Marmot OpenMLS 群组安全详情 · Epoch #${latestConv.mlsEpoch ?? 0}',
+            ),
+            content: SizedBox(
+              width: 480,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SelectableText(
+                      '路由标识 (隐匿真实 GroupID): ${latestConv.externalId}',
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: ctrl.busy ? null : ctrl.publishMlsKeyPackage,
+                      icon: const Icon(Icons.vpn_key_outlined),
+                      label: const Text('发布我的最新 KeyPackage (kind 443)'),
+                    ),
+                    const Divider(height: 24),
+                    Text(
+                      '当前成员 (${members.length})',
+                      style: Theme.of(ctx).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 8),
+                    for (final m in members)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.verified_user_outlined),
+                        title: Text(
+                          m.externalId,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          '${m.role} · ${m.membership} · trust=${m.trust}',
+                        ),
+                        trailing:
+                            m.externalId ==
+                                ctrl.activeAccount?.primaryExternalId
+                            ? null
+                            : IconButton(
+                                tooltip: '移除并轮换群组密钥',
+                                icon: const Icon(Icons.person_remove_outlined),
+                                onPressed: ctrl.busy
+                                    ? null
+                                    : () => ctrl.modifyGroupMembership(
+                                        conversationId: conv.conversationId,
+                                        action: 'remove',
+                                        peer: m.externalId,
+                                      ),
+                              ),
+                      ),
+                    const Divider(height: 24),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: addPeerCtrl,
+                            decoration: const InputDecoration(
+                              labelText: '添加成员（npub / 64位Hex / KeyPackage）',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  final v = addPeerCtrl.text.trim();
+                                  if (v.isEmpty) return;
+                                  addPeerCtrl.clear();
+                                  await ctrl.modifyGroupMembership(
+                                    conversationId: conv.conversationId,
+                                    action: 'add',
+                                    peer: v,
+                                  );
+                                },
+                          child: const Text('添加'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('关闭'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    addPeerCtrl.dispose();
+  }
+
+  Future<void> _sendText() async {
+    final text = _composerCtrl.text;
+    if (text.trim().isEmpty) return;
+    _composerCtrl.clear();
+    await widget.store.controller.sendComposerText(text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.store.controller;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 860;
+        final selected = ctrl.selectedConversation;
+        if (wide) {
+          return Row(
+            children: [
+              SizedBox(width: 350, child: _buildInboxList(context, wide: true)),
+              const VerticalDivider(width: 1),
+              Expanded(
+                child: selected == null
+                    ? _buildEmptyConversationState(context)
+                    : _buildConversationPane(
+                        context,
+                        selected,
+                        showBack: false,
+                      ),
+              ),
+            ],
+          );
+        }
+        if (selected != null) {
+          return _buildConversationPane(context, selected, showBack: true);
+        }
+        return _buildInboxList(context, wide: false);
+      },
+    );
+  }
+
+  Widget _buildInboxList(BuildContext context, {required bool wide}) {
+    final ctrl = widget.store.controller;
+    final convs = ctrl.filteredConversations;
+    final filters = const [
+      ('all', '全部'),
+      ('nostr', 'Nostr'),
+      ('marmot', 'MLS群组'),
+      ('relaymesh', '附近Mesh'),
+      ('bitchat', 'BitChat'),
+    ];
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('global-message-search'),
+                  controller: _searchCtrl,
+                  onChanged: ctrl.searchDecryptedMessages,
+                  decoration: InputDecoration(
+                    hintText: '全文检索本地已解密消息…',
+                    prefixIcon: const Icon(Icons.search),
+                    isDense: true,
+                    suffixIcon: _searchCtrl.text.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.clear),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              ctrl.searchDecryptedMessages('');
+                            },
+                          ),
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonalIcon(
+                key: const Key('open-new-conv-dialog'),
+                onPressed: _openCreateDialog,
+                icon: const Icon(Icons.add_comment_outlined),
+                label: const Text('新建'),
+              ),
+            ],
+          ),
+        ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              for (final (id, label) in filters)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: FilterChip(
+                    selected: ctrl.planeFilter == id,
+                    label: Text(label),
+                    onSelected: (_) => ctrl.setPlaneFilter(id),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const Divider(height: 12),
+        if (ctrl.searchQuery.trim().isNotEmpty)
+          Expanded(
+            child: ctrl.searchResults.isEmpty
+                ? const Center(child: Text('未找到匹配的解密消息'))
+                : ListView.builder(
+                    itemCount: ctrl.searchResults.length,
+                    itemBuilder: (ctx, idx) {
+                      final hit = ctrl.searchResults[idx];
+                      return ListTile(
+                        leading: const Icon(Icons.manage_search),
+                        title: Text(
+                          hit.displayText,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text('${hit.plane} · ${hit.conversationId}'),
+                        onTap: () {
+                          _searchCtrl.clear();
+                          ctrl.searchDecryptedMessages('');
+                          ctrl.selectConversation(hit.conversationId);
+                        },
+                      );
+                    },
+                  ),
+          )
+        else
+          Expanded(
+            child: convs.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.forum_outlined, size: 48),
+                          const SizedBox(height: 12),
+                          const Text('暂无会话，点击右上角“新建”创建私聊、MLS群组或离线频道'),
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            onPressed: _openCreateDialog,
+                            icon: const Icon(Icons.add),
+                            label: const Text('创建首个加密会话'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    itemCount: convs.length,
+                    itemBuilder: (ctx, idx) {
+                      final c = convs[idx];
+                      final selected =
+                          c.conversationId == ctrl.selectedConversationId;
+                      return ListTile(
+                        selected: wide && selected,
+                        leading: CircleAvatar(
+                          child: Icon(switch (c.plane) {
+                            'marmot' => Icons.groups_2_outlined,
+                            'relaymesh' => Icons.radar,
+                            'bitchat' => Icons.bluetooth_audio,
+                            _ =>
+                              c.kind == 'channel'
+                                  ? Icons.tag
+                                  : Icons.lock_outline,
+                          }),
+                        ),
+                        title: Text(
+                          c.displayTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          c.protocolBadge,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onTap: () => ctrl.selectConversation(c.conversationId),
+                      );
+                    },
+                  ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildEmptyConversationState(BuildContext context) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(
+          Icons.enhanced_encryption_outlined,
+          size: 64,
+          color: Theme.of(context).colorScheme.outline,
+        ),
+        const SizedBox(height: 12),
+        const Text('选择左侧会话或新建 NIP-17 / Marmot MLS / RelayMesh 会话'),
+      ],
+    ),
+  );
+
+  Widget _buildConversationPane(
+    BuildContext context,
+    ConversationSummary conv, {
+    required bool showBack,
+  }) {
+    final ctrl = widget.store.controller;
+    final theme = Theme.of(context);
+    final messages = ctrl.timelineFor(conv.conversationId);
+    final myId = ctrl.activeAccount?.primaryExternalId ?? '';
+    final activeCall = ctrl.activeCall;
+
+    final ttlOptions = const <(int?, String)>[
+      (null, '阅后即焚：关'),
+      (30000, '30秒后销毁'),
+      (300000, '5分钟后销毁'),
+      (3600000, '1小时后销毁'),
+      (86400000, '24小时后销毁'),
+    ];
+
+    return Column(
+      children: [
+        Material(
+          elevation: 1,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                if (showBack)
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back),
+                    onPressed: () => ctrl.selectConversation(null),
+                  ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        conv.displayTitle,
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      Text(
+                        '${conv.protocolBadge} · ${conv.externalId}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall,
+                      ),
+                    ],
+                  ),
+                ),
+                if (conv.isMarmotGroup)
+                  IconButton(
+                    key: const Key('mls-inspector-btn'),
+                    tooltip: 'Marmot OpenMLS 群成员与前向棘轮',
+                    icon: const Icon(Icons.manage_accounts_outlined),
+                    onPressed: () => _openMlsInspector(conv),
+                  ),
+                if (conv.supportsCalls) ...[
+                  IconButton(
+                    key: const Key('start-audio-call-btn'),
+                    tooltip: '发起端到端加密语音通话',
+                    icon: const Icon(Icons.call_outlined),
+                    onPressed: ctrl.busy
+                        ? null
+                        : () => ctrl.startCall(
+                            conversationId: conv.conversationId,
+                            video: false,
+                          ),
+                  ),
+                  IconButton(
+                    tooltip: '发起端到端加密视频通话',
+                    icon: const Icon(Icons.videocam_outlined),
+                    onPressed: ctrl.busy
+                        ? null
+                        : () => ctrl.startCall(
+                            conversationId: conv.conversationId,
+                            video: true,
+                          ),
+                  ),
+                  IconButton(
+                    tooltip: '使用邀请令牌加入通话',
+                    icon: const Icon(Icons.phone_in_talk_outlined),
+                    onPressed: () => _openJoinCallDialog(conv.conversationId),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (activeCall != null) _buildActiveCallBar(context, activeCall),
+        Expanded(
+          child: messages.isEmpty
+              ? const Center(child: Text('连接已就绪，发送第一条消息吧'))
+              : ListView.builder(
+                  padding: const EdgeInsets.all(12),
+                  itemCount: messages.length,
+                  itemBuilder: (ctx, idx) {
+                    final msg = messages[idx];
+                    final outgoing = msg.senderExternalId == myId;
+                    return _buildMessageBubble(context, msg, outgoing);
+                  },
+                ),
+        ),
+        if (ctrl.replyingTo != null || ctrl.editingMessage != null)
+          Container(
+            color: theme.colorScheme.surfaceContainerHighest,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              children: [
+                Icon(
+                  ctrl.editingMessage != null ? Icons.edit : Icons.reply,
+                  size: 16,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    ctrl.editingMessage != null
+                        ? '正在编辑：${ctrl.editingMessage!.displayText}'
+                        : '回复：${ctrl.replyingTo!.displayText}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: () {
+                    ctrl.setReplyingTo(null);
+                    ctrl.setEditingMessage(null);
+                  },
+                ),
+              ],
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.all(10),
+          child: Row(
+            children: [
+              if (conv.supportsAttachments)
+                IconButton(
+                  tooltip: '发送 Blossom AES-256-GCM 加密文件',
+                  icon: const Icon(Icons.attach_file),
+                  onPressed: ctrl.busy ? null : _openSendAttachmentDialog,
+                ),
+              PopupMenuButton<int?>(
+                tooltip: '阅后即焚定时销毁',
+                icon: Icon(
+                  ctrl.disappearingTtlMs != null
+                      ? Icons.timer
+                      : Icons.timer_off_outlined,
+                ),
+                onSelected: ctrl.setDisappearingTtlMs,
+                itemBuilder: (_) => [
+                  for (final (ttl, label) in ttlOptions)
+                    PopupMenuItem<int?>(value: ttl, child: Text(label)),
+                ],
+              ),
+              Expanded(
+                child: TextField(
+                  key: const Key('composer-input'),
+                  controller: _composerCtrl,
+                  minLines: 1,
+                  maxLines: 4,
+                  onSubmitted: (_) => _sendText(),
+                  decoration: InputDecoration(
+                    hintText: conv.plane == 'bitchat'
+                        ? '输入 BitChat 广播消息（≤138 UTF-8 字节）…'
+                        : '输入加密消息…',
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const Key('composer-send-btn'),
+                onPressed: ctrl.busy ? null : _sendText,
+                child: const Icon(Icons.send),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildActiveCallBar(BuildContext context, CallSessionView call) {
+    final ctrl = widget.store.controller;
+    final theme = Theme.of(context);
+    return Card(
+      margin: const EdgeInsets.all(8),
+      color: theme.colorScheme.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.lock_person_outlined, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'E2EE 通话中 (${call.state}) · 密钥轮次 Epoch #${call.keyEpoch} · 指纹 ${call.keyFingerprint.length > 12 ? call.keyFingerprint.substring(0, 12) : call.keyFingerprint}',
+                    style: theme.textTheme.labelLarge,
+                  ),
+                ),
+                if (call.invitationCapability != null)
+                  TextButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(
+                        ClipboardData(
+                          text:
+                              'call_id=${call.callId}\ncapability=${call.invitationCapability}',
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: const Text('复制邀请凭据'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  selected: call.muted,
+                  label: Text(call.muted ? '已静音' : '麦克风开启'),
+                  avatar: Icon(
+                    call.muted ? Icons.mic_off : Icons.mic,
+                    size: 16,
+                  ),
+                  onSelected: (_) => ctrl.toggleCallMute(call),
+                ),
+                FilterChip(
+                  selected: call.cameraEnabled,
+                  label: Text(call.cameraEnabled ? '摄像头开启' : '摄像头关闭'),
+                  avatar: Icon(
+                    call.cameraEnabled ? Icons.videocam : Icons.videocam_off,
+                    size: 16,
+                  ),
+                  onSelected: (_) => ctrl.toggleCallCamera(call),
+                ),
+                ActionChip(
+                  avatar: const Icon(Icons.autorenew, size: 16),
+                  label: const Text('棘轮轮换媒体密钥'),
+                  onPressed: () => ctrl.rotateCallMediaKeys(call.callId),
+                ),
+                ActionChip(
+                  avatar: Icon(
+                    Icons.call_end,
+                    size: 16,
+                    color: theme.colorScheme.error,
+                  ),
+                  label: const Text('挂断结束'),
+                  onPressed: () => ctrl.endCall(call.callId),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMessageBubble(
+    BuildContext context,
+    MessageItem msg,
+    bool outgoing,
+  ) {
+    final ctrl = widget.store.controller;
+    final theme = Theme.of(context);
+    return Align(
+      alignment: outgoing ? Alignment.centerRight : Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: Card(
+          color: outgoing
+              ? theme.colorScheme.primaryContainer
+              : theme.colorScheme.surfaceContainerHigh,
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      outgoing
+                          ? '我'
+                          : (msg.senderExternalId.length > 12
+                                ? '${msg.senderExternalId.substring(0, 12)}…'
+                                : msg.senderExternalId),
+                      style: theme.textTheme.labelSmall,
+                    ),
+                    if (msg.edited) ...[
+                      const SizedBox(width: 6),
+                      Text('· 已编辑', style: theme.textTheme.labelSmall),
+                    ],
+                    if (msg.expiresAtMs != null) ...[
+                      const SizedBox(width: 6),
+                      const Icon(Icons.timer_outlined, size: 13),
+                    ],
+                    const SizedBox(width: 6),
+                    if (!msg.isRedacted)
+                      PopupMenuButton<String>(
+                        padding: EdgeInsets.zero,
+                        iconSize: 16,
+                        onSelected: (action) {
+                          switch (action) {
+                            case 'reply':
+                              ctrl.setReplyingTo(msg);
+                            case 'react_fire':
+                              ctrl.toggleReaction(msg.messageId, '🔥');
+                            case 'react_like':
+                              ctrl.toggleReaction(msg.messageId, '👍');
+                            case 'edit':
+                              ctrl.setEditingMessage(msg);
+                              _composerCtrl.text = msg.decryptedBody ?? '';
+                            case 'redact':
+                              ctrl.redactMessage(msg.messageId);
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          const PopupMenuItem(
+                            value: 'reply',
+                            child: Text('回复'),
+                          ),
+                          const PopupMenuItem(
+                            value: 'react_like',
+                            child: Text('回应 👍'),
+                          ),
+                          const PopupMenuItem(
+                            value: 'react_fire',
+                            child: Text('回应 🔥'),
+                          ),
+                          if (outgoing) ...const [
+                            PopupMenuItem(value: 'edit', child: Text('编辑消息')),
+                            PopupMenuItem(
+                              value: 'redact',
+                              child: Text('撤回并销毁'),
+                            ),
+                          ],
+                        ],
+                      ),
+                  ],
+                ),
+                if (msg.replyToId != null)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border(
+                        left: BorderSide(
+                          color: theme.colorScheme.primary,
+                          width: 3,
+                        ),
+                      ),
+                    ),
+                    child: Text(
+                      '引用 #${msg.replyToId!.length > 10 ? msg.replyToId!.substring(0, 10) : msg.replyToId!}',
+                      style: theme.textTheme.labelSmall,
+                    ),
+                  ),
+                SelectableText(msg.displayText),
+                for (final att in msg.attachments)
+                  Card(
+                    margin: const EdgeInsets.only(top: 8),
+                    child: ListTile(
+                      dense: true,
+                      leading: const Icon(Icons.enhanced_encryption),
+                      title: Text('${att.fileName} (${att.bytes} B)'),
+                      subtitle: Text(
+                        att.isDownloaded
+                            ? '已解密缓存：${att.localCachePath}'
+                            : 'AES-256-GCM 密文 SHA-256: ${att.ciphertextSha256.length > 16 ? att.ciphertextSha256.substring(0, 16) : att.ciphertextSha256}…',
+                      ),
+                      trailing: att.isDownloaded
+                          ? const Icon(Icons.check_circle_outline)
+                          : OutlinedButton(
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () => ctrl.downloadAttachment(
+                                      att.attachmentId,
+                                    ),
+                              child: const Text('解密下载'),
+                            ),
+                    ),
+                  ),
+                if (msg.reactions.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 4,
+                    children: [
+                      for (final entry in msg.reactions.entries)
+                        ActionChip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text('${entry.key} ${entry.value.length}'),
+                          onPressed: () =>
+                              ctrl.toggleReaction(msg.messageId, entry.key),
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 2),
+                Text(
+                  '状态: ${msg.deliveryState}',
+                  style: theme.textTheme.labelSmall,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

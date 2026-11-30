@@ -1,8 +1,44 @@
 # RelayChat
 
-Our own messenger, bootstrapped from [0xchat](https://github.com/0xchat-app/0xchat-app-main).
-The original application remains available while we replace it incrementally.
-This is an initial development baseline, **not a Mosavi-compatible or production-ready app**.
+RelayChat is a full-stack decentralized messenger combining **online Nostr messaging** (NIP-17 gift-wrapped private DMs, Marmot/OpenMLS RFC 9420 forward-secret groups, NIP-28 public channels, Blossom AES-256-GCM E2EE attachments, NIP-98/EdDSA authenticated device sessions, and LiveKit SFU E2EE audio/video calls) with **offline near-field mesh networking** (`RelayMesh v1` Noise XX 1:1 DMs, multi-hop GATT MTU fragmentation, store-and-forward couriers, out-of-band QR identity verification, and `BitChat` ≤255B public channel compatibility), completely independent of `0xchat` runtime plugins.
+
+## Full-Stack Architecture & Latest Stable Frameworks
+
+- **Client UI (`packages/relaychat_ui` & `apps/relaychat_native_demo`)**: **Flutter `3.50.1` / Dart `3.14.0`** (`material_ui: ^1.1.0`), adaptive Material 3 4-tab layout (`聊天 / 附近 / 联系人 / 设置`, screens U01–U15), plus native Android (`RelayMeshBlePlugin.kt`) and iOS (`RelayMeshBlePlugin.swift`) dual-role BLE Central + Peripheral GATT host bridges (`io.relaychat.mesh/ble` + `io.relaychat.mesh/ble_frames`).
+- **Reactive Domain (`packages/relaychat_core`)**: Pure-Dart immutable state snapshots, `RelayChatEngineGateway`, and unidirectional `RelayChatController` enforcing `session_generation` isolation across account switches, wipes, and background completions.
+- **Zero-Jank FFI Bridge (`packages/relaychat_native`)**: `WorkerIsolateEngineGateway` spawns a **persistent Command Worker Isolate** (`relaychat-ffi-worker`) and a **dedicated Event-Pump Isolate** (`relaychat-event-pump`) over C-ABI (`librelaychat_nostr`), keeping all cryptography, SQLite WAL I/O, and network operations 100% off the Flutter UI thread with zero timer polling.
+- **Native Core Engine (`native/relaychat_nostr`)**: **Rust `1.100.0` (`edition = "2024"`)** implementing `schema/client.sql` with XChaCha20-Poly1305 encrypted at-rest storage, Argon2id + NIP-49 (`ncryptsec1`) portable vault backups, NIP-17 / NIP-44 v2 / NIP-59 / NIP-42, `openmls 0.8` Marmot groups (`kind 443/444/445`), Blossom E2EE media, E2EE call frame encryption & key ratchets, and `RelayMesh v1` (`snow 0.10` Noise_XX_25519_ChaChaPoly_BLAKE2s + `BitChat` compatibility).
+- **Backend Services (`services/relaychatd`)**: **Go `1.27.4`** single-binary HTTP daemon implementing Auxiliary API (`NIP-98` verification, `Ed25519` JWS Bearer access tokens, one-time refresh token rotation with reuse revocation, device/push registration, relay bootstrap, privacy-preserving diagnostics), Blossom Ciphertext Store (`BUD-01/02/06/11`), and Call Admission (`HS256` LiveKit JoinGrant JWT + `Ed25519` signed `InvitationCapability` + host/admin epoch authorization).
+
+Full Chinese implementation details: [`docs/implementation/full-stack-v1.zh-CN.md`](docs/implementation/full-stack-v1.zh-CN.md) and [`docs/design/README.zh-CN.md`](docs/design/README.zh-CN.md).
+
+### Quick Start (Standalone RelayChat Full Stack)
+
+```sh
+# 1. Build & test Go 1.27+ services (Auxiliary + Blossom + Call Admission)
+(cd services/relaychatd && go test -race ./... && CGO_ENABLED=0 go build -o bin/relaychatd ./cmd/relaychatd)
+
+# 2. Build & test Rust 1.100+ (edition 2024) multi-plane engine
+cargo test --manifest-path native/relaychat_nostr/Cargo.toml --locked
+cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --lib
+
+# 3. Run Dart & Flutter 3.50+ / Dart 3.14+ verification and build Linux desktop bundle
+(cd packages/relaychat_core && dart pub get && dart analyze && dart test)
+(cd packages/relaychat_native && dart pub get && dart analyze && dart test)
+(cd packages/relaychat_ui && flutter pub get && flutter analyze && flutter test)
+(cd apps/relaychat_native_demo && flutter pub get && flutter analyze && flutter test && flutter build linux --release)
+
+# 4. Launch optional local Go service + RelayChat desktop client
+./services/relaychatd/bin/relaychatd -addr 127.0.0.1:8080 &
+./apps/relaychat_native_demo/build/linux/x64/release/bundle/relaychat_native_demo
+```
+
+---
+
+## Legacy Bootstrap Boundary (Initial Historical Reference)
+
+The repository originally bootstrapped from [0xchat](https://github.com/0xchat-app/0xchat-app-main).
+The legacy upstream shell remains isolated in root `lib/` while `apps/relaychat_native_demo`, `packages/relaychat_*`, `native/relaychat_nostr`, and `services/relaychatd` contain our completely independent implementation.
 
 ## Our application boundary
 

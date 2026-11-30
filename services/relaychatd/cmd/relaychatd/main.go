@@ -1,0 +1,93 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/huangyingting/relaychat/services/relaychatd/internal/db"
+	"github.com/huangyingting/relaychat/services/relaychatd/internal/server"
+)
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	var (
+		listenAddr = flag.String("listen", envOr("RELAYCHATD_LISTEN", "127.0.0.1:8787"), "HTTP listen address")
+		dbPath     = flag.String("db", envOr("RELAYCHATD_DB", "./relaychatd.sqlite3"), "SQLite database path")
+		blobDir    = flag.String("blob-dir", envOr("RELAYCHATD_BLOBS", "./blossom_blobs"), "Blossom ciphertext directory")
+		publicURL  = flag.String("public-url", envOr("RELAYCHATD_PUBLIC_URL", ""), "Canonical public base URL for NIP-98 verification")
+		sfuURL     = flag.String("sfu-url", envOr("RELAYCHATD_SFU_URL", "wss://sfu.relaychat.example"), "LiveKit SFU WebSocket URL")
+		lkKey      = flag.String("livekit-key", envOr("RELAYCHATD_LIVEKIT_KEY", "relaychat-livekit"), "LiveKit API key")
+		lkSecret   = flag.String("livekit-secret", envOr("RELAYCHATD_LIVEKIT_SECRET", ""), "LiveKit API secret")
+		masterSeed = flag.String("master-key", envOr("RELAYCHATD_MASTER_KEY", "relaychatd-dev-ephemeral-seed"), "At-rest AEAD key seed")
+		relaysCSV  = flag.String("relays", envOr("RELAYCHATD_RELAYS", "wss://relay.damus.io,wss://nos.lol"), "Comma-separated bootstrap Nostr relays")
+	)
+	flag.Parse()
+
+	store, err := db.Open(*dbPath)
+	if err != nil {
+		log.Fatalf("open sqlite store: %v", err)
+	}
+	defer store.Close()
+
+	var rels []string
+	for _, r := range strings.Split(*relaysCSV, ",") {
+		if t := strings.TrimSpace(r); t != "" {
+			rels = append(rels, t)
+		}
+	}
+
+	srv, err := server.New(store, server.Config{
+		PublicBaseURL:   *publicURL,
+		SFUURL:          *sfuURL,
+		LiveKitAPIKey:   *lkKey,
+		LiveKitSecret:   *lkSecret,
+		AtRestMasterKey: sha256.Sum256([]byte(*masterSeed)),
+		BlobDir:         *blobDir,
+		BootstrapRelays: rels,
+	})
+	if err != nil {
+		log.Fatalf("init relaychatd server: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", *listenAddr, err)
+	}
+	httpServer := &http.Server{
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	go func() {
+		log.Printf("relaychatd listening on http://%s", ln.Addr().String())
+		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("serve: %v", err)
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(ctx)
+}

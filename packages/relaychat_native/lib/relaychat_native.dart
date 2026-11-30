@@ -7,6 +7,8 @@ import 'package:ffi/ffi.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:uuid/uuid.dart';
 
+export 'src/worker_isolate_gateway.dart';
+
 typedef _RequestNative = Pointer<Utf8> Function(Pointer<Uint8>, UintPtr);
 typedef _RequestDart = Pointer<Utf8> Function(Pointer<Uint8>, int);
 typedef _FreeNative = Void Function(Pointer<Utf8>);

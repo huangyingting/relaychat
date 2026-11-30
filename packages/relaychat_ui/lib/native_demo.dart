@@ -1,3 +1,5 @@
+// ignore_for_file: deprecated_member_use
+
 import 'dart:async';
 import 'dart:io';
 
@@ -7,19 +9,22 @@ import 'package:relaychat_native/relaychat_native.dart';
 
 import 'relaychat_home.dart';
 
-const _notice = 'Native NIP-17 demo: identity and history are memory-only. '
+const _notice =
+    'Native NIP-17 demo: identity and history are memory-only. '
     'Closing this session loses the key and conversations. '
     'No backup, MLS groups, BLE or calls yet.';
 
-void runNativeDemo() => runApp(MaterialApp(
-      title: 'RelayChat - native NIP-17 demo',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff176b59)),
-        useMaterial3: true,
-      ),
-      home: const NativeRelayChat(),
-    ));
+void runNativeDemo() => runApp(
+  MaterialApp(
+    title: 'RelayChat - native NIP-17 demo',
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+      colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff176b59)),
+      useMaterial3: true,
+    ),
+    home: const NativeRelayChat(),
+  ),
+);
 
 class NativeRelayChat extends StatefulWidget {
   const NativeRelayChat({super.key});
@@ -30,7 +35,8 @@ class NativeRelayChat extends StatefulWidget {
 
 class _NativeRelayChatState extends State<NativeRelayChat> {
   final _discovery = TextEditingController(
-      text: const String.fromEnvironment('RELAYCHAT_RELAYS'));
+    text: const String.fromEnvironment('RELAYCHAT_RELAYS'),
+  );
   final _inbox = TextEditingController();
   NativeNip17Gateway? _gateway;
   String? _error;
@@ -51,15 +57,16 @@ class _NativeRelayChatState extends State<NativeRelayChat> {
       if (!Platform.isLinux) {
         throw const MessagingException(MessagingFailure.nativeUnavailable);
       }
-      const configuredLibrary =
-          String.fromEnvironment('RELAYCHAT_NATIVE_LIBRARY');
+      const configuredLibrary = String.fromEnvironment(
+        'RELAYCHAT_NATIVE_LIBRARY',
+      );
       final bundledLibrary =
           '${File(Platform.resolvedExecutable).parent.path}/lib/librelaychat_nostr.so';
       final libraryPath = configuredLibrary.isNotEmpty
           ? configuredLibrary
           : File(bundledLibrary).existsSync()
-              ? bundledLibrary
-              : 'native/relaychat_nostr/target/debug/librelaychat_nostr.so';
+          ? bundledLibrary
+          : 'native/relaychat_nostr/target/debug/librelaychat_nostr.so';
       final gateway = await NativeNip17Gateway.open(
         libraryPath: libraryPath,
         relays: _urls(_discovery.text),
@@ -72,9 +79,11 @@ class _NativeRelayChatState extends State<NativeRelayChat> {
       setState(() => _gateway = gateway);
     } catch (error) {
       if (mounted) {
-        setState(() => _error = error is MessagingException
-            ? error.toString()
-            : 'Could not open the native demo session.');
+        setState(
+          () => _error = error is MessagingException
+              ? error.toString()
+              : 'Could not open the native demo session.',
+        );
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -135,10 +144,10 @@ class _NativeRelayChatState extends State<NativeRelayChat> {
                 minLines: 1,
                 maxLines: 3,
                 decoration: const InputDecoration(
-                    labelText: 'Discovery relays (1-3)',
-                    hintText: 'wss://your-relay.example',
-                    helperText:
-                        'Separate URLs with spaces, commas or newlines.'),
+                  labelText: 'Discovery relays (1-3)',
+                  hintText: 'wss://your-relay.example',
+                  helperText: 'Separate URLs with spaces, commas or newlines.',
+                ),
               ),
               const SizedBox(height: 16),
               TextField(
@@ -147,20 +156,24 @@ class _NativeRelayChatState extends State<NativeRelayChat> {
                 minLines: 1,
                 maxLines: 3,
                 decoration: const InputDecoration(
-                    labelText: 'Private inbox relays (optional, 1-3)',
-                    helperText: 'Inbox relay URLs are public in kind 10050. '
-                        'Blank uses discovery; never include credentials. '
-                        'Local tests may use ws://127.0.0.1:port/.'),
+                  labelText: 'Private inbox relays (optional, 1-3)',
+                  helperText:
+                      'Inbox relay URLs are public in kind 10050. '
+                      'Blank uses discovery; never include credentials. '
+                      'Local tests may use ws://127.0.0.1:port/.',
+                ),
               ),
               const SizedBox(height: 16),
               if (_error != null)
                 Padding(
-                    padding: const EdgeInsets.only(bottom: 16),
-                    child: Text(_error!)),
+                  padding: const EdgeInsets.only(bottom: 16),
+                  child: Text(_error!),
+                ),
               FilledButton(
                 onPressed: _busy ? null : _open,
-                child:
-                    Text(_busy ? 'Connecting...' : 'Create ephemeral identity'),
+                child: Text(
+                  _busy ? 'Connecting...' : 'Create ephemeral identity',
+                ),
               ),
             ],
           ),

@@ -1,0 +1,700 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use openmls::prelude::tls_codec::Serialize as _;
+use openmls::prelude::*;
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_memory_storage::MemoryStorage;
+use openmls_rust_crypto::RustCrypto;
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{random_bytes, sha256_hex};
+use crate::session::EngineError;
+use crate::store::{AttachmentDescriptor, ClientStore, ConversationView};
+
+pub const MARMOT_CIPHERSUITE: Ciphersuite =
+    Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
+
+pub const KIND_MLS_KEYPACKAGE: u16 = 30443;
+pub const KIND_MLS_WELCOME_RUMOR: u16 = 444;
+pub const KIND_MLS_GROUP_MESSAGE: u16 = 445;
+
+#[derive(Default)]
+struct RelayMlsProvider {
+    crypto: RustCrypto,
+    storage: MemoryStorage,
+}
+
+impl OpenMlsProvider for RelayMlsProvider {
+    type CryptoProvider = RustCrypto;
+    type RandProvider = RustCrypto;
+    type StorageProvider = MemoryStorage;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        &self.crypto
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        &self.crypto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMlsEnvelope {
+    signer_bytes: Vec<u8>,
+    storage_entries: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarmotApplicationPayload {
+    pub client_id: String,
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarmotWelcomeEnvelope {
+    pub routing_id_hex: String,
+    pub title: String,
+    pub welcome_b64: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ProcessedMarmotOutcome {
+    Application {
+        conversation_id: String,
+        sender_nostr_pubkey: String,
+        epoch: u64,
+        payload: MarmotApplicationPayload,
+    },
+    CommitMerged {
+        conversation_id: String,
+        new_epoch: u64,
+        members: Vec<String>,
+    },
+    IgnoredOwnMessage,
+}
+
+pub type MarmotGroupCreation = (
+    ConversationView,
+    String,
+    Option<String>,
+    Option<(Vec<String>, MarmotWelcomeEnvelope)>,
+);
+
+pub struct MarmotEngine {
+    lock: Mutex<()>,
+}
+
+impl Default for MarmotEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MarmotEngine {
+    pub fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn load_or_init_state(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+    ) -> Result<(RelayMlsProvider, SignatureKeyPair, CredentialWithKey), EngineError> {
+        let (provider, signer) = match store.load_mls_storage(account_id)? {
+            Some(raw) => {
+                let env: PersistedMlsEnvelope =
+                    serde_json::from_slice(&raw).map_err(|_| EngineError::CryptoFailure)?;
+                let storage = MemoryStorage::default();
+                {
+                    let mut map = storage
+                        .values
+                        .write()
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    for (k_b64, v_b64) in env.storage_entries {
+                        let k = BASE64_STD
+                            .decode(k_b64)
+                            .map_err(|_| EngineError::CryptoFailure)?;
+                        let v = BASE64_STD
+                            .decode(v_b64)
+                            .map_err(|_| EngineError::CryptoFailure)?;
+                        map.insert(k, v);
+                    }
+                }
+                let signer: SignatureKeyPair = serde_json::from_slice(&env.signer_bytes)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                (
+                    RelayMlsProvider {
+                        crypto: RustCrypto::default(),
+                        storage,
+                    },
+                    signer,
+                )
+            }
+            None => {
+                let provider = RelayMlsProvider::default();
+                let signer = SignatureKeyPair::new(MARMOT_CIPHERSUITE.signature_algorithm())
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                signer
+                    .store(provider.storage())
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                (provider, signer)
+            }
+        };
+        let credential = BasicCredential::new(nostr_pubkey_hex.as_bytes().to_vec());
+        let credential_with_key = CredentialWithKey {
+            credential: credential.into(),
+            signature_key: signer.public().into(),
+        };
+        Ok((provider, signer, credential_with_key))
+    }
+
+    fn persist_state(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        provider: &RelayMlsProvider,
+        signer: &SignatureKeyPair,
+    ) -> Result<(), EngineError> {
+        let mut storage_entries = BTreeMap::new();
+        {
+            let map = provider
+                .storage
+                .values
+                .read()
+                .map_err(|_| EngineError::CryptoFailure)?;
+            for (k, v) in map.iter() {
+                storage_entries.insert(BASE64_STD.encode(k), BASE64_STD.encode(v));
+            }
+        }
+        let signer_bytes = serde_json::to_vec(signer).map_err(|_| EngineError::CryptoFailure)?;
+        let raw = serde_json::to_vec(&PersistedMlsEnvelope {
+            signer_bytes,
+            storage_entries,
+        })
+        .map_err(|_| EngineError::CryptoFailure)?;
+        store.save_mls_storage(account_id, &raw)
+    }
+
+    /// Generates a fresh RFC 9420 KeyPackage (serialized as Base64 for Nostr `kind 30443`).
+    pub fn generate_key_package_b64(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+    ) -> Result<(String, String), EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (provider, signer, cred_with_key) =
+            self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let bundle = KeyPackage::builder()
+            .build(MARMOT_CIPHERSUITE, &provider, &signer, cred_with_key)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let kp_bytes = bundle
+            .key_package()
+            .tls_serialize_detached()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let kp_ref = sha256_hex(&kp_bytes);
+        self.persist_state(store, account_id, &provider, &signer)?;
+        Ok((kp_ref, BASE64_STD.encode(kp_bytes)))
+    }
+
+    fn parse_key_package_b64(
+        provider: &RelayMlsProvider,
+        kp_b64: &str,
+    ) -> Result<KeyPackage, EngineError> {
+        let raw = BASE64_STD
+            .decode(kp_b64.trim())
+            .map_err(|_| EngineError::InvalidRequest)?;
+        let kp_in = KeyPackageIn::tls_deserialize_exact_bytes(&raw)
+            .map_err(|_| EngineError::InvalidRequest)?;
+        kp_in
+            .validate(provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(|_| EngineError::CryptoFailure)
+    }
+
+    /// Creates a new OpenMLS group with `use_ratchet_tree_extension = true` and optional initial
+    /// member KeyPackages, returning the conversation, optional Commit (`kind 445`), and optional
+    /// Welcome envelope (`kind 444` inside NIP-59 GiftWrap).
+    pub fn create_group(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        title: &str,
+        member_key_packages_b64: &[String],
+    ) -> Result<MarmotGroupCreation, EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (provider, signer, cred_with_key) =
+            self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let create_cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(MARMOT_CIPHERSUITE)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let mut group = MlsGroup::new(&provider, &signer, &create_cfg, cred_with_key)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mls_group_id_hex = hex::encode(group.group_id().as_slice());
+        // Separate routing ID so relay observers never see the internal MLS group ID directly.
+        let routing_id_hex = hex::encode(random_bytes::<16>());
+
+        let mut added_pubkeys = Vec::new();
+        let mut commit_b64 = None;
+        let mut welcome_out = None;
+        if !member_key_packages_b64.is_empty() {
+            let mut kps = Vec::with_capacity(member_key_packages_b64.len());
+            for kp_str in member_key_packages_b64 {
+                let kp = Self::parse_key_package_b64(&provider, kp_str)?;
+                let member_id = extract_credential_identity(kp.leaf_node().credential());
+                if member_id != nostr_pubkey_hex {
+                    added_pubkeys.push(member_id);
+                    kps.push(kp);
+                }
+            }
+            if !kps.is_empty() {
+                let (commit_msg, welcome_msg, _group_info) = group
+                    .add_members(&provider, &signer, &kps)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                group
+                    .merge_pending_commit(&provider)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                let commit_raw = commit_msg
+                    .tls_serialize_detached()
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                let welcome_raw = welcome_msg
+                    .tls_serialize_detached()
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                commit_b64 = Some(BASE64_STD.encode(commit_raw));
+                welcome_out = Some((
+                    added_pubkeys.clone(),
+                    MarmotWelcomeEnvelope {
+                        routing_id_hex: routing_id_hex.clone(),
+                        title: title.to_owned(),
+                        welcome_b64: BASE64_STD.encode(welcome_raw),
+                    },
+                ));
+            }
+        }
+
+        let epoch = group.epoch().as_u64();
+        self.persist_state(store, account_id, &provider, &signer)?;
+
+        let conv = store.upsert_conversation(
+            account_id,
+            "marmot",
+            &routing_id_hex,
+            "marmot",
+            "group",
+            "private",
+            title,
+        )?;
+        store.save_mls_group_meta(
+            account_id,
+            &conv.conversation_id,
+            &mls_group_id_hex,
+            &routing_id_hex,
+            epoch,
+            "owner",
+        )?;
+        store.upsert_participant(
+            account_id,
+            "marmot",
+            &conv.conversation_id,
+            nostr_pubkey_hex,
+            "join",
+            "owner",
+        )?;
+        for peer_pk in &added_pubkeys {
+            store.upsert_participant(
+                account_id,
+                "marmot",
+                &conv.conversation_id,
+                peer_pk,
+                "join",
+                "member",
+            )?;
+        }
+        let refreshed = store.get_conversation(account_id, &conv.conversation_id)?;
+        Ok((refreshed, routing_id_hex, commit_b64, welcome_out))
+    }
+
+    /// Joins an OpenMLS group from a NIP-59 gift-wrapped `MarmotWelcomeEnvelope` (`kind 444`).
+    pub fn join_from_welcome(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        envelope: &MarmotWelcomeEnvelope,
+    ) -> Result<ConversationView, EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        if let Some((existing_cid, _, _)) =
+            store.lookup_mls_group_by_routing(account_id, &envelope.routing_id_hex)?
+        {
+            return store.get_conversation(account_id, &existing_cid);
+        }
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let raw_welcome = BASE64_STD
+            .decode(envelope.welcome_b64.trim())
+            .map_err(|_| EngineError::InvalidRequest)?;
+        let msg_in = MlsMessageIn::tls_deserialize_exact_bytes(&raw_welcome)
+            .map_err(|_| EngineError::InvalidRequest)?;
+        let welcome = match msg_in.extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => return Err(EngineError::InvalidRequest),
+        };
+        let join_cfg = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .build();
+        let staged = StagedWelcome::new_from_welcome(&provider, &join_cfg, welcome, None)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let group = staged
+            .into_group(&provider)
+            .map_err(|_| EngineError::CryptoFailure)?;
+
+        let mls_group_id_hex = hex::encode(group.group_id().as_slice());
+        let epoch = group.epoch().as_u64();
+        let member_ids: Vec<String> = group
+            .members()
+            .map(|m| extract_credential_identity(&m.credential))
+            .collect();
+        self.persist_state(store, account_id, &provider, &signer)?;
+
+        let conv = store.upsert_conversation(
+            account_id,
+            "marmot",
+            &envelope.routing_id_hex,
+            "marmot",
+            "group",
+            "private",
+            &envelope.title,
+        )?;
+        store.save_mls_group_meta(
+            account_id,
+            &conv.conversation_id,
+            &mls_group_id_hex,
+            &envelope.routing_id_hex,
+            epoch,
+            "member",
+        )?;
+        for mid in member_ids {
+            store.upsert_participant(
+                account_id,
+                "marmot",
+                &conv.conversation_id,
+                &mid,
+                "join",
+                "member",
+            )?;
+        }
+        store.get_conversation(account_id, &conv.conversation_id)
+    }
+
+    /// Adds new members to an existing OpenMLS group, ratcheting the epoch forward.
+    pub fn add_members_to_group(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        conversation_id: &str,
+        member_key_packages_b64: &[String],
+    ) -> Result<(u64, String, Vec<String>, MarmotWelcomeEnvelope), EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (mls_group_id_hex, routing_id_hex, _, role) = store
+            .get_mls_group_meta(account_id, conversation_id)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let conv = store.get_conversation(account_id, conversation_id)?;
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let gid = GroupId::from_slice(
+            &hex::decode(&mls_group_id_hex).map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let mut group = MlsGroup::load(provider.storage(), &gid)
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+
+        let mut kps = Vec::new();
+        let mut added_pubkeys = Vec::new();
+        for s in member_key_packages_b64 {
+            let kp = Self::parse_key_package_b64(&provider, s)?;
+            added_pubkeys.push(extract_credential_identity(kp.leaf_node().credential()));
+            kps.push(kp);
+        }
+        if kps.is_empty() {
+            return Err(EngineError::InvalidRequest);
+        }
+        let (commit_msg, welcome_msg, _) = group
+            .add_members(&provider, &signer, &kps)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        group
+            .merge_pending_commit(&provider)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let new_epoch = group.epoch().as_u64();
+        self.persist_state(store, account_id, &provider, &signer)?;
+        store.save_mls_group_meta(
+            account_id,
+            conversation_id,
+            &mls_group_id_hex,
+            &routing_id_hex,
+            new_epoch,
+            &role,
+        )?;
+        for pk in &added_pubkeys {
+            store.upsert_participant(
+                account_id,
+                "marmot",
+                conversation_id,
+                pk,
+                "join",
+                "member",
+            )?;
+        }
+        let commit_b64 = BASE64_STD.encode(
+            commit_msg
+                .tls_serialize_detached()
+                .map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let welcome_b64 = BASE64_STD.encode(
+            welcome_msg
+                .tls_serialize_detached()
+                .map_err(|_| EngineError::CryptoFailure)?,
+        );
+        Ok((
+            new_epoch,
+            commit_b64,
+            added_pubkeys,
+            MarmotWelcomeEnvelope {
+                routing_id_hex,
+                title: conv.title,
+                welcome_b64,
+            },
+        ))
+    }
+
+    /// Removes a member by Nostr pubkey from an OpenMLS group, ratcheting the epoch so the
+    /// evicted member enjoys post-compromise forward secrecy and cannot decrypt future epochs!
+    pub fn remove_member_from_group(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        conversation_id: &str,
+        target_nostr_pubkey: &str,
+    ) -> Result<(u64, String), EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (mls_group_id_hex, routing_id_hex, _, role) = store
+            .get_mls_group_meta(account_id, conversation_id)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let gid = GroupId::from_slice(
+            &hex::decode(&mls_group_id_hex).map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let mut group = MlsGroup::load(provider.storage(), &gid)
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let target_leaf = group
+            .members()
+            .find(|m| extract_credential_identity(&m.credential) == target_nostr_pubkey)
+            .map(|m| m.index)
+            .ok_or(EngineError::InvalidRecipient)?;
+        let (commit_msg, _welcome, _) = group
+            .remove_members(&provider, &signer, &[target_leaf])
+            .map_err(|_| EngineError::CryptoFailure)?;
+        group
+            .merge_pending_commit(&provider)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let new_epoch = group.epoch().as_u64();
+        self.persist_state(store, account_id, &provider, &signer)?;
+        store.save_mls_group_meta(
+            account_id,
+            conversation_id,
+            &mls_group_id_hex,
+            &routing_id_hex,
+            new_epoch,
+            &role,
+        )?;
+        store.upsert_participant(
+            account_id,
+            "marmot",
+            conversation_id,
+            target_nostr_pubkey,
+            "leave",
+            "member",
+        )?;
+        let commit_b64 = BASE64_STD.encode(
+            commit_msg
+                .tls_serialize_detached()
+                .map_err(|_| EngineError::CryptoFailure)?,
+        );
+        Ok((new_epoch, commit_b64))
+    }
+
+    /// Encrypts an application message in the group's current MLS epoch (`MlsMessageOut` Base64).
+    pub fn encrypt_group_application(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        conversation_id: &str,
+        payload: &MarmotApplicationPayload,
+    ) -> Result<(String, String, u64), EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (mls_group_id_hex, routing_id_hex, _, _) = store
+            .get_mls_group_meta(account_id, conversation_id)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let gid = GroupId::from_slice(
+            &hex::decode(&mls_group_id_hex).map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let mut group = MlsGroup::load(provider.storage(), &gid)
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let bytes = serde_json::to_vec(payload).map_err(|_| EngineError::CryptoFailure)?;
+        let mls_out = group
+            .create_message(&provider, &signer, &bytes)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let epoch = group.epoch().as_u64();
+        let raw = mls_out
+            .tls_serialize_detached()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        self.persist_state(store, account_id, &provider, &signer)?;
+        Ok((routing_id_hex, BASE64_STD.encode(raw), epoch))
+    }
+
+    /// Processes an incoming `kind 445` MLS ciphertext (either Application message or StagedCommit).
+    pub fn process_incoming_group_frame(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        routing_id_hex: &str,
+        ciphertext_b64: &str,
+    ) -> Result<ProcessedMarmotOutcome, EngineError> {
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (conversation_id, mls_group_id_hex, _) = store
+            .lookup_mls_group_by_routing(account_id, routing_id_hex)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let gid = GroupId::from_slice(
+            &hex::decode(&mls_group_id_hex).map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let mut group = MlsGroup::load(provider.storage(), &gid)
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let raw = BASE64_STD
+            .decode(ciphertext_b64.trim())
+            .map_err(|_| EngineError::InvalidRequest)?;
+        let msg_in = MlsMessageIn::tls_deserialize_exact_bytes(&raw)
+            .map_err(|_| EngineError::InvalidRequest)?;
+        let protocol_msg: ProtocolMessage = msg_in
+            .try_into_protocol_message()
+            .map_err(|_| EngineError::InvalidRequest)?;
+
+        let processed = match group.process_message(&provider, protocol_msg) {
+            Ok(p) => p,
+            Err(_) => return Err(EngineError::CryptoFailure),
+        };
+        let sender_cred = processed.credential().clone();
+        let sender_identity = extract_credential_identity(&sender_cred);
+
+        let outcome = match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app_msg) => {
+                let bytes = app_msg.into_bytes();
+                let payload: MarmotApplicationPayload =
+                    serde_json::from_slice(&bytes).map_err(|_| EngineError::InvalidRequest)?;
+                ProcessedMarmotOutcome::Application {
+                    conversation_id,
+                    sender_nostr_pubkey: sender_identity,
+                    epoch: group.epoch().as_u64(),
+                    payload,
+                }
+            }
+            ProcessedMessageContent::StagedCommitMessage(staged_commit) => {
+                group
+                    .merge_staged_commit(&provider, *staged_commit)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                let new_epoch = group.epoch().as_u64();
+                let members: Vec<String> = group
+                    .members()
+                    .map(|m| extract_credential_identity(&m.credential))
+                    .collect();
+                let (_, _, _, role) = store
+                    .get_mls_group_meta(account_id, &conversation_id)?
+                    .unwrap_or((
+                        mls_group_id_hex.clone(),
+                        routing_id_hex.to_owned(),
+                        new_epoch,
+                        "member".into(),
+                    ));
+                store.save_mls_group_meta(
+                    account_id,
+                    &conversation_id,
+                    &mls_group_id_hex,
+                    routing_id_hex,
+                    new_epoch,
+                    &role,
+                )?;
+                let existing = store.list_participants(account_id, &conversation_id)?;
+                for ex in existing {
+                    if !members.iter().any(|m| m == &ex.external_id) {
+                        let _ = store.upsert_participant(
+                            account_id,
+                            "marmot",
+                            &conversation_id,
+                            &ex.external_id,
+                            "leave",
+                            &ex.role,
+                        );
+                    }
+                }
+                for m in &members {
+                    let _ = store.upsert_participant(
+                        account_id,
+                        "marmot",
+                        &conversation_id,
+                        m,
+                        "join",
+                        "member",
+                    );
+                }
+                ProcessedMarmotOutcome::CommitMerged {
+                    conversation_id,
+                    new_epoch,
+                    members,
+                }
+            }
+            ProcessedMessageContent::ProposalMessage(queued_proposal) => {
+                group
+                    .store_pending_proposal(provider.storage(), *queued_proposal)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                ProcessedMarmotOutcome::IgnoredOwnMessage
+            }
+            _ => ProcessedMarmotOutcome::IgnoredOwnMessage,
+        };
+        self.persist_state(store, account_id, &provider, &signer)?;
+        Ok(outcome)
+    }
+}
+
+fn extract_credential_identity(cred: &Credential) -> String {
+    BasicCredential::try_from(cred.clone())
+        .ok()
+        .and_then(|bc| String::from_utf8(bc.identity().to_vec()).ok())
+        .unwrap_or_else(|| hex::encode(cred.serialized_content()))
+}

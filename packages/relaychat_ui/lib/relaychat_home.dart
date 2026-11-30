@@ -1,3 +1,5 @@
+// ignore_for_file: deprecated_member_use
+
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -48,8 +50,9 @@ class _RelayChatHomeState extends State<RelayChatHome> {
     _loading = true;
     final identity = widget.gateway.currentPublicKey;
     try {
-      final contacts =
-          identity == null ? <Contact>[] : await widget.gateway.loadContacts();
+      final contacts = identity == null
+          ? <Contact>[]
+          : await widget.gateway.loadContacts();
       if (!mounted || widget.gateway.currentPublicKey != identity) return;
       setState(() {
         _identity = identity;
@@ -72,10 +75,12 @@ class _RelayChatHomeState extends State<RelayChatHome> {
   void _open(String recipient) {
     try {
       final service = ConversationService(widget.gateway, recipient);
-      Navigator.of(context).push(MaterialPageRoute<void>(
-        builder: (_) =>
-            _ConversationPage(service: service, notice: widget.notice),
-      ));
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              _ConversationPage(service: service, notice: widget.notice),
+        ),
+      );
     } on MessagingException catch (error) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(error.toString())));
@@ -96,11 +101,13 @@ class _RelayChatHomeState extends State<RelayChatHome> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel')),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(context, controller.text),
-              child: const Text('Open')),
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: const Text('Open'),
+          ),
         ],
       ),
     );
@@ -112,98 +119,104 @@ class _RelayChatHomeState extends State<RelayChatHome> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
-          title: const Text('RelayChat'),
-          actions: [
-            if (widget.onCloseSession != null)
-              IconButton(
-                tooltip: 'End demo session',
-                onPressed: widget.onCloseSession,
-                icon: const Icon(Icons.logout),
+    appBar: AppBar(
+      title: const Text('RelayChat'),
+      actions: [
+        if (widget.onCloseSession != null)
+          IconButton(
+            tooltip: 'End demo session',
+            onPressed: widget.onCloseSession,
+            icon: const Icon(Icons.logout),
+          ),
+        IconButton(
+          tooltip: 'Refresh',
+          onPressed: _refresh,
+          icon: const Icon(Icons.refresh),
+        ),
+        if (widget.onOpenBootstrap != null)
+          IconButton(
+            tooltip: 'Open 0xchat bootstrap',
+            onPressed: widget.onOpenBootstrap,
+            icon: const Icon(Icons.launch),
+          ),
+      ],
+    ),
+    floatingActionButton: _identity == null
+        ? null
+        : FloatingActionButton(
+            onPressed: _newChat,
+            child: const Icon(Icons.edit_outlined),
+          ),
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 720),
+        child: Column(
+          children: [
+            if (widget.preview || widget.notice != null)
+              MaterialBanner(
+                content: Text(
+                  widget.notice ??
+                      'Offline UI preview. Messages stay in memory; no encryption '
+                          'or network delivery is performed.',
+                ),
+                actions: const [SizedBox.shrink()],
               ),
-            IconButton(
-              tooltip: 'Refresh',
-              onPressed: _refresh,
-              icon: const Icon(Icons.refresh),
-            ),
-            if (widget.onOpenBootstrap != null)
-              IconButton(
-                tooltip: 'Open 0xchat bootstrap',
-                onPressed: widget.onOpenBootstrap,
-                icon: const Icon(Icons.launch),
+            if (_error != null)
+              Padding(padding: const EdgeInsets.all(16), child: Text(_error!)),
+            if (_identity == null)
+              Expanded(
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.forum_outlined, size: 64),
+                      const SizedBox(height: 16),
+                      const Text('Your identity. Your conversations.'),
+                      const SizedBox(height: 16),
+                      if (widget.onOpenBootstrap != null)
+                        FilledButton(
+                          onPressed: widget.onOpenBootstrap,
+                          child: const Text('Create or import an identity'),
+                        ),
+                    ],
+                  ),
+                ),
+              )
+            else ...[
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: SelectableText('Your public key: $_identity'),
               ),
+              Expanded(
+                child: _contacts.isEmpty
+                    ? const Center(
+                        child: Text('Start a direct chat using a public key.'),
+                      )
+                    : ListView.builder(
+                        itemCount: _contacts.length,
+                        itemBuilder: (context, index) {
+                          final contact = _contacts[index];
+                          return ListTile(
+                            leading: const CircleAvatar(
+                              child: Icon(Icons.person),
+                            ),
+                            title: Text(contact.name),
+                            subtitle: Text(
+                              contact.publicKey,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            onTap: () => _open(contact.publicKey),
+                          );
+                        },
+                      ),
+              ),
+            ],
           ],
         ),
-        floatingActionButton: _identity == null
-            ? null
-            : FloatingActionButton(
-                onPressed: _newChat, child: const Icon(Icons.edit_outlined)),
-        body: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: Column(
-              children: [
-                if (widget.preview || widget.notice != null)
-                  MaterialBanner(
-                    content: Text(widget.notice ??
-                        'Offline UI preview. Messages stay in memory; no encryption '
-                            'or network delivery is performed.'),
-                    actions: const [SizedBox.shrink()],
-                  ),
-                if (_error != null)
-                  Padding(
-                      padding: const EdgeInsets.all(16), child: Text(_error!)),
-                if (_identity == null)
-                  Expanded(
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.forum_outlined, size: 64),
-                          const SizedBox(height: 16),
-                          const Text('Your identity. Your conversations.'),
-                          const SizedBox(height: 16),
-                          if (widget.onOpenBootstrap != null)
-                            FilledButton(
-                              onPressed: widget.onOpenBootstrap,
-                              child: const Text('Create or import an identity'),
-                            ),
-                        ],
-                      ),
-                    ),
-                  )
-                else ...[
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: SelectableText('Your public key: $_identity'),
-                  ),
-                  Expanded(
-                    child: _contacts.isEmpty
-                        ? const Center(
-                            child:
-                                Text('Start a direct chat using a public key.'))
-                        : ListView.builder(
-                            itemCount: _contacts.length,
-                            itemBuilder: (context, index) {
-                              final contact = _contacts[index];
-                              return ListTile(
-                                leading: const CircleAvatar(
-                                    child: Icon(Icons.person)),
-                                title: Text(contact.name),
-                                subtitle: Text(contact.publicKey,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis),
-                                onTap: () => _open(contact.publicKey),
-                              );
-                            },
-                          ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      );
+      ),
+    ),
+  );
 }
 
 class _ConversationPage extends StatefulWidget {
@@ -287,102 +300,102 @@ class _ConversationPageState extends State<_ConversationPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Direct chat')),
-        body: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
-              child: Column(
-                children: [
-                  if (widget.notice != null)
-                    MaterialBanner(
-                      content: Text(widget.notice!),
-                      actions: const [SizedBox.shrink()],
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(widget.service.peer,
-                        maxLines: 1, overflow: TextOverflow.ellipsis),
-                  ),
-                  if (_error != null)
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child:
-                          Text(_error!, key: const Key('conversation-error')),
-                    ),
-                  Expanded(
-                    child: ListView.builder(
-                      reverse: true,
-                      itemCount: _messages.length,
-                      itemBuilder: (context, index) {
-                        final message = _messages[_messages.length - 1 - index];
-                        final outgoing =
-                            message.sender == widget.service.identity;
-                        return Align(
-                          alignment: outgoing
-                              ? Alignment.centerRight
-                              : Alignment.centerLeft,
-                          child: Card(
-                            margin: const EdgeInsets.symmetric(
-                                horizontal: 16, vertical: 4),
-                            child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(message.text),
-                                  if (outgoing)
-                                    Text(
-                                      switch (message.delivery) {
-                                        DeliveryState.pending =>
-                                          'Awaiting relay confirmation',
-                                        DeliveryState.relayAccepted =>
-                                          'Accepted by relay',
-                                        DeliveryState.failed => 'Not accepted',
-                                        DeliveryState.unknown =>
-                                          'Confirmation unknown; may still arrive',
-                                      },
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelSmall,
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            key: const Key('message-draft'),
-                            controller: _draft,
-                            enabled: !_sessionChanged,
-                            minLines: 1,
-                            maxLines: 4,
-                            decoration:
-                                const InputDecoration(labelText: 'Message'),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Send',
-                          onPressed: _sending || _sessionChanged ? null : _send,
-                          icon: Icon(_sending
-                              ? Icons.hourglass_empty
-                              : Icons.send_outlined),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+    appBar: AppBar(title: const Text('Direct chat')),
+    body: SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: Column(
+            children: [
+              if (widget.notice != null)
+                MaterialBanner(
+                  content: Text(widget.notice!),
+                  actions: const [SizedBox.shrink()],
+                ),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  widget.service.peer,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
-            ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(_error!, key: const Key('conversation-error')),
+                ),
+              Expanded(
+                child: ListView.builder(
+                  reverse: true,
+                  itemCount: _messages.length,
+                  itemBuilder: (context, index) {
+                    final message = _messages[_messages.length - 1 - index];
+                    final outgoing = message.sender == widget.service.identity;
+                    return Align(
+                      alignment: outgoing
+                          ? Alignment.centerRight
+                          : Alignment.centerLeft,
+                      child: Card(
+                        margin: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 4,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(message.text),
+                              if (outgoing)
+                                Text(
+                                  switch (message.delivery) {
+                                    DeliveryState.pending =>
+                                      'Awaiting relay confirmation',
+                                    DeliveryState.relayAccepted =>
+                                      'Accepted by relay',
+                                    DeliveryState.failed => 'Not accepted',
+                                    DeliveryState.unknown =>
+                                      'Confirmation unknown; may still arrive',
+                                  },
+                                  style: Theme.of(context).textTheme.labelSmall,
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('message-draft'),
+                        controller: _draft,
+                        enabled: !_sessionChanged,
+                        minLines: 1,
+                        maxLines: 4,
+                        decoration: const InputDecoration(labelText: 'Message'),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Send',
+                      onPressed: _sending || _sessionChanged ? null : _send,
+                      icon: Icon(
+                        _sending ? Icons.hourglass_empty : Icons.send_outlined,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
-      );
+      ),
+    ),
+  );
 }

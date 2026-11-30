@@ -1,0 +1,2539 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nostr_sdk::prelude::*;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::crypto::{
+    decrypt_field, decrypt_portable_backup, derive_subkey, ed25519_public_b64, encrypt_field,
+    encrypt_portable_backup, export_nip49_ncryptsec, generate_ed25519_device_keypair,
+    parse_nostr_secret, random_bytes, sha256_hex,
+};
+use crate::session::EngineError;
+
+const CLIENT_SQL: &str = include_str!("../../../schema/client.sql");
+
+const ENGINE_INTERNAL_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS engine_account_secrets (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(account_id) ON DELETE CASCADE,
+    secret_bundle_cipher BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_endpoints (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(account_id) ON DELETE CASCADE,
+    relays_json TEXT NOT NULL,
+    dm_relays_json TEXT NOT NULL,
+    blossom_url TEXT NOT NULL,
+    service_url TEXT NOT NULL,
+    call_url TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_mls_storage (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(account_id) ON DELETE CASCADE,
+    storage_cipher BLOB NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_mls_groups (
+    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL,
+    mls_group_id_hex TEXT NOT NULL,
+    routing_id_hex TEXT NOT NULL,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT 'member',
+    PRIMARY KEY (account_id, conversation_id),
+    UNIQUE (account_id, mls_group_id_hex),
+    UNIQUE (account_id, routing_id_hex)
+);
+"#;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AccountSecrets {
+    pub nostr_secret_hex: Option<String>,
+    pub projection_key_hex: String,
+    pub noise_static_secret_hex: String,
+    pub mesh_sign_secret_hex: String,
+    pub device_ed25519_secret_hex: String,
+    pub device_id: String,
+}
+
+impl AccountSecrets {
+    pub fn projection_key(&self) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+        let raw = hex::decode(&self.projection_key_hex).map_err(|_| EngineError::CryptoFailure)?;
+        if raw.len() != 32 {
+            return Err(EngineError::CryptoFailure);
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&raw);
+        Ok(arr)
+    }
+
+    pub fn nostr_keys(&self) -> Result<Option<Keys>, EngineError> {
+        let Some(secret_hex) = &self.nostr_secret_hex else {
+            return Ok(None);
+        };
+        let sk = SecretKey::from_hex(secret_hex).map_err(|_| EngineError::CryptoFailure)?;
+        Ok(Some(Keys::new(sk)))
+    }
+
+    pub fn noise_static_secret(&self) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+        let raw =
+            hex::decode(&self.noise_static_secret_hex).map_err(|_| EngineError::CryptoFailure)?;
+        if raw.len() != 32 {
+            return Err(EngineError::CryptoFailure);
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&raw);
+        Ok(arr)
+    }
+
+    pub fn mesh_sign_secret(&self) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+        let raw =
+            hex::decode(&self.mesh_sign_secret_hex).map_err(|_| EngineError::CryptoFailure)?;
+        if raw.len() != 32 {
+            return Err(EngineError::CryptoFailure);
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&raw);
+        Ok(arr)
+    }
+
+    pub fn device_ed25519_secret(&self) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+        let raw =
+            hex::decode(&self.device_ed25519_secret_hex).map_err(|_| EngineError::CryptoFailure)?;
+        if raw.len() != 32 {
+            return Err(EngineError::CryptoFailure);
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&raw);
+        Ok(arr)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountView {
+    pub account_id: String,
+    pub kind: String,
+    pub session_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nostr_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub npub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub mesh_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EndpointConfig {
+    pub relays: Vec<String>,
+    pub dm_relays: Vec<String>,
+    pub blossom_url: String,
+    pub service_url: String,
+    pub call_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationView {
+    pub conversation_id: String,
+    pub plane: String,
+    pub external_id: String,
+    pub crypto_suite: String,
+    pub kind: String,
+    pub privacy: String,
+    pub encryption_enabled: bool,
+    pub title: String,
+    pub archived: bool,
+    pub last_activity_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mls_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerView {
+    pub peer_id: String,
+    pub plane: String,
+    pub external_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub trust: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParticipantView {
+    pub peer_id: String,
+    pub external_id: String,
+    pub membership: String,
+    pub role: String,
+    pub trust: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentDescriptor {
+    pub url: String,
+    pub mime_type: String,
+    pub file_name: String,
+    pub algorithm: String,
+    pub key_hex: String,
+    pub nonce_hex: String,
+    pub ciphertext_sha256: String,
+    pub plaintext_sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentView {
+    pub attachment_id: String,
+    pub message_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub url: String,
+    pub ciphertext_sha256: String,
+    pub bytes: u64,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_cache_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageBodyEnvelope {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reactions: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub edited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageViewDto {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub plane: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    pub sender_external_id: String,
+    pub kind: String,
+    pub created_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    pub content_state: String,
+    pub delivery_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decrypted_body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reactions: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelinePageDto {
+    pub items: Vec<MessageViewDto>,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxRecord {
+    pub operation_id: String,
+    pub plane: String,
+    pub conversation_id: String,
+    pub client_id: String,
+    pub provider_operation_id: Option<String>,
+    pub payload_json: String,
+    pub owner: String,
+    pub state: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableAccountBackup {
+    pub format: String,
+    pub kind: String,
+    pub display_name: Option<String>,
+    pub ncryptsec: Option<String>,
+    pub noise_static_secret_hex: String,
+    pub mesh_sign_secret_hex: String,
+    pub endpoints: EndpointConfig,
+}
+
+pub type CourierPayloadRecord = (String, Vec<u8>, Vec<u8>);
+
+pub struct ClientStore {
+    conn: Mutex<Connection>,
+    vault_master_key: Zeroizing<[u8; 32]>,
+    data_dir: PathBuf,
+}
+
+impl ClientStore {
+    pub fn open_in_dir(data_dir: &Path) -> Result<Self, EngineError> {
+        fs::create_dir_all(data_dir).map_err(|_| EngineError::InvalidRequest)?;
+        let key_path = data_dir.join("vault.key");
+        let master = if key_path.exists() {
+            let bytes = fs::read(&key_path).map_err(|_| EngineError::CryptoFailure)?;
+            if bytes.len() != 32 {
+                return Err(EngineError::CryptoFailure);
+            }
+            let mut k = Zeroizing::new([0u8; 32]);
+            k.copy_from_slice(&bytes);
+            k
+        } else {
+            let k = Zeroizing::new(random_bytes::<32>());
+            fs::write(&key_path, k.as_ref()).map_err(|_| EngineError::CryptoFailure)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            }
+            k
+        };
+        let db_path = data_dir.join("relaychat_client.sqlite3");
+        let conn = Connection::open(&db_path).map_err(|_| EngineError::InvalidRequest)?;
+        Self::init_connection(conn, master, data_dir.to_path_buf())
+    }
+
+    pub fn open_in_memory(cache_dir: PathBuf) -> Result<Self, EngineError> {
+        let _ = fs::create_dir_all(&cache_dir);
+        let conn = Connection::open_in_memory().map_err(|_| EngineError::InvalidRequest)?;
+        let master = Zeroizing::new(random_bytes::<32>());
+        Self::init_connection(conn, master, cache_dir)
+    }
+
+    fn init_connection(
+        conn: Connection,
+        vault_master_key: Zeroizing<[u8; 32]>,
+        data_dir: PathBuf,
+    ) -> Result<Self, EngineError> {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        let initialized: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        if !initialized {
+            conn.execute_batch(CLIENT_SQL)
+                .map_err(|_| EngineError::CryptoFailure)?;
+        }
+        conn.execute_batch(ENGINE_INTERNAL_SQL)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            vault_master_key,
+            data_dir,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn vault_subkey(&self) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+        derive_subkey(&self.vault_master_key, b"vault-account-secrets-v1")
+    }
+
+    pub fn mesh_fingerprint_for(noise_secret: &[u8; 32]) -> String {
+        let secret = x25519_dalek::StaticSecret::from(*noise_secret);
+        let public = x25519_dalek::PublicKey::from(&secret);
+        sha256_hex(public.as_bytes())
+    }
+
+    pub fn load_account_secrets(&self, account_id: &str) -> Result<AccountSecrets, EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let blob: Vec<u8> = conn
+            .query_row(
+                "SELECT secret_bundle_cipher FROM engine_account_secrets WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::SessionClosed)?;
+        let vk = self.vault_subkey()?;
+        let plain = decrypt_field(&vk, account_id, "engine_account_secrets", account_id, &blob)?;
+        serde_json::from_slice(&plain).map_err(|_| EngineError::CryptoFailure)
+    }
+
+    fn insert_account_internal(
+        &self,
+        kind: &str,
+        nostr_keys: Option<Keys>,
+        display_name: Option<&str>,
+        noise_secret: Option<[u8; 32]>,
+        mesh_sign_secret: Option<[u8; 32]>,
+        endpoints: EndpointConfig,
+    ) -> Result<AccountView, EngineError> {
+        let account_id = Uuid::new_v4().to_string();
+        let projection_key = Zeroizing::new(random_bytes::<32>());
+        let noise_static = noise_secret.unwrap_or_else(random_bytes::<32>);
+        let mesh_sign = mesh_sign_secret.unwrap_or_else(random_bytes::<32>);
+        let (device_secret, device_pub_b64) = generate_ed25519_device_keypair();
+        let device_id = Uuid::new_v4().to_string();
+        let nostr_pub_hex = nostr_keys.as_ref().map(|k| k.public_key().to_hex());
+        let npub = nostr_keys
+            .as_ref()
+            .and_then(|k| k.public_key().to_bech32().ok());
+        let secrets = AccountSecrets {
+            nostr_secret_hex: nostr_keys.as_ref().map(|k| k.secret_key().to_secret_hex()),
+            projection_key_hex: hex::encode(projection_key.as_ref()),
+            noise_static_secret_hex: hex::encode(noise_static),
+            mesh_sign_secret_hex: hex::encode(mesh_sign),
+            device_ed25519_secret_hex: hex::encode(device_secret),
+            device_id: device_id.clone(),
+        };
+        let vk = self.vault_subkey()?;
+        let secrets_json =
+            Zeroizing::new(serde_json::to_vec(&secrets).map_err(|_| EngineError::CryptoFailure)?);
+        let secret_cipher = encrypt_field(
+            &vk,
+            &account_id,
+            "engine_account_secrets",
+            &account_id,
+            &secrets_json,
+        )?;
+        let clean_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let display_cipher = match &clean_name {
+            Some(name) => Some(encrypt_field(
+                &projection_key,
+                &account_id,
+                "accounts",
+                &account_id,
+                name.as_bytes(),
+            )?),
+            None => None,
+        };
+        let key_ref = format!("vault:account:{account_id}");
+        let device_key_ref = format!("vault:device:{device_id}");
+        let created_at_ms = now_ms();
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        tx.execute(
+            "INSERT INTO accounts(account_id, kind, nostr_public_key, display_name_cipher, key_ref, session_generation, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![account_id, kind, nostr_pub_hex, display_cipher, key_ref, created_at_ms as i64],
+        )
+        .map_err(|_| EngineError::IdempotencyConflict)?;
+        tx.execute(
+            "INSERT INTO engine_account_secrets(account_id, secret_bundle_cipher) VALUES (?1, ?2)",
+            params![account_id, secret_cipher],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        tx.execute(
+            "INSERT INTO devices(account_id, device_id, mdk_device_ref, public_key, key_ref, verified)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            params![
+                account_id,
+                device_id,
+                format!("openmls:{device_id}"),
+                device_pub_b64.as_bytes(),
+                device_key_ref
+            ],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        tx.execute(
+            "INSERT INTO engine_endpoints(account_id, relays_json, dm_relays_json, blossom_url, service_url, call_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account_id,
+                serde_json::to_string(&endpoints.relays).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&endpoints.dm_relays).unwrap_or_else(|_| "[]".into()),
+                endpoints.blossom_url,
+                endpoints.service_url,
+                endpoints.call_url,
+            ],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        tx.commit().map_err(|_| EngineError::CryptoFailure)?;
+        Ok(AccountView {
+            account_id,
+            kind: kind.to_owned(),
+            session_generation: 1,
+            nostr_public_key: nostr_pub_hex,
+            npub,
+            display_name: clean_name,
+            mesh_fingerprint: Self::mesh_fingerprint_for(&noise_static),
+        })
+    }
+
+    pub fn create_nostr_account(
+        &self,
+        display_name: Option<&str>,
+        endpoints: EndpointConfig,
+    ) -> Result<AccountView, EngineError> {
+        self.insert_account_internal(
+            "nostr",
+            Some(Keys::generate()),
+            display_name,
+            None,
+            None,
+            endpoints,
+        )
+    }
+
+    pub fn import_nostr_account(
+        &self,
+        secret_input: &str,
+        password: Option<&str>,
+        display_name: Option<&str>,
+        endpoints: EndpointConfig,
+    ) -> Result<AccountView, EngineError> {
+        let keys = parse_nostr_secret(secret_input, password)?;
+        self.insert_account_internal("nostr", Some(keys), display_name, None, None, endpoints)
+    }
+
+    pub fn create_local_account(
+        &self,
+        display_name: Option<&str>,
+    ) -> Result<AccountView, EngineError> {
+        self.insert_account_internal(
+            "local",
+            None,
+            display_name,
+            None,
+            None,
+            EndpointConfig::default(),
+        )
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountView>, EngineError> {
+        type AccountRow = (String, String, Option<String>, Option<Vec<u8>>, i64);
+        let rows: Vec<AccountRow> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT account_id, kind, nostr_public_key, display_name_cipher, session_generation
+                     FROM accounts ORDER BY created_at_ms ASC, account_id ASC",
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mapped = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item.map_err(|_| EngineError::CryptoFailure)?);
+            }
+            out
+        };
+        let mut views = Vec::with_capacity(rows.len());
+        for (account_id, kind, nostr_pub, name_cipher, generation) in rows {
+            let secrets = self.load_account_secrets(&account_id)?;
+            let pk = secrets.projection_key()?;
+            let display_name = match name_cipher {
+                Some(blob) => String::from_utf8(decrypt_field(
+                    &pk,
+                    &account_id,
+                    "accounts",
+                    &account_id,
+                    &blob,
+                )?)
+                .ok(),
+                None => None,
+            };
+            let npub = nostr_pub
+                .as_deref()
+                .and_then(|h| PublicKey::from_hex(h).ok())
+                .and_then(|p| p.to_bech32().ok());
+            let noise_sk = secrets.noise_static_secret()?;
+            views.push(AccountView {
+                account_id,
+                kind,
+                session_generation: generation as u64,
+                nostr_public_key: nostr_pub,
+                npub,
+                display_name,
+                mesh_fingerprint: Self::mesh_fingerprint_for(&noise_sk),
+            });
+        }
+        Ok(views)
+    }
+
+    pub fn get_account(&self, account_id: &str) -> Result<AccountView, EngineError> {
+        self.list_accounts()?
+            .into_iter()
+            .find(|a| a.account_id == account_id)
+            .ok_or(EngineError::SessionClosed)
+    }
+
+    pub fn bump_session_generation(&self, account_id: &str) -> Result<AccountView, EngineError> {
+        {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let changed = conn
+                .execute(
+                    "UPDATE accounts SET session_generation = session_generation + 1 WHERE account_id = ?1",
+                    params![account_id],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            if changed == 0 {
+                return Err(EngineError::SessionClosed);
+            }
+        }
+        self.get_account(account_id)
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<(), EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "DELETE FROM accounts WHERE account_id = ?1",
+            params![account_id],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        let acct_cache = self.data_dir.join("attachments").join(account_id);
+        let _ = fs::remove_dir_all(acct_cache);
+        Ok(())
+    }
+
+    pub fn export_backup(
+        &self,
+        account_id: &str,
+        passphrase: &str,
+    ) -> Result<(String, Option<String>), EngineError> {
+        let account = self.get_account(account_id)?;
+        let secrets = self.load_account_secrets(account_id)?;
+        let endpoints = self.get_endpoints(account_id)?;
+        let ncryptsec = match secrets.nostr_keys()? {
+            Some(keys) => Some(export_nip49_ncryptsec(&keys, passphrase)?),
+            None => None,
+        };
+        let bundle = PortableAccountBackup {
+            format: "relaychat-backup-v1".into(),
+            kind: account.kind,
+            display_name: account.display_name,
+            ncryptsec: ncryptsec.clone(),
+            noise_static_secret_hex: secrets.noise_static_secret_hex.clone(),
+            mesh_sign_secret_hex: secrets.mesh_sign_secret_hex.clone(),
+            endpoints,
+        };
+        let payload =
+            Zeroizing::new(serde_json::to_vec(&bundle).map_err(|_| EngineError::CryptoFailure)?);
+        let encrypted = encrypt_portable_backup(passphrase, &payload)?;
+        Ok((encrypted, ncryptsec))
+    }
+
+    pub fn restore_backup(
+        &self,
+        passphrase: &str,
+        encrypted_bundle: &str,
+    ) -> Result<AccountView, EngineError> {
+        let plain = decrypt_portable_backup(passphrase, encrypted_bundle)?;
+        let bundle: PortableAccountBackup =
+            serde_json::from_slice(&plain).map_err(|_| EngineError::InvalidRequest)?;
+        if bundle.format != "relaychat-backup-v1" {
+            return Err(EngineError::InvalidRequest);
+        }
+        let nostr_keys = match &bundle.ncryptsec {
+            Some(nc) => Some(parse_nostr_secret(nc, Some(passphrase))?),
+            None => None,
+        };
+        let mut noise = [0u8; 32];
+        let noise_vec =
+            hex::decode(&bundle.noise_static_secret_hex).map_err(|_| EngineError::CryptoFailure)?;
+        if noise_vec.len() != 32 {
+            return Err(EngineError::CryptoFailure);
+        }
+        noise.copy_from_slice(&noise_vec);
+        let mut sign = [0u8; 32];
+        let sign_vec =
+            hex::decode(&bundle.mesh_sign_secret_hex).map_err(|_| EngineError::CryptoFailure)?;
+        if sign_vec.len() != 32 {
+            return Err(EngineError::CryptoFailure);
+        }
+        sign.copy_from_slice(&sign_vec);
+        self.insert_account_internal(
+            &bundle.kind,
+            nostr_keys,
+            bundle.display_name.as_deref(),
+            Some(noise),
+            Some(sign),
+            bundle.endpoints,
+        )
+    }
+
+    pub fn get_endpoints(&self, account_id: &str) -> Result<EndpointConfig, EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let row: Option<(String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT relays_json, dm_relays_json, blossom_url, service_url, call_url
+                 FROM engine_endpoints WHERE account_id = ?1",
+                params![account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let Some((relays_s, dm_s, blossom_url, service_url, call_url)) = row else {
+            return Ok(EndpointConfig::default());
+        };
+        Ok(EndpointConfig {
+            relays: serde_json::from_str(&relays_s).unwrap_or_default(),
+            dm_relays: serde_json::from_str(&dm_s).unwrap_or_default(),
+            blossom_url,
+            service_url,
+            call_url,
+        })
+    }
+
+    pub fn set_endpoints(
+        &self,
+        account_id: &str,
+        config: &EndpointConfig,
+    ) -> Result<(), EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO engine_endpoints(account_id, relays_json, dm_relays_json, blossom_url, service_url, call_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id) DO UPDATE SET
+               relays_json = excluded.relays_json,
+               dm_relays_json = excluded.dm_relays_json,
+               blossom_url = excluded.blossom_url,
+               service_url = excluded.service_url,
+               call_url = excluded.call_url",
+            params![
+                account_id,
+                serde_json::to_string(&config.relays).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&config.dm_relays).unwrap_or_else(|_| "[]".into()),
+                config.blossom_url,
+                config.service_url,
+                config.call_url,
+            ],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn upsert_peer(
+        &self,
+        account_id: &str,
+        plane: &str,
+        external_id: &str,
+        fingerprint: Option<&str>,
+        name: Option<&str>,
+        trust: Option<&str>,
+    ) -> Result<PeerView, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let now = now_ms();
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        type ExistingPeerRow = (String, Option<String>, Option<Vec<u8>>, String, Option<i64>);
+        let existing: Option<ExistingPeerRow> = conn
+            .query_row(
+                "SELECT peer_id, fingerprint, name_cipher, trust, last_seen_ms
+                 FROM peers WHERE account_id = ?1 AND plane = ?2 AND external_id = ?3",
+                params![account_id, plane, external_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let (peer_id, final_fp, final_name_cipher, final_trust) = match existing {
+            Some((pid, old_fp, old_name_cipher, old_trust, _)) => {
+                let fp = match (&old_fp, fingerprint) {
+                    (Some(prev), Some(next)) if prev != next => Some(next.to_owned()),
+                    (_, Some(next)) => Some(next.to_owned()),
+                    (prev, None) => prev.clone(),
+                };
+                let next_trust = match (&old_fp, fingerprint, trust) {
+                    (_, _, Some(explicit)) => explicit.to_owned(),
+                    (Some(prev), Some(next), None) if prev != next && old_trust != "blocked" => {
+                        "changed".to_owned()
+                    }
+                    _ => old_trust,
+                };
+                let nc = match name.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(n) => Some(encrypt_field(&pk, account_id, "peers", &pid, n.as_bytes())?),
+                    None => old_name_cipher,
+                };
+                conn.execute(
+                    "UPDATE peers SET fingerprint = ?1, name_cipher = ?2, trust = ?3, last_seen_ms = ?4
+                     WHERE account_id = ?5 AND peer_id = ?6",
+                    params![fp, nc, next_trust, now as i64, account_id, pid],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+                (pid, fp, nc, next_trust)
+            }
+            None => {
+                let pid = Uuid::new_v4().to_string();
+                let fp = fingerprint.map(str::to_owned);
+                let initial_trust = trust.map(str::to_owned).unwrap_or_else(|| {
+                    if fp.is_some() {
+                        "pinned".into()
+                    } else {
+                        "unknown".into()
+                    }
+                });
+                let nc = match name.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(n) => Some(encrypt_field(&pk, account_id, "peers", &pid, n.as_bytes())?),
+                    None => None,
+                };
+                conn.execute(
+                    "INSERT INTO peers(account_id, peer_id, plane, external_id, fingerprint, name_cipher, trust, last_seen_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![account_id, pid, plane, external_id, fp, nc, initial_trust, now as i64],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+                (pid, fp, nc, initial_trust)
+            }
+        };
+        let decoded_name = match final_name_cipher {
+            Some(blob) => {
+                String::from_utf8(decrypt_field(&pk, account_id, "peers", &peer_id, &blob)?).ok()
+            }
+            None => None,
+        };
+        Ok(PeerView {
+            peer_id,
+            plane: plane.to_owned(),
+            external_id: external_id.to_owned(),
+            fingerprint: final_fp,
+            name: decoded_name,
+            trust: final_trust,
+            last_seen_ms: Some(now),
+        })
+    }
+
+    pub fn set_peer_trust(
+        &self,
+        account_id: &str,
+        peer_id: &str,
+        trust: &str,
+    ) -> Result<PeerView, EngineError> {
+        if !matches!(
+            trust,
+            "unknown" | "pinned" | "verified" | "changed" | "blocked"
+        ) {
+            return Err(EngineError::InvalidRequest);
+        }
+        {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let updated = conn
+                .execute(
+                    "UPDATE peers SET trust = ?1 WHERE account_id = ?2 AND peer_id = ?3",
+                    params![trust, account_id, peer_id],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            if updated == 0 {
+                return Err(EngineError::InvalidRecipient);
+            }
+        }
+        self.list_peers(account_id, None)?
+            .into_iter()
+            .find(|p| p.peer_id == peer_id)
+            .ok_or(EngineError::InvalidRecipient)
+    }
+
+    pub fn is_peer_blocked(&self, account_id: &str, plane: &str, external_id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT trust FROM peers WHERE account_id = ?1 AND plane = ?2 AND external_id = ?3",
+            params![account_id, plane, external_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|t| t == "blocked")
+    }
+
+    pub fn list_peers(
+        &self,
+        account_id: &str,
+        plane_filter: Option<&str>,
+    ) -> Result<Vec<PeerView>, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT peer_id, plane, external_id, fingerprint, name_cipher, trust, last_seen_ms
+                 FROM peers WHERE account_id = ?1 AND (?2 IS NULL OR plane = ?2)
+                 ORDER BY COALESCE(last_seen_ms, 0) DESC, peer_id ASC",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, plane_filter], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (peer_id, plane, external_id, fingerprint, name_cipher, trust, last_seen) =
+                row.map_err(|_| EngineError::CryptoFailure)?;
+            let name = match name_cipher {
+                Some(blob) => {
+                    String::from_utf8(decrypt_field(&pk, account_id, "peers", &peer_id, &blob)?)
+                        .ok()
+                }
+                None => None,
+            };
+            out.push(PeerView {
+                peer_id,
+                plane,
+                external_id,
+                fingerprint,
+                name,
+                trust,
+                last_seen_ms: last_seen.map(|v| v as u64),
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_conversation(
+        &self,
+        account_id: &str,
+        plane: &str,
+        external_id: &str,
+        crypto_suite: &str,
+        kind: &str,
+        privacy: &str,
+        title: &str,
+    ) -> Result<ConversationView, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let encryption_enabled = if privacy == "private" { 1 } else { 0 };
+        let now = now_ms();
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let existing: Option<(String, Option<Vec<u8>>, i64, i64)> = conn
+            .query_row(
+                "SELECT conversation_id, title_cipher, archived, last_activity_ms
+                 FROM conversations WHERE account_id = ?1 AND plane = ?2 AND external_id = ?3",
+                params![account_id, plane, external_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let (conversation_id, title_cipher, archived, last_activity_ms) = match existing {
+            Some((cid, old_tc, arch, last_ms)) => {
+                let tc = if !title.trim().is_empty() {
+                    Some(encrypt_field(
+                        &pk,
+                        account_id,
+                        "conversations",
+                        &cid,
+                        title.trim().as_bytes(),
+                    )?)
+                } else {
+                    old_tc
+                };
+                conn.execute(
+                    "UPDATE conversations SET title_cipher = ?1 WHERE account_id = ?2 AND conversation_id = ?3",
+                    params![tc, account_id, cid],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+                (cid, tc, arch != 0, last_ms as u64)
+            }
+            None => {
+                let cid = Uuid::new_v4().to_string();
+                let clean_title = if title.trim().is_empty() {
+                    external_id.chars().take(16).collect::<String>()
+                } else {
+                    title.trim().to_owned()
+                };
+                let tc = Some(encrypt_field(
+                    &pk,
+                    account_id,
+                    "conversations",
+                    &cid,
+                    clean_title.as_bytes(),
+                )?);
+                conn.execute(
+                    "INSERT INTO conversations(account_id, conversation_id, plane, external_id, crypto_suite, kind, privacy, encryption_enabled, title_cipher, archived, last_activity_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+                    params![
+                        account_id,
+                        cid,
+                        plane,
+                        external_id,
+                        crypto_suite,
+                        kind,
+                        privacy,
+                        encryption_enabled,
+                        tc,
+                        now as i64
+                    ],
+                )
+                .map_err(|_| EngineError::InvalidRequest)?;
+                (cid, tc, false, now)
+            }
+        };
+        let mls_epoch: Option<u64> = conn
+            .query_row(
+                "SELECT epoch FROM engine_mls_groups WHERE account_id = ?1 AND conversation_id = ?2",
+                params![account_id, conversation_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|e| e as u64);
+        let decoded_title = match title_cipher {
+            Some(blob) => String::from_utf8(decrypt_field(
+                &pk,
+                account_id,
+                "conversations",
+                &conversation_id,
+                &blob,
+            )?)
+            .unwrap_or_else(|_| external_id.to_owned()),
+            None => external_id.to_owned(),
+        };
+        Ok(ConversationView {
+            conversation_id,
+            plane: plane.to_owned(),
+            external_id: external_id.to_owned(),
+            crypto_suite: crypto_suite.to_owned(),
+            kind: kind.to_owned(),
+            privacy: privacy.to_owned(),
+            encryption_enabled: encryption_enabled != 0,
+            title: decoded_title,
+            archived,
+            last_activity_ms,
+            mls_epoch,
+        })
+    }
+
+    pub fn get_conversation(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+    ) -> Result<ConversationView, EngineError> {
+        self.list_conversations(account_id, true)?
+            .into_iter()
+            .find(|c| c.conversation_id == conversation_id)
+            .ok_or(EngineError::InvalidRequest)
+    }
+
+    pub fn list_conversations(
+        &self,
+        account_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<ConversationView>, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.conversation_id, c.plane, c.external_id, c.crypto_suite, c.kind, c.privacy,
+                        c.encryption_enabled, c.title_cipher, c.archived, c.last_activity_ms, g.epoch
+                 FROM conversations c
+                 LEFT JOIN engine_mls_groups g
+                   ON g.account_id = c.account_id AND g.conversation_id = c.conversation_id
+                 WHERE c.account_id = ?1 AND (?2 = 1 OR c.archived = 0)
+                 ORDER BY c.last_activity_ms DESC, c.conversation_id ASC",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, i32::from(include_archived)], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<Vec<u8>>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cid, plane, ext, suite, kind, privacy, enc, tc, arch, last_ms, epoch) =
+                row.map_err(|_| EngineError::CryptoFailure)?;
+            let title = match tc {
+                Some(blob) => String::from_utf8(decrypt_field(
+                    &pk,
+                    account_id,
+                    "conversations",
+                    &cid,
+                    &blob,
+                )?)
+                .unwrap_or_else(|_| ext.clone()),
+                None => ext.clone(),
+            };
+            out.push(ConversationView {
+                conversation_id: cid,
+                plane,
+                external_id: ext,
+                crypto_suite: suite,
+                kind,
+                privacy,
+                encryption_enabled: enc != 0,
+                title,
+                archived: arch != 0,
+                last_activity_ms: last_ms as u64,
+                mls_epoch: epoch.map(|e| e as u64),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_participant(
+        &self,
+        account_id: &str,
+        plane: &str,
+        conversation_id: &str,
+        peer_external_id: &str,
+        membership: &str,
+        role: &str,
+    ) -> Result<(), EngineError> {
+        let peer = self.upsert_peer(account_id, plane, peer_external_id, None, None, None)?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO participants(account_id, plane, conversation_id, peer_id, membership, role)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, conversation_id, peer_id) DO UPDATE SET
+               membership = excluded.membership,
+               role = excluded.role",
+            params![account_id, plane, conversation_id, peer.peer_id, membership, role],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn list_participants(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<ParticipantView>, EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT pa.peer_id, pe.external_id, pa.membership, pa.role, pe.trust
+                 FROM participants pa
+                 JOIN peers pe ON pe.account_id = pa.account_id AND pe.peer_id = pa.peer_id
+                 WHERE pa.account_id = ?1 AND pa.conversation_id = ?2
+                 ORDER BY pa.role DESC, pe.external_id ASC",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, conversation_id], |r| {
+                Ok(ParticipantView {
+                    peer_id: r.get(0)?,
+                    external_id: r.get(1)?,
+                    membership: r.get(2)?,
+                    role: r.get(3)?,
+                    trust: r.get(4)?,
+                })
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|_| EngineError::CryptoFailure)?);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_or_get_message(
+        &self,
+        account_id: &str,
+        plane: &str,
+        conversation_id: &str,
+        provider_event_id: Option<&str>,
+        client_id: Option<&str>,
+        sender_external_id: &str,
+        kind: &str,
+        body: Option<&MessageBodyEnvelope>,
+        content_state: &str,
+        relation_target: Option<&str>,
+        created_at_ms: u64,
+        expires_at_ms: Option<u64>,
+        delivery_state: &str,
+    ) -> Result<MessageViewDto, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let received_ms = now_ms();
+        {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            if let Some(ev_id) = provider_event_id {
+                let existing: Option<String> = conn
+                    .query_row(
+                        "SELECT message_id FROM messages
+                         WHERE account_id = ?1 AND plane = ?2 AND conversation_id = ?3 AND provider_event_id = ?4",
+                        params![account_id, plane, conversation_id, ev_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                if let Some(mid) = existing {
+                    drop(conn);
+                    return self.get_message(account_id, &mid);
+                }
+            }
+            if let Some(cid) = client_id {
+                let existing: Option<String> = conn
+                    .query_row(
+                        "SELECT message_id FROM messages
+                         WHERE account_id = ?1 AND plane = ?2 AND conversation_id = ?3
+                           AND sender_external_id = ?4 AND client_id = ?5",
+                        params![account_id, plane, conversation_id, sender_external_id, cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                if let Some(mid) = existing {
+                    if let Some(ev_id) = provider_event_id {
+                        let _ = conn.execute(
+                            "UPDATE messages SET provider_event_id = COALESCE(provider_event_id, ?1)
+                             WHERE account_id = ?2 AND message_id = ?3",
+                            params![ev_id, account_id, mid],
+                        );
+                    }
+                    drop(conn);
+                    return self.get_message(account_id, &mid);
+                }
+            }
+            let message_id = Uuid::new_v4().to_string();
+            let body_cipher = match (content_state, body) {
+                ("available", Some(b)) => {
+                    let encoded = serde_json::to_vec(b).map_err(|_| EngineError::CryptoFailure)?;
+                    Some(encrypt_field(
+                        &pk,
+                        account_id,
+                        "messages",
+                        &message_id,
+                        &encoded,
+                    )?)
+                }
+                _ => None,
+            };
+            let valid_expiry = expires_at_ms.filter(|&exp| exp > created_at_ms);
+            conn.execute(
+                "INSERT INTO messages(account_id, message_id, plane, conversation_id, provider_event_id, client_id,
+                                      sender_external_id, kind, body_cipher, content_state, relation_target_external_id,
+                                      created_at_ms, received_at_ms, expires_at_ms, delivery_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    account_id,
+                    message_id,
+                    plane,
+                    conversation_id,
+                    provider_event_id,
+                    client_id,
+                    sender_external_id,
+                    kind,
+                    body_cipher,
+                    content_state,
+                    relation_target,
+                    created_at_ms as i64,
+                    received_ms as i64,
+                    valid_expiry.map(|v| v as i64),
+                    delivery_state,
+                ],
+            )
+            .map_err(|_| EngineError::InvalidRequest)?;
+            conn.execute(
+                "UPDATE conversations SET last_activity_ms = MAX(last_activity_ms, ?1)
+                 WHERE account_id = ?2 AND conversation_id = ?3",
+                params![created_at_ms as i64, account_id, conversation_id],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+            drop(conn);
+            self.get_message(account_id, &message_id)
+        }
+    }
+
+    pub fn apply_reaction(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        target_id_or_event: &str,
+        sender_external_id: &str,
+        emoji: &str,
+    ) -> Result<Option<MessageViewDto>, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let target: Option<(String, Option<Vec<u8>>)> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.query_row(
+                "SELECT message_id, body_cipher FROM messages
+                 WHERE account_id = ?1 AND conversation_id = ?2
+                   AND content_state = 'available'
+                   AND (message_id = ?3 OR provider_event_id = ?3)",
+                params![account_id, conversation_id, target_id_or_event],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+        };
+        let Some((message_id, Some(blob))) = target else {
+            return Ok(None);
+        };
+        let plain = decrypt_field(&pk, account_id, "messages", &message_id, &blob)?;
+        let mut env: MessageBodyEnvelope =
+            serde_json::from_slice(&plain).map_err(|_| EngineError::CryptoFailure)?;
+        let senders = env.reactions.entry(emoji.to_owned()).or_default();
+        if !senders.iter().any(|s| s == sender_external_id) {
+            senders.push(sender_external_id.to_owned());
+        }
+        let updated_blob = encrypt_field(
+            &pk,
+            account_id,
+            "messages",
+            &message_id,
+            &serde_json::to_vec(&env).map_err(|_| EngineError::CryptoFailure)?,
+        )?;
+        {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.execute(
+                "UPDATE messages SET body_cipher = ?1 WHERE account_id = ?2 AND message_id = ?3",
+                params![updated_blob, account_id, message_id],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        }
+        self.get_message(account_id, &message_id).map(Some)
+    }
+
+    pub fn edit_message(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        target_id_or_event: &str,
+        sender_external_id: &str,
+        replacement_text: &str,
+    ) -> Result<MessageViewDto, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let (message_id, blob): (String, Vec<u8>) = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.query_row(
+                "SELECT message_id, body_cipher FROM messages
+                 WHERE account_id = ?1 AND conversation_id = ?2
+                   AND sender_external_id = ?3 AND content_state = 'available'
+                   AND (message_id = ?4 OR provider_event_id = ?4)",
+                params![
+                    account_id,
+                    conversation_id,
+                    sender_external_id,
+                    target_id_or_event
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?
+        };
+        let plain = decrypt_field(&pk, account_id, "messages", &message_id, &blob)?;
+        let mut env: MessageBodyEnvelope =
+            serde_json::from_slice(&plain).map_err(|_| EngineError::CryptoFailure)?;
+        env.text = replacement_text.to_owned();
+        env.edited = true;
+        let updated_blob = encrypt_field(
+            &pk,
+            account_id,
+            "messages",
+            &message_id,
+            &serde_json::to_vec(&env).map_err(|_| EngineError::CryptoFailure)?,
+        )?;
+        {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.execute(
+                "UPDATE messages SET body_cipher = ?1 WHERE account_id = ?2 AND message_id = ?3",
+                params![updated_blob, account_id, message_id],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        }
+        self.get_message(account_id, &message_id)
+    }
+
+    pub fn redact_message(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        target_id_or_event: &str,
+        sender_external_id: &str,
+    ) -> Result<MessageViewDto, EngineError> {
+        let message_id: String = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let mid: String = conn
+                .query_row(
+                    "SELECT message_id FROM messages
+                     WHERE account_id = ?1 AND conversation_id = ?2
+                       AND sender_external_id = ?3
+                       AND (message_id = ?4 OR provider_event_id = ?4)",
+                    params![
+                        account_id,
+                        conversation_id,
+                        sender_external_id,
+                        target_id_or_event
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| EngineError::CryptoFailure)?
+                .ok_or(EngineError::InvalidRequest)?;
+            conn.execute(
+                "UPDATE messages SET body_cipher = NULL, content_state = 'redacted'
+                 WHERE account_id = ?1 AND message_id = ?2",
+                params![account_id, mid],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+            mid
+        };
+        self.get_message(account_id, &message_id)
+    }
+
+    pub fn update_message_delivery(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        next_state: &str,
+        provider_event_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let rank = |s: &str| match s {
+            "read" => 6,
+            "delivered" => 5,
+            "accepted" => 4,
+            "carried" => 3,
+            "sending" => 2,
+            "queued" => 1,
+            _ => 0,
+        };
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT delivery_state FROM messages WHERE account_id = ?1 AND message_id = ?2",
+                params![account_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let Some(cur) = current else {
+            return Ok(());
+        };
+        let effective = if rank(&cur) > rank(next_state) && rank(&cur) >= 4 {
+            cur.as_str()
+        } else {
+            next_state
+        };
+        conn.execute(
+            "UPDATE messages
+             SET delivery_state = ?1,
+                 provider_event_id = COALESCE(provider_event_id, ?2)
+             WHERE account_id = ?3 AND message_id = ?4",
+            params![effective, provider_event_id, account_id, message_id],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn record_receipt(
+        &self,
+        account_id: &str,
+        plane: &str,
+        message_id_or_event: &str,
+        peer_external_id: &str,
+        kind: &str,
+        proof_level: &str,
+    ) -> Result<Option<String>, EngineError> {
+        let mid: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT message_id FROM messages
+                     WHERE account_id = ?1 AND plane = ?2
+                       AND (message_id = ?3 OR provider_event_id = ?3)",
+                    params![account_id, plane, message_id_or_event],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| EngineError::CryptoFailure)?;
+            if let Some(ref m) = found {
+                conn.execute(
+                    "INSERT OR REPLACE INTO receipts(account_id, plane, message_id, peer_external_id, kind, proof_level, received_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![account_id, plane, m, peer_external_id, kind, proof_level, now_ms() as i64],
+                )
+                .map_err(|_| EngineError::InvalidRequest)?;
+            }
+            found
+        };
+        if let Some(ref m) = mid {
+            self.update_message_delivery(account_id, m, kind, None)?;
+        }
+        Ok(mid)
+    }
+
+    pub fn insert_attachment(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        descriptor: &AttachmentDescriptor,
+        local_cache_path: Option<&str>,
+        state: &str,
+    ) -> Result<AttachmentView, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let attachment_id = Uuid::new_v4().to_string();
+        let desc_cipher = encrypt_field(
+            &pk,
+            account_id,
+            "attachments",
+            &attachment_id,
+            &serde_json::to_vec(descriptor).map_err(|_| EngineError::CryptoFailure)?,
+        )?;
+        let path_cipher = match local_cache_path {
+            Some(p) => Some(encrypt_field(
+                &pk,
+                account_id,
+                "attachments_path",
+                &attachment_id,
+                p.as_bytes(),
+            )?),
+            None => None,
+        };
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO attachments(account_id, attachment_id, message_id, descriptor_cipher, cache_path_cipher, key_ref, ciphertext_sha256, bytes, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                account_id,
+                attachment_id,
+                message_id,
+                desc_cipher,
+                path_cipher,
+                format!("msg:{message_id}"),
+                descriptor.ciphertext_sha256,
+                descriptor.bytes as i64,
+                state,
+            ],
+        )
+        .map_err(|_| EngineError::InvalidRequest)?;
+        Ok(AttachmentView {
+            attachment_id,
+            message_id: message_id.to_owned(),
+            file_name: descriptor.file_name.clone(),
+            mime_type: descriptor.mime_type.clone(),
+            url: descriptor.url.clone(),
+            ciphertext_sha256: descriptor.ciphertext_sha256.clone(),
+            bytes: descriptor.bytes,
+            state: state.to_owned(),
+            local_cache_path: local_cache_path.map(str::to_owned),
+        })
+    }
+
+    pub fn get_attachment_descriptor(
+        &self,
+        account_id: &str,
+        attachment_id: &str,
+    ) -> Result<(String, AttachmentDescriptor, String, Option<String>), EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (message_id, desc_blob, path_blob, state): (String, Vec<u8>, Option<Vec<u8>>, String) =
+            conn.query_row(
+                "SELECT message_id, descriptor_cipher, cache_path_cipher, state
+                 FROM attachments WHERE account_id = ?1 AND attachment_id = ?2",
+                params![account_id, attachment_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let desc: AttachmentDescriptor = serde_json::from_slice(&decrypt_field(
+            &pk,
+            account_id,
+            "attachments",
+            attachment_id,
+            &desc_blob,
+        )?)
+        .map_err(|_| EngineError::CryptoFailure)?;
+        let cache_path = match path_blob {
+            Some(b) => String::from_utf8(decrypt_field(
+                &pk,
+                account_id,
+                "attachments_path",
+                attachment_id,
+                &b,
+            )?)
+            .ok(),
+            None => None,
+        };
+        Ok((message_id, desc, state, cache_path))
+    }
+
+    pub fn update_attachment_downloaded(
+        &self,
+        account_id: &str,
+        attachment_id: &str,
+        local_cache_path: &str,
+    ) -> Result<(), EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let path_cipher = encrypt_field(
+            &pk,
+            account_id,
+            "attachments_path",
+            attachment_id,
+            local_cache_path.as_bytes(),
+        )?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "UPDATE attachments SET cache_path_cipher = ?1, state = 'available'
+             WHERE account_id = ?2 AND attachment_id = ?3",
+            params![path_cipher, account_id, attachment_id],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn list_attachments_for_message(
+        &self,
+        account_id: &str,
+        pk: &[u8; 32],
+        conn: &Connection,
+        message_id: &str,
+    ) -> Result<Vec<AttachmentView>, EngineError> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT attachment_id, descriptor_cipher, cache_path_cipher, state
+                 FROM attachments WHERE account_id = ?1 AND message_id = ?2",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, message_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (aid, desc_blob, path_blob, state) = row.map_err(|_| EngineError::CryptoFailure)?;
+            let desc: AttachmentDescriptor = serde_json::from_slice(&decrypt_field(
+                pk,
+                account_id,
+                "attachments",
+                &aid,
+                &desc_blob,
+            )?)
+            .map_err(|_| EngineError::CryptoFailure)?;
+            let cache_path = match path_blob {
+                Some(b) => {
+                    String::from_utf8(decrypt_field(pk, account_id, "attachments_path", &aid, &b)?)
+                        .ok()
+                }
+                None => None,
+            };
+            out.push(AttachmentView {
+                attachment_id: aid,
+                message_id: message_id.to_owned(),
+                file_name: desc.file_name,
+                mime_type: desc.mime_type,
+                url: desc.url,
+                ciphertext_sha256: desc.ciphertext_sha256,
+                bytes: desc.bytes,
+                state,
+                local_cache_path: cache_path,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_message(
+        &self,
+        account_id: &str,
+        message_id: &str,
+    ) -> Result<MessageViewDto, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let row = conn
+            .query_row(
+                "SELECT message_id, conversation_id, plane, provider_event_id, client_id,
+                        sender_external_id, kind, body_cipher, content_state,
+                        relation_target_external_id, created_at_ms, expires_at_ms, delivery_state
+                 FROM messages WHERE account_id = ?1 AND message_id = ?2",
+                params![account_id, message_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<Vec<u8>>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, Option<i64>>(11)?,
+                        r.get::<_, String>(12)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        self.decode_message_row(account_id, &pk, &conn, row)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decode_message_row(
+        &self,
+        account_id: &str,
+        pk: &[u8; 32],
+        conn: &Connection,
+        row: (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<Vec<u8>>,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+            String,
+        ),
+    ) -> Result<MessageViewDto, EngineError> {
+        let (
+            mid,
+            cid,
+            plane,
+            ev_id,
+            client_id,
+            sender,
+            kind,
+            body_blob,
+            cstate,
+            rel,
+            created,
+            exp,
+            dstate,
+        ) = row;
+        let (decrypted_body, reply_to_id, reactions, edited, effective_state) =
+            if cstate == "available" {
+                match body_blob {
+                    Some(blob) => match decrypt_field(pk, account_id, "messages", &mid, &blob)
+                        .and_then(|p| {
+                            serde_json::from_slice::<MessageBodyEnvelope>(&p)
+                                .map_err(|_| EngineError::CryptoFailure)
+                        }) {
+                        Ok(env) => (
+                            Some(env.text),
+                            env.reply_to.or(rel),
+                            env.reactions,
+                            env.edited,
+                            cstate,
+                        ),
+                        Err(_) => (
+                            None,
+                            rel,
+                            std::collections::BTreeMap::new(),
+                            false,
+                            "undecryptable".to_owned(),
+                        ),
+                    },
+                    None => (
+                        None,
+                        rel,
+                        std::collections::BTreeMap::new(),
+                        false,
+                        "undecryptable".to_owned(),
+                    ),
+                }
+            } else {
+                (None, rel, std::collections::BTreeMap::new(), false, cstate)
+            };
+        let attachments = self.list_attachments_for_message(account_id, pk, conn, &mid)?;
+        Ok(MessageViewDto {
+            message_id: mid,
+            conversation_id: cid,
+            plane,
+            provider_event_id: ev_id,
+            client_id,
+            sender_external_id: sender,
+            kind,
+            created_at_ms: created as u64,
+            expires_at_ms: exp.map(|v| v as u64),
+            content_state: effective_state,
+            delivery_state: dstate,
+            decrypted_body,
+            reply_to_id,
+            reactions,
+            edited,
+            attachments,
+        })
+    }
+
+    pub fn timeline_page(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<TimelinePageDto, EngineError> {
+        if !(1..=100).contains(&limit) {
+            return Err(EngineError::InvalidRequest);
+        }
+        self.sweep_expired(account_id)?;
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let cursor_parts: Option<(i64, String)> = match cursor {
+            Some(c) if !c.is_empty() => {
+                let (ts_s, mid) = c.split_once(':').ok_or(EngineError::InvalidRequest)?;
+                let ts = ts_s
+                    .parse::<i64>()
+                    .map_err(|_| EngineError::InvalidRequest)?;
+                Some((ts, mid.to_owned()))
+            }
+            _ => None,
+        };
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let fetch_limit = (limit + 1) as i64;
+        let mut raw_rows = Vec::new();
+        if let Some((before_ts, before_id)) = cursor_parts {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT message_id, conversation_id, plane, provider_event_id, client_id,
+                            sender_external_id, kind, body_cipher, content_state,
+                            relation_target_external_id, created_at_ms, expires_at_ms, delivery_state
+                     FROM messages
+                     WHERE account_id = ?1 AND conversation_id = ?2
+                       AND (created_at_ms < ?3 OR (created_at_ms = ?3 AND message_id < ?4))
+                     ORDER BY created_at_ms DESC, message_id DESC
+                     LIMIT ?5",
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mapped = stmt
+                .query_map(
+                    params![
+                        account_id,
+                        conversation_id,
+                        before_ts,
+                        before_id,
+                        fetch_limit
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                        ))
+                    },
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            for item in mapped {
+                raw_rows.push(item.map_err(|_| EngineError::CryptoFailure)?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT message_id, conversation_id, plane, provider_event_id, client_id,
+                            sender_external_id, kind, body_cipher, content_state,
+                            relation_target_external_id, created_at_ms, expires_at_ms, delivery_state
+                     FROM messages
+                     WHERE account_id = ?1 AND conversation_id = ?2
+                     ORDER BY created_at_ms DESC, message_id DESC
+                     LIMIT ?3",
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            let mapped = stmt
+                .query_map(params![account_id, conversation_id, fetch_limit], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                })
+                .map_err(|_| EngineError::CryptoFailure)?;
+            for item in mapped {
+                raw_rows.push(item.map_err(|_| EngineError::CryptoFailure)?);
+            }
+        }
+        let has_more = raw_rows.len() > limit;
+        if has_more {
+            raw_rows.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            raw_rows.last().map(|r| format!("{}:{}", r.10, r.0))
+        } else {
+            None
+        };
+        raw_rows.reverse();
+        let mut items = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            items.push(self.decode_message_row(account_id, &pk, &conn, row)?);
+        }
+        Ok(TimelinePageDto {
+            items,
+            has_more,
+            next_cursor,
+        })
+    }
+
+    /// Authorized in-memory decrypted search: never writes plaintext FTS tables to disk.
+    pub fn search_messages(
+        &self,
+        account_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageViewDto>, EngineError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 100);
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id, conversation_id, plane, provider_event_id, client_id,
+                        sender_external_id, kind, body_cipher, content_state,
+                        relation_target_external_id, created_at_ms, expires_at_ms, delivery_state
+                 FROM messages
+                 WHERE account_id = ?1 AND content_state = 'available'
+                 ORDER BY created_at_ms DESC
+                 LIMIT 2000",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mapped = stmt
+            .query_map(params![account_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut matches = Vec::new();
+        for item in mapped {
+            let row = item.map_err(|_| EngineError::CryptoFailure)?;
+            let dto = self.decode_message_row(account_id, &pk, &conn, row)?;
+            if dto
+                .decrypted_body
+                .as_ref()
+                .is_some_and(|b| b.to_lowercase().contains(&needle))
+            {
+                matches.push(dto);
+                if matches.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    pub fn enqueue_or_load_outbox(
+        &self,
+        account_id: &str,
+        plane: &str,
+        conversation_id: &str,
+        client_id: &str,
+        payload_json: &str,
+        expires_at_ms: Option<u64>,
+    ) -> Result<OutboxRecord, EngineError> {
+        let owner = match plane {
+            "nostr" => "nostr",
+            "marmot" => "mdk",
+            "relaymesh" | "bitchat" => "mesh",
+            _ => return Err(EngineError::InvalidRequest),
+        };
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        type ExistingOutboxRow = (
+            String,
+            Option<String>,
+            Vec<u8>,
+            String,
+            i64,
+            Option<i64>,
+            i64,
+        );
+        let existing: Option<ExistingOutboxRow> =
+            conn.query_row(
+                "SELECT operation_id, provider_operation_id, payload_cipher, state, created_at_ms, expires_at_ms, attempts
+                 FROM outbox
+                 WHERE account_id = ?1 AND plane = ?2 AND conversation_id = ?3 AND client_id = ?4",
+                params![account_id, plane, conversation_id, client_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        if let Some((op_id, prov_id, blob, state, created, exp, attempts)) = existing {
+            let decoded =
+                String::from_utf8(decrypt_field(&pk, account_id, "outbox", &op_id, &blob)?)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+            return Ok(OutboxRecord {
+                operation_id: op_id,
+                plane: plane.to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                client_id: client_id.to_owned(),
+                provider_operation_id: prov_id,
+                payload_json: decoded,
+                owner: owner.to_owned(),
+                state,
+                created_at_ms: created as u64,
+                expires_at_ms: exp.map(|v| v as u64),
+                attempts: attempts as u32,
+            });
+        }
+        let op_id = Uuid::new_v4().to_string();
+        let created_ms = now_ms();
+        let valid_exp = expires_at_ms.filter(|&e| e > created_ms);
+        let cipher = encrypt_field(&pk, account_id, "outbox", &op_id, payload_json.as_bytes())?;
+        conn.execute(
+            "INSERT INTO outbox(account_id, operation_id, plane, conversation_id, client_id, payload_cipher, owner, state, created_at_ms, expires_at_ms, attempts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8, ?9, 0)",
+            params![
+                account_id,
+                op_id,
+                plane,
+                conversation_id,
+                client_id,
+                cipher,
+                owner,
+                created_ms as i64,
+                valid_exp.map(|v| v as i64),
+            ],
+        )
+        .map_err(|_| EngineError::InvalidRequest)?;
+        Ok(OutboxRecord {
+            operation_id: op_id,
+            plane: plane.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            client_id: client_id.to_owned(),
+            provider_operation_id: None,
+            payload_json: payload_json.to_owned(),
+            owner: owner.to_owned(),
+            state: "queued".into(),
+            created_at_ms: created_ms,
+            expires_at_ms: valid_exp,
+            attempts: 0,
+        })
+    }
+
+    pub fn record_outbox_attempt(
+        &self,
+        account_id: &str,
+        operation_id: &str,
+        next_state: &str,
+        outcome: &str,
+        provider_operation_id: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let ts = now_ms();
+        let attempt_id = Uuid::new_v4().to_string();
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "UPDATE outbox
+             SET state = ?1,
+                 provider_operation_id = COALESCE(provider_operation_id, ?2),
+                 attempts = MIN(8, attempts + 1)
+             WHERE account_id = ?3 AND operation_id = ?4",
+            params![next_state, provider_operation_id, account_id, operation_id],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        conn.execute(
+            "INSERT INTO transport_attempts(account_id, attempt_id, operation_id, started_at_ms, completed_at_ms, outcome, error_code)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+            params![account_id, attempt_id, operation_id, ts as i64, outcome, error_code],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn list_pending_outbox(
+        &self,
+        account_id: &str,
+        owner: &str,
+    ) -> Result<Vec<OutboxRecord>, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id, plane, conversation_id, client_id, provider_operation_id,
+                        payload_cipher, state, created_at_ms, expires_at_ms, attempts
+                 FROM outbox
+                 WHERE account_id = ?1 AND owner = ?2 AND state IN ('queued', 'uncertain', 'failed')
+                   AND attempts < 8
+                 ORDER BY created_at_ms ASC",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, owner], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (op_id, plane, cid, client_id, prov_id, blob, state, created, exp, attempts) =
+                row.map_err(|_| EngineError::CryptoFailure)?;
+            let payload_json =
+                String::from_utf8(decrypt_field(&pk, account_id, "outbox", &op_id, &blob)?)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+            out.push(OutboxRecord {
+                operation_id: op_id,
+                plane,
+                conversation_id: cid,
+                client_id,
+                provider_operation_id: prov_id,
+                payload_json,
+                owner: owner.to_owned(),
+                state,
+                created_at_ms: created as u64,
+                expires_at_ms: exp.map(|v| v as u64),
+                attempts: attempts as u32,
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_peer_identity(
+        &self,
+        account_id: &str,
+        peer_id: &str,
+        linked_plane: &str,
+        linked_identity: &str,
+        proof_kind: &str,
+        proof_bytes: Option<&[u8]>,
+        explicit_consent: bool,
+    ) -> Result<String, EngineError> {
+        if proof_kind != "self_claimed" && (!explicit_consent || proof_bytes.is_none()) {
+            return Err(EngineError::InvalidRequest);
+        }
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let binding_id = Uuid::new_v4().to_string();
+        let id_cipher = encrypt_field(
+            &pk,
+            account_id,
+            "identity_bindings",
+            &binding_id,
+            linked_identity.as_bytes(),
+        )?;
+        let proof_cipher = match proof_bytes {
+            Some(p) => Some(encrypt_field(
+                &pk,
+                account_id,
+                "identity_bindings_proof",
+                &binding_id,
+                p,
+            )?),
+            None => None,
+        };
+        let consented_ms = explicit_consent.then(|| now_ms() as i64);
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO identity_bindings(account_id, binding_id, peer_id, linked_plane, linked_identity_cipher, proof_cipher, proof_kind, consented_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![account_id, binding_id, peer_id, linked_plane, id_cipher, proof_cipher, proof_kind, consented_ms],
+        )
+        .map_err(|_| EngineError::InvalidRequest)?;
+        Ok(binding_id)
+    }
+
+    pub fn mark_mesh_seen(
+        &self,
+        account_id: &str,
+        plane: &str,
+        sender_fingerprint: &str,
+        message_id: &str,
+        ttl_ms: u64,
+    ) -> Result<bool, EngineError> {
+        let expires = now_ms().saturating_add(ttl_ms);
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO mesh_seen(account_id, plane, sender_fingerprint, message_id, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, plane, sender_fingerprint, message_id, expires as i64],
+            )
+            .map_err(|_| EngineError::InvalidRequest)?;
+        Ok(inserted > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_mesh_courier(
+        &self,
+        account_id: &str,
+        plane: &str,
+        envelope_id: &str,
+        routing_tag: &[u8],
+        sealed_payload: &[u8],
+        copies: u8,
+        ttl_ms: u64,
+    ) -> Result<(), EngineError> {
+        if !(16..=16_384).contains(&sealed_payload.len()) || !(1..=8).contains(&copies) {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let created = now_ms();
+        let expires = created.saturating_add(ttl_ms.max(1000));
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO mesh_couriers(account_id, envelope_id, plane, routing_tag, sealed_payload, copies_remaining, created_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                account_id,
+                envelope_id,
+                plane,
+                routing_tag,
+                sealed_payload,
+                i64::from(copies),
+                created as i64,
+                expires as i64
+            ],
+        )
+        .map_err(|_| EngineError::InvalidRequest)?;
+        Ok(())
+    }
+
+    pub fn take_courier_payloads(
+        &self,
+        account_id: &str,
+        plane: &str,
+    ) -> Result<Vec<CourierPayloadRecord>, EngineError> {
+        let now = now_ms() as i64;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT envelope_id, routing_tag, sealed_payload, copies_remaining
+                 FROM mesh_couriers
+                 WHERE account_id = ?1 AND plane = ?2 AND expires_at_ms > ?3 AND copies_remaining > 0
+                 ORDER BY created_at_ms ASC LIMIT 32",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, plane, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|_| EngineError::CryptoFailure)?);
+        }
+        drop(stmt);
+        let mut out = Vec::new();
+        for (env_id, tag, payload, rem) in items {
+            if rem <= 1 {
+                let _ = conn.execute(
+                    "DELETE FROM mesh_couriers WHERE account_id = ?1 AND envelope_id = ?2",
+                    params![account_id, env_id],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE mesh_couriers SET copies_remaining = copies_remaining - 1
+                     WHERE account_id = ?1 AND envelope_id = ?2",
+                    params![account_id, env_id],
+                );
+            }
+            out.push((env_id, tag, payload));
+        }
+        Ok(out)
+    }
+
+    /// Sweeps expired disappearing messages, expired outbox entries, mesh_seen, and mesh_couriers.
+    pub fn sweep_expired(&self, account_id: &str) -> Result<usize, EngineError> {
+        let now = now_ms() as i64;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let purged_messages = conn
+            .execute(
+                "DELETE FROM messages
+                 WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
+                params![account_id, now],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        conn.execute(
+            "UPDATE outbox SET state = 'expired'
+             WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2
+               AND state IN ('queued', 'sending', 'carried', 'uncertain')",
+            params![account_id, now],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        conn.execute(
+            "DELETE FROM mesh_seen WHERE account_id = ?1 AND expires_at_ms <= ?2",
+            params![account_id, now],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        conn.execute(
+            "DELETE FROM mesh_couriers WHERE account_id = ?1 AND expires_at_ms <= ?2",
+            params![account_id, now],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(purged_messages)
+    }
+
+    pub fn put_setting(
+        &self,
+        account_id: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<u64, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let cipher = encrypt_field(&pk, account_id, "settings", name, value.as_bytes())?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO settings(account_id, name, value_cipher, revision)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(account_id, name) DO UPDATE SET
+               value_cipher = excluded.value_cipher,
+               revision = settings.revision + 1",
+            params![account_id, name, cipher],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        let rev: i64 = conn
+            .query_row(
+                "SELECT revision FROM settings WHERE account_id = ?1 AND name = ?2",
+                params![account_id, name],
+                |r| r.get(0),
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(rev as u64)
+    }
+
+    pub fn get_setting(&self, account_id: &str, name: &str) -> Result<Option<String>, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value_cipher FROM settings WHERE account_id = ?1 AND name = ?2",
+                params![account_id, name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        match blob {
+            Some(b) => Ok(Some(
+                String::from_utf8(decrypt_field(&pk, account_id, "settings", name, &b)?)
+                    .map_err(|_| EngineError::CryptoFailure)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_mls_storage(&self, account_id: &str, raw_json: &[u8]) -> Result<(), EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let cipher = encrypt_field(&pk, account_id, "engine_mls_storage", account_id, raw_json)?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO engine_mls_storage(account_id, storage_cipher, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id) DO UPDATE SET
+               storage_cipher = excluded.storage_cipher,
+               updated_at_ms = excluded.updated_at_ms",
+            params![account_id, cipher, now_ms() as i64],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn load_mls_storage(&self, account_id: &str) -> Result<Option<Vec<u8>>, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT storage_cipher FROM engine_mls_storage WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        match blob {
+            Some(b) => Ok(Some(decrypt_field(
+                &pk,
+                account_id,
+                "engine_mls_storage",
+                account_id,
+                &b,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_mls_group_meta(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        mls_group_id_hex: &str,
+        routing_id_hex: &str,
+        epoch: u64,
+        role: &str,
+    ) -> Result<(), EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO engine_mls_groups(account_id, conversation_id, mls_group_id_hex, routing_id_hex, epoch, role)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+               epoch = excluded.epoch,
+               role = excluded.role",
+            params![
+                account_id,
+                conversation_id,
+                mls_group_id_hex,
+                routing_id_hex,
+                epoch as i64,
+                role
+            ],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn lookup_mls_group_by_routing(
+        &self,
+        account_id: &str,
+        routing_id_hex: &str,
+    ) -> Result<Option<(String, String, u64)>, EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.query_row(
+            "SELECT conversation_id, mls_group_id_hex, epoch
+             FROM engine_mls_groups WHERE account_id = ?1 AND routing_id_hex = ?2",
+            params![account_id, routing_id_hex],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)),
+        )
+        .optional()
+        .map_err(|_| EngineError::CryptoFailure)
+    }
+
+    pub fn get_mls_group_meta(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<(String, String, u64, String)>, EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.query_row(
+            "SELECT mls_group_id_hex, routing_id_hex, epoch, role
+             FROM engine_mls_groups WHERE account_id = ?1 AND conversation_id = ?2",
+            params![account_id, conversation_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| EngineError::CryptoFailure)
+    }
+
+    pub fn device_public_b64(&self, account_id: &str) -> Result<String, EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let sk = secrets.device_ed25519_secret()?;
+        Ok(ed25519_public_b64(&sk))
+    }
+
+    pub fn raw_cipher_bytes_for_test(&self, account_id: &str, message_id: &str) -> Option<Vec<u8>> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT body_cipher FROM messages WHERE account_id = ?1 AND message_id = ?2",
+            params![account_id, message_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+}

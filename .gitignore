@@ -6,6 +6,7 @@ __pycache__/
 .venv/
 .venv-design/
 **/target/
+services/relaychatd/bin/
 *.apk
 *.aab
 *.swp

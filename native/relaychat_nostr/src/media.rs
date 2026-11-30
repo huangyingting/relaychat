@@ -1,0 +1,376 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ::url::Url;
+use nostr_sdk::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{
+    build_bud11_authorization, decrypt_attachment_aes256gcm, encrypt_attachment_aes256gcm,
+};
+use crate::session::EngineError;
+use crate::store::{AttachmentDescriptor, AttachmentView, ClientStore};
+
+pub const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedAttachment {
+    pub descriptor: AttachmentDescriptor,
+    pub local_cache_path: PathBuf,
+}
+
+pub fn infer_mime_type(path: &Path, explicit: Option<&str>) -> String {
+    if let Some(m) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_owned();
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png".into(),
+        Some("jpg" | "jpeg") => "image/jpeg".into(),
+        Some("webp") => "image/webp".into(),
+        Some("gif") => "image/gif".into(),
+        Some("svg") => "image/svg+xml".into(),
+        Some("mp4") => "video/mp4".into(),
+        Some("webm") => "video/webm".into(),
+        Some("ogg" | "opus") => "audio/ogg".into(),
+        Some("mp3") => "audio/mpeg".into(),
+        Some("wav") => "audio/wav".into(),
+        Some("pdf") => "application/pdf".into(),
+        Some("txt" | "md") => "text/plain".into(),
+        _ => "application/octet-stream".into(),
+    }
+}
+
+pub fn message_kind_for_mime(mime_type: &str) -> &'static str {
+    if mime_type.starts_with("image/") {
+        "image"
+    } else if mime_type.starts_with("video/") {
+        "video"
+    } else if mime_type.starts_with("audio/") {
+        "audio"
+    } else {
+        "file"
+    }
+}
+
+fn server_origin_string(blossom_url: &str) -> Result<String, EngineError> {
+    let parsed = Url::parse(blossom_url.trim()).map_err(|_| EngineError::InvalidRelay)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(EngineError::InvalidRelay);
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+
+/// Encrypts a local file with AES-256-GCM, uploads ciphertext to Blossom via BUD-06 + BUD-02 + BUD-11
+/// (or stages ciphertext locally when `blossom_url` is `file://` or empty for offline/local media),
+/// and caches verified plaintext in the account cache directory.
+pub async fn encrypt_and_upload_attachment(
+    store: &ClientStore,
+    account_id: &str,
+    nostr_keys: Option<&Keys>,
+    blossom_url: &str,
+    source_path: &Path,
+    explicit_mime: Option<&str>,
+) -> Result<PreparedAttachment, EngineError> {
+    let metadata = fs::metadata(source_path).map_err(|_| EngineError::InvalidRequest)?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(EngineError::InvalidRequest);
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    let plaintext = fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?;
+    let mime_type = infer_mime_type(source_path, explicit_mime);
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment.bin")
+        .to_owned();
+    let encrypted = encrypt_attachment_aes256gcm(&plaintext)?;
+
+    let cache_dir = store.data_dir().join("attachments").join(account_id);
+    fs::create_dir_all(&cache_dir).map_err(|_| EngineError::CryptoFailure)?;
+    let cached_plain_path = cache_dir.join(format!(
+        "{}_{}",
+        &encrypted.ciphertext_sha256[..16],
+        sanitize_filename(&file_name)
+    ));
+    fs::write(&cached_plain_path, &plaintext).map_err(|_| EngineError::CryptoFailure)?;
+
+    let blob_url = if blossom_url.trim().is_empty() {
+        let local_blob_dir = store.data_dir().join("blossom_staging");
+        fs::create_dir_all(&local_blob_dir).map_err(|_| EngineError::CryptoFailure)?;
+        let cipher_path = local_blob_dir.join(&encrypted.ciphertext_sha256);
+        fs::write(&cipher_path, &encrypted.ciphertext).map_err(|_| EngineError::CryptoFailure)?;
+        Url::from_file_path(&cipher_path)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("file://{}", cipher_path.display()))
+    } else {
+        let keys = nostr_keys.ok_or(EngineError::InvalidRequest)?;
+        let base = blossom_url.trim().trim_end_matches('/');
+        let origin = server_origin_string(base)?;
+        let auth =
+            build_bud11_authorization(keys, &origin, "upload", &encrypted.ciphertext_sha256, 120)?;
+        let upload_url = format!("{base}/upload");
+        let http = reqwest::Client::new();
+        // BUD-06 preflight HEAD /upload
+        let head_resp = http
+            .head(&upload_url)
+            .header("Authorization", &auth)
+            .header("X-SHA-256", &encrypted.ciphertext_sha256)
+            .header("X-Content-Type", "application/octet-stream")
+            .header("X-Content-Length", encrypted.ciphertext.len().to_string())
+            .send()
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        if head_resp.status().is_client_error()
+            && head_resp.status().as_u16() != 404
+            && head_resp.status().as_u16() != 405
+        {
+            return Err(EngineError::RelayRejected);
+        }
+
+        // BUD-02 PUT /upload (ciphertext only!)
+        let put_resp = http
+            .put(&upload_url)
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/octet-stream")
+            .header("X-SHA-256", &encrypted.ciphertext_sha256)
+            .body(encrypted.ciphertext.clone())
+            .send()
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        if !put_resp.status().is_success() {
+            return Err(EngineError::RelayRejected);
+        }
+        let body_json: serde_json::Value = put_resp
+            .json()
+            .await
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(returned_sha) = body_json.get("sha256").and_then(|v| v.as_str())
+            && !returned_sha.eq_ignore_ascii_case(&encrypted.ciphertext_sha256)
+        {
+            return Err(EngineError::CryptoFailure);
+        }
+        body_json
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{base}/{}", encrypted.ciphertext_sha256))
+    };
+
+    Ok(PreparedAttachment {
+        descriptor: AttachmentDescriptor {
+            url: blob_url,
+            mime_type,
+            file_name,
+            algorithm: "aes-gcm".into(),
+            key_hex: encrypted.key_hex,
+            nonce_hex: encrypted.nonce_hex,
+            ciphertext_sha256: encrypted.ciphertext_sha256,
+            plaintext_sha256: encrypted.plaintext_sha256,
+            bytes: encrypted.ciphertext.len() as u64,
+        },
+        local_cache_path: cached_plain_path,
+    })
+}
+
+/// Downloads ciphertext from Blossom (or `file://` local staging), verifies `SHA256(ciphertext) == x`
+/// BEFORE decryption, decrypts AES-256-GCM, verifies `ox`, and stores decrypted file in cache.
+pub async fn download_and_decrypt_attachment(
+    store: &ClientStore,
+    account_id: &str,
+    nostr_keys: Option<&Keys>,
+    attachment_id: &str,
+) -> Result<AttachmentView, EngineError> {
+    let (message_id, desc, _state, existing_cache) =
+        store.get_attachment_descriptor(account_id, attachment_id)?;
+    if let Some(ref path_str) = existing_cache
+        && Path::new(path_str).is_file()
+    {
+        return Ok(AttachmentView {
+            attachment_id: attachment_id.to_owned(),
+            message_id,
+            file_name: desc.file_name,
+            mime_type: desc.mime_type,
+            url: desc.url,
+            ciphertext_sha256: desc.ciphertext_sha256,
+            bytes: desc.bytes,
+            state: "available".into(),
+            local_cache_path: Some(path_str.clone()),
+        });
+    }
+
+    let ciphertext = if desc.url.starts_with("file://") {
+        let file_url = Url::parse(&desc.url).map_err(|_| EngineError::InvalidRequest)?;
+        let file_path = file_url
+            .to_file_path()
+            .map_err(|_| EngineError::InvalidRequest)?;
+        fs::read(file_path).map_err(|_| EngineError::RelayRejected)?
+    } else {
+        let http = reqwest::Client::new();
+        let mut req = http.get(&desc.url);
+        if let (Some(keys), Ok(origin)) = (nostr_keys, server_origin_string(&desc.url))
+            && let Ok(auth) =
+                build_bud11_authorization(keys, &origin, "get", &desc.ciphertext_sha256, 120)
+        {
+            req = req.header("Authorization", auth);
+        }
+        let resp = req.send().await.map_err(|_| EngineError::RelayRejected)?;
+        if !resp.status().is_success() {
+            return Err(EngineError::RelayRejected);
+        }
+        let bytes = resp.bytes().await.map_err(|_| EngineError::RelayRejected)?;
+        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES + 64 {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        bytes.to_vec()
+    };
+
+    let expected_plain =
+        (!desc.plaintext_sha256.is_empty()).then_some(desc.plaintext_sha256.as_str());
+    let plaintext = decrypt_attachment_aes256gcm(
+        &ciphertext,
+        &desc.key_hex,
+        &desc.nonce_hex,
+        &desc.ciphertext_sha256,
+        expected_plain,
+    )?;
+
+    let cache_dir = store.data_dir().join("attachments").join(account_id);
+    fs::create_dir_all(&cache_dir).map_err(|_| EngineError::CryptoFailure)?;
+    let out_path = cache_dir.join(format!(
+        "{}_{}",
+        &desc.ciphertext_sha256[..16],
+        sanitize_filename(&desc.file_name)
+    ));
+    fs::write(&out_path, &plaintext).map_err(|_| EngineError::CryptoFailure)?;
+    let out_path_str = out_path.to_string_lossy().into_owned();
+    store.update_attachment_downloaded(account_id, attachment_id, &out_path_str)?;
+
+    Ok(AttachmentView {
+        attachment_id: attachment_id.to_owned(),
+        message_id,
+        file_name: desc.file_name,
+        mime_type: desc.mime_type,
+        url: desc.url,
+        ciphertext_sha256: desc.ciphertext_sha256,
+        bytes: desc.bytes,
+        state: "available".into(),
+        local_cache_path: Some(out_path_str),
+    })
+}
+
+pub async fn delete_remote_blossom_blob(
+    nostr_keys: &Keys,
+    blossom_url: &str,
+    ciphertext_sha256: &str,
+) -> Result<(), EngineError> {
+    let base = blossom_url.trim().trim_end_matches('/');
+    let origin = server_origin_string(base)?;
+    let auth = build_bud11_authorization(nostr_keys, &origin, "delete", ciphertext_sha256, 120)?;
+    let resp = reqwest::Client::new()
+        .delete(format!("{base}/{ciphertext_sha256}"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if !resp.status().is_success() && resp.status().as_u16() != 404 {
+        return Err(EngineError::RelayRejected);
+    }
+    Ok(())
+}
+
+/// Builds NIP-17 `kind 15` file rumor tags for standard encrypted attachment delivery.
+pub fn build_nip17_kind15_tags(
+    peer_pubkey: PublicKey,
+    desc: &AttachmentDescriptor,
+    reply_to_event: Option<&str>,
+    expires_at_secs: Option<u64>,
+) -> Result<Vec<Tag>, EngineError> {
+    let mut tags = vec![
+        Tag::public_key(peer_pubkey),
+        Tag::parse(["file-type", &desc.mime_type]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["encryption-algorithm", &desc.algorithm])
+            .map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["decryption-key", &desc.key_hex]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["decryption-nonce", &desc.nonce_hex])
+            .map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["x", &desc.ciphertext_sha256]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["ox", &desc.plaintext_sha256]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["size", &desc.bytes.to_string()]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["alt", &desc.file_name]).map_err(|_| EngineError::InvalidRequest)?,
+    ];
+    if let Some(reply) = reply_to_event {
+        tags.push(Tag::parse(["e", reply]).map_err(|_| EngineError::InvalidRequest)?);
+    }
+    if let Some(exp) = expires_at_secs {
+        tags.push(
+            Tag::parse(["expiration", &exp.to_string()])
+                .map_err(|_| EngineError::InvalidRequest)?,
+        );
+    }
+    Ok(tags)
+}
+
+/// Parses an incoming NIP-17 `kind 15` rumor into an `AttachmentDescriptor`.
+pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescriptor> {
+    let url = rumor.content.trim().to_owned();
+    if url.is_empty() {
+        return None;
+    }
+    let find_tag = |name: &str| -> Option<String> {
+        rumor.tags.iter().find_map(|t| {
+            let slice = t.as_slice();
+            if slice.len() >= 2 && slice[0] == name {
+                Some(slice[1].clone())
+            } else {
+                None
+            }
+        })
+    };
+    let mime_type = find_tag("file-type").unwrap_or_else(|| "application/octet-stream".into());
+    let algorithm = find_tag("encryption-algorithm").unwrap_or_else(|| "aes-gcm".into());
+    let key_hex = find_tag("decryption-key")?;
+    let nonce_hex = find_tag("decryption-nonce")?;
+    let ciphertext_sha256 = find_tag("x")?;
+    let plaintext_sha256 = find_tag("ox").unwrap_or_default();
+    let bytes = find_tag("size")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let file_name = find_tag("alt").unwrap_or_else(|| "attachment.bin".into());
+    Some(AttachmentDescriptor {
+        url,
+        mime_type,
+        file_name,
+        algorithm,
+        key_hex,
+        nonce_hex,
+        ciphertext_sha256,
+        plaintext_sha256,
+        bytes,
+    })
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "attachment.bin".into()
+    } else {
+        cleaned
+    }
+}

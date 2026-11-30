@@ -1,0 +1,300 @@
+import 'dart:async';
+
+import 'models.dart';
+
+/// Pure-Dart multi-plane engine contract implemented by both the persistent
+/// Worker Isolate FFI gateway (`WorkerIsolateEngineGateway`) and deterministic
+/// in-memory test/preview doubles (`InMemoryMultiPlaneGateway`).
+abstract interface class RelayChatEngineGateway {
+  /// Reactive stream of engine-pushed events (`messageUpserted`,
+  /// `conversationUpdated`, `meshPeerUpdated`, `callStateChanged`, etc.).
+  Stream<BridgeEvent> get events;
+
+  // === Accounts & Vault ===
+  Future<List<AccountSummary>> listAccounts();
+
+  Future<AccountSummary> createNostrAccount({
+    String? displayName,
+    EndpointConfig endpoints = const EndpointConfig(),
+  });
+
+  Future<AccountSummary> importNostrAccount({
+    required String secretInput,
+    String? password,
+    String? displayName,
+    EndpointConfig endpoints = const EndpointConfig(),
+  });
+
+  Future<AccountSummary> createLocalMeshAccount({String? displayName});
+
+  Future<AccountSummary> activateAccount(String accountId);
+
+  Future<void> logoutAccount(
+    String accountId, {
+    bool eraseLocalData = false,
+  });
+
+  Future<BackupExportBundle> exportBackup({
+    required String accountId,
+    required int sessionGeneration,
+    required String passphrase,
+  });
+
+  Future<AccountSummary> restoreBackup({
+    required String passphrase,
+    required String encryptedBundle,
+  });
+
+  // === Endpoints, Auxiliary Services & Settings ===
+  Future<OperationReceipt> configureEndpoints({
+    required String accountId,
+    required int sessionGeneration,
+    required EndpointConfig endpoints,
+  });
+
+  Future<List<String>> bootstrapRelays(String serviceUrl);
+
+  Future<Map<String, dynamic>> registerDeviceSession({
+    required String accountId,
+    required int sessionGeneration,
+    required String platform,
+  });
+
+  Future<void> putSetting({
+    required String accountId,
+    required int sessionGeneration,
+    required String name,
+    required String value,
+  });
+
+  Future<String?> getSetting({
+    required String accountId,
+    required int sessionGeneration,
+    required String name,
+  });
+
+  // === State & Conversations ===
+  Future<EngineStateSnapshot> loadSnapshot({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<List<ConversationSummary>> listConversations({
+    required String accountId,
+    required int sessionGeneration,
+    bool includeArchived = false,
+  });
+
+  Future<ConversationSummary> createConversation({
+    required String accountId,
+    required int sessionGeneration,
+    required String plane,
+    required String cryptoSuite,
+    required String kind,
+    String title = '',
+    List<String> invitees = const [],
+  });
+
+  Future<List<ParticipantSummary>> listMembers({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+  });
+
+  Future<OperationReceipt> modifyMembership({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String action, // 'add' | 'remove'
+    required String peer,
+  });
+
+  Future<String> publishMlsKeyPackage({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  // === Rich Timeline, Search & Encrypted Blossom Media ===
+  Future<TimelinePage> loadTimeline({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    String? cursor,
+    int limit = 50,
+  });
+
+  Future<OperationReceipt> sendTextMessage({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String clientId,
+    required String text,
+    String? replyTo,
+    int? expiresInMs,
+  });
+
+  Future<OperationReceipt> reactToMessage({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String targetId,
+    required String reaction,
+  });
+
+  Future<OperationReceipt> editMessage({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String targetId,
+    required String replacementText,
+  });
+
+  Future<OperationReceipt> redactMessage({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String targetId,
+  });
+
+  Future<void> markRead({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String messageId,
+  });
+
+  Future<List<MessageItem>> searchMessages({
+    required String accountId,
+    required int sessionGeneration,
+    required String query,
+    int limit = 50,
+  });
+
+  Future<(OperationReceipt, AttachmentSummary)> sendAttachment({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String clientId,
+    required String filePath,
+    String? mimeType,
+  });
+
+  Future<AttachmentSummary> downloadAttachment({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  });
+
+  // === RelayMesh v1 & BitChat Offline Mesh ===
+  Future<MeshStatus> startMesh({
+    required String accountId,
+    required int sessionGeneration,
+    String mode = 'balanced',
+    List<String> peerUdpAddrs = const [],
+  });
+
+  Future<MeshStatus> stopMesh({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<MeshStatus> getMeshStatus({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<String> generateMeshQr({
+    required String accountId,
+    required int sessionGeneration,
+    bool includeNostrBinding = true,
+  });
+
+  Future<PeerSummary> verifyMeshQr({
+    required String accountId,
+    required int sessionGeneration,
+    required String qrJson,
+    bool consentNostrBinding = true,
+  });
+
+  Future<void> ingestGattFrame({
+    required String accountId,
+    required String sourceTag,
+    required String frameBase64,
+  });
+
+  Future<List<String>> drainGattFrames();
+
+  // === Contacts & Trust ===
+  Future<List<PeerSummary>> listPeers({
+    required String accountId,
+    required int sessionGeneration,
+    String? plane,
+  });
+
+  Future<PeerSummary> upsertPeer({
+    required String accountId,
+    required int sessionGeneration,
+    required String plane,
+    required String externalId,
+    String? name,
+  });
+
+  Future<PeerSummary> setPeerTrust({
+    required String accountId,
+    required int sessionGeneration,
+    required String peerId,
+    required String trust,
+  });
+
+  // === E2EE Calls ===
+  Future<CallSessionView> startCall({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    bool video = false,
+  });
+
+  Future<CallSessionView> joinCall({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String conversationId,
+    String? invitationCapability,
+  });
+
+  Future<CallSessionView> endCall({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    bool endForAll = false,
+  });
+
+  Future<CallSessionView> setCallMute({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required bool muted,
+  });
+
+  Future<CallSessionView> setCallCamera({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required bool cameraEnabled,
+  });
+
+  Future<CallSessionView> rotateCallKeys({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+  });
+
+  Future<String> encryptCallFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String callId,
+    required String frameBase64,
+  });
+
+  Future<void> close();
+}

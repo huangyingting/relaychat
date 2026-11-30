@@ -1,0 +1,257 @@
+import CoreBluetooth
+import Flutter
+import Foundation
+
+/// Dual-role CoreBluetooth Central + Peripheral bridge for RelayMesh v1 & BitChat on iOS.
+/// Supports CoreBluetooth State Restoration (`bluetooth-central`, `bluetooth-peripheral`)
+/// and streams raw GATT chunks across `io.relaychat.mesh/ble_frames` into the Rust engine.
+final class RelayMeshBlePlugin: NSObject,
+    FlutterStreamHandler,
+    CBCentralManagerDelegate,
+    CBPeripheralDelegate,
+    CBPeripheralManagerDelegate
+{
+    static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+    static let rxCharUUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+    static let txCharUUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+
+    private var eventSink: FlutterEventSink?
+    private var centralManager: CBCentralManager?
+    private var peripheralManager: CBPeripheralManager?
+    private var txCharacteristic: CBMutableCharacteristic?
+    private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
+    private var rxCharacteristics: [UUID: CBCharacteristic] = [:]
+    private var desiredMode: String = "off"
+
+    static func register(with messenger: FlutterBinaryMessenger) -> RelayMeshBlePlugin {
+        let instance = RelayMeshBlePlugin()
+        let methodChannel = FlutterMethodChannel(
+            name: "io.relaychat.mesh/ble",
+            binaryMessenger: messenger
+        )
+        methodChannel.setMethodCallHandler(instance.handle)
+
+        let eventChannel = FlutterEventChannel(
+            name: "io.relaychat.mesh/ble_frames",
+            binaryMessenger: messenger
+        )
+        eventChannel.setStreamHandler(instance)
+        return instance
+    }
+
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        self.eventSink = events
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        self.eventSink = nil
+        return nil
+    }
+
+    private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        switch call.method {
+        case "setMode":
+            let args = call.arguments as? [String: Any]
+            let mode = (args?["mode"] as? String) ?? "off"
+            result(applyMode(mode))
+        case "broadcastFrame":
+            guard
+                let args = call.arguments as? [String: Any],
+                let b64 = args["frameBase64"] as? String,
+                let data = Data(base64Encoded: b64)
+            else {
+                result(FlutterError(code: "invalid_argument", message: "frameBase64 required", details: nil))
+                return
+            }
+            broadcastFrame(data)
+            result(true)
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    private func applyMode(_ mode: String) -> String {
+        desiredMode = mode
+        if centralManager == nil {
+            centralManager = CBCentralManager(
+                delegate: self,
+                queue: .main,
+                options: [CBCentralManagerOptionRestoreIdentifierKey: "io.relaychat.mesh.central"]
+            )
+        }
+        if peripheralManager == nil {
+            peripheralManager = CBPeripheralManager(
+                delegate: self,
+                queue: .main,
+                options: [CBPeripheralManagerOptionRestoreIdentifierKey: "io.relaychat.mesh.peripheral"]
+            )
+        }
+        if mode == "off" {
+            stopRadio()
+        } else {
+            syncRadioIfPoweredOn()
+        }
+        return mapState(centralManager?.state ?? .unknown)
+    }
+
+    private func syncRadioIfPoweredOn() {
+        guard desiredMode != "off" else { return }
+        if centralManager?.state == .poweredOn {
+            let allowDuplicates = desiredMode == "foreground"
+            centralManager?.scanForPeripherals(
+                withServices: [Self.serviceUUID],
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
+            )
+        }
+        if peripheralManager?.state == .poweredOn {
+            if txCharacteristic == nil {
+                let rx = CBMutableCharacteristic(
+                    type: Self.rxCharUUID,
+                    properties: [.write, .writeWithoutResponse],
+                    value: nil,
+                    permissions: [.writeable]
+                )
+                let tx = CBMutableCharacteristic(
+                    type: Self.txCharUUID,
+                    properties: [.notify],
+                    value: nil,
+                    permissions: [.readable]
+                )
+                let svc = CBMutableService(type: Self.serviceUUID, primary: true)
+                svc.characteristics = [rx, tx]
+                txCharacteristic = tx
+                peripheralManager?.add(svc)
+            }
+            if !(peripheralManager?.isAdvertising ?? false) {
+                peripheralManager?.startAdvertising([
+                    CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID]
+                ])
+            }
+        }
+    }
+
+    private func stopRadio() {
+        centralManager?.stopScan()
+        for p in discoveredPeripherals.values {
+            centralManager?.cancelPeripheralConnection(p)
+        }
+        discoveredPeripherals.removeAll()
+        rxCharacteristics.removeAll()
+        peripheralManager?.stopAdvertising()
+    }
+
+    private func broadcastFrame(_ data: Data) {
+        if let tx = txCharacteristic {
+            _ = peripheralManager?.updateValue(data, for: tx, onSubscribedCentrals: nil)
+        }
+        for (id, peripheral) in discoveredPeripherals {
+            if let rx = rxCharacteristics[id], peripheral.state == .connected {
+                peripheral.writeValue(data, for: rx, type: .withoutResponse)
+            }
+        }
+    }
+
+    private func emitInbound(_ data: Data, rssi: NSNumber?) {
+        var payload: [String: Any] = ["frameBase64": data.base64EncodedString()]
+        if let rssi = rssi {
+            payload["rssi"] = rssi.intValue
+        }
+        eventSink?(payload)
+    }
+
+    private func mapState(_ state: CBManagerState) -> String {
+        switch state {
+        case .poweredOn: return "poweredOn"
+        case .poweredOff: return "poweredOff"
+        case .unauthorized: return "unauthorized"
+        case .unsupported: return "unsupported"
+        case .resetting: return "resetting"
+        default: return "unknown"
+        }
+    }
+
+    // MARK: - CBCentralManagerDelegate
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn {
+            syncRadioIfPoweredOn()
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
+            for p in peripherals {
+                p.delegate = self
+                discoveredPeripherals[p.identifier] = p
+            }
+        }
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        if discoveredPeripherals[peripheral.identifier] == nil {
+            peripheral.delegate = self
+            discoveredPeripherals[peripheral.identifier] = peripheral
+            central.connect(peripheral, options: nil)
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        peripheral.discoverServices([Self.serviceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        rxCharacteristics.removeValue(forKey: peripheral.identifier)
+        discoveredPeripherals.removeValue(forKey: peripheral.identifier)
+    }
+
+    // MARK: - CBPeripheralDelegate
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard let services = peripheral.services else { return }
+        for svc in services where svc.uuid == Self.serviceUUID {
+            peripheral.discoverCharacteristics([Self.rxCharUUID, Self.txCharUUID], for: svc)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard let chars = service.characteristics else { return }
+        for ch in chars {
+            if ch.uuid == Self.rxCharUUID {
+                rxCharacteristics[peripheral.identifier] = ch
+            } else if ch.uuid == Self.txCharUUID {
+                peripheral.setNotifyValue(true, for: ch)
+            }
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if let value = characteristic.value, !value.isEmpty {
+            emitInbound(value, rssi: nil)
+        }
+    }
+
+    // MARK: - CBPeripheralManagerDelegate
+
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state == .poweredOn {
+            syncRadioIfPoweredOn()
+        }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {}
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        for req in requests {
+            if let value = req.value, !value.isEmpty {
+                emitInbound(value, rssi: nil)
+            }
+            peripheral.respond(to: req, withResult: .success)
+        }
+    }
+}

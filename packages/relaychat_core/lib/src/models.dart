@@ -1,0 +1,602 @@
+// Immutable multi-plane domain models matching Rust `relaychat_nostr` FFI DTOs.
+
+class AccountSummary {
+  const AccountSummary({
+    required this.accountId,
+    required this.kind,
+    required this.sessionGeneration,
+    required this.meshFingerprint,
+    this.nostrPublicKey,
+    this.npub,
+    this.displayName,
+  });
+
+  factory AccountSummary.fromJson(Map<String, dynamic> json) => AccountSummary(
+        accountId: json['account_id'] as String,
+        kind: json['kind'] as String? ?? 'nostr',
+        sessionGeneration: (json['session_generation'] as num?)?.toInt() ?? 1,
+        meshFingerprint: json['mesh_fingerprint'] as String? ?? '',
+        nostrPublicKey: json['nostr_public_key'] as String?,
+        npub: json['npub'] as String?,
+        displayName: json['display_name'] as String?,
+      );
+
+  final String accountId;
+  final String kind; // 'nostr' | 'local'
+  final int sessionGeneration;
+  final String meshFingerprint;
+  final String? nostrPublicKey;
+  final String? npub;
+  final String? displayName;
+
+  bool get isNostr => kind == 'nostr' && nostrPublicKey != null;
+
+  String get title {
+    if (displayName != null && displayName!.trim().isNotEmpty) {
+      return displayName!.trim();
+    }
+    if (npub != null && npub!.length > 16) {
+      return '${npub!.substring(0, 12)}…${npub!.substring(npub!.length - 6)}';
+    }
+    if (meshFingerprint.length >= 12) {
+      return 'Mesh ${meshFingerprint.substring(0, 12)}…';
+    }
+    return accountId;
+  }
+
+  String get primaryExternalId => nostrPublicKey ?? meshFingerprint;
+
+  Map<String, Object?> toJson() => {
+        'account_id': accountId,
+        'kind': kind,
+        'session_generation': sessionGeneration,
+        'mesh_fingerprint': meshFingerprint,
+        if (nostrPublicKey != null) 'nostr_public_key': nostrPublicKey,
+        if (npub != null) 'npub': npub,
+        if (displayName != null) 'display_name': displayName,
+      };
+}
+
+class EndpointConfig {
+  const EndpointConfig({
+    this.relays = const [],
+    this.dmRelays = const [],
+    this.blossomUrl = '',
+    this.serviceUrl = '',
+    this.callUrl = '',
+  });
+
+  factory EndpointConfig.fromJson(Map<String, dynamic> json) => EndpointConfig(
+        relays: (json['relays'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false),
+        dmRelays: (json['dm_relays'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false),
+        blossomUrl: json['blossom_url'] as String? ?? '',
+        serviceUrl: json['service_url'] as String? ?? '',
+        callUrl: json['call_url'] as String? ?? '',
+      );
+
+  final List<String> relays;
+  final List<String> dmRelays;
+  final String blossomUrl;
+  final String serviceUrl;
+  final String callUrl;
+
+  EndpointConfig copyWith({
+    List<String>? relays,
+    List<String>? dmRelays,
+    String? blossomUrl,
+    String? serviceUrl,
+    String? callUrl,
+  }) =>
+      EndpointConfig(
+        relays: relays ?? this.relays,
+        dmRelays: dmRelays ?? this.dmRelays,
+        blossomUrl: blossomUrl ?? this.blossomUrl,
+        serviceUrl: serviceUrl ?? this.serviceUrl,
+        callUrl: callUrl ?? this.callUrl,
+      );
+
+  Map<String, Object?> toJson() => {
+        'relays': relays,
+        'dm_relays': dmRelays,
+        'blossom_url': blossomUrl,
+        'service_url': serviceUrl,
+        'call_url': callUrl,
+      };
+}
+
+class CapabilitySet {
+  const CapabilitySet({
+    required this.plane,
+    required this.authenticated,
+    required this.features,
+    required this.maxTextUtf8Bytes,
+    required this.maxAttachmentBytes,
+  });
+
+  factory CapabilitySet.fromJson(Map<String, dynamic> json) => CapabilitySet(
+        plane: json['plane'] as String? ?? 'nostr',
+        authenticated: json['authenticated'] as bool? ?? false,
+        features: (json['features'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false),
+        maxTextUtf8Bytes:
+            (json['max_text_utf8_bytes'] as num?)?.toInt() ?? 4096,
+        maxAttachmentBytes:
+            (json['max_attachment_bytes'] as num?)?.toInt() ?? 0,
+      );
+
+  final String plane;
+  final bool authenticated;
+  final List<String> features;
+  final int maxTextUtf8Bytes;
+  final int maxAttachmentBytes;
+}
+
+class ConversationSummary {
+  const ConversationSummary({
+    required this.conversationId,
+    required this.plane,
+    required this.externalId,
+    required this.cryptoSuite,
+    required this.kind,
+    required this.privacy,
+    required this.encryptionEnabled,
+    required this.title,
+    required this.archived,
+    required this.lastActivityMs,
+    this.mlsEpoch,
+  });
+
+  factory ConversationSummary.fromJson(Map<String, dynamic> json) =>
+      ConversationSummary(
+        conversationId: json['conversation_id'] as String,
+        plane: json['plane'] as String? ?? 'nostr',
+        externalId: json['external_id'] as String? ?? '',
+        cryptoSuite: json['crypto_suite'] as String? ?? 'nip17',
+        kind: json['kind'] as String? ?? 'direct',
+        privacy: json['privacy'] as String? ?? 'encrypted',
+        encryptionEnabled: json['encryption_enabled'] as bool? ?? true,
+        title: json['title'] as String? ?? '',
+        archived: json['archived'] as bool? ?? false,
+        lastActivityMs: (json['last_activity_ms'] as num?)?.toInt() ?? 0,
+        mlsEpoch: (json['mls_epoch'] as num?)?.toInt(),
+      );
+
+  final String conversationId;
+  final String plane; // 'nostr' | 'marmot' | 'relaymesh' | 'bitchat'
+  final String externalId;
+  final String cryptoSuite;
+  final String kind; // 'direct' | 'group' | 'channel'
+  final String privacy;
+  final bool encryptionEnabled;
+  final String title;
+  final bool archived;
+  final int lastActivityMs;
+  final int? mlsEpoch;
+
+  String get displayTitle {
+    if (title.trim().isNotEmpty) return title.trim();
+    if (externalId.length > 16) {
+      return '${externalId.substring(0, 10)}…${externalId.substring(externalId.length - 6)}';
+    }
+    return externalId.isEmpty ? conversationId : externalId;
+  }
+
+  String get protocolBadge => switch ((plane, cryptoSuite)) {
+        ('nostr', 'nip17') => 'NIP-17 私密封装',
+        ('nostr', 'public') || ('nostr', 'nip28_public') => 'NIP-28 公共频道',
+        ('marmot', _) =>
+          mlsEpoch != null ? 'Marmot MLS · Epoch #$mlsEpoch' : 'Marmot OpenMLS',
+        ('relaymesh', 'noise') ||
+        ('relaymesh', 'noise_xx_25519_chachapoly') =>
+          'RelayMesh · Noise XX',
+        ('relaymesh', _) => 'RelayMesh 离线广播',
+        ('bitchat', _) => 'BitChat ≤255B 兼容',
+        _ => '$plane · $cryptoSuite',
+      };
+
+  bool get supportsAttachments =>
+      encryptionEnabled && (plane == 'nostr' || plane == 'marmot');
+
+  bool get supportsCalls =>
+      encryptionEnabled && (plane == 'nostr' || plane == 'marmot');
+
+  bool get isMarmotGroup => plane == 'marmot';
+}
+
+class ParticipantSummary {
+  const ParticipantSummary({
+    required this.peerId,
+    required this.externalId,
+    required this.membership,
+    required this.role,
+    required this.trust,
+  });
+
+  factory ParticipantSummary.fromJson(Map<String, dynamic> json) =>
+      ParticipantSummary(
+        peerId: json['peer_id'] as String? ?? '',
+        externalId: json['external_id'] as String? ?? '',
+        membership: json['membership'] as String? ?? 'active',
+        role: json['role'] as String? ?? 'member',
+        trust: json['trust'] as String? ?? 'unknown',
+      );
+
+  final String peerId;
+  final String externalId;
+  final String membership;
+  final String role;
+  final String trust;
+}
+
+class PeerSummary {
+  const PeerSummary({
+    required this.peerId,
+    required this.plane,
+    required this.externalId,
+    required this.trust,
+    this.fingerprint,
+    this.name,
+    this.lastSeenMs,
+  });
+
+  factory PeerSummary.fromJson(Map<String, dynamic> json) => PeerSummary(
+        peerId: json['peer_id'] as String,
+        plane: json['plane'] as String? ?? 'nostr',
+        externalId: json['external_id'] as String? ?? '',
+        trust: json['trust'] as String? ?? 'unknown',
+        fingerprint: json['fingerprint'] as String?,
+        name: json['name'] as String?,
+        lastSeenMs: (json['last_seen_ms'] as num?)?.toInt(),
+      );
+
+  final String peerId;
+  final String plane;
+  final String externalId;
+  final String trust; // 'unknown' | 'unverified' | 'verified' | 'blocked'
+  final String? fingerprint;
+  final String? name;
+  final int? lastSeenMs;
+
+  String get displayName {
+    if (name != null && name!.trim().isNotEmpty) return name!.trim();
+    if (externalId.length > 16) {
+      return '${externalId.substring(0, 12)}…${externalId.substring(externalId.length - 6)}';
+    }
+    return externalId;
+  }
+}
+
+class AttachmentSummary {
+  const AttachmentSummary({
+    required this.attachmentId,
+    required this.messageId,
+    required this.fileName,
+    required this.mimeType,
+    required this.url,
+    required this.ciphertextSha256,
+    required this.bytes,
+    required this.state,
+    this.localCachePath,
+  });
+
+  factory AttachmentSummary.fromJson(Map<String, dynamic> json) =>
+      AttachmentSummary(
+        attachmentId: json['attachment_id'] as String,
+        messageId: json['message_id'] as String? ?? '',
+        fileName: json['file_name'] as String? ?? 'attachment.bin',
+        mimeType: json['mime_type'] as String? ?? 'application/octet-stream',
+        url: json['url'] as String? ?? '',
+        ciphertextSha256: json['ciphertext_sha256'] as String? ?? '',
+        bytes: (json['bytes'] as num?)?.toInt() ?? 0,
+        state: json['state'] as String? ?? 'remote',
+        localCachePath: json['local_cache_path'] as String?,
+      );
+
+  final String attachmentId;
+  final String messageId;
+  final String fileName;
+  final String mimeType;
+  final String url;
+  final String ciphertextSha256;
+  final int bytes;
+  final String state;
+  final String? localCachePath;
+
+  bool get isDownloaded => localCachePath != null && localCachePath!.isNotEmpty;
+}
+
+class MessageItem {
+  const MessageItem({
+    required this.messageId,
+    required this.conversationId,
+    required this.plane,
+    required this.senderExternalId,
+    required this.kind,
+    required this.createdAtMs,
+    required this.contentState,
+    required this.deliveryState,
+    this.providerEventId,
+    this.clientId,
+    this.expiresAtMs,
+    this.decryptedBody,
+    this.replyToId,
+    this.reactions = const {},
+    this.edited = false,
+    this.attachments = const [],
+  });
+
+  factory MessageItem.fromJson(Map<String, dynamic> json) {
+    final rawReactions = json['reactions'] as Map<String, dynamic>? ?? const {};
+    final reactions = <String, List<String>>{};
+    for (final entry in rawReactions.entries) {
+      final list = (entry.value as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(growable: false);
+      if (list.isNotEmpty) {
+        reactions[entry.key] = list;
+      }
+    }
+    return MessageItem(
+      messageId: json['message_id'] as String,
+      conversationId: json['conversation_id'] as String? ?? '',
+      plane: json['plane'] as String? ?? 'nostr',
+      providerEventId: json['provider_event_id'] as String?,
+      clientId: json['client_id'] as String?,
+      senderExternalId: json['sender_external_id'] as String? ?? '',
+      kind: json['kind'] as String? ?? 'text',
+      createdAtMs: (json['created_at_ms'] as num?)?.toInt() ?? 0,
+      expiresAtMs: (json['expires_at_ms'] as num?)?.toInt(),
+      contentState: json['content_state'] as String? ?? 'decrypted',
+      deliveryState: json['delivery_state'] as String? ?? 'accepted',
+      decryptedBody: json['decrypted_body'] as String?,
+      replyToId: json['reply_to_id'] as String?,
+      reactions: Map.unmodifiable(reactions),
+      edited: json['edited'] as bool? ?? false,
+      attachments: (json['attachments'] as List<dynamic>? ?? const [])
+          .map((e) => AttachmentSummary.fromJson(e as Map<String, dynamic>))
+          .toList(growable: false),
+    );
+  }
+
+  final String messageId;
+  final String conversationId;
+  final String plane;
+  final String? providerEventId;
+  final String? clientId;
+  final String senderExternalId;
+  final String kind;
+  final int createdAtMs;
+  final int? expiresAtMs;
+  final String contentState;
+  final String deliveryState;
+  final String? decryptedBody;
+  final String? replyToId;
+  final Map<String, List<String>> reactions;
+  final bool edited;
+  final List<AttachmentSummary> attachments;
+
+  bool get isRedacted => contentState == 'redacted';
+
+  String get displayText {
+    if (isRedacted) return '🚫 消息已撤回 / 已销毁';
+    return decryptedBody ?? '';
+  }
+}
+
+class TimelinePage {
+  const TimelinePage({
+    required this.items,
+    required this.hasMore,
+    this.nextCursor,
+  });
+
+  factory TimelinePage.fromJson(Map<String, dynamic> json) => TimelinePage(
+        items: (json['items'] as List<dynamic>? ?? const [])
+            .map((e) => MessageItem.fromJson(e as Map<String, dynamic>))
+            .toList(growable: false),
+        hasMore: json['has_more'] as bool? ?? false,
+        nextCursor: json['next_cursor'] as String?,
+      );
+
+  final List<MessageItem> items;
+  final bool hasMore;
+  final String? nextCursor;
+}
+
+class OperationReceipt {
+  const OperationReceipt({
+    required this.operationId,
+    required this.clientId,
+    required this.state,
+    this.messageId,
+    this.providerEventId,
+  });
+
+  factory OperationReceipt.fromJson(Map<String, dynamic> json) =>
+      OperationReceipt(
+        operationId: json['operation_id'] as String? ?? '',
+        clientId: json['client_id'] as String? ?? '',
+        state: json['state'] as String? ?? 'accepted',
+        messageId: json['message_id'] as String?,
+        providerEventId: json['provider_event_id'] as String?,
+      );
+
+  final String operationId;
+  final String clientId;
+  final String state;
+  final String? messageId;
+  final String? providerEventId;
+}
+
+class MeshStatus {
+  const MeshStatus({
+    this.enabled = false,
+    this.mode = 'off',
+    this.bluetoothState = 'ready',
+    this.nearbyPeerCount = 0,
+    this.courierQueueLen = 0,
+    this.localUdpAddr,
+  });
+
+  factory MeshStatus.fromJson(Map<String, dynamic> json) => MeshStatus(
+        enabled: json['enabled'] as bool? ?? false,
+        mode: json['mode'] as String? ?? 'off',
+        bluetoothState: json['bluetooth_state'] as String? ?? 'ready',
+        nearbyPeerCount: (json['nearby_peer_count'] as num?)?.toInt() ?? 0,
+        courierQueueLen: (json['courier_queue_len'] as num?)?.toInt() ?? 0,
+        localUdpAddr: json['local_udp_addr'] as String?,
+      );
+
+  final bool enabled;
+  final String mode; // 'off' | 'foreground' | 'balanced' | 'emergency'
+  final String bluetoothState;
+  final int nearbyPeerCount;
+  final int courierQueueLen;
+  final String? localUdpAddr;
+}
+
+class CallSessionView {
+  const CallSessionView({
+    required this.callId,
+    required this.conversationId,
+    required this.state,
+    required this.mediaE2ee,
+    required this.muted,
+    required this.cameraEnabled,
+    required this.revision,
+    required this.keyEpoch,
+    required this.keyFingerprint,
+    this.participantId,
+    this.invitationCapability,
+    this.sfuUrl,
+    this.joinToken,
+  });
+
+  factory CallSessionView.fromJson(Map<String, dynamic> json) =>
+      CallSessionView(
+        callId: json['call_id'] as String,
+        conversationId: json['conversation_id'] as String? ?? '',
+        state: json['state'] as String? ?? 'ringing',
+        mediaE2ee: json['media_e2ee'] as bool? ?? true,
+        muted: json['muted'] as bool? ?? false,
+        cameraEnabled: json['camera_enabled'] as bool? ?? false,
+        revision: (json['revision'] as num?)?.toInt() ?? 1,
+        keyEpoch: (json['key_epoch'] as num?)?.toInt() ?? 1,
+        keyFingerprint: json['key_fingerprint'] as String? ?? '',
+        participantId: json['participant_id'] as String?,
+        invitationCapability: json['invitation_capability'] as String?,
+        sfuUrl: json['sfu_url'] as String?,
+        joinToken: json['join_token'] as String?,
+      );
+
+  final String callId;
+  final String conversationId;
+  final String state;
+  final bool mediaE2ee;
+  final bool muted;
+  final bool cameraEnabled;
+  final int revision;
+  final int keyEpoch;
+  final String keyFingerprint;
+  final String? participantId;
+  final String? invitationCapability;
+  final String? sfuUrl;
+  final String? joinToken;
+
+  bool get isActive => state != 'ended' && state != 'failed';
+}
+
+class BackupExportBundle {
+  const BackupExportBundle({
+    required this.encryptedBundle,
+    this.ncryptsec,
+  });
+
+  factory BackupExportBundle.fromJson(Map<String, dynamic> json) =>
+      BackupExportBundle(
+        encryptedBundle: json['encrypted_bundle'] as String,
+        ncryptsec: json['ncryptsec'] as String?,
+      );
+
+  final String encryptedBundle;
+  final String? ncryptsec;
+}
+
+class BridgeEvent {
+  const BridgeEvent({
+    required this.accountId,
+    required this.sessionGeneration,
+    required this.sequence,
+    required this.type,
+    required this.payload,
+  });
+
+  factory BridgeEvent.fromJson(Map<String, dynamic> json) {
+    final rawPayload = json['payload'];
+    return BridgeEvent(
+      accountId: json['account_id'] as String? ?? '',
+      sessionGeneration: (json['session_generation'] as num?)?.toInt() ?? 0,
+      sequence: (json['sequence'] as num?)?.toInt() ?? 0,
+      type: (json['type'] ?? json['event_type'] ?? 'unknown').toString(),
+      payload: rawPayload is Map<String, dynamic>
+          ? rawPayload
+          : <String, dynamic>{'value': rawPayload},
+    );
+  }
+
+  final String accountId;
+  final int sessionGeneration;
+  final int sequence;
+  final String type;
+  final Map<String, dynamic> payload;
+}
+
+class EngineStateSnapshot {
+  const EngineStateSnapshot({
+    required this.account,
+    required this.endpoints,
+    required this.capabilities,
+    required this.conversations,
+    required this.peers,
+    required this.mesh,
+    required this.calls,
+    required this.sequence,
+  });
+
+  factory EngineStateSnapshot.fromJson(Map<String, dynamic> json) =>
+      EngineStateSnapshot(
+        account:
+            AccountSummary.fromJson(json['account'] as Map<String, dynamic>),
+        endpoints: EndpointConfig.fromJson(
+            json['endpoints'] as Map<String, dynamic>? ?? const {}),
+        capabilities: (json['capabilities'] as List<dynamic>? ?? const [])
+            .map((e) => CapabilitySet.fromJson(e as Map<String, dynamic>))
+            .toList(growable: false),
+        conversations: (json['conversations'] as List<dynamic>? ?? const [])
+            .map((e) => ConversationSummary.fromJson(e as Map<String, dynamic>))
+            .toList(growable: false),
+        peers: (json['peers'] as List<dynamic>? ?? const [])
+            .map((e) => PeerSummary.fromJson(e as Map<String, dynamic>))
+            .toList(growable: false),
+        mesh: MeshStatus.fromJson(
+            json['mesh'] as Map<String, dynamic>? ?? const {}),
+        calls: (json['calls'] as List<dynamic>? ?? const [])
+            .map((e) => CallSessionView.fromJson(e as Map<String, dynamic>))
+            .toList(growable: false),
+        sequence: (json['sequence'] as num?)?.toInt() ?? 0,
+      );
+
+  final AccountSummary account;
+  final EndpointConfig endpoints;
+  final List<CapabilitySet> capabilities;
+  final List<ConversationSummary> conversations;
+  final List<PeerSummary> peers;
+  final MeshStatus mesh;
+  final List<CallSessionView> calls;
+  final int sequence;
+}

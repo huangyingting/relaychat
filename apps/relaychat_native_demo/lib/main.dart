@@ -1,3 +1,3 @@
-import 'package:relaychat_ui/native_demo.dart';
+import 'package:relaychat_ui/relaychat_app.dart';
 
-void main() => runNativeDemo();
+Future<void> main() => runRelayChatApp();

@@ -1,18 +1,18 @@
 name: relaychat_native
-description: RelayChat's independent Dart bridge to its native NIP-17 engine.
+description: Persistent Worker Isolate & FFI bridge to RelayChat's unified Rust engine.
 publish_to: none
-version: 0.1.0
+version: 0.2.0
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
 
 dependencies:
   bech32: ^0.2.2
-  ffi: ^2.1.4
+  ffi: ^2.2.0
   uuid: ^4.5.1
   relaychat_core:
     path: ../relaychat_core
 
 dev_dependencies:
   test: ^1.25.0
-  lints: ^5.0.0
+  lints: ^6.0.0

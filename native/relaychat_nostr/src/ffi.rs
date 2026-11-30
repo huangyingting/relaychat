@@ -3,16 +3,23 @@ use std::ffi::{CString, c_char};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use nostr_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 
+use crate::engine::RelayChatEngine;
 use crate::session::{EngineError, Nip17Session, SessionConfig, parse_peer};
+use crate::store::EndpointConfig;
 
 const MAX_REQUEST_BYTES: usize = 65_536;
-const MAX_SESSIONS: usize = 8;
+const MAX_SESSIONS: usize = 16;
+const MAX_ENGINES: usize = 16;
+
 static SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Nip17Session>>>> = OnceLock::new();
+static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<RelayChatEngine>>>> = OnceLock::new();
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
@@ -20,20 +27,33 @@ fn sessions() -> &'static Mutex<HashMap<u64, Arc<Nip17Session>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn engines() -> &'static Mutex<HashMap<u64, Arc<RelayChatEngine>>> {
+    ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
         Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("relaychat-nostr")
+            .worker_threads(4)
+            .thread_name("relaychat-core")
             .enable_all()
             .build()
             .expect("native runtime")
     })
 }
 
+fn allocate_handle() -> Result<u64, EngineError> {
+    NEXT_HANDLE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| EngineError::ResourceLimit)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    // === P0 backward-compatible NIP-17 gateway commands ===
     Open {
         config: SessionConfig,
     },
@@ -60,10 +80,394 @@ enum Request {
     Close {
         handle: u64,
     },
+
+    // === Full Multi-Plane RelayChatEngine Bridge Commands ===
+    EngineOpen {
+        #[serde(default)]
+        data_dir: Option<String>,
+    },
+    EngineClose {
+        engine_handle: u64,
+    },
+    AccountsList {
+        engine_handle: u64,
+    },
+    AccountsCreateNostr {
+        engine_handle: u64,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        endpoints: EndpointConfig,
+    },
+    AccountsImportNostr {
+        engine_handle: u64,
+        secret_input: String,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        endpoints: EndpointConfig,
+    },
+    AccountsCreateLocal {
+        engine_handle: u64,
+        #[serde(default)]
+        display_name: Option<String>,
+    },
+    AccountsActivate {
+        engine_handle: u64,
+        account_id: String,
+    },
+    AccountsLogout {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        erase_local_data: bool,
+    },
+    AccountsBackup {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        passphrase: String,
+    },
+    AccountsRestore {
+        engine_handle: u64,
+        passphrase: String,
+        encrypted_bundle: String,
+    },
+    EndpointsConfigure {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        endpoints: EndpointConfig,
+    },
+    StateSnapshot {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    EventsWait {
+        engine_handle: u64,
+        #[serde(default)]
+        account_id: Option<String>,
+        after_sequence: u64,
+        #[serde(default = "default_wait_ms")]
+        timeout_ms: u64,
+    },
+    ConversationsList {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        #[serde(default)]
+        include_archived: bool,
+    },
+    ConversationsCreate {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        plane: String,
+        crypto_suite: String,
+        kind: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        invitees: Vec<String>,
+    },
+    ConversationsMembers {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+    },
+    ConversationsModifyMembership {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        action: String,
+        peer: String,
+    },
+    MlsPublishKeyPackage {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    TimelinePage {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default = "default_page_limit")]
+        limit: usize,
+    },
+    MessagesSendText {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        client_id: String,
+        text: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+        #[serde(default)]
+        expires_in_ms: Option<u64>,
+    },
+    MessagesReact {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        target_id: String,
+        reaction: String,
+    },
+    MessagesEdit {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        target_id: String,
+        replacement_text: String,
+    },
+    MessagesRedact {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        target_id: String,
+    },
+    MessagesMarkRead {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        message_id: String,
+    },
+    MessagesSearch {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        query: String,
+        #[serde(default = "default_page_limit")]
+        limit: usize,
+    },
+    AttachmentsSend {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        client_id: String,
+        file_path: String,
+        #[serde(default)]
+        mime_type: Option<String>,
+    },
+    AttachmentsDownload {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        attachment_id: String,
+    },
+    MeshStart {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        #[serde(default = "default_mesh_mode")]
+        mode: String,
+        #[serde(default)]
+        peer_udp_addrs: Vec<String>,
+    },
+    MeshStop {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    MeshStatus {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    MeshGenerateQr {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        #[serde(default)]
+        include_nostr_binding: bool,
+    },
+    MeshVerifyQr {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        qr_json: String,
+        #[serde(default)]
+        consent_nostr_binding: bool,
+    },
+    MeshIngestGattFrame {
+        engine_handle: u64,
+        account_id: String,
+        source_tag: u16,
+        frame_b64: String,
+    },
+    MeshDrainGattFrames {
+        engine_handle: u64,
+    },
+    PeersList {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        #[serde(default)]
+        plane: Option<String>,
+    },
+    PeersUpsert {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        plane: String,
+        external_id: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    PeersSetTrust {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        peer_id: String,
+        trust: String,
+    },
+    CallsStart {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        #[serde(default)]
+        video: bool,
+    },
+    CallsJoin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        conversation_id: String,
+        #[serde(default)]
+        invitation_capability: Option<String>,
+    },
+    CallsEnd {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        #[serde(default)]
+        end_for_all: bool,
+    },
+    CallsSetMute {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        muted: bool,
+    },
+    CallsSetCamera {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        camera_enabled: bool,
+    },
+    CallsRotateKeys {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+    },
+    CallsEncryptFrame {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        call_id: String,
+        frame_b64: String,
+    },
+    ServicesRegisterDevice {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        platform: String,
+    },
+    ServicesBootstrapRelays {
+        service_url: String,
+    },
+    SettingsPut {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        name: String,
+        value: String,
+    },
+    SettingsGet {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        name: String,
+    },
+}
+
+fn default_wait_ms() -> u64 {
+    12_000
+}
+
+fn default_page_limit() -> usize {
+    50
+}
+
+fn default_mesh_mode() -> String {
+    "balanced".into()
 }
 
 fn session(handle: u64) -> Result<Arc<Nip17Session>, EngineError> {
     sessions()
+        .lock()
+        .map_err(|_| EngineError::SessionClosed)?
+        .get(&handle)
+        .cloned()
+        .ok_or(EngineError::SessionClosed)
+}
+
+fn engine(handle: u64) -> Result<Arc<RelayChatEngine>, EngineError> {
+    engines()
         .lock()
         .map_err(|_| EngineError::SessionClosed)?
         .get(&handle)
@@ -83,12 +487,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 return Err(EngineError::ResourceLimit);
             }
             let session = Nip17Session::connect(Keys::generate(), config).await?;
-            #[allow(deprecated)]
-            let allocated =
-                NEXT_HANDLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                });
-            let handle = match allocated {
+            let handle = match allocate_handle() {
                 Ok(handle) => handle,
                 Err(_) => {
                     session.close().await;
@@ -146,6 +545,653 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 session.close().await;
             }
             Ok(json!({}))
+        }
+
+        // === Multi-Plane Engine Dispatch ===
+        Request::EngineOpen { data_dir } => {
+            if engines()
+                .lock()
+                .map_err(|_| EngineError::SessionClosed)?
+                .len()
+                >= MAX_ENGINES
+            {
+                return Err(EngineError::ResourceLimit);
+            }
+            let inst = RelayChatEngine::open_at_path(data_dir.as_deref())?;
+            let handle = allocate_handle()?;
+            let mut all = engines().lock().map_err(|_| EngineError::SessionClosed)?;
+            if all.len() >= MAX_ENGINES {
+                return Err(EngineError::ResourceLimit);
+            }
+            all.insert(handle, inst.clone());
+            Ok(json!({
+                "engine_handle": handle,
+                "accounts": inst.store.list_accounts()?,
+            }))
+        }
+        Request::EngineClose { engine_handle } => {
+            let removed = engines()
+                .lock()
+                .map_err(|_| EngineError::SessionClosed)?
+                .remove(&engine_handle);
+            if let Some(inst) = removed {
+                inst.shutdown().await;
+            }
+            Ok(json!({}))
+        }
+        Request::AccountsList { engine_handle } => {
+            Ok(json!(engine(engine_handle)?.store.list_accounts()?))
+        }
+        Request::AccountsCreateNostr {
+            engine_handle,
+            display_name,
+            endpoints,
+        } => {
+            let inst = engine(engine_handle)?;
+            let acct = inst
+                .store
+                .create_nostr_account(display_name.as_deref(), endpoints)?;
+            let activated = inst.activate_account(&acct.account_id).await?;
+            Ok(json!(activated))
+        }
+        Request::AccountsImportNostr {
+            engine_handle,
+            secret_input,
+            password,
+            display_name,
+            endpoints,
+        } => {
+            let inst = engine(engine_handle)?;
+            let acct = inst.store.import_nostr_account(
+                &secret_input,
+                password.as_deref(),
+                display_name.as_deref(),
+                endpoints,
+            )?;
+            let activated = inst.activate_account(&acct.account_id).await?;
+            Ok(json!(activated))
+        }
+        Request::AccountsCreateLocal {
+            engine_handle,
+            display_name,
+        } => {
+            let inst = engine(engine_handle)?;
+            let acct = inst.store.create_local_account(display_name.as_deref())?;
+            let activated = inst.activate_account(&acct.account_id).await?;
+            Ok(json!(activated))
+        }
+        Request::AccountsActivate {
+            engine_handle,
+            account_id,
+        } => Ok(json!(
+            engine(engine_handle)?.activate_account(&account_id).await?
+        )),
+        Request::AccountsLogout {
+            engine_handle,
+            account_id,
+            erase_local_data,
+        } => {
+            let inst = engine(engine_handle)?;
+            let _ = inst.stop_mesh(&account_id).await;
+            if erase_local_data {
+                inst.store.delete_account(&account_id)?;
+                Ok(json!({"deleted": true}))
+            } else {
+                let bumped = inst.store.bump_session_generation(&account_id)?;
+                Ok(json!({"deleted": false, "account": bumped}))
+            }
+        }
+        Request::AccountsBackup {
+            engine_handle,
+            account_id,
+            session_generation,
+            passphrase,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let (bundle, ncryptsec) = inst.store.export_backup(&account_id, &passphrase)?;
+            Ok(json!({
+                "encrypted_bundle": bundle,
+                "ncryptsec": ncryptsec,
+            }))
+        }
+        Request::AccountsRestore {
+            engine_handle,
+            passphrase,
+            encrypted_bundle,
+        } => {
+            let inst = engine(engine_handle)?;
+            let acct = inst.store.restore_backup(&passphrase, &encrypted_bundle)?;
+            let activated = inst.activate_account(&acct.account_id).await?;
+            Ok(json!(activated))
+        }
+        Request::EndpointsConfigure {
+            engine_handle,
+            account_id,
+            session_generation,
+            endpoints,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.configure_endpoints(&account_id, endpoints).await?
+            ))
+        }
+        Request::StateSnapshot {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.snapshot(&account_id).await
+        }
+        Request::EventsWait {
+            engine_handle,
+            account_id,
+            after_sequence,
+            timeout_ms,
+        } => {
+            let inst = engine(engine_handle)?;
+            let events = inst
+                .wait_events(account_id.as_deref(), after_sequence, timeout_ms)
+                .await;
+            Ok(json!(events))
+        }
+        Request::ConversationsList {
+            engine_handle,
+            account_id,
+            session_generation,
+            include_archived,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.store
+                    .list_conversations(&account_id, include_archived)?
+            ))
+        }
+        Request::ConversationsCreate {
+            engine_handle,
+            account_id,
+            session_generation,
+            plane,
+            crypto_suite,
+            kind,
+            title,
+            invitees,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.create_conversation(
+                    &account_id,
+                    &plane,
+                    &crypto_suite,
+                    &kind,
+                    &title,
+                    &invitees
+                )
+                .await?
+            ))
+        }
+        Request::ConversationsMembers {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.store
+                    .list_participants(&account_id, &conversation_id)?
+            ))
+        }
+        Request::ConversationsModifyMembership {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            action,
+            peer,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.modify_marmot_membership(&account_id, &conversation_id, &action, &peer)
+                    .await?
+            ))
+        }
+        Request::MlsPublishKeyPackage {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let (kp_ref, kp_b64) = inst.publish_mls_key_package(&account_id).await?;
+            Ok(json!({"key_package_ref": kp_ref, "key_package_b64": kp_b64}))
+        }
+        Request::TimelinePage {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            cursor,
+            limit,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.timeline_page(
+                &account_id,
+                &conversation_id,
+                cursor.as_deref(),
+                limit
+            )?))
+        }
+        Request::MessagesSendText {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            client_id,
+            text,
+            reply_to,
+            expires_in_ms,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.send_text_in_conversation(
+                    &account_id,
+                    &conversation_id,
+                    &client_id,
+                    &text,
+                    reply_to.as_deref(),
+                    expires_in_ms
+                )
+                .await?
+            ))
+        }
+        Request::MessagesReact {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            target_id,
+            reaction,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.react_to_message(&account_id, &conversation_id, &target_id, &reaction)
+                    .await?
+            ))
+        }
+        Request::MessagesEdit {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            target_id,
+            replacement_text,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.edit_or_redact_message(
+                    &account_id,
+                    &conversation_id,
+                    &target_id,
+                    Some(&replacement_text)
+                )
+                .await?
+            ))
+        }
+        Request::MessagesRedact {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            target_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.edit_or_redact_message(&account_id, &conversation_id, &target_id, None)
+                    .await?
+            ))
+        }
+        Request::MessagesMarkRead {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            message_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            let acct = inst.verify_generation(&account_id, session_generation)?;
+            let conv = inst.store.get_conversation(&account_id, &conversation_id)?;
+            let proof = match conv.plane.as_str() {
+                "nostr" => "nip59_seal",
+                "marmot" => "mls",
+                _ => "noise",
+            };
+            let me = acct.nostr_public_key.unwrap_or(acct.mesh_fingerprint);
+            let _ = inst.store.record_receipt(
+                &account_id,
+                &conv.plane,
+                &message_id,
+                &me,
+                "read",
+                proof,
+            )?;
+            Ok(json!({}))
+        }
+        Request::MessagesSearch {
+            engine_handle,
+            account_id,
+            session_generation,
+            query,
+            limit,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.search_messages(&account_id, &query, limit)?))
+        }
+        Request::AttachmentsSend {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            client_id,
+            file_path,
+            mime_type,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let (op, att) = inst
+                .send_encrypted_attachment(
+                    &account_id,
+                    &conversation_id,
+                    &client_id,
+                    &file_path,
+                    mime_type.as_deref(),
+                )
+                .await?;
+            Ok(json!({"operation": op, "attachment": att}))
+        }
+        Request::AttachmentsDownload {
+            engine_handle,
+            account_id,
+            session_generation,
+            attachment_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.download_attachment(&account_id, &attachment_id)
+                    .await?
+            ))
+        }
+        Request::MeshStart {
+            engine_handle,
+            account_id,
+            session_generation,
+            mode,
+            peer_udp_addrs,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.start_mesh(&account_id, &mode, &peer_udp_addrs).await?
+            ))
+        }
+        Request::MeshStop {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.stop_mesh(&account_id).await?))
+        }
+        Request::MeshStatus {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.mesh_status(&account_id).await?))
+        }
+        Request::MeshGenerateQr {
+            engine_handle,
+            account_id,
+            session_generation,
+            include_nostr_binding,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let qr =
+                inst.mesh
+                    .generate_qr_proof(&inst.store, &account_id, include_nostr_binding)?;
+            Ok(json!({"qr_json": qr}))
+        }
+        Request::MeshVerifyQr {
+            engine_handle,
+            account_id,
+            session_generation,
+            qr_json,
+            consent_nostr_binding,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let peer = inst.mesh.verify_qr_proof(
+                &inst.store,
+                &account_id,
+                &qr_json,
+                consent_nostr_binding,
+            )?;
+            Ok(json!(peer))
+        }
+        Request::MeshIngestGattFrame {
+            engine_handle,
+            account_id,
+            source_tag,
+            frame_b64,
+        } => {
+            let inst = engine(engine_handle)?;
+            let raw = BASE64_STD
+                .decode(frame_b64.trim())
+                .map_err(|_| EngineError::InvalidRequest)?;
+            inst.ingest_mesh_frame(&account_id, source_tag, &raw)
+                .await?;
+            Ok(json!({}))
+        }
+        Request::MeshDrainGattFrames { engine_handle } => {
+            let inst = engine(engine_handle)?;
+            Ok(json!(inst.drain_gatt_frames_b64()))
+        }
+        Request::PeersList {
+            engine_handle,
+            account_id,
+            session_generation,
+            plane,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.list_peers(&account_id, plane.as_deref())?))
+        }
+        Request::PeersUpsert {
+            engine_handle,
+            account_id,
+            session_generation,
+            plane,
+            external_id,
+            name,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let normalized = if plane == "nostr" {
+                parse_peer(&external_id)?.to_hex()
+            } else {
+                external_id
+            };
+            Ok(json!(inst.store.upsert_peer(
+                &account_id,
+                &plane,
+                &normalized,
+                None,
+                name.as_deref(),
+                None
+            )?))
+        }
+        Request::PeersSetTrust {
+            engine_handle,
+            account_id,
+            session_generation,
+            peer_id,
+            trust,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.store.set_peer_trust(
+                &account_id,
+                &peer_id,
+                &trust
+            )?))
+        }
+        Request::CallsStart {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            video,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.start_call(&account_id, &conversation_id, video)
+                    .await?
+            ))
+        }
+        Request::CallsJoin {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            conversation_id,
+            invitation_capability,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.join_call(
+                    &account_id,
+                    &call_id,
+                    &conversation_id,
+                    invitation_capability.as_deref(),
+                )
+                .await?
+            ))
+        }
+        Request::CallsEnd {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            end_for_all,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.end_call(&account_id, &call_id, end_for_all).await?
+            ))
+        }
+        Request::CallsSetMute {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            muted,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.calls.set_mute(&call_id, muted)?))
+        }
+        Request::CallsSetCamera {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            camera_enabled,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.calls.set_camera(&call_id, camera_enabled)?))
+        }
+        Request::CallsRotateKeys {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.calls.rotate_media_keys(&call_id)?))
+        }
+        Request::CallsEncryptFrame {
+            engine_handle,
+            account_id,
+            session_generation,
+            call_id,
+            frame_b64,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let raw = BASE64_STD
+                .decode(frame_b64.trim())
+                .map_err(|_| EngineError::InvalidRequest)?;
+            let cipher_b64 = inst.calls.encrypt_media_frame(&call_id, &raw)?;
+            Ok(json!({"ciphertext_b64": cipher_b64}))
+        }
+        Request::ServicesRegisterDevice {
+            engine_handle,
+            account_id,
+            session_generation,
+            platform,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.register_device(&account_id, &platform).await
+        }
+        Request::ServicesBootstrapRelays { service_url } => {
+            crate::calls::fetch_bootstrap_relays(&service_url).await
+        }
+        Request::SettingsPut {
+            engine_handle,
+            account_id,
+            session_generation,
+            name,
+            value,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let rev = inst.store.put_setting(&account_id, &name, &value)?;
+            Ok(json!({"revision": rev}))
+        }
+        Request::SettingsGet {
+            engine_handle,
+            account_id,
+            session_generation,
+            name,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let val = inst.store.get_setting(&account_id, &name)?;
+            Ok(json!({"value": val}))
         }
     }
 }

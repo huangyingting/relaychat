@@ -1,11 +1,11 @@
 name: relaychat_core
-description: Independent messaging contracts and application rules for RelayChat.
-version: 0.1.0
+description: Multi-plane reactive domain models, gateway contracts, and state store for RelayChat.
+version: 0.2.0
 publish_to: none
 
 environment:
-  sdk: '>=3.0.5 <4.0.0'
+  sdk: '>=3.4.0 <4.0.0'
 
 dev_dependencies:
-  lints: ^3.0.0
+  lints: ^6.0.0
   test: ^1.25.0

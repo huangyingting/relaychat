@@ -1,0 +1,343 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+
+import 'store.dart';
+
+/// U10–U11 Nearby Offline Mesh Radar, Duty-Cycle Power Selector,
+/// Store-and-Forward Courier Monitor, Out-of-Band QR Identity Verification,
+/// and BitChat ≤255B Compatibility Launcher.
+class NearbyView extends StatefulWidget {
+  const NearbyView({
+    super.key,
+    required this.store,
+    required this.onJumpToChats,
+  });
+
+  final RelayChatStore store;
+  final VoidCallback onJumpToChats;
+
+  @override
+  State<NearbyView> createState() => _NearbyViewState();
+}
+
+class _NearbyViewState extends State<NearbyView> {
+  final _peerUdpCtrl = TextEditingController();
+  final _verifyQrInputCtrl = TextEditingController();
+  bool _bindNostrInQr = true;
+
+  @override
+  void dispose() {
+    _peerUdpCtrl.dispose();
+    _verifyQrInputCtrl.dispose();
+    super.dispose();
+  }
+
+  List<String> _parsePeers() => _peerUdpCtrl.text
+      .split(RegExp(r'[\s,]+'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList(growable: false);
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.store.controller;
+    final mesh = ctrl.mesh;
+    final meshPeers = ctrl.peers
+        .where((p) => p.plane == 'relaymesh' || p.plane == 'bitchat')
+        .toList(growable: false);
+    final theme = Theme.of(context);
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 880),
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          mesh.enabled ? Icons.radar : Icons.portable_wifi_off,
+                          color: mesh.enabled
+                              ? theme.colorScheme.primary
+                              : theme.colorScheme.outline,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'RelayMesh v1 无网近场加密网格',
+                                style: theme.textTheme.titleMedium,
+                              ),
+                              Text(
+                                'GATT MTU 分片重组 · 3跳受控中继 · Noise XX 1:1 加密 · 离线信使转发队列',
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        Chip(
+                          label: Text(
+                            mesh.enabled ? '运行中: ${mesh.mode}' : '已关闭',
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    SegmentedButton<String>(
+                      key: const Key('mesh-mode-selector'),
+                      segments: const [
+                        ButtonSegment(value: 'off', label: Text('关闭')),
+                        ButtonSegment(value: 'foreground', label: Text('前台高频')),
+                        ButtonSegment(value: 'balanced', label: Text('均衡省电')),
+                        ButtonSegment(value: 'emergency', label: Text('应急信使')),
+                      ],
+                      selected: {mesh.enabled ? mesh.mode : 'off'},
+                      onSelectionChanged: ctrl.busy
+                          ? null
+                          : (sel) => widget.store.setMeshMode(
+                              sel.first,
+                              peerUdpAddrs: _parsePeers(),
+                            ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      key: const Key('mesh-udp-peers-input'),
+                      controller: _peerUdpCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '桌面 / 局域网直连 UDP 节点（可选，如 127.0.0.1:49200，移动端自动桥接 BLE）',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 8,
+                      children: [
+                        Chip(
+                          avatar: const Icon(Icons.bluetooth, size: 16),
+                          label: Text('蓝牙状态: ${mesh.bluetoothState}'),
+                        ),
+                        Chip(
+                          avatar: const Icon(
+                            Icons.people_alt_outlined,
+                            size: 16,
+                          ),
+                          label: Text('附近节点: ${mesh.nearbyPeerCount}'),
+                        ),
+                        Chip(
+                          avatar: const Icon(Icons.forward_to_inbox, size: 16),
+                          label: Text('离线信使待投递: ${mesh.courierQueueLen}'),
+                        ),
+                        if (mesh.localUdpAddr != null)
+                          ActionChip(
+                            avatar: const Icon(Icons.copy, size: 16),
+                            label: Text('本机 Mesh 端口: ${mesh.localUdpAddr}'),
+                            onPressed: () => Clipboard.setData(
+                              ClipboardData(text: mesh.localUdpAddr!),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          key: const Key('open-nearby-public-channel'),
+                          onPressed: () async {
+                            await ctrl.createConversation(
+                              plane: 'relaymesh',
+                              cryptoSuite: 'public',
+                              kind: 'channel',
+                              title: 'nearby-general',
+                            );
+                            widget.onJumpToChats();
+                          },
+                          icon: const Icon(Icons.wifi_tethering),
+                          label: const Text('打开 #nearby-general 近场广播'),
+                        ),
+                        OutlinedButton.icon(
+                          key: const Key('open-bitchat-compat-channel'),
+                          onPressed: () async {
+                            await ctrl.createConversation(
+                              plane: 'bitchat',
+                              cryptoSuite: 'public',
+                              kind: 'channel',
+                              title: 'BitChat Public Mesh',
+                            );
+                            widget.onJumpToChats();
+                          },
+                          icon: const Icon(Icons.bluetooth_audio),
+                          label: const Text('打开 BitChat ≤255B 兼容频道'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '带外二维码身份核验与 Noise XX 密钥固定 (U11)',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '面对面核验 Ed25519 签名证明，防止蓝牙近场中间人攻击，并可选绑定在线 Nostr 身份。',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('在二维码证明中附带我的 Nostr 公钥绑定'),
+                      value: _bindNostrInQr,
+                      onChanged: (v) =>
+                          setState(() => _bindNostrInQr = v ?? true),
+                    ),
+                    Row(
+                      children: [
+                        FilledButton.icon(
+                          key: const Key('generate-mesh-qr-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () => ctrl.generateMeshIdentityQr(
+                                  includeNostrBinding: _bindNostrInQr,
+                                ),
+                          icon: const Icon(Icons.qr_code_2),
+                          label: const Text('生成我的签名二维码载荷'),
+                        ),
+                        if (ctrl.lastMeshQr != null) ...[
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: () => Clipboard.setData(
+                              ClipboardData(text: ctrl.lastMeshQr!),
+                            ),
+                            icon: const Icon(Icons.copy),
+                            label: const Text('复制二维码载荷'),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (ctrl.lastMeshQr != null) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: SelectableText(
+                          ctrl.lastMeshQr!,
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                    const Divider(height: 24),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('verify-mesh-qr-input'),
+                            controller: _verifyQrInputCtrl,
+                            decoration: const InputDecoration(
+                              labelText: '粘贴扫描到的对端签名二维码 JSON',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonal(
+                          key: const Key('verify-mesh-qr-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  final raw = _verifyQrInputCtrl.text.trim();
+                                  if (raw.isEmpty) return;
+                                  final peer = await ctrl.verifyPeerMeshQr(raw);
+                                  if (peer != null) _verifyQrInputCtrl.clear();
+                                },
+                          child: const Text('校验并固定密钥'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '已发现 / 已核验近场节点 (${meshPeers.length})',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    if (meshPeers.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 16),
+                        child: Text('暂未发现附近 Mesh 节点。开启上方网格或完成二维码核验后将自动显示在此。'),
+                      )
+                    else
+                      for (final peer in meshPeers)
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            peer.trust == 'verified'
+                                ? Icons.verified_user
+                                : Icons.person_pin_circle_outlined,
+                            color: peer.trust == 'verified'
+                                ? theme.colorScheme.primary
+                                : null,
+                          ),
+                          title: Text(peer.displayName),
+                          subtitle: Text(
+                            '指纹: ${peer.externalId} · 信任等级: ${peer.trust}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: FilledButton.tonalIcon(
+                            onPressed: () async {
+                              await ctrl.createConversation(
+                                plane: 'relaymesh',
+                                cryptoSuite: 'noise',
+                                kind: 'direct',
+                                title: peer.displayName,
+                                invitees: [peer.externalId],
+                              );
+                              widget.onJumpToChats();
+                            },
+                            icon: const Icon(Icons.lock_outline, size: 16),
+                            label: const Text('Noise XX 私聊'),
+                          ),
+                        ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

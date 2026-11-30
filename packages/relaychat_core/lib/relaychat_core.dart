@@ -1,3 +1,7 @@
+export 'src/engine_gateway.dart';
+export 'src/models.dart';
+export 'src/reactive_controller.dart';
+
 enum DeliveryState { pending, relayAccepted, failed, unknown }
 
 enum MessagingFailure {
@@ -16,12 +20,15 @@ enum MessagingFailure {
 }
 
 class MessagingException implements Exception {
-  const MessagingException(this.failure);
+  const MessagingException(this.failure, [this.detail]);
 
   final MessagingFailure failure;
+  final String? detail;
 
   @override
-  String toString() => switch (failure) {
+  String toString() =>
+      detail ??
+      switch (failure) {
         MessagingFailure.sessionRequired =>
           'Create or import an identity first.',
         MessagingFailure.sessionChanged =>
