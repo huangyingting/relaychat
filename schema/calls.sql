@@ -55,6 +55,7 @@ CREATE TABLE call_idempotency (
     PRIMARY KEY (public_key, operation, idempotency_key),
     CHECK (expires_at > created_at)
 );
+CREATE INDEX call_idempotency_expiry ON call_idempotency(expires_at);
 
 CREATE TABLE call_auth_replays (
     event_id text PRIMARY KEY CHECK (event_id ~ '^[0-9a-f]{64}$'),

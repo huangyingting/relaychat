@@ -67,7 +67,7 @@ CREATE TABLE service_sessions (
     access_expires_at timestamptz NOT NULL,
     refresh_expires_at timestamptz NOT NULL,
     revoked_at timestamptz,
-    replaced_by uuid REFERENCES service_sessions(session_id),
+    replaced_by uuid REFERENCES service_sessions(session_id) ON DELETE SET NULL,
     FOREIGN KEY (user_id, device_id)
         REFERENCES service_devices(user_id, device_id) ON DELETE CASCADE,
     FOREIGN KEY (user_id, device_id, family_id)
@@ -136,6 +136,25 @@ CREATE TABLE service_push_subscriptions (
     CHECK (expires_at <= created_at + interval '30 days')
 );
 CREATE INDEX service_push_expiry ON service_push_subscriptions(expires_at);
+
+CREATE TABLE service_auth_replays (
+    event_id text PRIMARY KEY CHECK (event_id ~ '^[0-9a-f]{64}$'),
+    public_key text NOT NULL CHECK (public_key ~ '^[0-9a-f]{64}$'),
+    operation text NOT NULL,
+    applied_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    CHECK (expires_at > applied_at)
+);
+CREATE INDEX service_auth_replays_expiry ON service_auth_replays(expires_at);
+
+CREATE TABLE blossom_blobs (
+    sha256 text PRIMARY KEY CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    uploader_pubkey text NOT NULL CHECK (uploader_pubkey ~ '^[0-9a-f]{64}$'),
+    size_bytes bigint NOT NULL CHECK (size_bytes > 0),
+    mime_type text NOT NULL,
+    uploaded_unix bigint NOT NULL CHECK (uploaded_unix >= 0)
+);
+CREATE INDEX blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
 
 INSERT INTO service_schema_migrations(version) VALUES (1);
 COMMIT;

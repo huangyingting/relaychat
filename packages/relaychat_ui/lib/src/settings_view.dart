@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -256,6 +258,17 @@ class _SettingsViewState extends State<SettingsView> {
                           icon: const Icon(Icons.save_outlined),
                           label: const Text('保存并重连端点'),
                         ),
+                        if (ctrl.pendingOutboxCount > 0)
+                          OutlinedButton.icon(
+                            key: const Key('settings-flush-outbox-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : ctrl.flushPendingOutbox,
+                            icon: const Icon(Icons.sync_outlined),
+                            label: Text(
+                              '立即重发离线待发队列 (${ctrl.pendingOutboxCount})',
+                            ),
+                          ),
                         OutlinedButton.icon(
                           onPressed: ctrl.busy
                               ? null
@@ -358,6 +371,12 @@ class _SettingsViewState extends State<SettingsView> {
                                   if (v.isEmpty) return;
                                   _pinCtrl.clear();
                                   await ctrl.setPinCode(v);
+                                  unawaited(
+                                    widget.store.mediaBridge.saveBiometricPin(
+                                      accountId: acct.accountId,
+                                      pin: v,
+                                    ),
+                                  );
                                 },
                           child: Text(acct.hasPin ? '更新 PIN' : '启用 PIN'),
                         ),

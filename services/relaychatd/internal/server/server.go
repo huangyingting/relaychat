@@ -43,24 +43,27 @@ var (
 )
 
 type Config struct {
-	PublicBaseURL   string
-	SFUURL          string
-	LiveKitAPIURL   string
-	LiveKitAPIKey   string
-	LiveKitSecret   string
-	FCMEndpoint     string
-	FCMBearerToken  string
-	APNsEndpoint    string
-	APNsAuthToken   string
-	APNsTopic       string
-	HTTPClient      *http.Client
-	AtRestMasterKey [32]byte
-	BlobDir         string
-	BootstrapRelays []string
-	NowFunc         func() time.Time
-	RateLimitRPS    float64
-	RateLimitBurst  int
+	PublicBaseURL         string
+	SFUURL                string
+	LiveKitAPIURL         string
+	LiveKitAPIKey         string
+	LiveKitSecret         string
+	FCMEndpoint           string
+	FCMBearerToken        string
+	APNsEndpoint          string
+	APNsAuthToken         string
+	APNsTopic             string
+	HTTPClient            *http.Client
+	AtRestMasterKey       [32]byte
+	BlobDir               string
+	BootstrapRelays       []string
+	NowFunc               func() time.Time
+	RateLimitRPS          float64
+	RateLimitBurst        int
+	TrustForwardedHeaders bool
 }
+
+const maxIPBuckets = 8192
 
 type ipBucket struct {
 	tokens   float64
@@ -126,11 +129,13 @@ func New(store *db.Store, cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func clientIPFromRequest(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
+func (s *Server) clientIPFromRequest(r *http.Request) string {
+	if s.cfg.TrustForwardedHeaders {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if first != "" {
+				return first
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
@@ -149,12 +154,18 @@ func (s *Server) allowRequest(ip string, now time.Time) bool {
 	}
 	s.rlMu.Lock()
 	defer s.rlMu.Unlock()
-	if len(s.rlBuckets) > 4096 {
+	if _, exists := s.rlBuckets[ip]; !exists && len(s.rlBuckets) >= maxIPBuckets {
 		cutoff := now.Add(-10 * time.Minute)
 		for k, b := range s.rlBuckets {
 			if b.lastSeen.Before(cutoff) {
 				delete(s.rlBuckets, k)
 			}
+		}
+		for k := range s.rlBuckets {
+			if len(s.rlBuckets) < maxIPBuckets {
+				break
+			}
+			delete(s.rlBuckets, k)
 		}
 	}
 	burst := float64(s.cfg.RateLimitBurst)
@@ -191,7 +202,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path != "/health" && r.URL.Path != "/v1/healthz" {
-		if !s.allowRequest(clientIPFromRequest(r), s.now()) {
+		if !s.allowRequest(s.clientIPFromRequest(r), s.now()) {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "per-IP request rate exceeded", true)
 			return
@@ -208,6 +219,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/capabilities", s.handleCapabilities)
+	s.mux.HandleFunc("GET /v1/relays/bootstrap", s.handleBootstrapRelays)
 	s.mux.HandleFunc("GET /v1/bootstrap/relays", s.handleBootstrapRelays)
 
 	// Auxiliary Sessions, Devices, Preferences, Push, Diagnostics (api/relaychat-services.openapi.yaml)
@@ -759,17 +771,23 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 
 	var oldSessID, familyID, userID, deviceID, famExpStr, refExpStr string
-	var sessRevoked, famRevoked, replacedBy sql.NullString
+	var sessRevoked, famRevoked, devRevoked, userDisabled, replacedBy sql.NullString
 	err = s.store.QueryRow(`
 		SELECT ss.session_id, ss.family_id, ss.user_id, ss.device_id, sf.expires_at, ss.refresh_expires_at,
-		       ss.revoked_at, sf.revoked_at, ss.replaced_by
+		       ss.revoked_at, sf.revoked_at, sd.revoked_at, su.disabled_at, ss.replaced_by
 		FROM service_sessions ss
 		JOIN service_session_families sf ON sf.family_id = ss.family_id
+		JOIN service_devices sd ON sd.user_id = ss.user_id AND sd.device_id = ss.device_id
+		JOIN service_users su ON su.user_id = ss.user_id
 		WHERE ss.refresh_token_digest = ?`,
 		refDigest[:],
-	).Scan(&oldSessID, &familyID, &userID, &deviceID, &famExpStr, &refExpStr, &sessRevoked, &famRevoked, &replacedBy)
+	).Scan(&oldSessID, &familyID, &userID, &deviceID, &famExpStr, &refExpStr, &sessRevoked, &famRevoked, &devRevoked, &userDisabled, &replacedBy)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "unknown refresh token", false)
+		return
+	}
+	if devRevoked.Valid || userDisabled.Valid {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "device or user revoked", false)
 		return
 	}
 
@@ -798,6 +816,11 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 	famExp, err := time.Parse(time.RFC3339Nano, famExpStr)
 	if err != nil || !famExp.After(now) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "session family expired", false)
+		return
+	}
+	refExp, err := time.Parse(time.RFC3339Nano, refExpStr)
+	if err != nil || !refExp.After(now) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "refresh token expired", false)
 		return
 	}
 
@@ -829,9 +852,17 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "insert rotated session failed", true)
 		return
 	}
-	if _, err := tx.Exec(`UPDATE service_sessions SET replaced_by = ?, revoked_at = ? WHERE session_id = ?`,
-		newSessID, now.Format(time.RFC3339Nano), oldSessID); err != nil {
+	res, err := tx.Exec(`UPDATE service_sessions SET replaced_by = ?, revoked_at = ? WHERE session_id = ? AND replaced_by IS NULL AND revoked_at IS NULL`,
+		newSessID, now.Format(time.RFC3339Nano), oldSessID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "mark replaced failed", true)
+		return
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		_ = tx.Rollback()
+		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
+		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
+		writeError(w, http.StatusConflict, "replay_detected", "refresh token replay revoked session family", false)
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -960,14 +991,27 @@ func (s *Server) handleRenameDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "device not found", false)
 		return
 	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "query device failed", true)
+		return
+	}
+	if revoked.Valid {
+		writeError(w, http.StatusConflict, "device_revoked", "cannot rename revoked device", false)
+		return
+	}
 	if curRev != expectedRev {
 		writeError(w, http.StatusPreconditionFailed, "stale_revision", "ETag revision mismatch", false)
 		return
 	}
 	newRev := curRev + 1
-	if _, err := s.store.Exec(`UPDATE service_devices SET label = ?, revision = ? WHERE user_id = ? AND device_id = ? AND revision = ?`,
-		strings.TrimSpace(req.Label), newRev, sess.UserID, targetID, expectedRev); err != nil {
+	res, err := s.store.Exec(`UPDATE service_devices SET label = ?, revision = ? WHERE user_id = ? AND device_id = ? AND revision = ? AND revoked_at IS NULL`,
+		strings.TrimSpace(req.Label), newRev, sess.UserID, targetID, expectedRev)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "update device failed", true)
+		return
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		writeError(w, http.StatusPreconditionFailed, "stale_revision", "ETag revision mismatch", false)
 		return
 	}
 	cTime, _ := time.Parse(time.RFC3339Nano, created)
@@ -2167,25 +2211,20 @@ func (s *Server) handleBlossomGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p := s.blobFilePath(rawParam)
-	info, err := os.Stat(p)
+	f, err := os.Open(p)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "blob not found", false)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		writeError(w, http.StatusNotFound, "not_found", "blob not found", false)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.Header().Set("ETag", `"`+rawParam+`"`)
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "read blob failed", true)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	http.ServeContent(w, r, rawParam, info.ModTime(), f)
 }
 
 func (s *Server) handleBlossomList(w http.ResponseWriter, r *http.Request) {
@@ -2307,6 +2346,10 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 // PruneExpired sweeps expired challenges, replay markers, idempotency entries, sessions, and call rooms.
 func (s *Server) PruneExpired(now time.Time) (int64, error) {
 	nowStr := now.UTC().Format(time.RFC3339Nano)
+	_, _ = s.store.Exec(
+		`UPDATE service_sessions SET replaced_by = NULL WHERE replaced_by IN (SELECT session_id FROM service_sessions WHERE refresh_expires_at <= ?)`,
+		nowStr,
+	)
 	queries := []string{
 		`DELETE FROM service_auth_challenges WHERE expires_at <= ?`,
 		`DELETE FROM service_auth_replays WHERE expires_at <= ?`,

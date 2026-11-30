@@ -261,6 +261,8 @@ struct MeshApplicationCleartext {
     pub kind: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
@@ -303,6 +305,10 @@ pub enum MeshIngestOutcome {
         outbound_frames: Vec<Vec<u8>>,
     },
     MessageReceived {
+        message: MessageViewDto,
+        relay_frames: Vec<Vec<u8>>,
+    },
+    MutationApplied {
         message: MessageViewDto,
         relay_frames: Vec<Vec<u8>>,
     },
@@ -829,6 +835,7 @@ impl MeshSubsystem {
             client_id: client_id.to_owned(),
             kind: "text".into(),
             text: text.to_owned(),
+            target_id: None,
             reply_to: reply_to.map(str::to_owned),
             expires_at_ms,
             attachment: None,
@@ -1207,12 +1214,234 @@ impl MeshSubsystem {
                 client_id: client_id.to_owned(),
                 kind: "text".into(),
                 text: text.to_owned(),
+                target_id: None,
                 reply_to: reply_to.map(str::to_owned),
                 expires_at_ms,
                 attachment: None,
             },
             None,
         )
+    }
+
+    /// Sends an authenticated control mutation (`reaction`, `edit`, or `redact`) over a private
+    /// `RelayMesh v1` `Noise_XX` session (or queues it behind an automatic Noise XX handshake).
+    pub fn send_private_mutation(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        peer_fingerprint: &str,
+        kind: &str,
+        target_id: &str,
+        text: &str,
+    ) -> Result<Vec<Vec<u8>>, EngineError> {
+        let (noise_sk, fp, noise_pub_b64, _, sign_pub_b64, name) =
+            Self::local_identity_material(store, account_id)?;
+        let peer_record =
+            Self::ensure_peer_not_quarantined_or_blocked(store, account_id, peer_fingerprint)?;
+        let mut_id = Uuid::new_v4().to_string();
+        let cleartext = MeshApplicationCleartext {
+            client_id: mut_id.clone(),
+            kind: kind.to_owned(),
+            text: text.to_owned(),
+            target_id: Some(target_id.to_owned()),
+            reply_to: None,
+            expires_at_ms: None,
+            attachment: None,
+        };
+        let ts = now_ms();
+        let mut packets_out = Vec::new();
+        let session_key = (account_id.to_owned(), peer_fingerprint.to_owned());
+        let (maybe_transport_cipher, already_handshaking): (Option<Vec<u8>>, bool) = {
+            let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+            match guard.sessions.get_mut(&session_key) {
+                Some(PeerNoiseState::Transport(transport)) => {
+                    let plain = serde_json::to_vec(&(mut_id.clone(), cleartext.clone()))
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    let mut out_buf = vec![0u8; plain.len() + 64];
+                    let len = transport
+                        .write_message(&plain, &mut out_buf)
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    out_buf.truncate(len);
+                    (Some(out_buf), false)
+                }
+                Some(PeerNoiseState::InitiatorStage1(_)) => {
+                    guard
+                        .pending_private_cleartext
+                        .entry(session_key.clone())
+                        .or_default()
+                        .push((mut_id.clone(), cleartext.clone()));
+                    (None, true)
+                }
+                None => {
+                    guard
+                        .pending_private_cleartext
+                        .entry(session_key.clone())
+                        .or_default()
+                        .push((mut_id.clone(), cleartext.clone()));
+                    (None, false)
+                }
+            }
+        };
+        if let Some(noise_cipher) = maybe_transport_cipher {
+            let _ = store.mark_mesh_seen(account_id, "relaymesh", &fp, &mut_id, 600_000);
+            let env = MeshWireEnvelope {
+                magic: "RCM1".into(),
+                version: 1,
+                plane: "relaymesh".into(),
+                kind: "noise_msg".into(),
+                envelope_id: mut_id,
+                sender_fingerprint: fp,
+                sender_noise_pub_b64: noise_pub_b64,
+                sender_sign_pub_b64: sign_pub_b64,
+                sender_name: name,
+                target_fingerprint: Some(peer_fingerprint.to_owned()),
+                channel: "direct".into(),
+                hop_ttl: DEFAULT_MESH_HOPS,
+                created_at_ms: ts,
+                payload_b64: BASE64_STD.encode(noise_cipher),
+                signature_b64: None,
+            };
+            let (pkt, _) = self.encode_and_fragment(&env)?;
+            packets_out.push(pkt);
+        } else {
+            if !already_handshaking {
+                let builder = snow::Builder::new(
+                    NOISE_PATTERN
+                        .parse()
+                        .map_err(|_| EngineError::CryptoFailure)?,
+                );
+                let mut initiator = builder
+                    .local_private_key(&noise_sk)
+                    .map_err(|_| EngineError::CryptoFailure)?
+                    .build_initiator()
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                let mut msg1 = vec![0u8; 128];
+                let len = initiator
+                    .write_message(&[], &mut msg1)
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                msg1.truncate(len);
+                {
+                    let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    guard.sessions.insert(
+                        session_key,
+                        PeerNoiseState::InitiatorStage1(Box::new(initiator)),
+                    );
+                }
+                let hs_id = Uuid::new_v4().to_string();
+                let _ = store.mark_mesh_seen(account_id, "relaymesh", &fp, &hs_id, 60_000);
+                let env = MeshWireEnvelope {
+                    magic: "RCM1".into(),
+                    version: 1,
+                    plane: "relaymesh".into(),
+                    kind: "noise_xx_1".into(),
+                    envelope_id: hs_id,
+                    sender_fingerprint: fp.clone(),
+                    sender_noise_pub_b64: noise_pub_b64.clone(),
+                    sender_sign_pub_b64: sign_pub_b64.clone(),
+                    sender_name: name.clone(),
+                    target_fingerprint: Some(peer_fingerprint.to_owned()),
+                    channel: "direct".into(),
+                    hop_ttl: DEFAULT_MESH_HOPS,
+                    created_at_ms: ts,
+                    payload_b64: BASE64_STD.encode(msg1),
+                    signature_b64: None,
+                };
+                let (pkt, _) = self.encode_and_fragment(&env)?;
+                packets_out.push(pkt);
+            }
+            if self.is_courier_enabled(store, account_id)
+                && let Some(ref peer) = peer_record
+                && let Some(peer_noise_pub) = parse_peer_noise_pub(&peer.external_id)
+            {
+                let sealed = seal_courier_box(
+                    &noise_sk,
+                    &peer_noise_pub,
+                    peer_fingerprint,
+                    &serde_json::to_vec(&(mut_id.clone(), cleartext))
+                        .map_err(|_| EngineError::CryptoFailure)?,
+                )?;
+                let courier_env = MeshWireEnvelope {
+                    magic: "RCM1".into(),
+                    version: 1,
+                    plane: "relaymesh".into(),
+                    kind: "courier".into(),
+                    envelope_id: mut_id.clone(),
+                    sender_fingerprint: fp,
+                    sender_noise_pub_b64: noise_pub_b64,
+                    sender_sign_pub_b64: sign_pub_b64,
+                    sender_name: name,
+                    target_fingerprint: Some(peer_fingerprint.to_owned()),
+                    channel: "courier".into(),
+                    hop_ttl: DEFAULT_MESH_HOPS,
+                    created_at_ms: ts,
+                    payload_b64: BASE64_STD.encode(&sealed),
+                    signature_b64: None,
+                };
+                let (courier_pkt, _) = self.encode_and_fragment(&courier_env)?;
+                let routing_tag = &sha256_bytes(peer_fingerprint.as_bytes())[..8];
+                let _ = store.store_mesh_courier(
+                    account_id,
+                    "relaymesh",
+                    &mut_id,
+                    routing_tag,
+                    &courier_pkt,
+                    4,
+                    3_600_000,
+                );
+                packets_out.push(courier_pkt);
+            }
+        }
+        Ok(packets_out)
+    }
+
+    /// Sends an Ed25519-signed control mutation (`reaction`, `edit`, or `redact`) to a public
+    /// `RelayMesh v1` channel (`channel:<name>`).
+    pub fn send_public_mutation(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        channel: &str,
+        kind: &str,
+        target_id: &str,
+        text: &str,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), EngineError> {
+        let (_, fp, noise_pub_b64, sign_sk, sign_pub_b64, name) =
+            Self::local_identity_material(store, account_id)?;
+        let env_id = Uuid::new_v4().to_string();
+        let cleartext = MeshApplicationCleartext {
+            client_id: env_id.clone(),
+            kind: kind.to_owned(),
+            text: text.to_owned(),
+            target_id: Some(target_id.to_owned()),
+            reply_to: None,
+            expires_at_ms: None,
+            attachment: None,
+        };
+        let payload_bytes =
+            serde_json::to_vec(&cleartext).map_err(|_| EngineError::CryptoFailure)?;
+        let payload_b64 = BASE64_STD.encode(&payload_bytes);
+        let ts = now_ms();
+        let sig_input = format!("public:{env_id}:{fp}:{channel}:{ts}:{payload_b64}");
+        let sig = sign_ed25519_detached(&sign_sk, sig_input.as_bytes());
+        let _ = store.mark_mesh_seen(account_id, "relaymesh", &fp, &env_id, 600_000);
+        let env = MeshWireEnvelope {
+            magic: "RCM1".into(),
+            version: 1,
+            plane: "relaymesh".into(),
+            kind: "public_msg".into(),
+            envelope_id: env_id,
+            sender_fingerprint: fp,
+            sender_noise_pub_b64: noise_pub_b64,
+            sender_sign_pub_b64: sign_pub_b64,
+            sender_name: name,
+            target_fingerprint: None,
+            channel: channel.to_owned(),
+            hop_ttl: DEFAULT_MESH_HOPS,
+            created_at_ms: ts,
+            payload_b64,
+            signature_b64: Some(BASE64_STD.encode(sig)),
+        };
+        self.encode_and_fragment(&env)
     }
 
     /// Sends an offline small file or push-to-talk voice note (`<= 48 KiB`) encrypted end-to-end
@@ -1257,6 +1486,7 @@ impl MeshSubsystem {
                 client_id: client_id.to_owned(),
                 kind: msg_kind.to_owned(),
                 text: display_text,
+                target_id: None,
                 reply_to: reply_to.map(str::to_owned),
                 expires_at_ms,
                 attachment: Some(inline),
@@ -1732,6 +1962,50 @@ impl MeshSubsystem {
                     "public",
                     &format!("#{}", env.channel),
                 )?;
+                if matches!(cleartext.kind.as_str(), "reaction" | "edit" | "redact") {
+                    let target = cleartext
+                        .target_id
+                        .as_deref()
+                        .or(cleartext.reply_to.as_deref())
+                        .unwrap_or("");
+                    let mutated = match cleartext.kind.as_str() {
+                        "reaction" if !target.is_empty() && !cleartext.text.is_empty() => store
+                            .apply_reaction(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                                &cleartext.text,
+                            )?,
+                        "edit" if !target.is_empty() => store
+                            .edit_message(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                                &cleartext.text,
+                            )
+                            .ok(),
+                        "redact" if !target.is_empty() => store
+                            .redact_message(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                            )
+                            .ok(),
+                        _ => None,
+                    };
+                    return match mutated {
+                        Some(message) => Ok(MeshIngestOutcome::MutationApplied {
+                            message,
+                            relay_frames: relay_packets,
+                        }),
+                        None => Ok(MeshIngestOutcome::ForwardedOnly {
+                            relay_frames: relay_packets,
+                        }),
+                    };
+                }
                 let msg = store.insert_or_get_message(
                     account_id,
                     "relaymesh",
@@ -1981,6 +2255,50 @@ impl MeshSubsystem {
                     "private",
                     &title,
                 )?;
+                if matches!(clear.kind.as_str(), "reaction" | "edit" | "redact") {
+                    let target = clear
+                        .target_id
+                        .as_deref()
+                        .or(clear.reply_to.as_deref())
+                        .unwrap_or("");
+                    let mutated = match clear.kind.as_str() {
+                        "reaction" if !target.is_empty() && !clear.text.is_empty() => store
+                            .apply_reaction(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                                &clear.text,
+                            )?,
+                        "edit" if !target.is_empty() => store
+                            .edit_message(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                                &clear.text,
+                            )
+                            .ok(),
+                        "redact" if !target.is_empty() => store
+                            .redact_message(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                            )
+                            .ok(),
+                        _ => None,
+                    };
+                    return match mutated {
+                        Some(message) => Ok(MeshIngestOutcome::MutationApplied {
+                            message,
+                            relay_frames: relay_packets,
+                        }),
+                        None => Ok(MeshIngestOutcome::ForwardedOnly {
+                            relay_frames: relay_packets,
+                        }),
+                    };
+                }
                 let mut msg = store.insert_or_get_message(
                     account_id,
                     "relaymesh",
@@ -2085,16 +2403,18 @@ impl MeshSubsystem {
                     out.truncate(n);
                     String::from_utf8(out).map_err(|_| EngineError::InvalidRequest)?
                 };
-                let _ = store.record_receipt(
-                    account_id,
-                    "relaymesh",
-                    &acked_id,
-                    &env.sender_fingerprint,
-                    receipt_kind,
-                    "noise",
-                );
+                let resolved_id = store
+                    .record_receipt(
+                        account_id,
+                        "relaymesh",
+                        &acked_id,
+                        &env.sender_fingerprint,
+                        receipt_kind,
+                        "noise",
+                    )?
+                    .unwrap_or(acked_id);
                 Ok(MeshIngestOutcome::AckReceived {
-                    message_id: acked_id,
+                    message_id: resolved_id,
                     peer_fingerprint: env.sender_fingerprint,
                     kind: receipt_kind.to_owned(),
                 })
@@ -2120,6 +2440,48 @@ impl MeshSubsystem {
                     "private",
                     &title,
                 )?;
+                if matches!(clear.kind.as_str(), "reaction" | "edit" | "redact") {
+                    let target = clear
+                        .target_id
+                        .as_deref()
+                        .or(clear.reply_to.as_deref())
+                        .unwrap_or("");
+                    let mutated = match clear.kind.as_str() {
+                        "reaction" if !target.is_empty() && !clear.text.is_empty() => store
+                            .apply_reaction(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                                &clear.text,
+                            )?,
+                        "edit" if !target.is_empty() => store
+                            .edit_message(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                                &clear.text,
+                            )
+                            .ok(),
+                        "redact" if !target.is_empty() => store
+                            .redact_message(
+                                account_id,
+                                &conv.conversation_id,
+                                target,
+                                &env.sender_fingerprint,
+                            )
+                            .ok(),
+                        _ => None,
+                    };
+                    return match mutated {
+                        Some(message) => Ok(MeshIngestOutcome::MutationApplied {
+                            message,
+                            relay_frames: Vec::new(),
+                        }),
+                        None => Ok(MeshIngestOutcome::DuplicateOrIgnored),
+                    };
+                }
                 let mut msg = store.insert_or_get_message(
                     account_id,
                     "relaymesh",

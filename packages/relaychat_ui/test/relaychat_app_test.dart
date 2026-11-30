@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -488,4 +489,271 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'v4 UI: NIP-28 channel join, reply quote preview, and outbox retry + live read receipt',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gateway = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Sovereign V4',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('onboarding-submit-button')),
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // 1. Join existing NIP-28 channel by 64-hex channel ID via dialog
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('NIP-28 公共频道').last);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('new-conv-invitees')), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Global Relay Room',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        'e' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+      expect(find.text('Global Relay Room'), findsWidgets);
+
+      // 2. Create NIP-17 DM, queue offline message, flush via retry chip, reply with quote, and verify live ✓✓ read receipt
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Peer V4',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        'f' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      final peerConv = (await gateway.listConversations(
+        accountId: (await gateway.listAccounts()).first.accountId,
+        sessionGeneration:
+            (await gateway.listAccounts()).first.sessionGeneration,
+      )).firstWhere((c) => c.title == 'Peer V4');
+
+      gateway.simulateOfflineQueue = true;
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        'First root message',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('inbox-flush-outbox-btn')), findsOneWidget);
+      expect(find.byKey(const Key('retry-outbox-msg-1')), findsOneWidget);
+
+      gateway.simulateOfflineQueue = false;
+      await tester.tap(find.byKey(const Key('retry-outbox-msg-1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('inbox-flush-outbox-btn')), findsNothing);
+      expect(find.textContaining('✓ 状态: accepted'), findsOneWidget);
+
+      // Reply to root message and verify quoted text preview renders inside bubble
+      await tester.tap(find.byKey(const Key('msg-menu-msg-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('回复').last);
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        'Threaded child reply',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('reply-quote-msg-2')), findsOneWidget);
+      expect(find.textContaining('引用 我：First root message'), findsOneWidget);
+
+      // Live peer read receipt updates bubble badge to ✓✓ 已读
+      final acct = (await gateway.listAccounts()).first;
+      gateway.simulatePeerReadReceipt(
+        accountId: acct.accountId,
+        conversationId: peerConv.conversationId,
+        messageId: 'msg-1',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('✓✓ 已读 · 状态: read'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  test('v4 Host Bridges: BLE RSSI + non-reentrant GATT pump, Biometric savePin, and CallKit answer/mute/end EventChannel', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final bleCalls = <MethodCall>[];
+    final bioCalls = <MethodCall>[];
+    final callkitCalls = <MethodCall>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    MockStreamHandlerEventSink? bleEventSink;
+    MockStreamHandlerEventSink? callkitEventSink;
+
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('io.relaychat.mesh/ble'),
+      (call) async {
+        bleCalls.add(call);
+        if (call.method == 'getStatus') {
+          return <String, dynamic>{'enabled': true, 'mode': 'foreground'};
+        }
+        return null;
+      },
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('io.relaychat.security/biometrics'),
+      (call) async {
+        bioCalls.add(call);
+        if (call.method == 'savePin') return true;
+        if (call.method == 'unlockPin') return '1357';
+        return null;
+      },
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('io.relaychat.rtc/callkit'),
+      (call) async {
+        callkitCalls.add(call);
+        return null;
+      },
+    );
+    messenger.setMockStreamHandler(
+      const EventChannel('io.relaychat.mesh/ble_frames'),
+      MockStreamHandler.inline(
+        onListen: (args, events) {
+          bleEventSink = events;
+        },
+      ),
+    );
+    messenger.setMockStreamHandler(
+      const EventChannel('io.relaychat.rtc/callkit_events'),
+      MockStreamHandler.inline(
+        onListen: (args, events) {
+          callkitEventSink = events;
+        },
+      ),
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('io.relaychat.mesh/ble'),
+        null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('io.relaychat.security/biometrics'),
+        null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('io.relaychat.rtc/callkit'),
+        null,
+      );
+      messenger.setMockStreamHandler(
+        const EventChannel('io.relaychat.mesh/ble_frames'),
+        null,
+      );
+      messenger.setMockStreamHandler(
+        const EventChannel('io.relaychat.rtc/callkit_events'),
+        null,
+      );
+    });
+
+    final hostGw = InMemoryMultiPlaneGateway();
+    final hostCtrl = RelayChatController(hostGw);
+    await hostCtrl.initialize();
+    await hostCtrl.createNostrAccount(displayName: 'HostBridgeUser');
+    final hostConv = await hostCtrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'Caller',
+      invitees: ['9' * 64],
+    );
+    final hostStore = RelayChatStore(
+      hostCtrl,
+      bleBridge: RelayMeshBleHostBridge(hostCtrl, mobilePlatformOverride: true),
+      mediaBridge: RelayChatMediaHostBridge(mobileHostOverride: true),
+    );
+
+    await hostStore.setMeshMode('foreground');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    bleEventSink?.success(<String, dynamic>{
+      'source_tag': 'AA:BB:CC:DD:EE:FF',
+      'frame_b64': 'UkNNMQ==',
+      'rssi': -58,
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(bleCalls.any((c) => c.method == 'startMesh'), isTrue);
+    expect(hostStore.bleBridge.peerRssi['AA:BB:CC:DD:EE:FF'], -58);
+    final radioStatus = await hostStore.bleBridge.getBleRadioStatus();
+    expect(radioStatus?['enabled'], isTrue);
+
+    final savedBio = await hostStore.mediaBridge.saveBiometricPin(
+      accountId: hostCtrl.activeAccount!.accountId,
+      pin: '1357',
+    );
+    expect(savedBio, isTrue);
+    expect(bioCalls.any((c) => c.method == 'savePin'), isTrue);
+
+    // Emit incoming call -> verify CallKit reportIncomingCall -> emit OS CallKit 'answer', 'mute', 'end'
+    hostGw.emitTestEvent(
+      BridgeEvent(
+        accountId: hostCtrl.activeAccount!.accountId,
+        sessionGeneration: hostCtrl.activeAccount!.sessionGeneration,
+        sequence: 120,
+        type: 'callInviteReceived',
+        payload: {
+          'call_id': 'call-os-1',
+          'conversation_id': hostConv!.conversationId,
+          'sender_pubkey': '9' * 64,
+          'video': false,
+          'invitation_capability': 'cap-os-1',
+        },
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(callkitCalls.any((c) => c.method == 'reportIncomingCall'), isTrue);
+
+    callkitEventSink?.success(<String, dynamic>{
+      'action': 'answer',
+      'call_id': 'call-os-1',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(hostCtrl.activeCall?.callId, 'call-os-1');
+    expect(hostCtrl.incomingCall, isNull);
+
+    callkitEventSink?.success(<String, dynamic>{
+      'action': 'mute',
+      'call_id': 'call-os-1',
+      'muted': true,
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(hostCtrl.activeCall?.muted, isTrue);
+
+    callkitEventSink?.success(<String, dynamic>{
+      'action': 'end',
+      'call_id': 'call-os-1',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(hostCtrl.activeCall, isNull);
+
+    await hostStore.bleBridge.stop();
+    hostStore.dispose();
+    await hostCtrl.dispose();
+    await hostGw.close();
+  });
 }

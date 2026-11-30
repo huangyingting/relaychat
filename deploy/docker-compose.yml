@@ -37,6 +37,7 @@ services:
       RELAYCHATD_RELAYS: "${RELAYCHATD_RELAYS:-wss://relay.damus.io,wss://nos.lol}"
       RELAYCHATD_RATE_LIMIT_RPS: "${RELAYCHATD_RATE_LIMIT_RPS:-200}"
       RELAYCHATD_RATE_LIMIT_BURST: "${RELAYCHATD_RATE_LIMIT_BURST:-400}"
+      RELAYCHATD_TRUST_PROXY_HEADERS: "${RELAYCHATD_TRUST_PROXY_HEADERS:-false}"
     volumes:
       - relaychat_blobs:/var/lib/relaychatd/blobs
 

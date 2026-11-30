@@ -8,7 +8,7 @@
     "session_generation": "positive integer checked before and after asynchronous work",
     "bootstrap_commands": ["accounts.list", "accounts.createNostr", "accounts.createLocal", "accounts.importSecurely"],
     "bootstrap_rule": "bootstrap requests use request_id without an account; all resulting handles are account-scoped",
-    "errors": ["session_required","session_changed","unsupported_capability","permission_required","invalid_peer","identity_changed","crypto_failure","payload_too_large","delivery_uncertain","rate_limited","cancelled","expired"]
+    "errors": ["session_required","session_changed","unsupported_capability","permission_required","invalid_peer","identity_changed","crypto_failure","payload_too_large","delivery_uncertain","idempotency_conflict","rate_limited","cancelled","expired"]
   },
   "types": {
     "AccountRef": {"required":["account_id","kind","session_generation"],"kind":["nostr","local"]},
@@ -39,12 +39,15 @@
     {"id":"conversations.modifyMembership","plane":"marmot","request":["conversation_id","peer","action"],"response":"Operation"},
     {"id":"devices.revokeLocal","plane":"marmot","request":["device_id"],"response":"void"},
     {"id":"timeline.page","plane":"all","request":["conversation_id","cursor","limit"],"response":"TimelinePage"},
-    {"id":"messages.sendText","plane":"all","request":["conversation_id","client_id","text","expires_in_ms"],"response":"Operation"},
+    {"id":"messages.sendText","plane":"all","request":["conversation_id","client_id","text","expires_in_ms","reply_to_message_id"],"response":"Operation"},
     {"id":"messages.search","plane":"all","request":["query","limit"],"response":"MessageView[]"},
-    {"id":"messages.react","plane":"online","request":["conversation_id","target_event_id","reaction"],"response":"Operation"},
-    {"id":"messages.edit","plane":"online","request":["conversation_id","target_event_id","replacement_text"],"response":"Operation"},
-    {"id":"messages.redact","plane":"online","request":["conversation_id","target_event_id"],"response":"Operation"},
+    {"id":"messages.react","plane":"all","request":["conversation_id","target_event_id","reaction"],"response":"Operation"},
+    {"id":"messages.edit","plane":"all","request":["conversation_id","target_event_id","replacement_text"],"response":"Operation"},
+    {"id":"messages.redact","plane":"all","request":["conversation_id","target_event_id"],"response":"Operation"},
     {"id":"messages.markRead","plane":"all","request":["conversation_id","message_id"],"response":"void"},
+    {"id":"outbox.flush","plane":"all","request":[],"response":"object"},
+    {"id":"services.wakePush","plane":"online","request":["recipient_nostr_public_key","hint"],"response":"object"},
+    {"id":"services.bootstrapRelays","plane":"nostr","request":["service_base_url"],"response":"string[]"},
     {"id":"attachments.send","plane":"all","request":["conversation_id","client_id","local_file_handle","expires_in_ms"],"response":"Operation"},
     {"id":"attachments.sendVoiceNote","plane":"all","request":["conversation_id","client_id","pcm_base64","sample_rate_hz","duration_ms","expires_in_ms"],"response":"Operation"},
     {"id":"attachments.download","plane":"all","request":["attachment_id"],"response":"native-encrypted-cache-handle"},

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import '../relaychat_core.dart' show MessagingException, MessagingFailure;
 import 'engine_gateway.dart';
 import 'models.dart';
 
@@ -62,7 +63,10 @@ class RelayChatController {
   List<PairedDeviceSummary> _serviceDevices = const [];
   String? _lastDevicePairingToken;
   SyncedPreferences? _syncedPreferences;
+  OutboxFlushResult? _lastOutboxFlush;
   final Set<String> _publicBroadcastConsentedAccounts = <String>{};
+  bool _eventRefreshRunning = false;
+  bool _eventRefreshPending = false;
 
   String? _statusMessage;
   String? _errorMessage;
@@ -91,6 +95,24 @@ class RelayChatController {
   List<PairedDeviceSummary> get serviceDevices => _serviceDevices;
   String? get lastDevicePairingToken => _lastDevicePairingToken;
   SyncedPreferences? get syncedPreferences => _syncedPreferences;
+  OutboxFlushResult? get lastOutboxFlush => _lastOutboxFlush;
+  int get pendingOutboxCount {
+    final myId = _activeAccount?.primaryExternalId ?? '';
+    if (myId.isEmpty) return 0;
+    var count = 0;
+    for (final list in _timelines.values) {
+      for (final msg in list) {
+        if (msg.senderExternalId == myId &&
+            (msg.deliveryState == 'queued' ||
+                msg.deliveryState == 'uncertain' ||
+                msg.deliveryState == 'failed')) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
   bool get hasAcceptedPublicBroadcastConsent =>
       _activeAccount != null &&
       _publicBroadcastConsentedAccounts.contains(_activeAccount!.accountId);
@@ -813,6 +835,26 @@ class RelayChatController {
         conversationId: conversationId,
         video: video,
       );
+      if (acct.isNostr && _endpoints.serviceUrl.trim().isNotEmpty) {
+        final myId = acct.primaryExternalId;
+        final recipients = (_members[conversationId] ?? const [])
+            .map((m) => m.externalId)
+            .where((id) => id.length == 64 && id != myId)
+            .toSet()
+            .toList(growable: false);
+        if (recipients.isNotEmpty) {
+          unawaited(
+            gateway
+                .triggerWakePush(
+                  accountId: acct.accountId,
+                  sessionGeneration: acct.sessionGeneration,
+                  recipients: recipients,
+                  reason: video ? 'incoming_video_call' : 'incoming_audio_call',
+                )
+                .catchError((Object _) => <String, dynamic>{}),
+          );
+        }
+      }
       if (_isCurrentSession(acct)) {
         await _refreshSnapshotFor(acct);
       }
@@ -843,15 +885,18 @@ class RelayChatController {
     return session;
   }
 
-  Future<void> toggleCallMute(CallSessionView call) async {
+  Future<void> toggleCallMute(CallSessionView call) =>
+      setCallMuteExplicit(call.callId, !call.muted);
+
+  Future<void> setCallMuteExplicit(String callId, bool muted) async {
     final acct = _activeAccount;
     if (acct == null) return;
     await _runGuarded(() async {
       await gateway.setCallMute(
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
-        callId: call.callId,
-        muted: !call.muted,
+        callId: callId,
+        muted: muted,
       );
       if (_isCurrentSession(acct)) await _refreshSnapshotFor(acct);
     });
@@ -1433,6 +1478,52 @@ class RelayChatController {
     });
   }
 
+  Future<OutboxFlushResult?> flushPendingOutbox() async {
+    final acct = _activeAccount;
+    if (acct == null) return null;
+    OutboxFlushResult? res;
+    await _runGuarded(() async {
+      res = await gateway.flushOutbox(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      if (_isCurrentSession(acct)) {
+        _lastOutboxFlush = res;
+        await _refreshSnapshotFor(acct);
+        if (_selectedConversationId != null) {
+          await _loadConversationDetails(acct, _selectedConversationId!);
+        }
+        _statusMessage =
+            '已重发离线待发队列：成功 ${res!.flushed} 条，剩余 ${res!.remaining} 条';
+      }
+    });
+    return res;
+  }
+
+  Future<int> sendWakePush({
+    required List<String> recipients,
+    String? reason,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || recipients.isEmpty) return 0;
+    var notified = 0;
+    await _runGuarded(() async {
+      final res = await gateway.triggerWakePush(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        recipients: recipients,
+        reason: reason,
+      );
+      notified = (res['notified_devices'] ?? res['woken'] ?? 0 as num) is num
+          ? ((res['notified_devices'] ?? res['woken'] ?? 0) as num).toInt()
+          : 0;
+      if (_isCurrentSession(acct)) {
+        _statusMessage = '已发送零明文后台唤醒推送 ($notified 台设备)';
+      }
+    });
+    return notified;
+  }
+
   Future<void> refreshAll() async {
     final acct = _activeAccount;
     if (acct == null) return;
@@ -1559,18 +1650,32 @@ class RelayChatController {
     } else if (event.type == 'identityChanged') {
       _statusMessage = '安全告警：检测到近场节点身份密钥变更，已自动隔离，请重新扫码核验！';
     }
+    _scheduleCoalescedEventRefresh();
+  }
+
+  void _scheduleCoalescedEventRefresh() {
+    if (_eventRefreshRunning) {
+      _eventRefreshPending = true;
+      return;
+    }
+    _eventRefreshRunning = true;
     unawaited(() async {
       try {
-        if (!acct.locked) {
-          await _refreshSnapshotFor(acct);
+        do {
+          _eventRefreshPending = false;
+          final current = _activeAccount;
+          if (current == null || _disposed || current.locked) break;
+          await _refreshSnapshotFor(current);
           final selected = _selectedConversationId;
-          if (selected != null) {
-            await _loadConversationDetails(acct, selected);
+          if (selected != null && _isCurrentSession(current)) {
+            await _loadConversationDetails(current, selected);
           }
-        }
-        _notify();
+          _notify();
+        } while (_eventRefreshPending && !_disposed);
       } catch (_) {
         // Ignore transient races if session closed concurrently.
+      } finally {
+        _eventRefreshRunning = false;
       }
     }());
   }
@@ -1617,6 +1722,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       const SyncedPreferences(revision: 1, preferences: {});
   MeshStatus _meshStatus = const MeshStatus();
   final _calls = <String, CallSessionView>{};
+  final List<List<String>> wakePushLog = <List<String>>[];
+  bool simulateOfflineQueue = false;
   int _seq = 1;
 
   @override
@@ -2060,30 +2167,85 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     int? expiresInMs,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
-    final now = DateTime.now().millisecondsSinceEpoch;
     final list = _messages.putIfAbsent(conversationId, () => []);
+    for (final existing in list) {
+      if (existing.clientId == clientId && clientId.isNotEmpty) {
+        if (existing.decryptedBody == text && existing.replyToId == replyTo) {
+          return OperationReceipt(
+            operationId: 'op-${existing.messageId}',
+            clientId: clientId,
+            state: existing.deliveryState,
+            messageId: existing.messageId,
+          );
+        }
+        throw const MessagingException(MessagingFailure.idempotencyConflict);
+      }
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final conv = (_conversations[accountId] ?? const [])
+        .where((c) => c.conversationId == conversationId)
+        .firstOrNull;
+    final state = simulateOfflineQueue ? 'queued' : 'accepted';
     final msg = MessageItem(
       messageId: 'msg-${list.length + 1}',
       conversationId: conversationId,
-      plane: 'nostr',
+      plane: conv?.plane ?? 'nostr',
+      providerEventId: 'evt-${list.length + 1}',
       clientId: clientId,
       senderExternalId: acct.primaryExternalId,
       kind: 'text',
       createdAtMs: now,
       expiresAtMs: expiresInMs != null ? now + expiresInMs : null,
       contentState: 'decrypted',
-      deliveryState: 'accepted',
+      deliveryState: state,
       decryptedBody: text,
       replyToId: replyTo,
     );
     list.add(msg);
-    _emit(acct, 'messageUpserted', {'conversation_id': conversationId});
+    _emit(acct, 'timelineChanged', {'conversation_id': conversationId});
     return OperationReceipt(
       operationId: 'op-${msg.messageId}',
       clientId: clientId,
-      state: 'accepted',
+      state: state,
       messageId: msg.messageId,
     );
+  }
+
+  void simulatePeerReadReceipt({
+    required String accountId,
+    required String conversationId,
+    required String messageId,
+  }) {
+    final acct = _accounts[accountId];
+    if (acct == null) return;
+    final list = _messages[conversationId];
+    if (list == null) return;
+    final idx = list.indexWhere((m) => m.messageId == messageId);
+    if (idx == -1) return;
+    final old = list[idx];
+    list[idx] = MessageItem(
+      messageId: old.messageId,
+      conversationId: old.conversationId,
+      plane: old.plane,
+      providerEventId: old.providerEventId,
+      clientId: old.clientId,
+      senderExternalId: old.senderExternalId,
+      kind: old.kind,
+      createdAtMs: old.createdAtMs,
+      expiresAtMs: old.expiresAtMs,
+      contentState: old.contentState,
+      deliveryState: 'read',
+      decryptedBody: old.decryptedBody,
+      replyToId: old.replyToId,
+      reactions: old.reactions,
+      edited: old.edited,
+      attachments: old.attachments,
+    );
+    _emit(acct, 'timelineChanged', {
+      'conversation_id': conversationId,
+      'message_id': messageId,
+      'delivery_state': 'read',
+    });
   }
 
   @override
@@ -3182,6 +3344,77 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   }) async {
     _requireAccount(accountId, sessionGeneration);
     return {'accepted': true, 'bundle_id': 'diag-${_seq++}'};
+  }
+
+  @override
+  Future<OutboxFlushResult> flushOutbox({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    if (simulateOfflineQueue) {
+      var rem = 0;
+      for (final list in _messages.values) {
+        rem += list
+            .where((m) =>
+                m.deliveryState == 'queued' ||
+                m.deliveryState == 'uncertain' ||
+                m.deliveryState == 'failed')
+            .length;
+      }
+      return OutboxFlushResult(flushed: 0, failed: rem, remaining: rem);
+    }
+    var flushed = 0;
+    for (final entry in _messages.entries) {
+      final list = entry.value;
+      var touched = false;
+      for (var i = 0; i < list.length; i++) {
+        final m = list[i];
+        if (m.deliveryState == 'queued' ||
+            m.deliveryState == 'uncertain' ||
+            m.deliveryState == 'failed') {
+          list[i] = MessageItem(
+            messageId: m.messageId,
+            conversationId: m.conversationId,
+            plane: m.plane,
+            providerEventId: m.providerEventId,
+            clientId: m.clientId,
+            senderExternalId: m.senderExternalId,
+            kind: m.kind,
+            createdAtMs: m.createdAtMs,
+            expiresAtMs: m.expiresAtMs,
+            contentState: m.contentState,
+            deliveryState: 'accepted',
+            decryptedBody: m.decryptedBody,
+            replyToId: m.replyToId,
+            reactions: m.reactions,
+            edited: m.edited,
+            attachments: m.attachments,
+          );
+          flushed++;
+          touched = true;
+        }
+      }
+      if (touched) {
+        _emit(acct, 'timelineChanged', {'conversation_id': entry.key});
+      }
+    }
+    return OutboxFlushResult(flushed: flushed, failed: 0, remaining: 0);
+  }
+
+  @override
+  Future<Map<String, dynamic>> triggerWakePush({
+    required String accountId,
+    required int sessionGeneration,
+    required List<String> recipients,
+    String? reason,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    wakePushLog.add(List<String>.unmodifiable(recipients));
+    return {
+      'notified_devices': recipients.length,
+      if (reason != null) 'reason': reason,
+    };
   }
 
   @override

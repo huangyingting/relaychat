@@ -10,6 +10,8 @@ import UIKit
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
+        GeneratedPluginRegistrant.register(with: self)
+        let ok = super.application(application, didFinishLaunchingWithOptions: launchOptions)
         if let controller = window?.rootViewController as? FlutterViewController {
             blePlugin = RelayMeshBlePlugin.register(with: controller.binaryMessenger)
             hostPlugin = RelayChatHostPlugin.register(
@@ -17,7 +19,6 @@ import UIKit
                 rootController: controller
             )
         }
-        GeneratedPluginRegistrant.register(with: self)
-        return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+        return ok
     }
 }

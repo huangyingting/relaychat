@@ -25,7 +25,8 @@ ENV RELAYCHATD_LISTEN="0.0.0.0:8787" \
     RELAYCHATD_DB="/var/lib/relaychatd/relaychatd.sqlite3" \
     RELAYCHATD_BLOBS="/var/lib/relaychatd/blobs" \
     RELAYCHATD_RATE_LIMIT_RPS="200" \
-    RELAYCHATD_RATE_LIMIT_BURST="400"
+    RELAYCHATD_RATE_LIMIT_BURST="400" \
+    RELAYCHATD_TRUST_PROXY_HEADERS="false"
 
 VOLUME ["/var/lib/relaychatd"]
 EXPOSE 8787

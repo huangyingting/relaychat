@@ -514,5 +514,17 @@ abstract interface class RelayChatEngineGateway {
     List<String> entries = const [],
   });
 
+  Future<OutboxFlushResult> flushOutbox({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<Map<String, dynamic>> triggerWakePush({
+    required String accountId,
+    required int sessionGeneration,
+    required List<String> recipients,
+    String? reason,
+  });
+
   Future<void> close();
 }

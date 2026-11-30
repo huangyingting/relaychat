@@ -249,6 +249,7 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 1100));
     final purged = await c1.sweepExpiredMessages();
     expect(purged, greaterThanOrEqualTo(1));
+    c1.setDisappearingTtlMs(null);
 
     await c1.archiveConversation(meshDm.conversationId, archived: true);
     expect(
@@ -279,5 +280,68 @@ void main() {
         isTrue,
       );
     }
+
+    // 6. v4 FFI: NIP-28 public channel (kind 40/42) live sync, outbox_flush, and idempotency_conflict
+    final ch1 = await c1.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'public',
+      kind: 'channel',
+      title: 'Sovereign Dev Room',
+    );
+    expect(ch1, isNotNull);
+    expect(ch1!.externalId.length, 64);
+
+    final ch2 = await c2.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'public',
+      kind: 'channel',
+      invitees: [ch1.externalId],
+    );
+    expect(ch2, isNotNull);
+    expect(ch2!.externalId, ch1.externalId);
+
+    c1.acceptPublicBroadcastConsent();
+    await c1.selectConversation(ch1.conversationId);
+    await c1.sendComposerText('Hello NIP-28 kind 42 over WorkerIsolate!');
+
+    await Future<void>(() async {
+      while (true) {
+        await c2.selectConversation(ch2.conversationId);
+        if (c2.timelineFor(ch2.conversationId).any((m) =>
+            m.decryptedBody == 'Hello NIP-28 kind 42 over WorkerIsolate!')) {
+          return;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }).timeout(const Duration(seconds: 6));
+
+    final acct1 = c1.activeAccount!;
+    await gw1.sendTextMessage(
+      accountId: acct1.accountId,
+      sessionGeneration: acct1.sessionGeneration,
+      conversationId: ch1.conversationId,
+      clientId: 'cid-ffi-v4-idem',
+      text: 'Idempotent FFI check',
+    );
+    await expectLater(
+      gw1.sendTextMessage(
+        accountId: acct1.accountId,
+        sessionGeneration: acct1.sessionGeneration,
+        conversationId: ch1.conversationId,
+        clientId: 'cid-ffi-v4-idem',
+        text: 'Different FFI text!',
+      ),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'failure',
+          MessagingFailure.idempotencyConflict,
+        ),
+      ),
+    );
+
+    final flushRes = await c1.flushPendingOutbox();
+    expect(flushRes, isNotNull);
+    expect(flushRes!.remaining, 0);
   });
 }

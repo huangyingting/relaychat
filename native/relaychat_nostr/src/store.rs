@@ -1894,7 +1894,8 @@ impl ClientStore {
                 "SELECT message_id, body_cipher FROM messages
                  WHERE account_id = ?1 AND conversation_id = ?2
                    AND content_state = 'available'
-                   AND (message_id = ?3 OR provider_event_id = ?3)",
+                   AND (message_id = ?3 OR provider_event_id = ?3 OR client_id = ?3)
+                 LIMIT 1",
                 params![account_id, conversation_id, target_id_or_event],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1945,7 +1946,8 @@ impl ClientStore {
                 "SELECT message_id, body_cipher FROM messages
                  WHERE account_id = ?1 AND conversation_id = ?2
                    AND sender_external_id = ?3 AND content_state = 'available'
-                   AND (message_id = ?4 OR provider_event_id = ?4)",
+                   AND (message_id = ?4 OR provider_event_id = ?4 OR client_id = ?4)
+                 LIMIT 1",
                 params![
                     account_id,
                     conversation_id,
@@ -1988,14 +1990,17 @@ impl ClientStore {
         target_id_or_event: &str,
         sender_external_id: &str,
     ) -> Result<MessageViewDto, EngineError> {
-        let message_id: String = {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let (message_id, cache_paths): (String, Vec<String>) = {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
             let mid: String = conn
                 .query_row(
                     "SELECT message_id FROM messages
                      WHERE account_id = ?1 AND conversation_id = ?2
                        AND sender_external_id = ?3
-                       AND (message_id = ?4 OR provider_event_id = ?4)",
+                       AND (message_id = ?4 OR provider_event_id = ?4 OR client_id = ?4)
+                     LIMIT 1",
                     params![
                         account_id,
                         conversation_id,
@@ -2007,15 +2012,155 @@ impl ClientStore {
                 .optional()
                 .map_err(|_| EngineError::CryptoFailure)?
                 .ok_or(EngineError::InvalidRequest)?;
+            let mut paths = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT attachment_id, cache_path_cipher FROM attachments
+                 WHERE account_id = ?1 AND message_id = ?2 AND cache_path_cipher IS NOT NULL",
+            ) && let Ok(rows) = stmt.query_map(params![account_id, mid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    if let Ok(plain) =
+                        decrypt_field(&pk, account_id, "attachments_path", &row.0, &row.1)
+                        && let Ok(p) = String::from_utf8(plain)
+                    {
+                        paths.push(p);
+                    }
+                }
+            }
+            conn.execute(
+                "UPDATE attachments
+                 SET cache_path_cipher = NULL, state = 'deleted'
+                 WHERE account_id = ?1 AND message_id = ?2",
+                params![account_id, mid],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
             conn.execute(
                 "UPDATE messages SET body_cipher = NULL, content_state = 'redacted'
                  WHERE account_id = ?1 AND message_id = ?2",
                 params![account_id, mid],
             )
             .map_err(|_| EngineError::CryptoFailure)?;
-            mid
+            (mid, paths)
         };
+        for p in cache_paths {
+            let _ = std::fs::remove_file(p);
+        }
         self.get_message(account_id, &message_id)
+    }
+
+    pub fn apply_reaction_by_event_id(
+        &self,
+        account_id: &str,
+        plane: &str,
+        target_event_id: &str,
+        sender_external_id: &str,
+        emoji: &str,
+    ) -> Result<Option<MessageViewDto>, EngineError> {
+        let cid: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.query_row(
+                "SELECT conversation_id FROM messages
+                 WHERE account_id = ?1 AND plane = ?2
+                   AND content_state = 'available'
+                   AND (provider_event_id = ?3 OR message_id = ?3)
+                 LIMIT 1",
+                params![account_id, plane, target_event_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+        };
+        let Some(conversation_id) = cid else {
+            return Ok(None);
+        };
+        self.apply_reaction(
+            account_id,
+            &conversation_id,
+            target_event_id,
+            sender_external_id,
+            emoji,
+        )
+    }
+
+    pub fn redact_message_by_event_id(
+        &self,
+        account_id: &str,
+        plane: &str,
+        target_event_id: &str,
+        sender_external_id: &str,
+    ) -> Result<Option<MessageViewDto>, EngineError> {
+        let cid: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.query_row(
+                "SELECT conversation_id FROM messages
+                 WHERE account_id = ?1 AND plane = ?2
+                   AND sender_external_id = ?3
+                   AND (provider_event_id = ?4 OR message_id = ?4)
+                 LIMIT 1",
+                params![account_id, plane, sender_external_id, target_event_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+        };
+        let Some(conversation_id) = cid else {
+            return Ok(None);
+        };
+        self.redact_message(
+            account_id,
+            &conversation_id,
+            target_event_id,
+            sender_external_id,
+        )
+        .map(Some)
+    }
+
+    pub fn update_conversation_title(
+        &self,
+        account_id: &str,
+        plane: &str,
+        external_id: &str,
+        new_title: &str,
+    ) -> Result<Option<ConversationView>, EngineError> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let cid: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.query_row(
+                "SELECT conversation_id FROM conversations
+                 WHERE account_id = ?1 AND plane = ?2 AND external_id = ?3
+                 LIMIT 1",
+                params![account_id, plane, external_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+        };
+        let Some(conversation_id) = cid else {
+            return Ok(None);
+        };
+        let cipher = encrypt_field(
+            &pk,
+            account_id,
+            "conversations",
+            &conversation_id,
+            trimmed.as_bytes(),
+        )?;
+        {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.execute(
+                "UPDATE conversations SET title_cipher = ?1 WHERE account_id = ?2 AND conversation_id = ?3",
+                params![cipher, account_id, conversation_id],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        }
+        self.get_conversation(account_id, &conversation_id)
+            .map(Some)
     }
 
     pub fn update_message_delivery(
@@ -2077,7 +2222,8 @@ impl ClientStore {
                 .query_row(
                     "SELECT message_id FROM messages
                      WHERE account_id = ?1 AND plane = ?2
-                       AND (message_id = ?3 OR provider_event_id = ?3)",
+                       AND (message_id = ?3 OR provider_event_id = ?3 OR client_id = ?3)
+                     LIMIT 1",
                     params![account_id, plane, message_id_or_event],
                     |r| r.get(0),
                 )
@@ -2358,7 +2504,7 @@ impl ClientStore {
             exp,
             dstate,
         ) = row;
-        let (decrypted_body, reply_to_id, reactions, edited, effective_state) =
+        let (decrypted_body, raw_reply_to, reactions, edited, effective_state) =
             if cstate == "available" {
                 match body_blob {
                     Some(blob) => match decrypt_field(pk, account_id, "messages", &mid, &blob)
@@ -2392,6 +2538,22 @@ impl ClientStore {
             } else {
                 (None, rel, std::collections::BTreeMap::new(), false, cstate)
             };
+        let reply_to_id = match raw_reply_to {
+            Some(ref target) if !target.is_empty() => conn
+                .query_row(
+                    "SELECT message_id FROM messages
+                     WHERE account_id = ?1 AND conversation_id = ?2
+                       AND (message_id = ?3 OR provider_event_id = ?3 OR client_id = ?3)
+                     LIMIT 1",
+                    params![account_id, &cid, target],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .or(raw_reply_to),
+            _ => raw_reply_to,
+        };
         let attachments = self.list_attachments_for_message(account_id, pk, conn, &mid)?;
         Ok(MessageViewDto {
             message_id: mid,
@@ -2643,6 +2805,17 @@ impl ClientStore {
             let decoded =
                 String::from_utf8(decrypt_field(&pk, account_id, "outbox", &op_id, &blob)?)
                     .map_err(|_| EngineError::CryptoFailure)?;
+            let existing_text = serde_json::from_str::<serde_json::Value>(&decoded)
+                .ok()
+                .and_then(|v| v.get("text").and_then(|s| s.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| decoded.clone());
+            let incoming_text = serde_json::from_str::<serde_json::Value>(payload_json)
+                .ok()
+                .and_then(|v| v.get("text").and_then(|s| s.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| payload_json.to_owned());
+            if existing_text != incoming_text {
+                return Err(EngineError::IdempotencyConflict);
+            }
             return Ok(OutboxRecord {
                 operation_id: op_id,
                 plane: plane.to_owned(),
@@ -2701,6 +2874,16 @@ impl ClientStore {
         provider_operation_id: Option<&str>,
         error_code: Option<&str>,
     ) -> Result<(), EngineError> {
+        let norm_state = match next_state {
+            "queued" | "sending" | "accepted" | "carried" | "uncertain" | "failed" | "expired"
+            | "cancelled" => next_state,
+            _ => "uncertain",
+        };
+        let norm_outcome = match outcome {
+            "pending" | "accepted" | "rejected" | "uncertain" | "carried" => outcome,
+            "failed" => "rejected",
+            _ => "uncertain",
+        };
         let ts = now_ms();
         let attempt_id = Uuid::new_v4().to_string();
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
@@ -2710,13 +2893,20 @@ impl ClientStore {
                  provider_operation_id = COALESCE(provider_operation_id, ?2),
                  attempts = MIN(8, attempts + 1)
              WHERE account_id = ?3 AND operation_id = ?4",
-            params![next_state, provider_operation_id, account_id, operation_id],
+            params![norm_state, provider_operation_id, account_id, operation_id],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
         conn.execute(
             "INSERT INTO transport_attempts(account_id, attempt_id, operation_id, started_at_ms, completed_at_ms, outcome, error_code)
              VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
-            params![account_id, attempt_id, operation_id, ts as i64, outcome, error_code],
+            params![
+                account_id,
+                attempt_id,
+                operation_id,
+                ts as i64,
+                norm_outcome,
+                error_code
+            ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
         Ok(())

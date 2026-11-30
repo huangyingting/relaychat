@@ -23,6 +23,7 @@ final class RelayMeshBlePlugin: NSObject,
     private var txCharacteristic: CBMutableCharacteristic?
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
     private var rxCharacteristics: [UUID: CBCharacteristic] = [:]
+    private var lastRssi: [UUID: NSNumber] = [:]
     private var desiredMode: String = "off"
 
     static func register(with messenger: FlutterBinaryMessenger) -> RelayMeshBlePlugin {
@@ -60,6 +61,14 @@ final class RelayMeshBlePlugin: NSObject,
         case "stopMesh":
             stopRadio()
             result("off")
+        case "getStatus":
+            let connectedCount = discoveredPeripherals.values.filter { $0.state == .connected }.count
+            result([
+                "state": mapState(centralManager?.state ?? .unknown),
+                "advertising": peripheralManager?.isAdvertising ?? false,
+                "scanning": desiredMode != "off" && centralManager?.state == .poweredOn,
+                "connected_peers": connectedCount,
+            ])
         case "broadcastFrame":
             let args = call.arguments as? [String: Any]
             let b64 = (args?["frame_b64"] as? String) ?? (args?["frameBase64"] as? String)
@@ -141,6 +150,7 @@ final class RelayMeshBlePlugin: NSObject,
         }
         discoveredPeripherals.removeAll()
         rxCharacteristics.removeAll()
+        lastRssi.removeAll()
         peripheralManager?.stopAdvertising()
     }
 
@@ -202,6 +212,7 @@ final class RelayMeshBlePlugin: NSObject,
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
+        lastRssi[peripheral.identifier] = RSSI
         if discoveredPeripherals[peripheral.identifier] == nil {
             peripheral.delegate = self
             discoveredPeripherals[peripheral.identifier] = peripheral
@@ -215,6 +226,7 @@ final class RelayMeshBlePlugin: NSObject,
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         rxCharacteristics.removeValue(forKey: peripheral.identifier)
+        lastRssi.removeValue(forKey: peripheral.identifier)
         discoveredPeripherals.removeValue(forKey: peripheral.identifier)
     }
 
@@ -245,7 +257,7 @@ final class RelayMeshBlePlugin: NSObject,
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let value = characteristic.value, !value.isEmpty {
-            emitInbound(value, rssi: nil)
+            emitInbound(value, rssi: lastRssi[peripheral.identifier])
         }
     }
 
@@ -261,7 +273,7 @@ final class RelayMeshBlePlugin: NSObject,
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         for req in requests {
-            if let value = req.value, !value.isEmpty {
+            if req.offset == 0, let value = req.value, !value.isEmpty {
                 emitInbound(value, rssi: nil)
             }
             peripheral.respond(to: req, withResult: .success)

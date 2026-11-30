@@ -4,7 +4,7 @@ info:
   version: 0.1.0-design
   summary: Own Nostr-authenticated calling extension, not a Nostr call standard.
   description: |
-    Design only. Compatible clients use encrypted NIP-17/MLS invitations.
+    Implemented by services/relaychatd. Compatible clients use encrypted NIP-17/MLS invitations.
     This service sees explicit participant public keys and connection metadata.
     It never receives identity private keys or media encryption keys.
     SFU token grant and client media E2EE are independent requirements.

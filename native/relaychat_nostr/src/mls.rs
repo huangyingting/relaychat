@@ -10,6 +10,8 @@ use openmls_memory_storage::MemoryStorage;
 use openmls_rust_crypto::RustCrypto;
 use serde::{Deserialize, Serialize};
 
+use zeroize::Zeroizing;
+
 use crate::crypto::{random_bytes, sha256_hex};
 use crate::session::EngineError;
 use crate::store::{AttachmentDescriptor, ClientStore, ConversationView};
@@ -123,7 +125,8 @@ impl MarmotEngine {
     ) -> Result<(RelayMlsProvider, SignatureKeyPair, CredentialWithKey), EngineError> {
         let (provider, signer) = match store.load_mls_storage(account_id)? {
             Some(raw) => {
-                let env: PersistedMlsEnvelope =
+                let raw = Zeroizing::new(raw);
+                let mut env: PersistedMlsEnvelope =
                     serde_json::from_slice(&raw).map_err(|_| EngineError::CryptoFailure)?;
                 let storage = MemoryStorage::default();
                 {
@@ -131,7 +134,7 @@ impl MarmotEngine {
                         .values
                         .write()
                         .map_err(|_| EngineError::CryptoFailure)?;
-                    for (k_b64, v_b64) in env.storage_entries {
+                    for (k_b64, v_b64) in &env.storage_entries {
                         let k = BASE64_STD
                             .decode(k_b64)
                             .map_err(|_| EngineError::CryptoFailure)?;
@@ -141,8 +144,10 @@ impl MarmotEngine {
                         map.insert(k, v);
                     }
                 }
-                let signer: SignatureKeyPair = serde_json::from_slice(&env.signer_bytes)
-                    .map_err(|_| EngineError::CryptoFailure)?;
+                let signer_res = serde_json::from_slice::<SignatureKeyPair>(&env.signer_bytes)
+                    .map_err(|_| EngineError::CryptoFailure);
+                env.signer_bytes.fill(0);
+                let signer = signer_res?;
                 (
                     RelayMlsProvider {
                         crypto: RustCrypto::default(),
@@ -187,12 +192,14 @@ impl MarmotEngine {
                 storage_entries.insert(BASE64_STD.encode(k), BASE64_STD.encode(v));
             }
         }
-        let signer_bytes = serde_json::to_vec(signer).map_err(|_| EngineError::CryptoFailure)?;
-        let raw = serde_json::to_vec(&PersistedMlsEnvelope {
-            signer_bytes,
+        let mut signer_bytes =
+            serde_json::to_vec(signer).map_err(|_| EngineError::CryptoFailure)?;
+        let raw_res = serde_json::to_vec(&PersistedMlsEnvelope {
+            signer_bytes: signer_bytes.clone(),
             storage_entries,
-        })
-        .map_err(|_| EngineError::CryptoFailure)?;
+        });
+        signer_bytes.fill(0);
+        let raw = Zeroizing::new(raw_res.map_err(|_| EngineError::CryptoFailure)?);
         store.save_mls_storage(account_id, &raw)
     }
 

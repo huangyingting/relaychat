@@ -907,3 +907,209 @@ func TestPass7HardeningCORSBlossomListReplayRateLimitAndPrune(t *testing.T) {
 	}
 	_ = hResp.Body.Close()
 }
+
+func TestV4HardeningBootstrapRangeRevocationPruneAndProxyLimiter(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := db.Open(filepath.Join(tmp, "v4.sqlite3"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC()
+	srv, err := server.New(store, server.Config{
+		BlobDir:               filepath.Join(tmp, "blobs"),
+		BootstrapRelays:       []string{"wss://relay.v4.test"},
+		NowFunc:               func() time.Time { return now },
+		RateLimitRPS:          1000,
+		RateLimitBurst:        2000,
+		TrustForwardedHeaders: false,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	client := ts.Client()
+
+	// 1. Canonical OpenAPI GET /v1/relays/bootstrap AND legacy /v1/bootstrap/relays
+	for _, path := range []string{"/v1/relays/bootstrap", "/v1/bootstrap/relays"} {
+		resp, err := client.Get(ts.URL + path)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("bootstrap %s failed: %v %v", path, resp, err)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		_ = resp.Body.Close()
+		rels, _ := body["relays"].([]any)
+		if len(rels) != 1 {
+			t.Fatalf("expected 1 bootstrap relay on %s, got %+v", path, body)
+		}
+	}
+
+	// 2. Blossom streaming GET supports HTTP Range (206 Partial Content)
+	alice := newIdentity(t)
+	blob := []byte("0123456789abcdef-relaychat-v4-ciphertext")
+	shaHex := nostrauth.SHA256Hex(blob)
+	upReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/upload", bytes.NewReader(blob))
+	upReq.Header.Set("Authorization", alice.bud11Header(t, ts.URL, "upload", shaHex))
+	upReq.Header.Set("Content-Type", "application/octet-stream")
+	upResp, err := client.Do(upReq)
+	if err != nil || (upResp.StatusCode != http.StatusOK && upResp.StatusCode != http.StatusCreated) {
+		t.Fatalf("blossom upload failed: %v %v", upResp, err)
+	}
+	_ = upResp.Body.Close()
+
+	rangeReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/"+shaHex, nil)
+	rangeReq.Header.Set("Range", "bytes=4-9")
+	rangeResp, err := client.Do(rangeReq)
+	if err != nil || rangeResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %v %v", rangeResp, err)
+	}
+	sliceBytes, _ := io.ReadAll(rangeResp.Body)
+	_ = rangeResp.Body.Close()
+	if string(sliceBytes) != "456789" {
+		t.Fatalf("expected Range slice '456789', got %q", string(sliceBytes))
+	}
+
+	// 3. Establish primary + secondary device sessions; rotate primary; revoke secondary -> reject rename & refresh; prune rotated chain safely
+	establish := func(dev testIdentity, label string) (string, string, string) {
+		cb, _ := json.Marshal(map[string]string{
+			"nostr_public_key":  alice.pubHex,
+			"device_public_key": dev.devPubB64,
+		})
+		cr, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(cb))
+		var ch struct {
+			ChallengeID string `json:"challenge_id"`
+			Nonce       string `json:"nonce"`
+			Audience    string `json:"audience"`
+		}
+		_ = json.NewDecoder(cr.Body).Decode(&ch)
+		_ = cr.Body.Close()
+
+		hdr, _ := json.Marshal(map[string]string{"alg": "EdDSA", "typ": "JWT"})
+		claims, _ := json.Marshal(map[string]any{
+			"challenge_id":      ch.ChallengeID,
+			"nonce":             ch.Nonce,
+			"aud":               ch.Audience,
+			"nostr_public_key":  alice.pubHex,
+			"device_public_key": dev.devPubB64,
+			"exp":               now.Add(2 * time.Minute).Unix(),
+		})
+		sigIn := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(claims)
+		jws := sigIn + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(dev.devPriv, []byte(sigIn)))
+
+		sURL := ts.URL + "/v1/sessions"
+		sb, _ := json.Marshal(map[string]string{
+			"challenge_id":      ch.ChallengeID,
+			"nostr_public_key":  alice.pubHex,
+			"device_public_key": dev.devPubB64,
+			"device_label":      label,
+			"device_proof_jws":  jws,
+		})
+		sr, _ := http.NewRequest(http.MethodPost, sURL, bytes.NewReader(sb))
+		sr.Header.Set("Authorization", alice.nip98Header(t, sURL, http.MethodPost, sb))
+		sr.Header.Set("Idempotency-Key", uuid.NewString())
+		sr.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(sr)
+		if err != nil || resp.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("establish %s failed: %d %s", label, resp.StatusCode, string(b))
+		}
+		var tok struct {
+			DeviceID     string `json:"device_id"`
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&tok)
+		_ = resp.Body.Close()
+		return tok.DeviceID, tok.AccessToken, tok.RefreshToken
+	}
+
+	_, primaryAccess, primaryRefresh := establish(alice, "Primary")
+	secDev := newIdentity(t)
+	secDevID, _, secRefresh := establish(secDev, "Secondary")
+
+	// Rotate primary session once so replaced_by FK link exists in service_sessions
+	refBody, _ := json.Marshal(map[string]string{"refresh_token": primaryRefresh})
+	refReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/sessions/refresh", bytes.NewReader(refBody))
+	refReq.Header.Set("Idempotency-Key", uuid.NewString())
+	refReq.Header.Set("Content-Type", "application/json")
+	refResp, _ := client.Do(refReq)
+	if refResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 refresh, got %d", refResp.StatusCode)
+	}
+	var rotated struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(refResp.Body).Decode(&rotated)
+	_ = refResp.Body.Close()
+	primaryAccess = rotated.AccessToken
+
+	// Revoke secondary device
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/v1/devices/"+secDevID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+primaryAccess)
+	delResp, _ := client.Do(delReq)
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 device revoke, got %d", delResp.StatusCode)
+	}
+	_ = delResp.Body.Close()
+
+	// Renaming revoked secondary device must fail with 409 Conflict
+	renBody, _ := json.Marshal(map[string]string{"label": "Ghost Renamed"})
+	renReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/v1/devices/"+secDevID, bytes.NewReader(renBody))
+	renReq.Header.Set("Authorization", "Bearer "+primaryAccess)
+	renReq.Header.Set("If-Match", `"1"`)
+	renReq.Header.Set("Content-Type", "application/json")
+	renResp, _ := client.Do(renReq)
+	if renResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 renaming revoked device, got %d", renResp.StatusCode)
+	}
+	_ = renResp.Body.Close()
+
+	// Refreshing revoked secondary device token must fail with 401 Unauthorized
+	secRefBody, _ := json.Marshal(map[string]string{"refresh_token": secRefresh})
+	secRefReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/sessions/refresh", bytes.NewReader(secRefBody))
+	secRefReq.Header.Set("Idempotency-Key", uuid.NewString())
+	secRefReq.Header.Set("Content-Type", "application/json")
+	secRefResp, _ := client.Do(secRefReq)
+	if secRefResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 refreshing revoked device, got %d", secRefResp.StatusCode)
+	}
+	_ = secRefResp.Body.Close()
+
+	// PruneExpired after 8 days must cleanly prune rotated sessions without replaced_by FK failure
+	if _, err := srv.PruneExpired(now.Add(8 * 24 * time.Hour)); err != nil {
+		t.Fatalf("PruneExpired failed on rotated session chain: %v", err)
+	}
+
+	// 4. Spoofed X-Forwarded-For must NOT bypass rate limiter when TrustForwardedHeaders=false
+	strictSrv, err := server.New(store, server.Config{
+		BlobDir:               filepath.Join(tmp, "blobs_strict"),
+		NowFunc:               func() time.Time { return now },
+		RateLimitRPS:          0.01,
+		RateLimitBurst:        1,
+		TrustForwardedHeaders: false,
+	})
+	if err != nil {
+		t.Fatalf("strictSrv: %v", err)
+	}
+	strictTS := httptest.NewServer(strictSrv)
+	t.Cleanup(strictTS.Close)
+
+	req1, _ := http.NewRequest(http.MethodGet, strictTS.URL+"/v1/capabilities", nil)
+	req1.Header.Set("X-Forwarded-For", "203.0.113.1")
+	res1, _ := strictTS.Client().Do(req1)
+	_ = res1.Body.Close()
+	if res1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on first request, got %d", res1.StatusCode)
+	}
+
+	req2, _ := http.NewRequest(http.MethodGet, strictTS.URL+"/v1/capabilities", nil)
+	req2.Header.Set("X-Forwarded-For", "203.0.113.2")
+	res2, _ := strictTS.Client().Do(req2)
+	_ = res2.Body.Close()
+	if res2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("spoofed X-Forwarded-For bypassed rate limit! got %d", res2.StatusCode)
+	}
+}

@@ -59,6 +59,7 @@ func main() {
 		relaysCSV  = flag.String("relays", envOr("RELAYCHATD_RELAYS", "wss://relay.damus.io,wss://nos.lol"), "Comma-separated bootstrap Nostr relays")
 		rlRPS      = flag.Float64("rate-limit-rps", parseFloatOr(envOr("RELAYCHATD_RATE_LIMIT_RPS", "200"), 200), "Per-IP rate limit requests/sec (<0 disables)")
 		rlBurst    = flag.Int("rate-limit-burst", parseIntOr(envOr("RELAYCHATD_RATE_LIMIT_BURST", "400"), 400), "Per-IP rate limit burst (<0 disables)")
+		trustProxy = flag.Bool("trust-proxy", strings.EqualFold(envOr("RELAYCHATD_TRUST_PROXY", "false"), "true"), "Trust X-Forwarded-For client IP header from reverse proxy")
 	)
 	flag.Parse()
 
@@ -80,21 +81,22 @@ func main() {
 	}
 
 	srv, err := server.New(store, server.Config{
-		PublicBaseURL:   *publicURL,
-		SFUURL:          *sfuURL,
-		LiveKitAPIURL:   *lkAPIURL,
-		LiveKitAPIKey:   *lkKey,
-		LiveKitSecret:   *lkSecret,
-		FCMEndpoint:     *fcmURL,
-		FCMBearerToken:  *fcmToken,
-		APNsEndpoint:    *apnsURL,
-		APNsAuthToken:   *apnsToken,
-		APNsTopic:       *apnsTopic,
-		AtRestMasterKey: sha256.Sum256([]byte(*masterSeed)),
-		BlobDir:         *blobDir,
-		BootstrapRelays: rels,
-		RateLimitRPS:    *rlRPS,
-		RateLimitBurst:  *rlBurst,
+		PublicBaseURL:         *publicURL,
+		SFUURL:                *sfuURL,
+		LiveKitAPIURL:         *lkAPIURL,
+		LiveKitAPIKey:         *lkKey,
+		LiveKitSecret:         *lkSecret,
+		FCMEndpoint:           *fcmURL,
+		FCMBearerToken:        *fcmToken,
+		APNsEndpoint:          *apnsURL,
+		APNsAuthToken:         *apnsToken,
+		APNsTopic:             *apnsTopic,
+		AtRestMasterKey:       sha256.Sum256([]byte(*masterSeed)),
+		BlobDir:               *blobDir,
+		BootstrapRelays:       rels,
+		RateLimitRPS:          *rlRPS,
+		RateLimitBurst:        *rlBurst,
+		TrustForwardedHeaders: *trustProxy,
 	})
 	if err != nil {
 		log.Fatalf("init relaychatd server: %v", err)

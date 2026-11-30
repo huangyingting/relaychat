@@ -14,7 +14,15 @@ use crate::session::EngineError;
 use crate::store::{ClientStore, now_ms};
 use nostr_sdk::prelude::{EventBuilder, Kind, Tag, Timestamp};
 
-async fn build_nip98_authorization_for_signer(
+fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError> {
+    let mut b = reqwest::Client::builder();
+    if base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]") {
+        b = b.no_proxy();
+    }
+    b.build().map_err(|_| EngineError::RelayRejected)
+}
+
+pub(crate) async fn build_nip98_authorization_for_signer(
     signer: &AccountNostrSigner,
     url: &str,
     method: &str,
@@ -154,7 +162,7 @@ impl CallSubsystem {
             let create_auth =
                 build_nip98_authorization_for_signer(&signer, &create_url, "POST", &create_body)
                     .await?;
-            let http = reqwest::Client::new();
+            let http = http_client_for(base)?;
             let create_resp = http
                 .post(&create_url)
                 .header("Authorization", create_auth)
@@ -277,7 +285,7 @@ impl CallSubsystem {
                 .as_deref()
                 .ok_or(EngineError::InvalidRequest)?;
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = reqwest::Client::new();
+            let http = http_client_for(base)?;
 
             // Fetch current call state/revision first.
             let get_url = format!("{base}/v1/calls/{call_id}");
@@ -455,7 +463,7 @@ impl CallSubsystem {
             && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = reqwest::Client::new();
+            let http = http_client_for(base)?;
             if end_for_all {
                 let url = format!("{base}/v1/calls/{call_id}");
                 let auth =
@@ -822,7 +830,7 @@ pub async fn register_device_with_auxiliary(
     let nostr_pk_hex = signer.public_key().to_hex();
     let device_pub_b64 = store.device_public_b64(account_id)?;
     let device_sk = secrets.device_ed25519_secret()?;
-    let http = reqwest::Client::new();
+    let http = http_client_for(base)?;
 
     // Step 1: Anonymous rate-limited challenge (`POST /v1/sessions/challenges`)
     let challenge_url = format!("{base}/v1/sessions/challenges");
@@ -900,19 +908,38 @@ pub async fn register_device_with_auxiliary(
     Ok(tokens)
 }
 
-/// Fetches bootstrap relays and service capabilities from `/v1/bootstrap/relays`.
+/// Fetches bootstrap relays and service capabilities from `/v1/relays/bootstrap`
+/// (with backward-compatible fallback to `/v1/bootstrap/relays`).
 pub async fn fetch_bootstrap_relays(service_url: &str) -> Result<serde_json::Value, EngineError> {
     let base = service_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(EngineError::InvalidRelay);
     }
-    let resp = reqwest::Client::new()
+    let mut http_builder = reqwest::Client::builder();
+    if base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]") {
+        http_builder = http_builder.no_proxy();
+    }
+    let http = http_builder
+        .build()
+        .map_err(|_| EngineError::RelayRejected)?;
+    let primary = http
+        .get(format!("{base}/v1/relays/bootstrap"))
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    if primary.status().is_success() {
+        return primary.json().await.map_err(|_| EngineError::RelayRejected);
+    }
+    let fallback = http
         .get(format!("{base}/v1/bootstrap/relays"))
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
-    if !resp.status().is_success() {
+    if !fallback.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    resp.json().await.map_err(|_| EngineError::RelayRejected)
+    fallback
+        .json()
+        .await
+        .map_err(|_| EngineError::RelayRejected)
 }

@@ -15,6 +15,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.telecom.PhoneAccount
@@ -22,6 +23,7 @@ import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import android.util.Base64
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
@@ -47,6 +49,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
         private const val SCANNER_CHANNEL = "io.relaychat.media/scanner"
         private const val BIOMETRIC_CHANNEL = "io.relaychat.security/biometrics"
         private const val CALLKIT_CHANNEL = "io.relaychat.rtc/callkit"
+        private const val CALLKIT_EVENTS_CHANNEL = "io.relaychat.rtc/callkit_events"
 
         private const val REQ_PICK_FILE = 9401
         private const val REQ_SCAN_QR = 9402
@@ -62,12 +65,25 @@ class RelayChatHostPlugin(private val activity: Activity) {
             MethodChannel(messenger, SCANNER_CHANNEL).setMethodCallHandler(plugin::onScannerCall)
             MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler(plugin::onBiometricCall)
             MethodChannel(messenger, CALLKIT_CHANNEL).setMethodCallHandler(plugin::onCallKitCall)
+            EventChannel(messenger, CALLKIT_EVENTS_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    plugin.callEventSink = events
+                    RelayChatConnectionService.eventListener = { payload ->
+                        activity.runOnUiThread { plugin.callEventSink?.success(payload) }
+                    }
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    plugin.callEventSink = null
+                }
+            })
             return plugin
         }
     }
 
     private val audioExecutor = Executors.newSingleThreadExecutor()
     private var mediaPlayer: MediaPlayer? = null
+    private var callEventSink: EventChannel.EventSink? = null
     private var pendingFileResult: MethodChannel.Result? = null
     private var pendingScanResult: MethodChannel.Result? = null
     private var pendingBiometricResult: MethodChannel.Result? = null
@@ -109,6 +125,12 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 } catch (e: Exception) {
                     result.error("playback_failed", e.message, null)
                 }
+            }
+            "stopAudio" -> {
+                mediaPlayer?.stop()
+                mediaPlayer?.release()
+                mediaPlayer = null
+                result.success(true)
             }
             else -> result.notImplemented()
         }
@@ -195,7 +217,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val accountId = call.argument<String>("account_id") ?: return result.success(null)
                 val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                 if (km == null || !km.isDeviceSecure) {
-                    result.success(decryptPinFromPrefs(accountId))
+                    // Never release stored vault PIN without active OS lockscreen/biometric verification.
+                    result.success(null)
                     return
                 }
                 @Suppress("DEPRECATION")
@@ -204,7 +227,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     "验证指纹、面容或系统凭据以解密本地保险箱"
                 )
                 if (confirm == null) {
-                    result.success(decryptPinFromPrefs(accountId))
+                    result.success(null)
                     return
                 }
                 pendingBiometricAccountId = accountId
@@ -320,7 +343,18 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
     private fun copyUriToCache(uri: Uri): String? {
         return try {
-            val outFile = File(activity.cacheDir, "picked_${System.currentTimeMillis()}.bin")
+            var displayName: String? = null
+            activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) displayName = cursor.getString(idx)
+                }
+            }
+            val safeName = (displayName ?: "picked_${System.currentTimeMillis()}.bin")
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .take(96)
+                .ifEmpty { "picked_${System.currentTimeMillis()}.bin" }
+            val outFile = File(activity.cacheDir, "${System.currentTimeMillis()}_$safeName")
             activity.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(outFile).use { output -> input.copyTo(output) }
             }
@@ -381,6 +415,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
     }
 
     fun dispose() {
+        RelayChatConnectionService.eventListener = null
+        callEventSink = null
         mediaPlayer?.release()
         mediaPlayer = null
         audioExecutor.shutdownNow()

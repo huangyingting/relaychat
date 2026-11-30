@@ -30,6 +30,7 @@
     <string>RelayChat 使用面容 ID 解锁本地 Argon2id 加密主密钥保险箱。</string>
     <key>UIBackgroundModes</key>
     <array>
+        <string>audio</string>
         <string>bluetooth-central</string>
         <string>bluetooth-peripheral</string>
         <string>voip</string>

@@ -385,6 +385,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         'invalid_relay' => MessagingFailure.invalidRelay,
         'relay_rejected' => MessagingFailure.relayRejected,
         'delivery_unknown' => MessagingFailure.deliveryUnknown,
+        'idempotency_conflict' => MessagingFailure.idempotencyConflict,
         'session_closed' => MessagingFailure.sessionChanged,
         'resource_limit' => MessagingFailure.resourceLimit,
         _ => MessagingFailure.protocolFailure,
@@ -1631,6 +1632,34 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       'session_generation': sessionGeneration,
       'summary': summary,
       'entries': entries,
+    }) as Map<String, dynamic>;
+    return map;
+  }
+
+  @override
+  Future<OutboxFlushResult> flushOutbox({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final map = await _invoke('outbox_flush', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as Map<String, dynamic>;
+    return OutboxFlushResult.fromJson(map);
+  }
+
+  @override
+  Future<Map<String, dynamic>> triggerWakePush({
+    required String accountId,
+    required int sessionGeneration,
+    required List<String> recipients,
+    String? reason,
+  }) async {
+    final map = await _invoke('services_wake_push', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'recipients': recipients,
+      if (reason != null && reason.isNotEmpty) 'reason': reason,
     }) as Map<String, dynamic>;
     return map;
   }

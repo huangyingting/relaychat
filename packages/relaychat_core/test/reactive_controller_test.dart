@@ -326,4 +326,107 @@ void main() {
     await ctrl.dispose();
     await gateway.close();
   });
+
+  test(
+      'v4 audit: offline outbox queue + flushPendingOutbox, idempotency conflict, live read receipts, and call wake-push',
+      () async {
+    final gateway = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gateway);
+    await ctrl.initialize();
+    await ctrl.createNostrAccount(
+      displayName: 'AliceV4',
+      endpoints: const EndpointConfig(
+        relays: ['wss://relay.damus.io'],
+        serviceUrl: 'https://aux.relaychat.local',
+      ),
+    );
+
+    final dm = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'BobV4',
+      invitees: ['b' * 64],
+    );
+    expect(dm, isNotNull);
+
+    // 1. Offline queued outbox -> flushPendingOutbox -> accepted
+    gateway.simulateOfflineQueue = true;
+    await ctrl.sendComposerText('Queued while offline');
+    expect(ctrl.pendingOutboxCount, 1);
+    final queuedMsg = ctrl.timelineFor(dm!.conversationId).single;
+    expect(queuedMsg.deliveryState, 'queued');
+
+    gateway.simulateOfflineQueue = false;
+    final flushRes = await ctrl.flushPendingOutbox();
+    expect(flushRes?.flushed, 1);
+    expect(flushRes?.remaining, 0);
+    expect(ctrl.pendingOutboxCount, 0);
+    expect(
+      ctrl.timelineFor(dm.conversationId).single.deliveryState,
+      'accepted',
+    );
+
+    // 2. Idempotent client_id replay succeeds; conflicting payload throws idempotencyConflict
+    final acct = ctrl.activeAccount!;
+    final r1 = await gateway.sendTextMessage(
+      accountId: acct.accountId,
+      sessionGeneration: acct.sessionGeneration,
+      conversationId: dm.conversationId,
+      clientId: 'cid-idem-v4',
+      text: 'Exact payload',
+    );
+    final r2 = await gateway.sendTextMessage(
+      accountId: acct.accountId,
+      sessionGeneration: acct.sessionGeneration,
+      conversationId: dm.conversationId,
+      clientId: 'cid-idem-v4',
+      text: 'Exact payload',
+    );
+    expect(r2.messageId, r1.messageId);
+    await expectLater(
+      gateway.sendTextMessage(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: dm.conversationId,
+        clientId: 'cid-idem-v4',
+        text: 'Mutated payload!',
+      ),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'failure',
+          MessagingFailure.idempotencyConflict,
+        ),
+      ),
+    );
+
+    // 3. Live peer read receipt event updates timeline reactively
+    gateway.simulatePeerReadReceipt(
+      accountId: acct.accountId,
+      conversationId: dm.conversationId,
+      messageId: queuedMsg.messageId,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(
+      ctrl
+          .timelineFor(dm.conversationId)
+          .firstWhere((m) => m.messageId == queuedMsg.messageId)
+          .deliveryState,
+      'read',
+    );
+
+    // 4. Starting an encrypted call triggers zero-plaintext wake push to peer
+    final call = await ctrl.startCall(
+      conversationId: dm.conversationId,
+      video: false,
+    );
+    expect(call?.isActive, isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(gateway.wakePushLog, isNotEmpty);
+    expect(gateway.wakePushLog.last, contains('b' * 64));
+
+    await ctrl.dispose();
+    await gateway.close();
+  });
 }

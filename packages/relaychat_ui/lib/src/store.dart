@@ -10,7 +10,9 @@ import 'package:relaychat_core/relaychat_core.dart';
 /// Bridges Android (`BluetoothLeScanner` + `BluetoothGattServer`) and iOS
 /// (`CoreBluetooth`) host plugins to the Rust `RelayMesh v1` GATT frame pipes.
 class RelayMeshBleHostBridge {
-  RelayMeshBleHostBridge(this.controller);
+  RelayMeshBleHostBridge(this.controller, {bool? mobilePlatformOverride}) {
+    _mobilePlatformOverride = mobilePlatformOverride;
+  }
 
   static const MethodChannel _control = MethodChannel('io.relaychat.mesh/ble');
   static const EventChannel _incomingFrames = EventChannel(
@@ -18,14 +20,31 @@ class RelayMeshBleHostBridge {
   );
 
   final RelayChatController controller;
+  late final bool? _mobilePlatformOverride;
   StreamSubscription<dynamic>? _frameSub;
   Timer? _outboundPump;
   bool _active = false;
+  bool _draining = false;
+  final Map<String, int> _peerRssi = <String, int>{};
+
+  Map<String, int> get peerRssi => Map<String, int>.unmodifiable(_peerRssi);
 
   bool get isSupportedMobilePlatform =>
-      !kIsWeb &&
-      !Platform.environment.containsKey('FLUTTER_TEST') &&
-      (Platform.isAndroid || Platform.isIOS);
+      _mobilePlatformOverride ??
+      (!kIsWeb &&
+          !Platform.environment.containsKey('FLUTTER_TEST') &&
+          (Platform.isAndroid || Platform.isIOS));
+
+  Future<Map<String, dynamic>?> getBleRadioStatus() async {
+    if (!isSupportedMobilePlatform) return null;
+    try {
+      return await _control.invokeMapMethod<String, dynamic>('getStatus');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
   Future<void> syncWithMode(String mode) async {
     if (!isSupportedMobilePlatform) return;
@@ -41,6 +60,10 @@ class RelayMeshBleHostBridge {
           final acct = controller.activeAccount;
           if (acct == null || event is! Map) return;
           final sourceTag = (event['source_tag'] ?? 'ble-peer').toString();
+          final rssi = event['rssi'];
+          if (rssi is num) {
+            _peerRssi[sourceTag] = rssi.toInt();
+          }
           final frameB64 = (event['frame_b64'] ?? '').toString();
           if (frameB64.isNotEmpty) {
             unawaited(
@@ -57,11 +80,20 @@ class RelayMeshBleHostBridge {
         _outboundPump = Timer.periodic(const Duration(milliseconds: 120), (
           _,
         ) async {
-          final frames = await controller.gateway.drainGattFrames();
-          for (final frameB64 in frames) {
-            await _control.invokeMethod<void>('broadcastFrame', {
-              'frame_b64': frameB64,
-            });
+          if (_draining || !_active) return;
+          _draining = true;
+          try {
+            final frames = await controller.gateway.drainGattFrames();
+            for (final frameB64 in frames) {
+              if (!_active) break;
+              await _control.invokeMethod<void>('broadcastFrame', {
+                'frame_b64': frameB64,
+              });
+            }
+          } catch (_) {
+            // Ignore transient native/BLE errors during radio state transitions.
+          } finally {
+            _draining = false;
           }
         });
       }
@@ -73,8 +105,10 @@ class RelayMeshBleHostBridge {
   Future<void> stop() async {
     _outboundPump?.cancel();
     _outboundPump = null;
+    _draining = false;
     await _frameSub?.cancel();
     _frameSub = null;
+    _peerRssi.clear();
     if (_active && isSupportedMobilePlatform) {
       _active = false;
       try {
@@ -82,6 +116,8 @@ class RelayMeshBleHostBridge {
       } on MissingPluginException {
         // Ignore when host plugin is absent.
       }
+    } else {
+      _active = false;
     }
   }
 }
@@ -90,6 +126,10 @@ class RelayMeshBleHostBridge {
 /// recording/playback, biometric keystore PIN unlock, and CallKit /
 /// ConnectionService system call notifications.
 class RelayChatMediaHostBridge {
+  RelayChatMediaHostBridge({bool? mobileHostOverride}) {
+    _mobileHostOverride = mobileHostOverride;
+  }
+
   static const MethodChannel _media = MethodChannel('io.relaychat.media/host');
   static const MethodChannel _scanner = MethodChannel(
     'io.relaychat.media/scanner',
@@ -100,11 +140,32 @@ class RelayChatMediaHostBridge {
   static const MethodChannel _callkit = MethodChannel(
     'io.relaychat.rtc/callkit',
   );
+  static const EventChannel _callkitEvents = EventChannel(
+    'io.relaychat.rtc/callkit_events',
+  );
+
+  late final bool? _mobileHostOverride;
 
   bool get _hasMobileHostPlugin =>
-      !kIsWeb &&
-      !Platform.environment.containsKey('FLUTTER_TEST') &&
-      (Platform.isAndroid || Platform.isIOS);
+      _mobileHostOverride ??
+      (!kIsWeb &&
+          !Platform.environment.containsKey('FLUTTER_TEST') &&
+          (Platform.isAndroid || Platform.isIOS));
+
+  StreamSubscription<dynamic>? listenSystemCallActions(
+    void Function(Map<String, dynamic> event) onAction,
+  ) {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      return _callkitEvents.receiveBroadcastStream().listen((dynamic raw) {
+        if (raw is Map) {
+          onAction(raw.map((key, value) => MapEntry(key.toString(), value)));
+        }
+      }, onError: (Object _) {});
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   Future<String?> scanQrCode() async {
     if (!_hasMobileHostPlugin) return null;
@@ -211,6 +272,37 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  Future<void> stopAudioPlayback() async {
+    if (!_hasMobileHostPlugin) return;
+    try {
+      await _media.invokeMethod<void>('stopAudio');
+    } on MissingPluginException {
+      // Ignore on non-mobile targets.
+    } on PlatformException {
+      // Ignore transient host errors.
+    }
+  }
+
+  Future<bool> saveBiometricPin({
+    required String accountId,
+    required String pin,
+  }) async {
+    if (!_hasMobileHostPlugin || accountId.isEmpty || pin.isEmpty) {
+      return false;
+    }
+    try {
+      final ok = await _biometrics.invokeMethod<bool>('savePin', {
+        'account_id': accountId,
+        'pin': pin,
+      });
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   Future<String?> authenticateBiometricPin({required String accountId}) async {
     if (!_hasMobileHostPlugin) return null;
     try {
@@ -247,16 +339,24 @@ class RelayChatMediaHostBridge {
 
 /// Flutter [ChangeNotifier] binding [RelayChatController] to declarative Material 3 widgets.
 class RelayChatStore extends ChangeNotifier {
-  RelayChatStore(this.controller)
-    : bleBridge = RelayMeshBleHostBridge(controller),
-      mediaBridge = RelayChatMediaHostBridge() {
+  RelayChatStore(
+    this.controller, {
+    RelayMeshBleHostBridge? bleBridge,
+    RelayChatMediaHostBridge? mediaBridge,
+  }) : bleBridge = bleBridge ?? RelayMeshBleHostBridge(controller),
+       mediaBridge = mediaBridge ?? RelayChatMediaHostBridge() {
     controller.addListener(_onControllerChanged);
+    _callkitEventSub = this.mediaBridge.listenSystemCallActions(
+      _handleSystemCallAction,
+    );
   }
 
   final RelayChatController controller;
   final RelayMeshBleHostBridge bleBridge;
   final RelayChatMediaHostBridge mediaBridge;
+  StreamSubscription<dynamic>? _callkitEventSub;
   String? _lastSyncedCallId;
+  String _lastSyncedBleMode = 'off';
 
   void _onControllerChanged() {
     final incoming = controller.incomingCall;
@@ -264,7 +364,48 @@ class RelayChatStore extends ChangeNotifier {
       _lastSyncedCallId = incoming?.callId;
       unawaited(mediaBridge.syncIncomingCallSystemUi(incoming));
     }
+    final desiredBleMode =
+        (controller.activeAccount != null &&
+            !controller.isAccountLocked &&
+            controller.mesh.enabled)
+        ? controller.mesh.mode
+        : 'off';
+    if (desiredBleMode != _lastSyncedBleMode) {
+      _lastSyncedBleMode = desiredBleMode;
+      unawaited(bleBridge.syncWithMode(desiredBleMode));
+    }
     notifyListeners();
+  }
+
+  void _handleSystemCallAction(Map<String, dynamic> event) {
+    final action = event['action']?.toString() ?? '';
+    final callId = event['call_id']?.toString() ?? '';
+    switch (action) {
+      case 'answer':
+        unawaited(controller.acceptIncomingCall());
+      case 'reject':
+        unawaited(controller.declineIncomingCall());
+      case 'end':
+        if (controller.incomingCall != null &&
+            (callId.isEmpty || controller.incomingCall!.callId == callId)) {
+          unawaited(controller.declineIncomingCall());
+        } else {
+          final targetId = callId.isNotEmpty
+              ? callId
+              : controller.activeCall?.callId;
+          if (targetId != null && targetId.isNotEmpty) {
+            unawaited(controller.endCall(targetId));
+          }
+        }
+      case 'mute':
+        final muted = event['muted'] == true;
+        final targetId = callId.isNotEmpty
+            ? callId
+            : controller.activeCall?.callId;
+        if (targetId != null && targetId.isNotEmpty) {
+          unawaited(controller.setCallMuteExplicit(targetId, muted));
+        }
+    }
   }
 
   Future<void> setMeshMode(
@@ -272,12 +413,14 @@ class RelayChatStore extends ChangeNotifier {
     List<String> peerUdpAddrs = const [],
   }) async {
     await controller.configureMesh(mode: mode, peerUdpAddrs: peerUdpAddrs);
+    _lastSyncedBleMode = mode;
     await bleBridge.syncWithMode(mode);
   }
 
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    unawaited(_callkitEventSub?.cancel() ?? Future<void>.value());
     unawaited(bleBridge.stop());
     super.dispose();
   }

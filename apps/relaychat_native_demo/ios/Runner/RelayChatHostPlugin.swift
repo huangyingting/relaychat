@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
 /// - `io.relaychat.security/biometrics` (`unlockPin`, `savePin`)
 /// - `io.relaychat.rtc/callkit` (`reportIncomingCall`, `dismissIncomingCall`)
 final class RelayChatHostPlugin: NSObject,
+    FlutterStreamHandler,
     UIDocumentPickerDelegate,
     AVCaptureMetadataOutputObjectsDelegate,
     CXProviderDelegate
@@ -23,6 +24,7 @@ final class RelayChatHostPlugin: NSObject,
     private var pendingScanResult: FlutterResult?
     private var scannerController: UIViewController?
     private var captureSession: AVCaptureSession?
+    private var callEventSink: FlutterEventSink?
 
     private lazy var callProvider: CXProvider = {
         let config = CXProviderConfiguration(localizedName: "RelayChat")
@@ -35,6 +37,7 @@ final class RelayChatHostPlugin: NSObject,
     }()
     private let callController = CXCallController()
     private var activeCallUUID: UUID?
+    private var activeCallId: String?
 
     init(rootController: UIViewController?) {
         self.rootController = rootController
@@ -51,7 +54,19 @@ final class RelayChatHostPlugin: NSObject,
             .setMethodCallHandler(instance.handleBiometrics)
         FlutterMethodChannel(name: "io.relaychat.rtc/callkit", binaryMessenger: messenger)
             .setMethodCallHandler(instance.handleCallKit)
+        FlutterEventChannel(name: "io.relaychat.rtc/callkit_events", binaryMessenger: messenger)
+            .setStreamHandler(instance)
         return instance
+    }
+
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        callEventSink = events
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        callEventSink = nil
+        return nil
     }
 
     // MARK: - Media / Voice / Picker
@@ -88,6 +103,11 @@ final class RelayChatHostPlugin: NSObject,
             } catch {
                 result(FlutterError(code: "playback_failed", message: error.localizedDescription, details: nil))
             }
+
+        case "stopAudio":
+            audioPlayer?.stop()
+            audioPlayer = nil
+            result(true)
 
         default:
             result(FlutterMethodNotImplemented)
@@ -293,10 +313,12 @@ final class RelayChatHostPlugin: NSObject,
         let args = call.arguments as? [String: Any]
         switch call.method {
         case "reportIncomingCall":
+            let callId = (args?["call_id"] as? String) ?? "call"
             let caller = (args?["caller_pubkey"] as? String) ?? "RelayChat Peer"
             let hasVideo = (args?["video"] as? Bool) ?? false
             let uuid = UUID()
             activeCallUUID = uuid
+            activeCallId = callId
             let update = CXCallUpdate()
             update.remoteHandle = CXHandle(type: .generic, value: String(caller.prefix(16)))
             update.localizedCallerName = "RelayChat (\(caller.prefix(12))…)"
@@ -310,6 +332,7 @@ final class RelayChatHostPlugin: NSObject,
                 let end = CXEndCallAction(call: uuid)
                 callController.request(CXTransaction(action: end)) { _ in }
                 activeCallUUID = nil
+                activeCallId = nil
             }
             result(true)
 
@@ -320,5 +343,36 @@ final class RelayChatHostPlugin: NSObject,
 
     func providerDidReset(_ provider: CXProvider) {
         activeCallUUID = nil
+        activeCallId = nil
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        callEventSink?([
+            "event": "answer",
+            "call_id": activeCallId ?? "call",
+        ])
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        let endedId = activeCallId ?? "call"
+        activeCallUUID = nil
+        activeCallId = nil
+        callEventSink?([
+            "event": "end",
+            "call_id": endedId,
+        ])
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        callEventSink?([
+            "event": "mute",
+            "call_id": activeCallId ?? "call",
+            "muted": action.isMuted,
+        ])
+        action.fulfill()
     }
 }

@@ -713,6 +713,23 @@ enum Request {
         #[serde(default)]
         session_generation: Option<u64>,
     },
+    #[serde(alias = "outbox.flush")]
+    OutboxFlush {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    #[serde(alias = "services.wakePush")]
+    ServicesWakePush {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        recipients: Vec<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -1891,6 +1908,27 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.verify_generation(&account_id, session_generation)?;
             let purged = inst.store.sweep_expired(&account_id)?;
             Ok(json!({"purged_messages": purged}))
+        }
+        Request::OutboxFlush {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.flush_outbox(&account_id).await
+        }
+        Request::ServicesWakePush {
+            engine_handle,
+            account_id,
+            session_generation,
+            recipients,
+            reason,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.aux_wake_push(&account_id, &recipients, reason.as_deref())
+                .await
         }
     }
 }

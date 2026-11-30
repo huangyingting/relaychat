@@ -395,6 +395,31 @@ pub fn parse_kind10002_relay_list_event(event: &Event) -> Vec<RelayPolicyEntryDt
     out
 }
 
+fn is_ssrf_blocked_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return !allow_loopback;
+            }
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// Verifies a NIP-05 identifier (`alice@example.com` or `example.com`) against
 /// `/.well-known/nostr.json?name=<local>`. Allows `http://127.0.0.1:<port>` / `localhost`
 /// when `allow_loopback_http` is enabled for deterministic local testing.
@@ -411,12 +436,22 @@ pub async fn verify_nip05_identifier(
         Some((l, d)) => (l.trim(), d.trim()),
         None => ("_", trimmed),
     };
-    if local_part.is_empty() || domain_part.is_empty() {
+    if local_part.is_empty()
+        || domain_part.is_empty()
+        || domain_part.contains(['/', '?', '#', '@', '\\'])
+    {
         return Err(EngineError::InvalidRequest);
     }
     let lower_local = local_part.to_ascii_lowercase();
+    if !lower_local
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(EngineError::InvalidRequest);
+    }
     let is_loopback = domain_part.starts_with("127.0.0.1")
-        || domain_part.starts_with("localhost")
+        || domain_part.eq_ignore_ascii_case("localhost")
+        || domain_part.starts_with("localhost:")
         || domain_part.starts_with("[::1]");
     let scheme = if is_loopback && allow_loopback_http {
         "http"
@@ -425,13 +460,33 @@ pub async fn verify_nip05_identifier(
     };
     let endpoint = format!("{scheme}://{domain_part}/.well-known/nostr.json?name={lower_local}");
     let parsed_url = Url::parse(&endpoint).map_err(|_| EngineError::InvalidRequest)?;
+    if parsed_url.path() != "/.well-known/nostr.json" || !parsed_url.username().is_empty() {
+        return Err(EngineError::InvalidRequest);
+    }
     if parsed_url.scheme() != "https" && !(allow_loopback_http && is_loopback) {
         return Err(EngineError::InvalidRequest);
     }
+    if let Some(host) = parsed_url.host_str() {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if bare.eq_ignore_ascii_case("localhost") && !allow_loopback_http {
+            return Err(EngineError::InvalidRequest);
+        }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+            && is_ssrf_blocked_ip(ip, allow_loopback_http)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+    } else {
+        return Err(EngineError::InvalidRequest);
+    }
 
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(6));
+    if is_loopback {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder
         .build()
         .map_err(|_| EngineError::RelayRejected)?;
     let resp = client
@@ -442,7 +497,12 @@ pub async fn verify_nip05_identifier(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    let body: serde_json::Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let raw_bytes = resp.bytes().await.map_err(|_| EngineError::RelayRejected)?;
+    if raw_bytes.len() > 262_144 {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(&raw_bytes).map_err(|_| EngineError::RelayRejected)?;
     let resolved_pk = body
         .get("names")
         .and_then(|n| n.get(&lower_local).or_else(|| n.get(local_part)))

@@ -16,28 +16,41 @@ class RelayChatConnectionService : ConnectionService() {
     companion object {
         @Volatile
         var activeConnection: Connection? = null
+
+        @Volatile
+        var activeCallId: String? = null
+
+        @Volatile
+        var eventListener: ((Map<String, Any?>) -> Unit)? = null
     }
 
     override fun onCreateIncomingConnection(
         connectionManagerPhoneAccount: PhoneAccountHandle?,
         request: ConnectionRequest?
     ): Connection {
+        val callId = request?.extras?.getString("call_id") ?: "call"
         val caller = request?.extras?.getString("caller_pubkey") ?: "RelayChat E2EE Peer"
+        activeCallId = callId
         val conn = object : Connection() {
             override fun onAnswer() {
                 setActive()
+                eventListener?.invoke(mapOf("event" to "answer", "call_id" to callId))
             }
 
             override fun onReject() {
                 setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
                 destroy()
                 activeConnection = null
+                activeCallId = null
+                eventListener?.invoke(mapOf("event" to "reject", "call_id" to callId))
             }
 
             override fun onDisconnect() {
                 setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
                 destroy()
                 activeConnection = null
+                activeCallId = null
+                eventListener?.invoke(mapOf("event" to "end", "call_id" to callId))
             }
         }
         conn.connectionProperties = Connection.PROPERTY_SELF_MANAGED

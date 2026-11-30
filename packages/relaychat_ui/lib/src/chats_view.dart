@@ -118,6 +118,7 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                   if (preset == 'nip17_dm' ||
                       preset == 'marmot_group' ||
+                      preset == 'nip28_channel' ||
                       preset == 'mesh_dm' ||
                       preset == 'bitchat_dm') ...[
                     const SizedBox(height: 12),
@@ -131,6 +132,8 @@ class _ChatsViewState extends State<ChatsView> {
                           'nip17_dm' => '对端 npub1... 或 64位公钥 Hex',
                           'marmot_group' =>
                             '初始成员（逗号分隔 npub/64位Hex 或 KeyPackage Base64，可留空先建群）',
+                          'nip28_channel' =>
+                            '已有频道 64位 Event ID Hex（留空则新建并发布 kind 40 频道）',
                           _ => '对端 64位 Mesh 指纹（从“附近”二维码核验或发现列表获取）',
                         },
                         border: const OutlineInputBorder(),
@@ -617,6 +620,15 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                 ),
               ),
+              if (ctrl.pendingOutboxCount > 0) ...[
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  key: const Key('inbox-flush-outbox-btn'),
+                  tooltip: '立即重发离线待发队列 (${ctrl.pendingOutboxCount})',
+                  onPressed: ctrl.busy ? null : ctrl.flushPendingOutbox,
+                  icon: const Icon(Icons.sync_problem_outlined),
+                ),
+              ],
               const SizedBox(width: 8),
               FilledButton.tonalIcon(
                 key: const Key('open-new-conv-dialog'),
@@ -855,6 +867,8 @@ class _ChatsViewState extends State<ChatsView> {
                         );
                       case 'join_call':
                         await _openJoinCallDialog(conv.conversationId);
+                      case 'flush_outbox':
+                        await ctrl.flushPendingOutbox();
                       case 'archive':
                         await ctrl.archiveConversation(
                           conv.conversationId,
@@ -875,6 +889,11 @@ class _ChatsViewState extends State<ChatsView> {
                         value: 'join_call',
                         child: Text('使用邀请令牌加入通话'),
                       ),
+                    const PopupMenuItem(
+                      key: Key('conv-flush-outbox-item'),
+                      value: 'flush_outbox',
+                      child: Text('立即重发离线队列'),
+                    ),
                     PopupMenuItem(
                       key: const Key('conv-archive-item'),
                       value: 'archive',
@@ -895,35 +914,55 @@ class _ChatsViewState extends State<ChatsView> {
         Expanded(
           child: messages.isEmpty
               ? const Center(child: Text('连接已就绪，发送第一条消息吧'))
-              : ListView.builder(
-                  padding: const EdgeInsets.all(12),
-                  itemCount:
-                      messages.length +
-                      (ctrl.hasMoreTimelineFor(conv.conversationId) ? 1 : 0),
-                  itemBuilder: (ctx, idx) {
-                    final hasOlder = ctrl.hasMoreTimelineFor(
-                      conv.conversationId,
-                    );
-                    if (hasOlder && idx == 0) {
-                      return Center(
-                        child: Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: OutlinedButton.icon(
-                            key: const Key('load-older-messages-btn'),
-                            onPressed: ctrl.busy
-                                ? null
-                                : () => ctrl.loadOlderMessages(
-                                    conv.conversationId,
-                                  ),
-                            icon: const Icon(Icons.history, size: 16),
-                            label: const Text('加载更早历史消息'),
-                          ),
-                        ),
-                      );
+              : Builder(
+                  builder: (context) {
+                    final byRef = <String, MessageItem>{};
+                    for (final m in messages) {
+                      byRef[m.messageId] = m;
+                      if (m.providerEventId != null &&
+                          m.providerEventId!.isNotEmpty) {
+                        byRef[m.providerEventId!] = m;
+                      }
                     }
-                    final msg = messages[hasOlder ? idx - 1 : idx];
-                    final outgoing = msg.senderExternalId == myId;
-                    return _buildMessageBubble(context, msg, outgoing);
+                    return ListView.builder(
+                      padding: const EdgeInsets.all(12),
+                      itemCount:
+                          messages.length +
+                          (ctrl.hasMoreTimelineFor(conv.conversationId)
+                              ? 1
+                              : 0),
+                      itemBuilder: (ctx, idx) {
+                        final hasOlder = ctrl.hasMoreTimelineFor(
+                          conv.conversationId,
+                        );
+                        if (hasOlder && idx == 0) {
+                          return Center(
+                            child: Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: OutlinedButton.icon(
+                                key: const Key('load-older-messages-btn'),
+                                onPressed: ctrl.busy
+                                    ? null
+                                    : () => ctrl.loadOlderMessages(
+                                        conv.conversationId,
+                                      ),
+                                icon: const Icon(Icons.history, size: 16),
+                                label: const Text('加载更早历史消息'),
+                              ),
+                            ),
+                          );
+                        }
+                        final msg = messages[hasOlder ? idx - 1 : idx];
+                        final outgoing = msg.senderExternalId == myId;
+                        return _buildMessageBubble(
+                          context,
+                          msg,
+                          outgoing,
+                          myId: myId,
+                          byRef: byRef,
+                        );
+                      },
+                    );
                   },
                 ),
         ),
@@ -1149,10 +1188,26 @@ class _ChatsViewState extends State<ChatsView> {
   Widget _buildMessageBubble(
     BuildContext context,
     MessageItem msg,
-    bool outgoing,
-  ) {
+    bool outgoing, {
+    required String myId,
+    required Map<String, MessageItem> byRef,
+  }) {
     final ctrl = widget.store.controller;
     final theme = Theme.of(context);
+    final quoted = msg.replyToId != null ? byRef[msg.replyToId!] : null;
+    final needsRetry =
+        outgoing &&
+        (msg.deliveryState == 'queued' ||
+            msg.deliveryState == 'uncertain' ||
+            msg.deliveryState == 'failed');
+    final statusBadge = outgoing
+        ? switch (msg.deliveryState) {
+            'read' => '✓✓ 已读 · 状态: read',
+            'delivered' || 'carried' => '✓✓ 已送达 · 状态: ${msg.deliveryState}',
+            'accepted' => '✓ 状态: accepted',
+            _ => '状态: ${msg.deliveryState}',
+          }
+        : '状态: ${msg.deliveryState}';
     return Align(
       alignment: outgoing ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
@@ -1189,6 +1244,7 @@ class _ChatsViewState extends State<ChatsView> {
                     const SizedBox(width: 6),
                     if (!msg.isRedacted)
                       PopupMenuButton<String>(
+                        key: Key('msg-menu-${msg.messageId}'),
                         padding: EdgeInsets.zero,
                         iconSize: 16,
                         onSelected: (action) {
@@ -1232,6 +1288,7 @@ class _ChatsViewState extends State<ChatsView> {
                 ),
                 if (msg.replyToId != null)
                   Container(
+                    key: Key('reply-quote-${msg.messageId}'),
                     margin: const EdgeInsets.only(bottom: 4),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -1246,7 +1303,11 @@ class _ChatsViewState extends State<ChatsView> {
                       ),
                     ),
                     child: Text(
-                      '引用 #${msg.replyToId!.length > 10 ? msg.replyToId!.substring(0, 10) : msg.replyToId!}',
+                      quoted != null
+                          ? '引用 ${quoted.senderExternalId == myId ? "我" : (quoted.senderExternalId.length > 8 ? quoted.senderExternalId.substring(0, 8) : quoted.senderExternalId)}：${quoted.displayText}'
+                          : '引用 #${msg.replyToId!.length > 10 ? msg.replyToId!.substring(0, 10) : msg.replyToId!}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelSmall,
                     ),
                   ),
@@ -1269,9 +1330,30 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                 ],
                 const SizedBox(height: 2),
-                Text(
-                  '状态: ${msg.deliveryState}',
-                  style: theme.textTheme.labelSmall,
+                Wrap(
+                  spacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      statusBadge,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: outgoing && msg.deliveryState == 'read'
+                            ? theme.colorScheme.primary
+                            : null,
+                        fontWeight: outgoing && msg.deliveryState == 'read'
+                            ? FontWeight.w600
+                            : null,
+                      ),
+                    ),
+                    if (needsRetry)
+                      ActionChip(
+                        key: Key('retry-outbox-${msg.messageId}'),
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.refresh, size: 14),
+                        label: const Text('重试发送'),
+                        onPressed: ctrl.busy ? null : ctrl.flushPendingOutbox,
+                      ),
+                  ],
                 ),
               ],
             ),
@@ -1333,6 +1415,14 @@ class _ChatsViewState extends State<ChatsView> {
                             )
                           : () => ctrl.downloadAttachment(att.attachmentId),
                     ),
+                    if (att.isDownloaded)
+                      IconButton(
+                        key: Key('stop-voice-${att.attachmentId}'),
+                        visualDensity: VisualDensity.compact,
+                        tooltip: '停止语音播放',
+                        icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                        onPressed: widget.store.mediaBridge.stopAudioPlayback,
+                      ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: SizedBox(

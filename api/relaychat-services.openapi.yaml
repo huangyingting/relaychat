@@ -4,8 +4,8 @@ info:
   version: 0.1.0-design
   summary: Auxiliary services, not a replacement for Nostr relays or BLE.
   description: |
-    Design contract only; no endpoints are implemented by this repository.
-    Core Nostr/MLS chat and local BLE work without this service.
+    Implemented by services/relaychatd; core Nostr/MLS chat and local BLE
+    continue to work without this optional service.
     Establish a session with a payload-bound NIP-98 proof and independent
     app-device Ed25519 proof. Identity and MLS private keys never leave the client.
     Do not send message bodies or mesh identity keys to these APIs.
@@ -103,6 +103,107 @@ paths:
               schema:
                 type: array
                 items: {$ref: '#/components/schemas/BlossomDescriptor'}
+        default: {$ref: '#/components/responses/Error'}
+  /upload:
+    head:
+      operationId: preflightBlossomUpload
+      tags: [Blossom]
+      security:
+        - BUD11Proof: []
+      responses:
+        '200':
+          description: Blossom BUD-06 upload preflight accepted.
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: uploadBlossomBlobCompat
+      tags: [Blossom]
+      security:
+        - BUD11Proof: []
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Ciphertext blob stored and verified against BUD-11 x tag.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlossomDescriptor'}
+        default: {$ref: '#/components/responses/Error'}
+  /{sha256}:
+    parameters:
+      - name: sha256
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/Sha256Hex'}
+    get:
+      operationId: getBlossomBlob
+      tags: [Blossom]
+      security: []
+      parameters:
+        - name: Range
+          in: header
+          required: false
+          schema: {type: string, maxLength: 128}
+      responses:
+        '200':
+          description: Ciphertext blob bytes.
+          headers:
+            Accept-Ranges: {schema: {type: string, const: bytes}}
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial ciphertext byte range (BUD-01).
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '416':
+          description: Unsatisfiable byte range.
+        default: {$ref: '#/components/responses/Error'}
+    head:
+      operationId: headBlossomBlob
+      tags: [Blossom]
+      security: []
+      responses:
+        '200':
+          description: Ciphertext blob headers without body.
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: putBlossomBlob
+      tags: [Blossom]
+      security:
+        - BUD11Proof: []
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Ciphertext blob stored at exact SHA-256 address.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlossomDescriptor'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteBlossomBlob
+      tags: [Blossom]
+      security:
+        - BUD11Proof: []
+      responses:
+        '204':
+          description: Ciphertext blob deleted by original uploader.
+        '409': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /v1/capabilities:
     get:
@@ -347,6 +448,34 @@ paths:
       responses:
         '204': {description: Push subscriptions removed.}
         default: {$ref: '#/components/responses/Error'}
+  /v1/push/wake:
+    post:
+      operationId: dispatchWakePush
+      tags: [Devices]
+      security:
+        - NostrProof: []
+      description: |
+        Trigger zero-plaintext wake-only APNs/FCM push notifications for 1..32
+        recipient Nostr public keys. Message bodies and encryption keys are
+        never accepted or transmitted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WakePushRequest'}
+      responses:
+        '202':
+          description: Wake push dispatch queued/attempted.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [dispatched]
+                properties:
+                  dispatched: {type: integer, minimum: 0}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/diagnostics:
     post:
       operationId: submitDiagnostics
@@ -387,6 +516,13 @@ components:
       description: |
         Nostr <base64 NIP-98 event JSON>. Verify ID/signature, kind, exact URL,
         method, fresh timestamp and mandatory payload hash. Max header 16 KiB.
+    BUD11Proof:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: |
+        Nostr <base64url BUD-11 kind 24242 event JSON> scoped to action
+        (upload/delete), sha256 x tag, and future expiration.
   parameters:
     DeviceId:
       name: device_id
@@ -578,6 +714,23 @@ components:
         token: {type: string, minLength: 16, maxLength: 4096, x-sensitive: true}
         consent: {type: boolean, const: true}
         consented_at: {type: string, format: date-time}
+    WakePushRequest:
+      type: object
+      additionalProperties: false
+      required: [recipients]
+      properties:
+        recipients:
+          type: array
+          minItems: 1
+          maxItems: 32
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/NostrPublicKey'}
+        reason:
+          type: string
+          maxLength: 64
+    Sha256Hex:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
     BlossomDescriptor:
       type: object
       additionalProperties: false

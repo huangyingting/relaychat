@@ -15,6 +15,7 @@ enum MessagingFailure {
   recipientNotReady,
   payloadTooLarge,
   invalidRelay,
+  idempotencyConflict,
   nativeUnavailable,
   resourceLimit,
   protocolFailure,
@@ -48,6 +49,8 @@ class MessagingException implements Exception {
           'This prototype supports at most 4096 UTF-8 bytes per message.',
         MessagingFailure.invalidRelay =>
           'Use wss:// relay URLs, or ws:// with a loopback IP for local testing.',
+        MessagingFailure.idempotencyConflict =>
+          'Client message ID already exists with different parameters.',
         MessagingFailure.nativeUnavailable =>
           'The native engine could not be loaded. Build it and check the library path.',
         MessagingFailure.resourceLimit =>

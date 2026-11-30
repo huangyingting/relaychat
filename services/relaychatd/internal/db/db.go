@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS service_sessions (
     access_expires_at TEXT NOT NULL,
     refresh_expires_at TEXT NOT NULL,
     revoked_at TEXT,
-    replaced_by TEXT REFERENCES service_sessions(session_id),
+    replaced_by TEXT REFERENCES service_sessions(session_id) ON DELETE SET NULL,
     FOREIGN KEY (user_id, device_id) REFERENCES service_devices(user_id, device_id) ON DELETE CASCADE,
     FOREIGN KEY (user_id, device_id, family_id) REFERENCES service_session_families(user_id, device_id, family_id) ON DELETE CASCADE
 );
@@ -204,6 +204,18 @@ CREATE TABLE IF NOT EXISTS blossom_blobs (
     mime_type TEXT NOT NULL,
     uploaded_unix INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS service_auth_challenges_expiry ON service_auth_challenges(expires_at);
+CREATE INDEX IF NOT EXISTS service_sessions_family ON service_sessions(family_id);
+CREATE INDEX IF NOT EXISTS service_sessions_expiry ON service_sessions(refresh_expires_at);
+CREATE INDEX IF NOT EXISTS service_idempotency_expiry ON service_idempotency(expires_at);
+CREATE INDEX IF NOT EXISTS service_diagnostics_expiry ON service_diagnostics(expires_at);
+CREATE INDEX IF NOT EXISTS service_push_expiry ON service_push_subscriptions(expires_at);
+CREATE INDEX IF NOT EXISTS service_auth_replays_expiry ON service_auth_replays(expires_at);
+CREATE INDEX IF NOT EXISTS call_sessions_expiry ON call_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS call_idempotency_expiry ON call_idempotency(expires_at);
+CREATE INDEX IF NOT EXISTS call_auth_replays_expiry ON call_auth_replays(expires_at);
+CREATE INDEX IF NOT EXISTS blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
 `
 
 const postgresSchema = `
@@ -264,7 +276,7 @@ CREATE TABLE IF NOT EXISTS service_sessions (
     access_expires_at TEXT NOT NULL,
     refresh_expires_at TEXT NOT NULL,
     revoked_at TEXT,
-    replaced_by TEXT REFERENCES service_sessions(session_id),
+    replaced_by TEXT REFERENCES service_sessions(session_id) ON DELETE SET NULL,
     FOREIGN KEY (user_id, device_id) REFERENCES service_devices(user_id, device_id) ON DELETE CASCADE,
     FOREIGN KEY (user_id, device_id, family_id) REFERENCES service_session_families(user_id, device_id, family_id) ON DELETE CASCADE
 );
@@ -388,6 +400,18 @@ CREATE TABLE IF NOT EXISTS blossom_blobs (
     mime_type TEXT NOT NULL,
     uploaded_unix BIGINT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS service_auth_challenges_expiry ON service_auth_challenges(expires_at);
+CREATE INDEX IF NOT EXISTS service_sessions_family ON service_sessions(family_id);
+CREATE INDEX IF NOT EXISTS service_sessions_expiry ON service_sessions(refresh_expires_at);
+CREATE INDEX IF NOT EXISTS service_idempotency_expiry ON service_idempotency(expires_at);
+CREATE INDEX IF NOT EXISTS service_diagnostics_expiry ON service_diagnostics(expires_at);
+CREATE INDEX IF NOT EXISTS service_push_expiry ON service_push_subscriptions(expires_at);
+CREATE INDEX IF NOT EXISTS service_auth_replays_expiry ON service_auth_replays(expires_at);
+CREATE INDEX IF NOT EXISTS call_sessions_expiry ON call_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS call_idempotency_expiry ON call_idempotency(expires_at);
+CREATE INDEX IF NOT EXISTS call_auth_replays_expiry ON call_auth_replays(expires_at);
+CREATE INDEX IF NOT EXISTS blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
 `
 
 func PostgresSchema() string {

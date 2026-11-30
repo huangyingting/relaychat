@@ -871,3 +871,28 @@ class IncomingCallInvitation {
   final String? invitationCapability;
   final String? sfuUrl;
 }
+
+class OutboxFlushResult {
+  const OutboxFlushResult({
+    required this.flushed,
+    required this.failed,
+    required this.remaining,
+  });
+
+  factory OutboxFlushResult.fromJson(Map<String, dynamic> json) =>
+      OutboxFlushResult(
+        flushed: (json['flushed'] as num?)?.toInt() ?? 0,
+        failed: (json['failed'] as num?)?.toInt() ?? 0,
+        remaining: (json['remaining'] as num?)?.toInt() ?? 0,
+      );
+
+  final int flushed;
+  final int failed;
+  final int remaining;
+
+  Map<String, Object?> toJson() => {
+        'flushed': flushed,
+        'failed': failed,
+        'remaining': remaining,
+      };
+}
