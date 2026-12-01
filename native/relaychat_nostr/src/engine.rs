@@ -40,9 +40,9 @@ use crate::mls::{
     MarmotEngine, MarmotWelcomeEnvelope, ProcessedMarmotOutcome,
 };
 use crate::nostr_ext::{
-    ContactEntryDto, ProfileMetadataDto, RelayPolicyEntryDto, nip46_connect_bunker,
-    parse_kind0_metadata_event, parse_kind3_contacts_event, parse_kind10002_relay_list_event,
-    verify_nip05_identifier,
+    ContactEntryDto, ProfileMetadataDto, RelayPolicyEntryDto, is_valid_nostr_relay_url,
+    nip46_connect_bunker, parse_kind0_metadata_event, parse_kind3_contacts_event,
+    parse_kind10002_relay_list_event, verify_nip05_identifier,
 };
 use crate::session::{EngineError, parse_peer};
 use crate::store::{
@@ -217,6 +217,21 @@ impl RelayChatEngine {
         }
     }
 
+    pub async fn stop_account_runtimes(&self, account_id: &str) {
+        let removed_nostr = {
+            let mut nostr_map = self.nostr_runtimes.write().await;
+            nostr_map.remove(account_id)
+        };
+        if let Some(rt) = removed_nostr {
+            rt.listener_task.abort();
+            rt.sweeper_task.abort();
+            rt.client.disconnect().await;
+        }
+        let _ = self.stop_mesh(account_id).await;
+        self.mesh.purge_account_state(account_id);
+        let _ = self.calls.terminate_calls_for_account(account_id);
+    }
+
     pub fn verify_generation(
         &self,
         account_id: &str,
@@ -274,6 +289,8 @@ impl RelayChatEngine {
     }
 
     pub fn lock_account(&self, account_id: &str) -> Result<AccountView, EngineError> {
+        self.mesh.purge_account_state(account_id);
+        let _ = self.calls.terminate_calls_for_account(account_id);
         self.store.lock_account(account_id)?;
         let acct = self.store.get_account(account_id)?;
         self.events.emit(
@@ -441,10 +458,11 @@ impl RelayChatEngine {
     ) -> Result<OperationDto, EngineError> {
         let account = self.store.get_account(account_id)?;
         for url in config.relays.iter().chain(config.dm_relays.iter()) {
-            let parsed = RelayUrl::parse(url.trim()).map_err(|_| EngineError::InvalidRelay)?;
-            if !matches!(parsed.as_str().split(':').next(), Some("ws" | "wss")) {
+            let trimmed = url.trim();
+            if !is_valid_nostr_relay_url(trimmed) {
                 return Err(EngineError::InvalidRelay);
             }
+            let _ = RelayUrl::parse(trimmed).map_err(|_| EngineError::InvalidRelay)?;
         }
         self.store.set_endpoints(account_id, &config)?;
         {
@@ -584,7 +602,9 @@ impl RelayChatEngine {
         let aid = account_id.to_owned();
         let listener_signer = signer.clone();
         let listener_task = tokio::spawn(async move {
-            let mut seen_ids = std::collections::HashSet::new();
+            const MAX_SEEN_EVENT_IDS: usize = 8192;
+            let mut seen_ids = std::collections::HashSet::with_capacity(256);
+            let mut seen_order = std::collections::VecDeque::with_capacity(256);
             while let Some(notification) = notifications.next().await {
                 let maybe_ev = match notification {
                     ClientNotification::Event { event, .. } => Some(*event),
@@ -597,6 +617,12 @@ impl RelayChatEngine {
                 if let Some(event) = maybe_ev {
                     if !seen_ids.insert(event.id) {
                         continue;
+                    }
+                    seen_order.push_back(event.id);
+                    if seen_order.len() > MAX_SEEN_EVENT_IDS
+                        && let Some(evicted) = seen_order.pop_front()
+                    {
+                        seen_ids.remove(&evicted);
                     }
                     let Some(engine) = engine_weak.upgrade() else {
                         break;
@@ -804,6 +830,9 @@ impl RelayChatEngine {
                 let expires_at_ms = find_tag_val(&rumor.tags, "expiration")
                     .and_then(|s| s.parse::<u64>().ok())
                     .map(|secs| secs.saturating_mul(1000));
+                if expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
+                    return Ok(());
+                }
                 let client_id = find_tag_val(&rumor.tags, "client-id");
                 let created_ms = rumor.created_at.as_secs().saturating_mul(1000);
 
@@ -1042,6 +1071,9 @@ impl RelayChatEngine {
                         .await;
                         return Ok(());
                     }
+                    if payload.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
+                        return Ok(());
+                    }
 
                     let msg = self.store.insert_or_get_message(
                         account_id,
@@ -1129,25 +1161,32 @@ impl RelayChatEngine {
 
         // NIP-28 Public Channel creation (`kind 40`)
         if event.kind == Kind::ChannelCreation {
-            if self
-                .store
-                .is_peer_blocked(account_id, "nostr", &event.pubkey.to_hex())
-            {
+            let creator_hex = event.pubkey.to_hex();
+            if self.store.is_peer_blocked(account_id, "nostr", &creator_hex) {
                 return Ok(());
             }
+            let chan_id = event.id.to_hex();
             let title = serde_json::from_str::<Value>(&event.content)
                 .ok()
                 .and_then(|v| v["name"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| format!("#channel-{}", &event.id.to_hex()[..8]));
+                .unwrap_or_else(|| format!("#channel-{}", &chan_id[..8]));
             let conv = self.store.upsert_conversation(
                 account_id,
                 "nostr",
-                &event.id.to_hex(),
+                &chan_id,
                 "public",
                 "channel",
                 "public",
                 &title,
             )?;
+            let _ = self
+                .store
+                .put_setting(account_id, &format!("chan_owner:{chan_id}"), &creator_hex);
+            let _ = self.store.put_setting(
+                account_id,
+                &format!("chan_meta_ts:{chan_id}"),
+                &event.created_at.as_secs().to_string(),
+            );
             self.events.emit(
                 account_id,
                 acct.session_generation,
@@ -1166,6 +1205,21 @@ impl RelayChatEngine {
             let (Some(channel_root), _) = extract_nip28_root_and_reply(&event.tags) else {
                 return Ok(());
             };
+            let owner_key = format!("chan_owner:{channel_root}");
+            if let Ok(Some(known_owner)) = self.store.get_setting(account_id, &owner_key)
+                && !known_owner.is_empty()
+                && known_owner != sender_hex
+            {
+                return Ok(());
+            }
+            let meta_ts_key = format!("chan_meta_ts:{channel_root}");
+            let ev_secs = event.created_at.as_secs();
+            if let Ok(Some(prev_ts_str)) = self.store.get_setting(account_id, &meta_ts_key)
+                && let Ok(prev_ts) = prev_ts_str.parse::<u64>()
+                && ev_secs < prev_ts
+            {
+                return Ok(());
+            }
             if let Ok(meta) = serde_json::from_str::<Value>(&event.content)
                 && let Some(name) = meta.get("name").and_then(|v| v.as_str())
                 && let Some(conv) = self.store.update_conversation_title(
@@ -1175,6 +1229,9 @@ impl RelayChatEngine {
                     name,
                 )?
             {
+                let _ = self
+                    .store
+                    .put_setting(account_id, &meta_ts_key, &ev_secs.to_string());
                 self.events.emit(
                     account_id,
                     acct.session_generation,
@@ -1288,6 +1345,9 @@ impl RelayChatEngine {
             let expires_at_ms = find_tag_val(&event.tags, "expiration")
                 .and_then(|s| s.parse::<u64>().ok())
                 .map(|secs| secs.saturating_mul(1000));
+            if expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
+                return Ok(());
+            }
             let msg = self.store.insert_or_get_message(
                 account_id,
                 "nostr",
@@ -1378,7 +1438,13 @@ impl RelayChatEngine {
                             EventBuilder::new(Kind::ChannelCreation, meta),
                         )
                         .await?;
-                        ev_id.to_hex()
+                        let cid_hex = ev_id.to_hex();
+                        let _ = self.store.put_setting(
+                            account_id,
+                            &format!("chan_owner:{cid_hex}"),
+                            &keys.public_key().to_hex(),
+                        );
+                        cid_hex
                     } else {
                         hex::encode(crate::crypto::random_bytes::<32>())
                     }
@@ -1432,7 +1498,15 @@ impl RelayChatEngine {
                                 )
                                 .tag(Tag::public_key(pk))
                                 .finalize_unsigned(keys.public_key());
-                                let _ = publish_gift_wrap(&client, &keys, pk, rumor).await;
+                                let peer_dm = self
+                                    .discover_recipient_dm_relays(
+                                        account_id, &client, pk, &endpoints,
+                                    )
+                                    .await;
+                                if let Ok(wrap) = keys.wrap_nip59_gift(pk, rumor).await {
+                                    let _ =
+                                        send_event_to_relays_or_all(&client, &peer_dm, &wrap).await;
+                                }
                             }
                         }
                     }
@@ -2527,8 +2601,16 @@ impl RelayChatEngine {
                                 .map_err(|_| EngineError::InvalidRequest)?,
                         ])
                         .finalize_unsigned(my_pk);
-                    let _ = publish_gift_wrap(&client, &keys, peer_pk, rumor.clone()).await;
-                    let _ = publish_gift_wrap(&client, &keys, my_pk, rumor).await;
+                    let peer_dm = self
+                        .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                        .await;
+                    if let Ok(pw) = keys.wrap_nip59_gift(peer_pk, rumor.clone()).await {
+                        let _ = send_event_to_relays_or_all(&client, &peer_dm, &pw).await;
+                    }
+                    if let Ok(sw) = keys.wrap_nip59_gift(my_pk, rumor).await {
+                        let _ =
+                            send_event_to_relays_or_all(&client, &endpoints.dm_relays, &sw).await;
+                    }
                 }
             }
             ("nostr", "public") if !endpoints.relays.is_empty() => {
@@ -2681,8 +2763,16 @@ impl RelayChatEngine {
                     )
                     .tags([Tag::public_key(peer_pk), control_tag])
                     .finalize_unsigned(my_pk);
-                    let _ = publish_gift_wrap(&client, &keys, peer_pk, rumor.clone()).await;
-                    let _ = publish_gift_wrap(&client, &keys, my_pk, rumor).await;
+                    let peer_dm = self
+                        .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                        .await;
+                    if let Ok(pw) = keys.wrap_nip59_gift(peer_pk, rumor.clone()).await {
+                        let _ = send_event_to_relays_or_all(&client, &peer_dm, &pw).await;
+                    }
+                    if let Ok(sw) = keys.wrap_nip59_gift(my_pk, rumor).await {
+                        let _ =
+                            send_event_to_relays_or_all(&client, &endpoints.dm_relays, &sw).await;
+                    }
                 }
             }
             ("nostr", "public") if !endpoints.relays.is_empty() && replacement_text.is_none() => {
@@ -3032,6 +3122,24 @@ impl RelayChatEngine {
                 let sw = local_or_remote_signer
                     .wrap_nip59_gift(my_pk, rumor)
                     .await?;
+                let mut outbox_doc = json!({
+                    "text": prepared.descriptor.file_name,
+                    "expires_at_ms": expires_at_ms,
+                    "prepared_kind": "nip17_wraps",
+                    "message_id": msg.message_id,
+                    "peer_pubkey": peer_pk.to_hex(),
+                    "rumor_id": rid,
+                    "peer_wrap_json": pw.as_json(),
+                    "self_wrap_json": sw.as_json(),
+                    "peer_sent": false,
+                    "self_sent": false,
+                });
+                let _ = self.store.update_outbox_payload_json(
+                    account_id,
+                    &outbox.operation_id,
+                    &outbox_doc.to_string(),
+                    Some(&rid),
+                );
                 let mut peer_sent = false;
                 let mut self_sent = false;
                 if !endpoints.relays.is_empty()
@@ -3041,6 +3149,29 @@ impl RelayChatEngine {
                     let peer_dm_relays = self
                         .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
                         .await;
+                    let strict_dm_relays = self
+                        .store
+                        .get_setting(account_id, "require_recipient_dm_relays")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| v == "true");
+                    if strict_dm_relays && peer_dm_relays.is_empty() {
+                        self.store.update_message_delivery(
+                            account_id,
+                            &msg.message_id,
+                            "failed",
+                            Some(&rid),
+                        )?;
+                        self.store.record_outbox_attempt(
+                            account_id,
+                            &outbox.operation_id,
+                            "failed",
+                            "rejected",
+                            Some(&rid),
+                            Some("recipient_not_ready"),
+                        )?;
+                        return Err(EngineError::RecipientNotReady);
+                    }
                     if send_event_to_relays_or_all(&client, &peer_dm_relays, &pw)
                         .await
                         .is_ok()
@@ -3056,25 +3187,17 @@ impl RelayChatEngine {
                     } else {
                         dstate = "uncertain";
                     }
+                    if let Some(obj) = outbox_doc.as_object_mut() {
+                        obj.insert("peer_sent".into(), json!(peer_sent));
+                        obj.insert("self_sent".into(), json!(self_sent));
+                    }
+                    let _ = self.store.update_outbox_payload_json(
+                        account_id,
+                        &outbox.operation_id,
+                        &outbox_doc.to_string(),
+                        Some(&rid),
+                    );
                 }
-                let _ = self.store.update_outbox_payload_json(
-                    account_id,
-                    &outbox.operation_id,
-                    &json!({
-                        "text": prepared.descriptor.file_name,
-                        "expires_at_ms": expires_at_ms,
-                        "prepared_kind": "nip17_wraps",
-                        "message_id": msg.message_id,
-                        "peer_pubkey": peer_pk.to_hex(),
-                        "rumor_id": rid,
-                        "peer_wrap_json": pw.as_json(),
-                        "self_wrap_json": sw.as_json(),
-                        "peer_sent": peer_sent,
-                        "self_sent": self_sent,
-                    })
-                    .to_string(),
-                    Some(&rid),
-                );
                 if dstate == "accepted" {
                     let _ = self.store.record_outbox_attempt(
                         account_id,
@@ -3851,7 +3974,12 @@ impl RelayChatEngine {
                     let rumor = EventBuilder::new(Kind::PrivateDirectMessage, encoded)
                         .tag(Tag::public_key(peer_pk))
                         .finalize_unsigned(my_pk);
-                    let _ = publish_gift_wrap(&client, &keys, peer_pk, rumor).await;
+                    let peer_dm = self
+                        .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                        .await;
+                    if let Ok(wrap) = keys.wrap_nip59_gift(peer_pk, rumor).await {
+                        let _ = send_event_to_relays_or_all(&client, &peer_dm, &wrap).await;
+                    }
                 }
             }
             ("marmot", "marmot") if !endpoints.relays.is_empty() => {
@@ -3905,9 +4033,42 @@ impl RelayChatEngine {
         conversation_id: &str,
         signal: &CallSignalPayload,
     ) {
-        let Ok(view) = self.calls.ingest_call_signal(signal, Some(conversation_id)) else {
+        let sender = signal.sender_pubkey.trim();
+        if !sender.is_empty() {
+            if let Ok(peers) = self.store.list_peers(account_id, None)
+                && peers.iter().any(|p| {
+                    (p.external_id.eq_ignore_ascii_case(sender)
+                        || p.peer_id == sender
+                        || p.fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(sender)))
+                        && p.trust == "blocked"
+                })
+            {
+                return;
+            }
+            if let Ok(conv) = self.store.get_conversation(account_id, conversation_id)
+                && let Ok(participants) = self.store.list_participants(account_id, conversation_id)
+            {
+                let authorized = conv.external_id.eq_ignore_ascii_case(sender)
+                    || participants
+                        .iter()
+                        .any(|p| p.membership == "join" && p.external_id.eq_ignore_ascii_case(sender));
+                if !authorized {
+                    return;
+                }
+            }
+        }
+        let had_existing = self.calls.get_call(&signal.call_id).is_ok();
+        let Ok(view) =
+            self.calls
+                .ingest_call_signal_for_account(Some(account_id), signal, Some(conversation_id))
+        else {
             return;
         };
+        if signal.action == "invite" && had_existing {
+            return;
+        }
         self.events.emit(
             account_id,
             session_generation,
@@ -3920,7 +4081,7 @@ impl RelayChatEngine {
             "callStateChanged",
             json!({"call": &view, "action": &signal.action, "sender": &signal.sender_pubkey}),
         );
-        if signal.action == "invite" {
+        if signal.action == "invite" && matches!(view.state.as_str(), "busy" | "ringing") {
             let me = self
                 .store
                 .get_account(account_id)
@@ -4312,7 +4473,7 @@ impl RelayChatEngine {
         let mut tags = Vec::with_capacity(relays.len());
         for entry in relays {
             let u = entry.url.trim();
-            if !(u.starts_with("wss://") || u.starts_with("ws://")) {
+            if !is_valid_nostr_relay_url(u) {
                 return Err(EngineError::InvalidRelay);
             }
             let raw = match (entry.read, entry.write) {
@@ -4508,7 +4669,7 @@ impl RelayChatEngine {
         let conversations = self.store.list_conversations(account_id, false)?;
         let peers = self.store.list_peers(account_id, None)?;
         let mesh = self.mesh_status(account_id).await?;
-        let active_calls = self.calls.list_active_calls();
+        let active_calls = self.calls.list_active_calls_for_account(account_id);
         let current_seq = self
             .events
             .next_seq
@@ -5189,24 +5350,6 @@ async fn publish_signed(
         Err(EngineError::RelayRejected)
     } else {
         Ok(ev.id)
-    }
-}
-
-async fn publish_gift_wrap(
-    client: &Client,
-    signer: &crate::nostr_ext::AccountNostrSigner,
-    recipient: PublicKey,
-    rumor: UnsignedEvent,
-) -> Result<EventId, EngineError> {
-    let wrap = signer.wrap_nip59_gift(recipient, rumor).await?;
-    let out = client
-        .send_event(&wrap)
-        .await
-        .map_err(|_| EngineError::RelayRejected)?;
-    if out.success.is_empty() {
-        Err(EngineError::RelayRejected)
-    } else {
-        Ok(wrap.id)
     }
 }
 

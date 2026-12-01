@@ -210,7 +210,7 @@ func VerifyBUD11(authHeader, expectedAction, expectedOrigin, expectedSHA256 stri
 	if ev.Kind != 24242 {
 		return nil, ErrUnauthorized
 	}
-	if ev.CreatedAt > now.Unix()+300 {
+	if ev.CreatedAt > now.Unix()+300 || ev.CreatedAt < now.Unix()-86400 {
 		return nil, ErrUnauthorized
 	}
 	if tTag, ok, dup := uniqueTagValue(ev.Tags, "t"); dup || !ok || tTag != expectedAction {
@@ -221,7 +221,7 @@ func VerifyBUD11(authHeader, expectedAction, expectedOrigin, expectedSHA256 stri
 		return nil, ErrUnauthorized
 	}
 	var expUnix int64
-	if _, err := fmt.Sscanf(expStr, "%d", &expUnix); err != nil || expUnix <= now.Unix() {
+	if _, err := fmt.Sscanf(expStr, "%d", &expUnix); err != nil || expUnix <= now.Unix() || expUnix > now.Unix()+86400 {
 		return nil, ErrUnauthorized
 	}
 	srv, srvPresent, srvDup := uniqueTagValue(ev.Tags, "server")

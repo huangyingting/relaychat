@@ -62,6 +62,9 @@ class RelayMeshBleHostBridge {
           final sourceTag = (event['source_tag'] ?? 'ble-peer').toString();
           final rssi = event['rssi'];
           if (rssi is num) {
+            if (_peerRssi.length >= 512 && !_peerRssi.containsKey(sourceTag)) {
+              _peerRssi.remove(_peerRssi.keys.first);
+            }
             _peerRssi[sourceTag] = rssi.toInt();
           }
           final frameB64 = (event['frame_b64'] ?? '').toString();
@@ -145,6 +148,7 @@ class RelayChatMediaHostBridge {
   );
 
   late final bool? _mobileHostOverride;
+  Process? _linuxAudioProcess;
 
   bool get _hasMobileHostPlugin =>
       _mobileHostOverride ??
@@ -263,16 +267,32 @@ class RelayChatMediaHostBridge {
         !Platform.environment.containsKey('FLUTTER_TEST') &&
         Platform.isLinux &&
         File(filePath).existsSync()) {
+      _linuxAudioProcess?.kill();
+      _linuxAudioProcess = null;
       for (final player in const ['paplay', 'aplay']) {
         try {
-          unawaited(Process.run(player, [filePath]));
+          final proc = await Process.start(player, ['--', filePath]);
+          _linuxAudioProcess = proc;
+          unawaited(
+            proc.exitCode.then((_) {
+              if (identical(_linuxAudioProcess, proc)) {
+                _linuxAudioProcess = null;
+              }
+            }),
+          );
           return;
-        } catch (_) {}
+        } on ProcessException {
+          continue;
+        } catch (_) {
+          continue;
+        }
       }
     }
   }
 
   Future<void> stopAudioPlayback() async {
+    _linuxAudioProcess?.kill();
+    _linuxAudioProcess = null;
     if (!_hasMobileHostPlugin) return;
     try {
       await _media.invokeMethod<void>('stopAudio');
@@ -448,6 +468,7 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    unawaited(mediaBridge.stopAudioPlayback());
     unawaited(_callkitEventSub?.cancel() ?? Future<void>.value());
     unawaited(bleBridge.stop());
     super.dispose();

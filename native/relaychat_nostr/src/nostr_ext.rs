@@ -122,7 +122,11 @@ impl AccountNostrSigner {
                 .await?;
                 let ev = Event::from_json(&signed_json).map_err(|_| EngineError::CryptoFailure)?;
                 ev.verify().map_err(|_| EngineError::CryptoFailure)?;
-                if ev.pubkey != *user_pubkey {
+                if ev.pubkey != *user_pubkey
+                    || ev.kind != unsigned.kind
+                    || ev.content != unsigned.content
+                    || ev.tags != unsigned.tags
+                {
                     return Err(EngineError::CryptoFailure);
                 }
                 Ok(ev)
@@ -197,8 +201,24 @@ impl AccountNostrSigner {
         &self,
         event: &Event,
     ) -> Result<(PublicKey, UnsignedEvent), EngineError> {
-        if event.kind != Kind::GiftWrap {
+        if event.kind != Kind::GiftWrap || event.as_json().len() > crate::session::MAX_EVENT_BYTES {
             return Err(EngineError::InvalidRequest);
+        }
+        let my_pk_hex = self.public_key().to_hex();
+        if !event.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.len() >= 2 && s[0] == "p" && s[1] == my_pk_hex
+        }) {
+            return Err(EngineError::InvalidRequest);
+        }
+        let now_secs = Timestamp::now().as_secs();
+        for t in event.tags.iter() {
+            let s = t.as_slice();
+            if s.first().map(String::as_str) == Some("expiration")
+                && (s.len() != 2 || !s[1].parse::<u64>().is_ok_and(|exp| exp > now_secs))
+            {
+                return Err(EngineError::InvalidRequest);
+            }
         }
         event.verify().map_err(|_| EngineError::CryptoFailure)?;
         let (seal_json, rumor_decrypt_mode) = match self {
@@ -225,7 +245,14 @@ impl AccountNostrSigner {
         };
         let seal = Event::from_json(&seal_json).map_err(|_| EngineError::CryptoFailure)?;
         seal.verify().map_err(|_| EngineError::CryptoFailure)?;
-        if seal.kind != Kind::Seal {
+        if seal.kind != Kind::Seal
+            || seal.tags.iter().any(|t| {
+                let s = t.as_slice();
+                !(s.len() == 2
+                    && s[0] == "expiration"
+                    && s[1].parse::<u64>().is_ok_and(|exp| exp > now_secs))
+            })
+        {
             return Err(EngineError::InvalidRequest);
         }
         let rumor_json = match (self, rumor_decrypt_mode) {
@@ -340,6 +367,27 @@ pub fn parse_kind3_contacts_event(event: &Event) -> Vec<ContactEntryDto> {
     out
 }
 
+pub fn is_valid_nostr_relay_url(input: &str) -> bool {
+    let trimmed = input.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.host().is_none()
+    {
+        return false;
+    }
+    let loopback = match parsed.host() {
+        Some(::url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(::url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(::url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    parsed.scheme() == "wss" || (parsed.scheme() == "ws" && loopback)
+}
+
 /// Builds a signed NIP-65 `kind 10002` relay list metadata event (`["r", url, "read"|"write"]`).
 pub fn build_kind10002_relay_list_event(
     keys: &Keys,
@@ -348,7 +396,7 @@ pub fn build_kind10002_relay_list_event(
     let mut tags = Vec::with_capacity(entries.len());
     for entry in entries {
         let u = entry.url.trim();
-        if !(u.starts_with("wss://") || u.starts_with("ws://")) {
+        if !is_valid_nostr_relay_url(u) {
             return Err(EngineError::InvalidRelay);
         }
         if !entry.read && !entry.write {
@@ -466,7 +514,7 @@ pub async fn verify_nip05_identifier(
     if parsed_url.scheme() != "https" && !(allow_loopback_http && is_loopback) {
         return Err(EngineError::InvalidRequest);
     }
-    if let Some(host) = parsed_url.host_str() {
+    let bare_host = if let Some(host) = parsed_url.host_str() {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         if bare.eq_ignore_ascii_case("localhost") && !allow_loopback_http {
             return Err(EngineError::InvalidRequest);
@@ -476,20 +524,38 @@ pub async fn verify_nip05_identifier(
         {
             return Err(EngineError::InvalidRequest);
         }
+        bare.to_owned()
     } else {
+        return Err(EngineError::InvalidRequest);
+    };
+
+    let port = parsed_url.port_or_known_default().unwrap_or(443);
+    let resolved_addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((bare_host.as_str(), port))
+            .await
+            .map_err(|_| EngineError::RelayRejected)?
+            .collect();
+    if resolved_addrs.is_empty()
+        || resolved_addrs
+            .iter()
+            .any(|sa| is_ssrf_blocked_ip(sa.ip(), allow_loopback_http))
+    {
         return Err(EngineError::InvalidRequest);
     }
 
     let mut client_builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6));
+    if bare_host.parse::<std::net::IpAddr>().is_err() {
+        client_builder = client_builder.resolve_to_addrs(&bare_host, &resolved_addrs);
+    }
     if is_loopback {
         client_builder = client_builder.no_proxy();
     }
     let client = client_builder
         .build()
         .map_err(|_| EngineError::RelayRejected)?;
-    let resp = client
+    let mut resp = client
         .get(parsed_url)
         .send()
         .await
@@ -497,9 +563,15 @@ pub async fn verify_nip05_identifier(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    let raw_bytes = resp.bytes().await.map_err(|_| EngineError::RelayRejected)?;
-    if raw_bytes.len() > 262_144 {
+    if resp.content_length().is_some_and(|len| len > 262_144) {
         return Err(EngineError::PayloadTooLarge);
+    }
+    let mut raw_bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| EngineError::RelayRejected)? {
+        if raw_bytes.len().saturating_add(chunk.len()) > 262_144 {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        raw_bytes.extend_from_slice(&chunk);
     }
     let body: serde_json::Value =
         serde_json::from_slice(&raw_bytes).map_err(|_| EngineError::RelayRejected)?;
@@ -558,7 +630,7 @@ pub fn parse_bunker_uri(uri: &str) -> Result<ParsedBunkerUri, EngineError> {
         match k.as_ref() {
             "relay" => {
                 let r = v.trim();
-                if r.starts_with("wss://") || r.starts_with("ws://") {
+                if is_valid_nostr_relay_url(r) {
                     relays.push(r.to_owned());
                 }
             }

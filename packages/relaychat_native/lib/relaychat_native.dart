@@ -27,10 +27,14 @@ String _callNative(String libraryPath, String encoded) {
   } on ArgumentError {
     throw const MessagingException(MessagingFailure.nativeUnavailable);
   }
-  final input = encoded.toNativeUtf8(allocator: calloc);
+  final bytes = utf8.encode(encoded);
+  final input = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+  if (bytes.isNotEmpty) {
+    input.asTypedList(bytes.length).setAll(0, bytes);
+  }
   Pointer<Utf8> output = nullptr;
   try {
-    output = request(input.cast<Uint8>(), utf8.encode(encoded).length);
+    output = request(input, bytes.length);
     if (output == nullptr) {
       throw const MessagingException(MessagingFailure.protocolFailure);
     }
@@ -59,6 +63,7 @@ Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
   }
   if (decoded['ok'] != true) {
     throw MessagingException(switch (decoded['error']) {
+      'invalid_request' => MessagingFailure.invalidRequest,
       'invalid_recipient' => MessagingFailure.invalidRecipient,
       'empty_message' => MessagingFailure.emptyMessage,
       'payload_too_large' => MessagingFailure.payloadTooLarge,
@@ -66,6 +71,12 @@ Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
       'invalid_relay' => MessagingFailure.invalidRelay,
       'relay_rejected' => MessagingFailure.relayRejected,
       'delivery_unknown' => MessagingFailure.deliveryUnknown,
+      'idempotency_conflict' => MessagingFailure.idempotencyConflict,
+      'permission_required' => MessagingFailure.permissionRequired,
+      'identity_changed' => MessagingFailure.identityChanged,
+      'account_locked' => MessagingFailure.accountLocked,
+      'crypto_failure' => MessagingFailure.cryptoFailure,
+      'unsupported_capability' => MessagingFailure.unsupportedCapability,
       'session_closed' => MessagingFailure.sessionChanged,
       'resource_limit' => MessagingFailure.resourceLimit,
       _ => MessagingFailure.protocolFailure,

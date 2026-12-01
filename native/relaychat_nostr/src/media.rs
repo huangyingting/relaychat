@@ -1,5 +1,5 @@
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,8 +8,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::crypto::{decrypt_attachment_aes256gcm, encrypt_attachment_aes256gcm};
+use crate::crypto::{decrypt_attachment_aes256gcm, encrypt_attachment_aes256gcm, sha256_hex};
 use crate::nostr_ext::AccountNostrSigner;
 use crate::session::EngineError;
 use crate::store::{AttachmentDescriptor, AttachmentView, ClientStore, now_ms};
@@ -71,20 +72,39 @@ fn is_publicly_routable_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn build_blossom_http_client(allow_loopback_no_proxy: bool) -> Result<reqwest::Client, EngineError> {
-    let mut b = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(25));
-    if allow_loopback_no_proxy {
-        b = b.no_proxy();
+fn write_private_file(path: &Path, data: &[u8]) -> Result<(), EngineError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| EngineError::CryptoFailure)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
-    b.build().map_err(|_| EngineError::RelayRejected)
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        f.write_all(data).map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data).map_err(|_| EngineError::CryptoFailure)
+    }
 }
 
-async fn validate_blossom_url_ssrf(
+async fn validate_and_build_pinned_blossom_client(
     candidate_url: &str,
     configured_origins: &[String],
-) -> Result<Url, EngineError> {
+) -> Result<(Url, reqwest::Client, bool), EngineError> {
     let parsed = Url::parse(candidate_url.trim()).map_err(|_| EngineError::InvalidRequest)?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
@@ -98,29 +118,86 @@ async fn validate_blossom_url_ssrf(
         .any(|o| o.eq_ignore_ascii_case(&candidate_origin));
 
     let host = parsed.host_str().ok_or(EngineError::InvalidRelay)?;
-    let port = parsed.port_or_known_default().unwrap_or(443);
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+
+    let mut safe_addrs: Vec<SocketAddr> = Vec::new();
+    let mut all_loopback = true;
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        if is_publicly_routable_ip(ip) || (ip.is_loopback() && explicitly_configured_origin) {
-            return Ok(parsed);
-        }
-        return Err(EngineError::InvalidRelay);
-    }
-    let addrs = tokio::net::lookup_host((clean_host, port))
-        .await
-        .map_err(|_| EngineError::RelayRejected)?;
-    let mut resolved_any = false;
-    for sock in addrs {
-        resolved_any = true;
-        let ip = sock.ip();
-        if !(is_publicly_routable_ip(ip) || (ip.is_loopback() && explicitly_configured_origin)) {
+        if is_publicly_routable_ip(ip) {
+            all_loopback = false;
+            safe_addrs.push(SocketAddr::new(ip, port));
+        } else if ip.is_loopback() && explicitly_configured_origin {
+            safe_addrs.push(SocketAddr::new(ip, port));
+        } else {
             return Err(EngineError::InvalidRelay);
         }
+    } else {
+        let addrs = tokio::net::lookup_host((clean_host, port))
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
+        for sock in addrs {
+            let ip = sock.ip();
+            if is_publicly_routable_ip(ip) {
+                all_loopback = false;
+                safe_addrs.push(sock);
+            } else if ip.is_loopback() && explicitly_configured_origin {
+                safe_addrs.push(sock);
+            } else {
+                return Err(EngineError::InvalidRelay);
+            }
+        }
+        if safe_addrs.is_empty() {
+            return Err(EngineError::RelayRejected);
+        }
     }
-    if !resolved_any {
-        return Err(EngineError::RelayRejected);
+
+    // Disallow cleartext HTTP to non-loopback servers!
+    if parsed.scheme() == "http" && (!all_loopback || !explicitly_configured_origin) {
+        return Err(EngineError::InvalidRelay);
     }
-    Ok(parsed)
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(25));
+    if all_loopback {
+        builder = builder.no_proxy();
+    }
+    if clean_host.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(clean_host, &safe_addrs);
+    }
+    let client = builder.build().map_err(|_| EngineError::RelayRejected)?;
+    Ok((parsed, client, explicitly_configured_origin))
+}
+
+fn sanitize_uploaded_blob_url(
+    returned_url: Option<&str>,
+    fallback_base: &str,
+    expected_sha256: &str,
+    allow_loopback_http: bool,
+) -> String {
+    let fallback = format!("{fallback_base}/{expected_sha256}");
+    let Some(raw) = returned_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    let Ok(parsed) = Url::parse(raw) else {
+        return fallback;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return fallback;
+    }
+    let valid_scheme = parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && allow_loopback_http);
+    if !valid_scheme {
+        return fallback;
+    }
+    let path_tail = parsed.path().rsplit('/').next().unwrap_or("");
+    let tail_stem = path_tail.split('.').next().unwrap_or(path_tail);
+    if !tail_stem.eq_ignore_ascii_case(expected_sha256) {
+        return fallback;
+    }
+    parsed.to_string()
 }
 
 fn validate_confined_staging_file(
@@ -241,7 +318,9 @@ pub async fn encrypt_and_upload_attachment(
     if metadata.len() > MAX_ATTACHMENT_BYTES {
         return Err(EngineError::PayloadTooLarge);
     }
-    let plaintext = fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?;
+    let plaintext = Zeroizing::new(
+        fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?,
+    );
     let mime_type = infer_mime_type(source_path, explicit_mime);
     let file_name = source_path
         .file_name()
@@ -251,13 +330,12 @@ pub async fn encrypt_and_upload_attachment(
     let encrypted = encrypt_attachment_aes256gcm(&plaintext)?;
 
     let cache_dir = store.data_dir().join("attachments").join(account_id);
-    fs::create_dir_all(&cache_dir).map_err(|_| EngineError::CryptoFailure)?;
     let cached_plain_path = cache_dir.join(format!(
         "{}_{}",
         &encrypted.ciphertext_sha256[..16],
         sanitize_filename(&file_name)
     ));
-    fs::write(&cached_plain_path, &plaintext).map_err(|_| EngineError::CryptoFailure)?;
+    write_private_file(&cached_plain_path, &plaintext)?;
 
     let mirrors: Vec<&str> = blossom_url
         .split(',')
@@ -267,18 +345,17 @@ pub async fn encrypt_and_upload_attachment(
 
     let blob_url = if mirrors.is_empty() {
         let local_blob_dir = store.data_dir().join("blossom_staging");
-        fs::create_dir_all(&local_blob_dir).map_err(|_| EngineError::CryptoFailure)?;
         let cipher_path = local_blob_dir.join(&encrypted.ciphertext_sha256);
-        fs::write(&cipher_path, &encrypted.ciphertext).map_err(|_| EngineError::CryptoFailure)?;
+        write_private_file(&cipher_path, &encrypted.ciphertext)?;
         Url::from_file_path(&cipher_path)
             .map(|u| u.to_string())
             .unwrap_or_else(|_| format!("file://{}", cipher_path.display()))
     } else {
         let signer = nostr_signer.ok_or(EngineError::InvalidRequest)?;
-        let has_local = mirrors.iter().any(|m| {
-            m.contains("127.0.0.1") || m.contains("localhost") || m.contains("[::1]")
-        });
-        let http = build_blossom_http_client(has_local)?;
+        let configured_origins: Vec<String> = mirrors
+            .iter()
+            .filter_map(|m| server_origin_string(m).ok())
+            .collect();
         let mut uploaded_url = None;
         let mut last_err = EngineError::RelayRejected;
         for base in mirrors {
@@ -289,6 +366,20 @@ pub async fn encrypt_and_upload_attachment(
                     continue;
                 }
             };
+            let upload_url = format!("{base}/upload");
+            let (_, http, _) =
+                match validate_and_build_pinned_blossom_client(&upload_url, &configured_origins)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                };
+            let allow_loopback_http = origin.contains("127.0.0.1")
+                || origin.contains("localhost")
+                || origin.contains("[::1]");
             let auth = match build_bud11_authorization_for_signer(
                 signer,
                 &origin,
@@ -304,7 +395,6 @@ pub async fn encrypt_and_upload_attachment(
                     continue;
                 }
             };
-            let upload_url = format!("{base}/upload");
             // BUD-06 preflight HEAD /upload
             if let Ok(head_resp) = http
                 .head(&upload_url)
@@ -369,13 +459,12 @@ pub async fn encrypt_and_upload_attachment(
             {
                 return Err(EngineError::CryptoFailure);
             }
-            uploaded_url = Some(
-                body_json
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{base}/{}", encrypted.ciphertext_sha256)),
-            );
+            uploaded_url = Some(sanitize_uploaded_blob_url(
+                body_json.get("url").and_then(|v| v.as_str()),
+                base,
+                &encrypted.ciphertext_sha256,
+                allow_loopback_http,
+            ));
             break;
         }
         uploaded_url.ok_or(last_err)?
@@ -393,10 +482,10 @@ pub async fn encrypt_and_upload_attachment(
             mime_type,
             file_name,
             algorithm: "aes-gcm".into(),
-            key_hex: encrypted.key_hex,
-            nonce_hex: encrypted.nonce_hex,
-            ciphertext_sha256: encrypted.ciphertext_sha256,
-            plaintext_sha256: encrypted.plaintext_sha256,
+            key_hex: encrypted.key_hex.clone(),
+            nonce_hex: encrypted.nonce_hex.clone(),
+            ciphertext_sha256: encrypted.ciphertext_sha256.clone(),
+            plaintext_sha256: encrypted.plaintext_sha256.clone(),
             bytes: encrypted.ciphertext.len() as u64,
             duration_ms,
             waveform,
@@ -420,19 +509,34 @@ pub async fn download_and_decrypt_attachment(
     if let Some(ref path_str) = existing_cache
         && Path::new(path_str).is_file()
     {
-        return Ok(AttachmentView {
-            attachment_id: attachment_id.to_owned(),
-            message_id,
-            file_name: desc.file_name,
-            mime_type: desc.mime_type,
-            url: desc.url,
-            ciphertext_sha256: desc.ciphertext_sha256,
-            bytes: desc.bytes,
-            state: "available".into(),
-            local_cache_path: Some(path_str.clone()),
-            duration_ms: desc.duration_ms,
-            waveform: desc.waveform,
-        });
+        let cache_intact = if desc.plaintext_sha256.is_empty() {
+            true
+        } else if let Ok(cached_bytes) = fs::read(path_str) {
+            let cached_z = Zeroizing::new(cached_bytes);
+            sha256_hex(&cached_z).eq_ignore_ascii_case(&desc.plaintext_sha256)
+        } else {
+            false
+        };
+        if cache_intact {
+            return Ok(AttachmentView {
+                attachment_id: attachment_id.to_owned(),
+                message_id,
+                file_name: desc.file_name,
+                mime_type: desc.mime_type,
+                url: desc.url,
+                ciphertext_sha256: desc.ciphertext_sha256,
+                bytes: desc.bytes,
+                state: "available".into(),
+                local_cache_path: Some(path_str.clone()),
+                duration_ms: desc.duration_ms,
+                waveform: desc.waveform,
+            });
+        }
+        let _ = fs::remove_file(path_str);
+    }
+
+    if !desc.algorithm.eq_ignore_ascii_case("aes-gcm") {
+        return Err(EngineError::CryptoFailure);
     }
 
     let ciphertext = if desc.url.starts_with("file://") {
@@ -452,10 +556,6 @@ pub async fn download_and_decrypt_attachment(
             .iter()
             .filter_map(|m| server_origin_string(m).ok())
             .collect();
-        let has_local_mirror = configured_origins.iter().any(|o| {
-            o.contains("127.0.0.1") || o.contains("localhost") || o.contains("[::1]")
-        });
-        let http = build_blossom_http_client(has_local_mirror)?;
         let mut candidate_urls = vec![desc.url.clone()];
         for mirror_base in configured_mirrors {
             let mirror_url = format!("{mirror_base}/{}", desc.ciphertext_sha256);
@@ -466,12 +566,22 @@ pub async fn download_and_decrypt_attachment(
         let mut fetched = None;
         let mut saw_ssrf_or_size_err: Option<EngineError> = None;
         for candidate in candidate_urls {
-            if let Err(e) = validate_blossom_url_ssrf(&candidate, &configured_origins).await {
-                saw_ssrf_or_size_err.get_or_insert(e);
-                continue;
-            }
-            let mut req = http.get(&candidate);
-            if let (Some(signer), Ok(origin)) = (nostr_signer, server_origin_string(&candidate))
+            let (parsed_url, http, is_trusted_origin) = match validate_and_build_pinned_blossom_client(
+                &candidate,
+                &configured_origins,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    saw_ssrf_or_size_err.get_or_insert(e);
+                    continue;
+                }
+            };
+            let mut req = http.get(parsed_url.as_str());
+            // Only send signed BUD-11 Nostr authorization to user-configured trusted Blossom origins
+            if is_trusted_origin
+                && let (Some(signer), Ok(origin)) = (nostr_signer, server_origin_string(&candidate))
                 && let Ok(auth) = build_bud11_authorization_for_signer(
                     signer,
                     &origin,
@@ -493,14 +603,19 @@ pub async fn download_and_decrypt_attachment(
                 }
                 let mut body_buf = Vec::new();
                 let mut stream_ok = true;
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    if (body_buf.len() + chunk.len()) as u64 > MAX_ATTACHMENT_BYTES + 64 {
-                        return Err(EngineError::PayloadTooLarge);
-                    }
-                    body_buf.extend_from_slice(&chunk);
-                    if body_buf.len() as u64 > MAX_ATTACHMENT_BYTES + 64 {
-                        stream_ok = false;
-                        break;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if (body_buf.len() + chunk.len()) as u64 > MAX_ATTACHMENT_BYTES + 64 {
+                                return Err(EngineError::PayloadTooLarge);
+                            }
+                            body_buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            stream_ok = false;
+                            break;
+                        }
                     }
                 }
                 if stream_ok {
@@ -517,22 +632,21 @@ pub async fn download_and_decrypt_attachment(
 
     let expected_plain =
         (!desc.plaintext_sha256.is_empty()).then_some(desc.plaintext_sha256.as_str());
-    let plaintext = decrypt_attachment_aes256gcm(
+    let plaintext = Zeroizing::new(decrypt_attachment_aes256gcm(
         &ciphertext,
         &desc.key_hex,
         &desc.nonce_hex,
         &desc.ciphertext_sha256,
         expected_plain,
-    )?;
+    )?);
 
     let cache_dir = store.data_dir().join("attachments").join(account_id);
-    fs::create_dir_all(&cache_dir).map_err(|_| EngineError::CryptoFailure)?;
     let out_path = cache_dir.join(format!(
         "{}_{}",
         &desc.ciphertext_sha256[..16],
         sanitize_filename(&desc.file_name)
     ));
-    fs::write(&out_path, &plaintext).map_err(|_| EngineError::CryptoFailure)?;
+    write_private_file(&out_path, &plaintext)?;
     let out_path_str = out_path.to_string_lossy().into_owned();
     store.update_attachment_downloaded(account_id, attachment_id, &out_path_str)?;
 
@@ -561,8 +675,15 @@ pub async fn delete_remote_blossom_blob(
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty())
         .collect();
+    let configured_origins: Vec<String> = mirrors
+        .iter()
+        .filter_map(|m| server_origin_string(m).ok())
+        .collect();
     for base in mirrors {
         let origin = server_origin_string(base)?;
+        let delete_url = format!("{base}/{ciphertext_sha256}");
+        let (parsed_url, http, _) =
+            validate_and_build_pinned_blossom_client(&delete_url, &configured_origins).await?;
         let auth = build_bud11_authorization_for_signer(
             nostr_signer,
             &origin,
@@ -571,11 +692,8 @@ pub async fn delete_remote_blossom_blob(
             120,
         )
         .await?;
-        let is_local = origin.contains("127.0.0.1")
-            || origin.contains("localhost")
-            || origin.contains("[::1]");
-        let resp = build_blossom_http_client(is_local)?
-            .delete(format!("{base}/{ciphertext_sha256}"))
+        let resp = http
+            .delete(parsed_url.as_str())
             .header("Authorization", auth)
             .send()
             .await
@@ -625,21 +743,26 @@ pub fn write_voice_note_wav(
     sample_rate_hz: u32,
     duration_ms: u64,
 ) -> Result<u64, EngineError> {
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|_| EngineError::CryptoFailure)?;
+    if let Some(raw) = pcm_or_wav
+        && raw.len() as u64 > MAX_ATTACHMENT_BYTES
+    {
+        return Err(EngineError::PayloadTooLarge);
     }
     if let Some(raw) = pcm_or_wav
         && raw.len() >= 44
         && &raw[0..4] == b"RIFF"
         && &raw[8..12] == b"WAVE"
     {
-        fs::write(out_path, raw).map_err(|_| EngineError::CryptoFailure)?;
+        write_private_file(out_path, raw)?;
         return Ok(raw.len() as u64);
     }
     let rate = sample_rate_hz.clamp(8_000, 48_000);
     let pcm_bytes: Vec<u8> = match pcm_or_wav.filter(|b| !b.is_empty()) {
         Some(raw_pcm) => {
             let even_len = raw_pcm.len() & !1;
+            if even_len == 0 {
+                return Err(EngineError::EmptyMessage);
+            }
             raw_pcm[..even_len].to_vec()
         }
         None => {
@@ -658,6 +781,9 @@ pub fn write_voice_note_wav(
             samples
         }
     };
+    if (44 + pcm_bytes.len()) as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
     let data_len = pcm_bytes.len() as u32;
     let riff_chunk_size = 36u32.saturating_add(data_len);
     let byte_rate = rate * 2;
@@ -680,7 +806,7 @@ pub fn write_voice_note_wav(
     wav.extend_from_slice(&data_len.to_le_bytes());
     wav.extend_from_slice(&pcm_bytes);
 
-    fs::write(out_path, &wav).map_err(|_| EngineError::CryptoFailure)?;
+    write_private_file(out_path, &wav)?;
     Ok(wav.len() as u64)
 }
 
@@ -745,14 +871,35 @@ pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescr
         })
     };
     let mime_type = find_tag("file-type").unwrap_or_else(|| "application/octet-stream".into());
-    let algorithm = find_tag("encryption-algorithm").unwrap_or_else(|| "aes-gcm".into());
-    let key_hex = find_tag("decryption-key")?;
-    let nonce_hex = find_tag("decryption-nonce")?;
-    let ciphertext_sha256 = find_tag("x")?;
-    let plaintext_sha256 = find_tag("ox").unwrap_or_default();
+    let algorithm = find_tag("encryption-algorithm")
+        .unwrap_or_else(|| "aes-gcm".into())
+        .to_ascii_lowercase();
+    if algorithm != "aes-gcm" {
+        return None;
+    }
+    let is_lower_hex_len = |s: &str, expected: usize| -> bool {
+        s.len() == expected && s.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let key_hex = find_tag("decryption-key")?.trim().to_ascii_lowercase();
+    let nonce_hex = find_tag("decryption-nonce")?.trim().to_ascii_lowercase();
+    let ciphertext_sha256 = find_tag("x")?.trim().to_ascii_lowercase();
+    let plaintext_sha256 = find_tag("ox")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !is_lower_hex_len(&key_hex, 64)
+        || !is_lower_hex_len(&nonce_hex, 24)
+        || !is_lower_hex_len(&ciphertext_sha256, 64)
+        || (!plaintext_sha256.is_empty() && !is_lower_hex_len(&plaintext_sha256, 64))
+    {
+        return None;
+    }
     let bytes = find_tag("size")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    if bytes > MAX_ATTACHMENT_BYTES + 64 {
+        return None;
+    }
     let file_name = find_tag("alt").unwrap_or_else(|| "attachment.bin".into());
     let duration_ms = find_tag("duration-ms").and_then(|s| s.parse::<u64>().ok());
     let waveform = find_tag("waveform-hex")
@@ -777,20 +924,19 @@ pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescr
     })
 }
 
-/// Extracts `(duration_ms, 32-bucket RMS waveform)` from a RIFF/WAVE 16-bit mono PCM buffer.
+/// Extracts `(duration_ms, 32-bucket RMS waveform)` from a RIFF/WAVE PCM buffer,
+/// walking RIFF chunks so preceding `JUNK`/`LIST`/`bext` or extensible `fmt ` chunks work reliably.
 pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
     if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
         return (None, Vec::new());
     }
-    let sample_rate =
-        u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
-    let channels = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]).max(1) as usize;
-    let bits_per_sample = u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]).max(8) as usize;
-    let bytes_per_frame = channels * (bits_per_sample / 8).max(1);
+    let mut channels = 1usize;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 16usize;
+    let mut found_fmt = false;
+    let mut pcm_slice: Option<&[u8]> = None;
 
-    // Locate `data` chunk starting at offset 12.
     let mut offset = 12usize;
-    let mut pcm_slice: &[u8] = &wav_bytes[44..];
     while offset + 8 <= wav_bytes.len() {
         let chunk_id = &wav_bytes[offset..offset + 4];
         let chunk_len = u32::from_le_bytes([
@@ -800,41 +946,64 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
             wav_bytes[offset + 7],
         ]) as usize;
         let data_start = offset + 8;
-        if chunk_id == b"data" {
-            let end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
-            pcm_slice = &wav_bytes[data_start..end];
-            break;
+        let clamped_end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
+        if chunk_id == b"fmt " && clamped_end >= data_start + 16 {
+            let fmt = &wav_bytes[data_start..clamped_end];
+            channels = u16::from_le_bytes([fmt[2], fmt[3]]).clamp(1, 8) as usize;
+            sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]).max(8) as usize;
+            found_fmt = true;
+        } else if chunk_id == b"data" {
+            pcm_slice = Some(&wav_bytes[data_start..clamped_end]);
+            if found_fmt {
+                break;
+            }
         }
         offset = data_start.saturating_add(chunk_len + (chunk_len & 1));
     }
 
+    if !found_fmt {
+        channels = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]).clamp(1, 8) as usize;
+        sample_rate = u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
+        bits_per_sample = u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]).max(8) as usize;
+    }
+    let pcm = pcm_slice.unwrap_or(&wav_bytes[44..]);
+    let bytes_per_frame = channels * (bits_per_sample / 8).max(1);
+
     let duration_ms = if sample_rate > 0 && bytes_per_frame > 0 {
-        let frames = pcm_slice.len() / bytes_per_frame;
+        let frames = pcm.len() / bytes_per_frame;
         Some(((frames as u64).saturating_mul(1000)) / u64::from(sample_rate))
     } else {
         None
     };
 
-    if bits_per_sample != 16 || pcm_slice.len() < 2 {
+    if bits_per_sample != 16 || pcm.len() < bytes_per_frame.max(2) {
         return (duration_ms, Vec::new());
     }
-    let total_samples = pcm_slice.len() / 2;
+    let total_frames = pcm.len() / bytes_per_frame;
+    if total_frames == 0 {
+        return (duration_ms, Vec::new());
+    }
     let buckets = 32usize;
     let mut peaks = Vec::with_capacity(buckets);
     let mut max_peak = 1u32;
     for b in 0..buckets {
-        let start = (b * total_samples) / buckets;
-        let end = (((b + 1) * total_samples) / buckets)
+        let start = (b * total_frames) / buckets;
+        let end = (((b + 1) * total_frames) / buckets)
             .max(start + 1)
-            .min(total_samples);
+            .min(total_frames);
         let mut sum_sq: u64 = 0;
         let mut count: u64 = 0;
-        for idx in start..end {
-            let lo = pcm_slice[idx * 2];
-            let hi = pcm_slice[idx * 2 + 1];
-            let sample = i16::from_le_bytes([lo, hi]).unsigned_abs() as u64;
-            sum_sq = sum_sq.saturating_add(sample * sample);
-            count += 1;
+        for frame_idx in start..end {
+            let base = frame_idx * bytes_per_frame;
+            for ch in 0..channels {
+                let off = base + ch * 2;
+                if off + 1 < pcm.len() {
+                    let sample = i16::from_le_bytes([pcm[off], pcm[off + 1]]).unsigned_abs() as u64;
+                    sum_sq = sum_sq.saturating_add(sample * sample);
+                    count += 1;
+                }
+            }
         }
         let rms = sum_sq
             .checked_div(count)
@@ -864,9 +1033,10 @@ fn sanitize_filename(name: &str) -> String {
         })
         .take(64)
         .collect();
-    if cleaned.is_empty() {
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
         "attachment.bin".into()
     } else {
-        cleaned
+        trimmed.to_owned()
     }
 }

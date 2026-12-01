@@ -7,6 +7,13 @@ import 'package:relaychat_core/relaychat_core.dart';
 
 import 'store.dart';
 
+String _clipRunes(String value, int maxRunes, {bool ellipsis = false}) {
+  final runes = value.runes;
+  if (runes.length <= maxRunes) return value;
+  final prefix = String.fromCharCodes(runes.take(maxRunes));
+  return ellipsis ? '$prefix…' : prefix;
+}
+
 /// U04–U09 Unified Multi-Plane Inbox, Rich Timeline, Marmot MLS Inspector,
 /// Blossom E2EE Attachments, and E2EE Voice/Video Call Overlay.
 class ChatsView extends StatefulWidget {
@@ -746,7 +753,8 @@ class _ChatsViewState extends State<ChatsView> {
   Future<void> _sendText() async {
     final text = _composerCtrl.text;
     if (text.trim().isEmpty) return;
-    final conv = widget.store.controller.selectedConversation;
+    final ctrl = widget.store.controller;
+    final conv = ctrl.selectedConversation;
     if (conv != null) {
       if (conv.isBitchatPublic && utf8.encode(text).length > 138) {
         return;
@@ -755,7 +763,10 @@ class _ChatsViewState extends State<ChatsView> {
       if (!ok) return;
     }
     _composerCtrl.clear();
-    await widget.store.controller.sendComposerText(text);
+    await ctrl.sendComposerText(text);
+    if (mounted && ctrl.errorMessage != null && _composerCtrl.text.isEmpty) {
+      _composerCtrl.text = text;
+    }
   }
 
   @override
@@ -1251,8 +1262,14 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                 ),
                 IconButton(
+                  tooltip: '取消回复或编辑',
                   icon: const Icon(Icons.close, size: 18),
                   onPressed: () {
+                    final editingBody = ctrl.editingMessage?.decryptedBody;
+                    if (editingBody != null &&
+                        _composerCtrl.text == editingBody) {
+                      _composerCtrl.clear();
+                    }
                     ctrl.setReplyingTo(null);
                     ctrl.setEditingMessage(null);
                   },
@@ -1336,14 +1353,19 @@ class _ChatsViewState extends State<ChatsView> {
                       ),
                     ),
                   const SizedBox(width: 6),
-                  FilledButton(
-                    key: const Key('composer-send-btn'),
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size(44, 40),
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                  Semantics(
+                    button: true,
+                    label: '发送消息',
+                    child: FilledButton(
+                      key: const Key('composer-send-btn'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(44, 40),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      onPressed:
+                          ctrl.busy || overBitchatLimit ? null : _sendText,
+                      child: const Icon(Icons.send, size: 18),
                     ),
-                    onPressed: ctrl.busy || overBitchatLimit ? null : _sendText,
-                    child: const Icon(Icons.send, size: 18),
                   ),
                 ],
               );
@@ -1371,10 +1393,20 @@ class _ChatsViewState extends State<ChatsView> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'E2EE 通话中 (${call.state}) · 密钥轮次 Epoch #${call.keyEpoch} · 指纹 ${call.keyFingerprint.length > 12 ? call.keyFingerprint.substring(0, 12) : call.keyFingerprint}',
+                    'E2EE 通话中 (${call.state}) · 密钥轮次 Epoch #${call.keyEpoch} · 指纹 ${_clipRunes(call.keyFingerprint, 12)}',
                     style: theme.textTheme.labelLarge,
                   ),
                 ),
+                if (ctrl.selectedConversationId != null &&
+                    call.conversationId.isNotEmpty &&
+                    call.conversationId != ctrl.selectedConversationId)
+                  TextButton.icon(
+                    key: const Key('jump-to-active-call-conv-btn'),
+                    onPressed: () =>
+                        ctrl.selectConversation(call.conversationId),
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('跳转通话会话'),
+                  ),
                 if (call.invitationCapability != null)
                   TextButton.icon(
                     onPressed: () {
@@ -1499,9 +1531,11 @@ class _ChatsViewState extends State<ChatsView> {
                     Text(
                       outgoing
                           ? '我'
-                          : (msg.senderExternalId.length > 12
-                                ? '${msg.senderExternalId.substring(0, 12)}…'
-                                : msg.senderExternalId),
+                          : _clipRunes(
+                              msg.senderExternalId,
+                              12,
+                              ellipsis: true,
+                            ),
                       style: theme.textTheme.labelSmall,
                     ),
                     if (msg.edited) ...[
@@ -1516,6 +1550,7 @@ class _ChatsViewState extends State<ChatsView> {
                     if (!msg.isRedacted)
                       PopupMenuButton<String>(
                         key: Key('msg-menu-${msg.messageId}'),
+                        tooltip: '消息操作菜单',
                         padding: EdgeInsets.zero,
                         iconSize: 16,
                         onSelected: (action) {
@@ -1582,8 +1617,8 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                     child: Text(
                       quoted != null
-                          ? '引用 ${quoted.senderExternalId == myId ? "我" : (quoted.senderExternalId.length > 8 ? quoted.senderExternalId.substring(0, 8) : quoted.senderExternalId)}：${quoted.displayText}'
-                          : '引用 #${msg.replyToId!.length > 10 ? msg.replyToId!.substring(0, 10) : msg.replyToId!}',
+                          ? '引用 ${quoted.senderExternalId == myId ? "我" : _clipRunes(quoted.senderExternalId, 8)}：${quoted.displayText}'
+                          : '引用 #${_clipRunes(msg.replyToId!, 10)}',
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelSmall,
@@ -1752,7 +1787,7 @@ class _ChatsViewState extends State<ChatsView> {
               subtitle: Text(
                 att.isDownloaded
                     ? '已解密缓存：${att.localCachePath}'
-                    : 'AES-256-GCM 密文 SHA-256: ${att.ciphertextSha256.length > 16 ? att.ciphertextSha256.substring(0, 16) : att.ciphertextSha256}…',
+                    : 'AES-256-GCM 密文 SHA-256: ${_clipRunes(att.ciphertextSha256, 16)}…',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),

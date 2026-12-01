@@ -102,6 +102,7 @@ pub type MarmotGroupCreation = (
 
 pub struct MarmotEngine {
     lock: Mutex<()>,
+    consumed_pairing_tokens: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Default for MarmotEngine {
@@ -114,6 +115,7 @@ impl MarmotEngine {
     pub fn new() -> Self {
         Self {
             lock: Mutex::new(()),
+            consumed_pairing_tokens: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -723,9 +725,10 @@ impl MarmotEngine {
             }
             Err(_) => return Err(EngineError::CryptoFailure),
         };
+        let is_own_leaf = matches!(processed.sender(), Sender::Member(idx) if *idx == group.own_leaf_index());
         let sender_cred = processed.credential().clone();
         let sender_identity = extract_credential_identity(&sender_cred);
-        if sender_identity == nostr_pubkey_hex {
+        if is_own_leaf {
             self.persist_state(store, account_id, &provider, &signer)?;
             return Ok(ProcessedMarmotOutcome::IgnoredOwnMessage);
         }
@@ -952,6 +955,44 @@ impl MarmotEngine {
         );
         crate::crypto::verify_ed25519_detached(&dev_pk_arr, canonical.as_bytes(), &sig)?;
 
+        const MAX_PAIRING_BUNDLE_AGE_MS: u64 = 15 * 60 * 1000;
+        const MAX_FUTURE_SKEW_MS: u64 = 60 * 1000;
+        let now = crate::store::now_ms();
+        if payload.issued_at_ms > now.saturating_add(MAX_FUTURE_SKEW_MS)
+            || now.saturating_sub(payload.issued_at_ms) > MAX_PAIRING_BUNDLE_AGE_MS
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+        let token_hash = sha256_hex(pairing_token.trim().as_bytes());
+        let consumed_setting_key = format!("consumed_pair:{token_hash}");
+        if let Some(aid) = existing_account_id {
+            let existing = store.get_account(aid)?;
+            if let (Some(exp_pk), Some(bundle_pk)) = (
+                existing.nostr_public_key.as_deref(),
+                payload.nostr_public_key.as_deref(),
+            ) && !exp_pk.eq_ignore_ascii_case(bundle_pk)
+            {
+                return Err(EngineError::IdentityChanged);
+            }
+            if store
+                .get_setting(aid, &consumed_setting_key)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Err(EngineError::IdempotencyConflict);
+            }
+        }
+        {
+            let mut seen = self
+                .consumed_pairing_tokens
+                .lock()
+                .map_err(|_| EngineError::SessionClosed)?;
+            if !seen.insert(token_hash) {
+                return Err(EngineError::IdempotencyConflict);
+            }
+        }
+
         let target_account_id = match existing_account_id {
             Some(aid) => aid.to_owned(),
             None => {
@@ -980,6 +1021,11 @@ impl MarmotEngine {
                 acct.account_id
             }
         };
+        let _ = store.put_setting(
+            &target_account_id,
+            &consumed_setting_key,
+            &now.to_string(),
+        );
         let mdk_ref = match &payload.mls_keypackage_b64 {
             Some(kp) => format!(
                 "openmls:{}:kp:{}",
@@ -995,11 +1041,13 @@ impl MarmotEngine {
             &payload.origin_device_pub_b64,
         )?;
         let account_view = store.get_account(&target_account_id)?;
+        let has_kp = payload.mls_keypackage_b64.is_some();
         Ok(serde_json::json!({
             "account_id": target_account_id,
             "account": account_view,
             "paired_device": device_rec,
-            "has_mls_keypackage": payload.mls_keypackage_b64.is_some(),
+            "has_mls_keypackage": has_kp,
+            "mls_keypackage_b64": payload.mls_keypackage_b64,
         }))
     }
 }

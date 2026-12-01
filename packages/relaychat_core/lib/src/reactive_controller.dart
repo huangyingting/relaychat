@@ -21,7 +21,7 @@ class RelayChatController {
   StreamSubscription<BridgeEvent>? _eventSub;
 
   bool _initialized = false;
-  bool _busy = false;
+  int _busyDepth = 0;
   bool _disposed = false;
 
   List<AccountSummary> _accounts = const [];
@@ -74,7 +74,7 @@ class RelayChatController {
 
   // === Read-only selectors ===
   bool get initialized => _initialized;
-  bool get busy => _busy;
+  bool get busy => _busyDepth > 0;
   List<AccountSummary> get accounts => _accounts;
   AccountSummary? get activeAccount => _activeAccount;
   bool get isAccountLocked => _activeAccount?.locked ?? false;
@@ -290,15 +290,46 @@ class RelayChatController {
     });
   }
 
+  void _purgeSensitiveSessionState() {
+    _conversations = const [];
+    _peers = const [];
+    _calls = const [];
+    _capabilities = const [];
+    _mesh = const MeshStatus();
+    _timelines.clear();
+    _timelineCursors.clear();
+    _timelineHasMore.clear();
+    _members.clear();
+    _selectedConversationId = null;
+    _searchQuery = '';
+    _searchResults = const [];
+    _replyingTo = null;
+    _editingMessage = null;
+    _lastBackup = null;
+    _lastMeshQr = null;
+    _lastKeyPackageRef = null;
+    _deviceSessionRegistered = false;
+    _incomingCall = null;
+    _receivedMeshCallFramesCount = 0;
+    _lastMeshCallFrame = null;
+    _currentProfile = null;
+    _lastNip05Verification = null;
+    _nip65Relays = const [];
+    _localDevices = const [];
+    _serviceDevices = const [];
+    _identityBindings = const [];
+    _lastDevicePairingToken = null;
+    _syncedPreferences = null;
+    _lastOutboxFlush = null;
+  }
+
   Future<void> switchAccount(String accountId) async {
     await _runGuarded(() async {
       final target =
           _accounts.where((a) => a.accountId == accountId).firstOrNull;
       if (target != null && target.locked) {
+        _purgeSensitiveSessionState();
         _activeAccount = target;
-        _timelines.clear();
-        _members.clear();
-        _selectedConversationId = null;
         return;
       }
       final acct = await gateway.activateAccount(accountId);
@@ -314,22 +345,18 @@ class RelayChatController {
         acct.accountId,
         eraseLocalData: eraseLocalData,
       );
-      _timelines.clear();
-      _members.clear();
-      _selectedConversationId = null;
-      _lastBackup = null;
-      _lastMeshQr = null;
-      _deviceSessionRegistered = false;
+      _purgeSensitiveSessionState();
       _accounts = await gateway.listAccounts();
       if (eraseLocalData && _accounts.isNotEmpty) {
-        final next = await gateway.activateAccount(_accounts.first.accountId);
-        await _applyActivatedAccount(next);
+        final first = _accounts.first;
+        if (first.locked) {
+          _activeAccount = first;
+        } else {
+          final next = await gateway.activateAccount(first.accountId);
+          await _applyActivatedAccount(next);
+        }
       } else {
         _activeAccount = null;
-        _conversations = const [];
-        _peers = const [];
-        _calls = const [];
-        _mesh = const MeshStatus();
       }
       _statusMessage = eraseLocalData ? '已彻底擦除本地加密账户数据' : '已安全退出当前会话';
     });
@@ -1155,11 +1182,9 @@ class RelayChatController {
     if (acct == null) return;
     await _runGuarded(() async {
       final locked = await gateway.lockAccount(acct.accountId);
+      _purgeSensitiveSessionState();
       _activeAccount = locked;
       _accounts = await gateway.listAccounts();
-      _timelines.clear();
-      _members.clear();
-      _selectedConversationId = null;
       _statusMessage = '加密保险箱已锁定';
     });
   }
@@ -1687,13 +1712,8 @@ class RelayChatController {
       _activeAccount?.sessionGeneration == expected.sessionGeneration;
 
   Future<void> _applyActivatedAccount(AccountSummary acct) async {
+    _purgeSensitiveSessionState();
     _activeAccount = acct;
-    _timelines.clear();
-    _members.clear();
-    _searchResults = const [];
-    _searchQuery = '';
-    _replyingTo = null;
-    _editingMessage = null;
     await _refreshSnapshotFor(acct);
     if (_conversations.isNotEmpty) {
       _selectedConversationId = _conversations.first.conversationId;
@@ -1770,6 +1790,7 @@ class RelayChatController {
           )
           .catchError((Object _) {}));
     }
+    _notify();
   }
 
   void _handleBridgeEvent(BridgeEvent event) {
@@ -1832,15 +1853,26 @@ class RelayChatController {
   }
 
   Future<void> _runGuarded(Future<void> Function() action) async {
-    _busy = true;
-    _errorMessage = null;
+    if (_disposed) return;
+    _busyDepth++;
+    if (_busyDepth == 1) {
+      _errorMessage = null;
+    }
     _notify();
     try {
       await action();
+    } on MessagingException catch (error) {
+      if (error.failure == MessagingFailure.accountLocked &&
+          _activeAccount != null) {
+        final lockedAcct = _activeAccount!.copyWith(locked: true);
+        _purgeSensitiveSessionState();
+        _activeAccount = lockedAcct;
+      }
+      _errorMessage = error.toString();
     } catch (error) {
       _errorMessage = error.toString();
     } finally {
-      _busy = false;
+      if (_busyDepth > 0) _busyDepth--;
       _notify();
     }
   }
@@ -1897,7 +1929,10 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   AccountSummary _requireAccount(String accountId, int sessionGeneration) {
     final acct = _accounts[accountId];
     if (acct == null || acct.sessionGeneration != sessionGeneration) {
-      throw StateError('session_closed');
+      throw const MessagingException(MessagingFailure.sessionChanged);
+    }
+    if (acct.locked) {
+      throw const MessagingException(MessagingFailure.accountLocked);
     }
     return acct;
   }
@@ -2337,6 +2372,19 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final conv = (_conversations[accountId] ?? const [])
         .where((c) => c.conversationId == conversationId)
         .firstOrNull;
+    if (conv != null && conv.kind == 'direct') {
+      final peer = (_peers[accountId] ?? const [])
+          .where((p) => p.externalId == conv.externalId)
+          .firstOrNull;
+      if (peer != null) {
+        if (peer.trust == 'blocked') {
+          throw const MessagingException(MessagingFailure.invalidRecipient);
+        }
+        if (peer.trust == 'quarantined' || peer.trust == 'changed') {
+          throw const MessagingException(MessagingFailure.identityChanged);
+        }
+      }
+    }
     final state = simulateOfflineQueue ? 'queued' : 'accepted';
     final msg = MessageItem(
       messageId: 'msg-${list.length + 1}',
@@ -2540,10 +2588,15 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   }) async {
     _requireAccount(accountId, sessionGeneration);
     final q = query.toLowerCase();
-    return _messages.values
-        .expand((list) => list)
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final ownedConvIds = (_conversations[accountId] ?? const [])
+        .map((c) => c.conversationId)
+        .toSet();
+    return ownedConvIds
+        .expand((cid) => _messages[cid] ?? const <MessageItem>[])
         .where((m) =>
             !m.isRedacted &&
+            (m.expiresAtMs == null || m.expiresAtMs! > now) &&
             (m.decryptedBody?.toLowerCase().contains(q) ?? false))
         .take(limit)
         .toList(growable: false);

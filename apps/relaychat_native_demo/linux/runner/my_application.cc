@@ -1,15 +1,61 @@
 #include "my_application.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
 
+namespace {
+constexpr gint64 kMaxPickedFileBytes = 20LL * 1024LL * 1024LL;
+
+static void media_host_method_call_cb(FlMethodChannel* channel,
+                                      FlMethodCall* method_call,
+                                      gpointer user_data) {
+  GtkWindow* parent_window = GTK_WINDOW(user_data);
+  const gchar* method = fl_method_call_get_name(method_call);
+  g_autoptr(FlMethodResponse) response = nullptr;
+
+  if (g_strcmp0(method, "pickFile") == 0) {
+    GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
+        "选择要加密发送的附件 (≤ 20 MiB)", parent_window,
+        GTK_FILE_CHOOSER_ACTION_OPEN, "选择", "取消");
+    gint res = gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog));
+    if (res == GTK_RESPONSE_ACCEPT) {
+      g_autofree gchar* filename =
+          gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+      GStatBuf st{};
+      if (filename != nullptr && g_lstat(filename, &st) == 0 &&
+          S_ISREG(st.st_mode) && st.st_size <= kMaxPickedFileBytes) {
+        g_autoptr(FlValue) val = fl_value_new_string(filename);
+        response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+      } else {
+        g_autoptr(FlValue) val = fl_value_new_null();
+        response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+      }
+    } else {
+      g_autoptr(FlValue) val = fl_value_new_null();
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+    }
+    g_object_unref(dialog);
+  } else if (g_strcmp0(method, "stopAudio") == 0) {
+    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else {
+    response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+  }
+
+  fl_method_call_respond(method_call, response, nullptr);
+}
+}  // namespace
+
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* media_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -45,11 +91,11 @@ static void my_application_activate(GApplication* application) {
   if (use_header_bar) {
     GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
     gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "relaychat_native_demo");
+    gtk_header_bar_set_title(header_bar, "RelayChat");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
   } else {
-    gtk_window_set_title(window, "relaychat_native_demo");
+    gtk_window_set_title(window, "RelayChat");
   }
 
   gtk_window_set_default_size(window, 1280, 720);
@@ -74,6 +120,14 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  FlBinaryMessenger* messenger =
+      fl_engine_get_binary_messenger(fl_view_get_engine(view));
+  self->media_channel = fl_method_channel_new(
+      messenger, "io.relaychat.media/host", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->media_channel, media_host_method_call_cb, window, nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -121,6 +175,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_object(&self->media_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

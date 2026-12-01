@@ -196,6 +196,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
             result.notImplemented()
             return
         }
+        if (pendingScanResult != null) {
+            result.error("busy", "QR scanner already active", null)
+            return
+        }
         val intent = Intent("com.google.zxing.client.android.SCAN").apply {
             putExtra("SCAN_MODE", "QR_CODE_MODE")
         }
@@ -232,6 +236,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 result.success(true)
             }
             "unlockPin" -> {
+                if (pendingBiometricResult != null) {
+                    result.error("busy", "Biometric prompt already active", null)
+                    return
+                }
                 val accountId = call.argument<String>("account_id") ?: return result.success(null)
                 val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                 if (km == null || !km.isDeviceSecure) {
@@ -267,7 +275,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 result.success(true)
             }
             "dismissIncomingCall" -> {
-                RelayChatConnectionService.activeConnection?.onReject()
+                RelayChatConnectionService.dismissFromEngine()
                 nm?.cancel(CALL_NOTIF_ID)
                 result.success(true)
             }
@@ -370,6 +378,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
             }
             val safeName = (displayName ?: "picked_${System.currentTimeMillis()}.bin")
                 .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trimStart('.')
+                .replace("..", "_")
                 .take(96)
                 .ifEmpty { "picked_${System.currentTimeMillis()}.bin" }
             val outFile = File(activity.cacheDir, "${System.currentTimeMillis()}_$safeName")
@@ -411,6 +421,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
                 .setKeySize(256)
                 .build()
         )
@@ -418,10 +429,11 @@ class RelayChatHostPlugin(private val activity: Activity) {
     }
 
     private fun encryptPinToPrefs(accountId: String, pin: String): Boolean {
+        val plainBytes = pin.toByteArray(Charsets.UTF_8)
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateVaultSecretKey())
-            val ct = cipher.doFinal(pin.toByteArray(Charsets.UTF_8))
+            val ct = cipher.doFinal(plainBytes)
             val combined = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
                 Base64.encodeToString(ct, Base64.NO_WRAP)
             activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
@@ -431,10 +443,13 @@ class RelayChatHostPlugin(private val activity: Activity) {
             true
         } catch (_: Exception) {
             false
+        } finally {
+            plainBytes.fill(0)
         }
     }
 
     private fun decryptPinFromPrefs(accountId: String): String? {
+        var plainBytes: ByteArray? = null
         return try {
             val raw = activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                 .getString("pin_$accountId", null) ?: return null
@@ -444,13 +459,23 @@ class RelayChatHostPlugin(private val activity: Activity) {
             val ct = Base64.decode(parts[1], Base64.NO_WRAP)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateVaultSecretKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(ct), Charsets.UTF_8)
+            plainBytes = cipher.doFinal(ct)
+            String(plainBytes, Charsets.UTF_8)
         } catch (_: Exception) {
             null
+        } finally {
+            plainBytes?.fill(0)
         }
     }
 
     fun dispose() {
+        pendingFileResult?.success(null)
+        pendingFileResult = null
+        pendingScanResult?.success(null)
+        pendingScanResult = null
+        pendingBiometricResult?.success(null)
+        pendingBiometricResult = null
+        pendingBiometricAccountId = null
         RelayChatConnectionService.eventListener = null
         callEventSink = null
         mediaPlayer?.release()

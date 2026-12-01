@@ -24,7 +24,7 @@ import UIKit
     }
 
     override func applicationWillResignActive(_ application: UIApplication) {
-        if privacyBlurView == nil, let win = window {
+        if (hostPlugin?.screenPrivacyEnabled ?? true), privacyBlurView == nil, let win = window {
             let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
             blur.frame = win.bounds
             blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]

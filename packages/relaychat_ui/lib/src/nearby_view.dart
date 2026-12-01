@@ -251,13 +251,15 @@ class _NearbyViewState extends State<NearbyView> {
                         FilledButton.tonalIcon(
                           key: const Key('open-nearby-public-channel'),
                           onPressed: () async {
-                            await ctrl.createConversation(
+                            final conv = await ctrl.createConversation(
                               plane: 'relaymesh',
                               cryptoSuite: 'public',
                               kind: 'channel',
                               title: 'nearby-general',
                             );
-                            widget.onJumpToChats();
+                            if (mounted && conv != null) {
+                              widget.onJumpToChats();
+                            }
                           },
                           icon: const Icon(Icons.wifi_tethering),
                           label: const Text('打开 #nearby-general 近场广播'),
@@ -265,13 +267,15 @@ class _NearbyViewState extends State<NearbyView> {
                         OutlinedButton.icon(
                           key: const Key('open-bitchat-compat-channel'),
                           onPressed: () async {
-                            await ctrl.createConversation(
+                            final conv = await ctrl.createConversation(
                               plane: 'bitchat',
                               cryptoSuite: 'public',
                               kind: 'channel',
                               title: 'BitChat Public Mesh',
                             );
-                            widget.onJumpToChats();
+                            if (mounted && conv != null) {
+                              widget.onJumpToChats();
+                            }
                           },
                           icon: const Icon(Icons.bluetooth_audio),
                           label: const Text('打开 BitChat v1 二进制兼容频道'),
@@ -412,7 +416,7 @@ class _NearbyViewState extends State<NearbyView> {
                           contentPadding: EdgeInsets.zero,
                           leading: const Icon(Icons.link, size: 18),
                           title: Text(
-                            'Nostr ${b.nostrPubkey.length > 12 ? "${b.nostrPubkey.substring(0, 12)}…" : b.nostrPubkey} ↔ Mesh ${b.meshFingerprint.length > 12 ? "${b.meshFingerprint.substring(0, 12)}…" : b.meshFingerprint}',
+                            'Nostr ${b.nostrPubkey.runes.length > 12 ? "${String.fromCharCodes(b.nostrPubkey.runes.take(12))}…" : b.nostrPubkey} ↔ Mesh ${b.meshFingerprint.runes.length > 12 ? "${String.fromCharCodes(b.meshFingerprint.runes.take(12))}…" : b.meshFingerprint}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -492,27 +496,34 @@ class _NearbyViewState extends State<NearbyView> {
                                 children: [
                                   OutlinedButton(
                                     onPressed: () async {
-                                      await ctrl.createConversation(
-                                        plane: 'bitchat',
-                                        cryptoSuite: 'bitchat',
-                                        kind: 'direct',
-                                        title: '${peer.displayName} (BitChat)',
-                                        invitees: [peer.externalId],
-                                      );
-                                      widget.onJumpToChats();
+                                      final conv =
+                                          await ctrl.createConversation(
+                                            plane: 'bitchat',
+                                            cryptoSuite: 'bitchat',
+                                            kind: 'direct',
+                                            title:
+                                                '${peer.displayName} (BitChat)',
+                                            invitees: [peer.externalId],
+                                          );
+                                      if (mounted && conv != null) {
+                                        widget.onJumpToChats();
+                                      }
                                     },
                                     child: const Text('BitChat私聊'),
                                   ),
                                   FilledButton.tonalIcon(
                                     onPressed: () async {
-                                      await ctrl.createConversation(
-                                        plane: 'relaymesh',
-                                        cryptoSuite: 'noise',
-                                        kind: 'direct',
-                                        title: peer.displayName,
-                                        invitees: [peer.externalId],
-                                      );
-                                      widget.onJumpToChats();
+                                      final conv =
+                                          await ctrl.createConversation(
+                                            plane: 'relaymesh',
+                                            cryptoSuite: 'noise',
+                                            kind: 'direct',
+                                            title: peer.displayName,
+                                            invitees: [peer.externalId],
+                                          );
+                                      if (mounted && conv != null) {
+                                        widget.onJumpToChats();
+                                      }
                                     },
                                     icon: const Icon(
                                       Icons.lock_outline,

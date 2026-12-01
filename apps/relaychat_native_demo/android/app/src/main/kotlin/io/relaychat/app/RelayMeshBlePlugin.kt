@@ -55,6 +55,7 @@ class RelayMeshBlePlugin(private val context: Context) :
     private var eventSink: EventChannel.EventSink? = null
     private var gattServer: BluetoothGattServer? = null
     private var txCharacteristic: BluetoothGattCharacteristic? = null
+    private var bitchatCharacteristic: BluetoothGattCharacteristic? = null
     private val connectedCentrals = ConcurrentHashMap.newKeySet<BluetoothDevice>()
     private val clientGatts = ConcurrentHashMap<String, BluetoothGatt>()
     private val deviceRssiMap = ConcurrentHashMap<String, Int>()
@@ -103,7 +104,16 @@ class RelayMeshBlePlugin(private val context: Context) :
                     result.error("invalid_argument", "frame_b64 required", null)
                     return
                 }
-                val bytes = Base64.decode(b64, Base64.NO_WRAP)
+                val bytes = try {
+                    Base64.decode(b64, Base64.DEFAULT)
+                } catch (_: IllegalArgumentException) {
+                    result.error("invalid_argument", "malformed base64 frame", null)
+                    return
+                }
+                if (bytes.isEmpty() || bytes.size > 65536) {
+                    result.error("invalid_argument", "BLE frame size out of bounds", null)
+                    return
+                }
                 broadcastChunk(bytes)
                 result.success(true)
             }
@@ -153,7 +163,28 @@ class RelayMeshBlePlugin(private val context: Context) :
         service.addCharacteristic(rx)
         service.addCharacteristic(tx)
         server.addService(service)
+
+        // Expose official permissionlesstech/bitchat primary GATT service so native BitChat peers
+        // can discover, subscribe, and write v1 binary frames directly to RelayChat peripherals.
+        val bcService = BluetoothGattService(BITCHAT_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        val bcChar = BluetoothGattCharacteristic(
+            BITCHAT_CHAR_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or
+                BluetoothGattCharacteristic.PROPERTY_WRITE or
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        val bcCccd = BluetoothGattDescriptor(
+            CCCD_UUID,
+            BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+        )
+        bcChar.addDescriptor(bcCccd)
+        bcService.addCharacteristic(bcChar)
+        server.addService(bcService)
+
         txCharacteristic = tx
+        bitchatCharacteristic = bcChar
         gattServer = server
     }
 
@@ -176,7 +207,13 @@ class RelayMeshBlePlugin(private val context: Context) :
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
-        advertiser.startAdvertising(settings, data, advertiseCallback)
+        // Place the second 128-bit UUID in scanResponse so both 18-byte AD structures fit cleanly
+        // within the 31-byte legacy BLE advertisement + 31-byte scan response PDU limits.
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(BITCHAT_SERVICE_UUID))
+            .build()
+        advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback)
         advertising = true
     }
 
@@ -204,22 +241,36 @@ class RelayMeshBlePlugin(private val context: Context) :
         scanning = true
     }
 
+    @Suppress("DEPRECATION")
     private fun broadcastChunk(bytes: ByteArray) {
         val server = gattServer
-        val tx = txCharacteristic
-        if (server != null && tx != null) {
-            tx.value = bytes
-            for (device in connectedCentrals) {
-                server.notifyCharacteristicChanged(device, tx, false)
+        if (server != null) {
+            for (ch in listOfNotNull(txCharacteristic, bitchatCharacteristic)) {
+                for (device in connectedCentrals) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        server.notifyCharacteristicChanged(device, ch, false, bytes)
+                    } else {
+                        ch.value = bytes
+                        server.notifyCharacteristicChanged(device, ch, false)
+                    }
+                }
             }
         }
         for (gatt in clientGatts.values) {
             val rx = gatt.getService(SERVICE_UUID)?.getCharacteristic(RX_CHAR_UUID)
                 ?: gatt.getService(BITCHAT_SERVICE_UUID)?.getCharacteristic(BITCHAT_CHAR_UUID)
                 ?: continue
-            rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            rx.value = bytes
-            gatt.writeCharacteristic(rx)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(
+                    rx,
+                    bytes,
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                )
+            } else {
+                rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                rx.value = bytes
+                gatt.writeCharacteristic(rx)
+            }
         }
     }
 
@@ -251,6 +302,8 @@ class RelayMeshBlePlugin(private val context: Context) :
         connectedCentrals.clear()
         gattServer?.close()
         gattServer = null
+        txCharacteristic = null
+        bitchatCharacteristic = null
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {}
@@ -375,7 +428,19 @@ class RelayMeshBlePlugin(private val context: Context) :
             offset: Int,
             value: ByteArray?
         ) {
-            if (offset == 0 && value != null && value.isNotEmpty()) {
+            if (offset != 0 || preparedWrite) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(
+                        device,
+                        requestId,
+                        BluetoothGatt.GATT_INVALID_OFFSET,
+                        offset,
+                        null
+                    )
+                }
+                return
+            }
+            if (value != null && value.isNotEmpty() && value.size <= 65536) {
                 emitInboundFrame(value, deviceRssiMap[device.address])
             }
             if (responseNeeded) {

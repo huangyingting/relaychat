@@ -8,7 +8,7 @@
     "session_generation": "positive integer checked before and after asynchronous work",
     "bootstrap_commands": ["accounts.list", "accounts.createNostr", "accounts.createLocal", "accounts.importSecurely"],
     "bootstrap_rule": "bootstrap requests use request_id without an account; all resulting handles are account-scoped",
-    "errors": ["session_required","session_changed","unsupported_capability","permission_required","invalid_peer","identity_changed","crypto_failure","payload_too_large","delivery_uncertain","idempotency_conflict","rate_limited","cancelled","expired"]
+    "errors": ["session_required","session_changed","account_locked","invalid_pin","invalid_request","unsupported_capability","permission_required","invalid_peer","identity_changed","crypto_failure","payload_too_large","delivery_uncertain","idempotency_conflict","rate_limited","cancelled","expired"]
   },
   "types": {
     "AccountRef": {"required":["account_id","kind","session_generation"],"kind":["nostr","local"]},
@@ -64,8 +64,12 @@
     {"id":"mesh.listBindings","plane":"relaymesh","request":[],"response":"IdentityBindingView[]"},
     {"id":"mesh.revokeBinding","plane":"relaymesh","request":["binding_id"],"response":"object"},
     {"id":"mesh.setCourierConsent","plane":"relaymesh","request":["enabled"],"response":"void"},
+    {"id":"mesh.ingestGattFrame","plane":"relaymesh","request":["source_tag","frame_b64"],"response":"void"},
     {"id":"calls.start","plane":"all","request":["conversation_id","video"],"response":"native-call-handle"},
     {"id":"calls.updateMembership","plane":"all","request":["call_handle","add_participants","remove_participants"],"response":"native-call-handle"},
+    {"id":"calls.rotateKeys","plane":"all","request":["call_handle"],"response":"native-call-handle"},
+    {"id":"calls.encryptFrame","plane":"all","request":["call_handle","frame_b64"],"response":"string"},
+    {"id":"calls.decryptFrame","plane":"all","request":["call_handle","ciphertext_b64"],"response":"string"},
     {"id":"calls.incoming","plane":"all","request":[],"response":"native-call-handle[]"},
     {"id":"calls.answer","plane":"all","request":["call_handle"],"response":"void"},
     {"id":"calls.decline","plane":"all","request":["call_handle"],"response":"void"},

@@ -55,11 +55,15 @@ func main() {
 		apnsURL    = flag.String("apns-endpoint", envOr("RELAYCHATD_APNS_ENDPOINT", ""), "Optional APNs HTTP/2 wake push base URL")
 		apnsToken  = flag.String("apns-token", envOr("RELAYCHATD_APNS_TOKEN", ""), "Optional APNs provider JWT bearer token")
 		apnsTopic  = flag.String("apns-topic", envOr("RELAYCHATD_APNS_TOPIC", ""), "Optional APNs bundle topic")
-		masterSeed = flag.String("master-key", envOr("RELAYCHATD_MASTER_KEY", "relaychatd-dev-ephemeral-seed"), "At-rest AEAD key seed")
+		masterSeed = flag.String("master-key", envOr("RELAYCHATD_MASTER_KEY", ""), "At-rest AEAD key seed (empty generates ephemeral CSPRNG key)")
 		relaysCSV  = flag.String("relays", envOr("RELAYCHATD_RELAYS", "wss://relay.damus.io,wss://nos.lol"), "Comma-separated bootstrap Nostr relays")
 		rlRPS      = flag.Float64("rate-limit-rps", parseFloatOr(envOr("RELAYCHATD_RATE_LIMIT_RPS", "200"), 200), "Per-IP rate limit requests/sec (<0 disables)")
 		rlBurst    = flag.Int("rate-limit-burst", parseIntOr(envOr("RELAYCHATD_RATE_LIMIT_BURST", "400"), 400), "Per-IP rate limit burst (<0 disables)")
-		trustProxy = flag.Bool("trust-proxy", strings.EqualFold(envOr("RELAYCHATD_TRUST_PROXY", "false"), "true"), "Trust X-Forwarded-For client IP header from reverse proxy")
+		trustProxy = flag.Bool(
+			"trust-proxy",
+			strings.EqualFold(envOr("RELAYCHATD_TRUST_PROXY", envOr("RELAYCHATD_TRUST_PROXY_HEADERS", "false")), "true"),
+			"Trust X-Forwarded-For and X-Forwarded-Proto headers from reverse proxy",
+		)
 	)
 	flag.Parse()
 
@@ -80,6 +84,13 @@ func main() {
 		}
 	}
 
+	var masterKey [32]byte
+	if trimmedSeed := strings.TrimSpace(*masterSeed); trimmedSeed != "" {
+		masterKey = sha256.Sum256([]byte(trimmedSeed))
+	} else {
+		log.Printf("WARN: RELAYCHATD_MASTER_KEY not set; server will generate a fresh ephemeral CSPRNG master key")
+	}
+
 	srv, err := server.New(store, server.Config{
 		PublicBaseURL:         *publicURL,
 		SFUURL:                *sfuURL,
@@ -91,7 +102,7 @@ func main() {
 		APNsEndpoint:          *apnsURL,
 		APNsAuthToken:         *apnsToken,
 		APNsTopic:             *apnsTopic,
-		AtRestMasterKey:       sha256.Sum256([]byte(*masterSeed)),
+		AtRestMasterKey:       masterKey,
 		BlobDir:               *blobDir,
 		BootstrapRelays:       rels,
 		RateLimitRPS:          *rlRPS,

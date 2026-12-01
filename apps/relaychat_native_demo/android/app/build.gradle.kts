@@ -36,9 +36,22 @@ android {
         }
     }
 
+    signingConfigs {
+        val keystorePath = System.getenv("RELAYCHAT_KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("RELAYCHAT_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("RELAYCHAT_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("RELAYCHAT_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
             isMinifyEnabled = false
             isShrinkResources = false
         }

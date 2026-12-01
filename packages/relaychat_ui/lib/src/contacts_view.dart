@@ -326,14 +326,16 @@ class _ContactsViewState extends State<ContactsView> {
                                   icon: const Icon(Icons.chat_bubble_outline),
                                   onPressed: () async {
                                     final isMesh = p.plane == 'relaymesh';
-                                    await ctrl.createConversation(
+                                    final conv = await ctrl.createConversation(
                                       plane: isMesh ? 'relaymesh' : 'nostr',
                                       cryptoSuite: isMesh ? 'noise' : 'nip17',
                                       kind: 'direct',
                                       title: p.displayName,
                                       invitees: [p.externalId],
                                     );
-                                    widget.onJumpToChats();
+                                    if (mounted && conv != null) {
+                                      widget.onJumpToChats();
+                                    }
                                   },
                                 ),
                             ],

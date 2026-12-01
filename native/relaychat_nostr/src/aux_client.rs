@@ -10,21 +10,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::calls::{build_nip98_authorization_for_signer, register_device_with_auxiliary};
+use zeroize::Zeroizing;
+
+use crate::calls::{
+    build_nip98_authorization_for_signer, http_client_for, register_device_with_auxiliary,
+};
 use crate::crypto::{decrypt_field, derive_subkey, encrypt_field};
 use crate::session::EngineError;
 use crate::store::{ClientStore, now_ms};
-
-fn http_client_for(base_url: &str) -> Result<reqwest::Client, EngineError> {
-    let mut builder = reqwest::Client::builder();
-    if base_url.contains("127.0.0.1")
-        || base_url.contains("localhost")
-        || base_url.contains("[::1]")
-    {
-        builder = builder.no_proxy();
-    }
-    builder.build().map_err(|_| EngineError::RelayRejected)
-}
 
 fn rfc3339_now() -> String {
     let secs = (now_ms() / 1000) as i64;
@@ -438,16 +431,14 @@ pub async fn aux_put_preferences(
     let base = service_base(store, account_id)?;
     let client = http_client_for(&base)?;
     let (mut bearer, _) = bearer_access_token(store, account_id).await?;
+    // Persist local AEAD-encrypted extended preference keys only AFTER server CAS succeeds!
     let secrets = store.load_account_secrets(account_id)?;
     let pk = secrets.projection_key()?;
     let pref_key = derive_subkey(&pk, b"aux-prefs-v1")?;
-    let plain = serde_json::to_vec(preferences).map_err(|_| EngineError::InvalidRequest)?;
-    let cipher = encrypt_field(&pref_key, account_id, "aux_preferences", "v1", &plain)?;
-    let _ = store.put_setting(
-        account_id,
-        "aux.preferences.cipher",
-        &BASE64_STD.encode(cipher),
+    let plain = Zeroizing::new(
+        serde_json::to_vec(preferences).map_err(|_| EngineError::InvalidRequest)?,
     );
+    let cipher = encrypt_field(&pref_key, account_id, "aux_preferences", "v1", &plain)?;
 
     let raw_locale = preferences
         .get("locale")
@@ -509,6 +500,11 @@ pub async fn aux_put_preferences(
         return Err(EngineError::RelayRejected);
     }
     let env: Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let _ = store.put_setting(
+        account_id,
+        "aux.preferences.cipher",
+        &BASE64_STD.encode(cipher),
+    );
     let server_val = env.get("value").cloned().unwrap_or_else(|| {
         json!({
             "locale": locale,
@@ -534,11 +530,20 @@ pub async fn aux_submit_diagnostics(
     summary: &str,
     metrics: &Value,
 ) -> Result<Value, EngineError> {
-    if summary.contains("nsec1") || summary.contains("ncryptsec1") {
+    let contains_secret = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("nsec1")
+            || lower.contains("ncryptsec1")
+            || lower.contains("bunker://")
+            || lower.contains("nostrconnect://")
+            || lower.contains("nostr+walletconnect://")
+            || lower.contains("bearer ")
+    };
+    if contains_secret(summary) {
         return Err(EngineError::InvalidRequest);
     }
     let metrics_str = metrics.to_string();
-    if metrics_str.contains("nsec1") || metrics_str.contains("ncryptsec1") {
+    if contains_secret(&metrics_str) {
         return Err(EngineError::InvalidRequest);
     }
     let norm_platform = match platform.trim().to_ascii_lowercase().as_str() {

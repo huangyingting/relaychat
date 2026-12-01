@@ -21,6 +21,7 @@ final class RelayMeshBlePlugin: NSObject,
     private var centralManager: CBCentralManager?
     private var peripheralManager: CBPeripheralManager?
     private var txCharacteristic: CBMutableCharacteristic?
+    private var bitchatCharacteristic: CBMutableCharacteristic?
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
     private var rxCharacteristics: [UUID: CBCharacteristic] = [:]
     private var lastRssi: [UUID: NSNumber] = [:]
@@ -72,8 +73,12 @@ final class RelayMeshBlePlugin: NSObject,
         case "broadcastFrame":
             let args = call.arguments as? [String: Any]
             let b64 = (args?["frame_b64"] as? String) ?? (args?["frameBase64"] as? String)
-            guard let encoded = b64, let data = Data(base64Encoded: encoded) else {
-                result(FlutterError(code: "invalid_argument", message: "frame_b64 required", details: nil))
+            guard let encoded = b64,
+                  let data = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters),
+                  !data.isEmpty,
+                  data.count <= 65536
+            else {
+                result(FlutterError(code: "invalid_argument", message: "valid frame_b64 required", details: nil))
                 return
             }
             broadcastFrame(data)
@@ -134,10 +139,21 @@ final class RelayMeshBlePlugin: NSObject,
                 svc.characteristics = [rx, tx]
                 txCharacteristic = tx
                 peripheralManager?.add(svc)
+
+                let bcChar = CBMutableCharacteristic(
+                    type: Self.bitchatCharUUID,
+                    properties: [.read, .write, .writeWithoutResponse, .notify],
+                    value: nil,
+                    permissions: [.readable, .writeable]
+                )
+                let bcSvc = CBMutableService(type: Self.bitchatServiceUUID, primary: true)
+                bcSvc.characteristics = [bcChar]
+                bitchatCharacteristic = bcChar
+                peripheralManager?.add(bcSvc)
             }
             if !(peripheralManager?.isAdvertising ?? false) {
                 peripheralManager?.startAdvertising([
-                    CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID]
+                    CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID, Self.bitchatServiceUUID]
                 ])
             }
         }
@@ -157,6 +173,9 @@ final class RelayMeshBlePlugin: NSObject,
     private func broadcastFrame(_ data: Data) {
         if let tx = txCharacteristic {
             _ = peripheralManager?.updateValue(data, for: tx, onSubscribedCentrals: nil)
+        }
+        if let bc = bitchatCharacteristic {
+            _ = peripheralManager?.updateValue(data, for: bc, onSubscribedCentrals: nil)
         }
         for (id, peripheral) in discoveredPeripherals {
             if let rx = rxCharacteristics[id], peripheral.state == .connected {
@@ -273,7 +292,11 @@ final class RelayMeshBlePlugin: NSObject,
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         for req in requests {
-            if req.offset == 0, let value = req.value, !value.isEmpty {
+            guard req.offset == 0 else {
+                peripheral.respond(to: req, withResult: .invalidOffset)
+                continue
+            }
+            if let value = req.value, !value.isEmpty, value.count <= 65536 {
                 emitInbound(value, rssi: nil)
             }
             peripheral.respond(to: req, withResult: .success)

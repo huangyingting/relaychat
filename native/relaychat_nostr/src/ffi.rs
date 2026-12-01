@@ -976,7 +976,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             erase_local_data,
         } => {
             let inst = engine(engine_handle)?;
-            let _ = inst.stop_mesh(&account_id).await;
+            inst.stop_account_runtimes(&account_id).await;
             if erase_local_data {
                 inst.store.delete_account(&account_id)?;
                 Ok(json!({"deleted": true}))
@@ -1376,6 +1376,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             frame_b64,
         } => {
             let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, None)?;
             let raw = BASE64_STD
                 .decode(frame_b64.trim())
                 .map_err(|_| EngineError::InvalidRequest)?;
@@ -1492,6 +1493,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             Ok(json!(inst.calls.set_mute(&call_id, muted)?))
         }
         Request::CallsSetCamera {
@@ -1503,6 +1507,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             Ok(json!(inst.calls.set_camera(&call_id, camera_enabled)?))
         }
         Request::CallsRotateKeys {
@@ -1513,6 +1520,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             Ok(json!(inst.calls.rotate_media_keys(&call_id)?))
         }
         Request::CallsEncryptFrame {
@@ -1524,6 +1534,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             let raw = BASE64_STD
                 .decode(frame_b64.trim())
                 .map_err(|_| EngineError::InvalidRequest)?;
@@ -1743,7 +1756,16 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             let pcm_or_wav = if let Some(path) = pcm_path.filter(|s| !s.trim().is_empty()) {
-                Some(std::fs::read(path.trim()).map_err(|_| EngineError::InvalidRequest)?)
+                let p = std::path::Path::new(path.trim());
+                let meta =
+                    std::fs::symlink_metadata(p).map_err(|_| EngineError::InvalidRequest)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(EngineError::InvalidRequest);
+                }
+                if meta.len() > 25 * 1024 * 1024 {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                Some(std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?)
             } else if let Some(b64) = pcm_b64.filter(|s| !s.trim().is_empty()) {
                 Some(
                     BASE64_STD
@@ -1787,6 +1809,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             Ok(json!(inst.reject_call(&account_id, &call_id, busy).await?))
         }
         Request::CallsUpdateMembership {
@@ -1818,6 +1843,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             let plain = inst.calls.decrypt_media_frame(&call_id, &ciphertext_b64)?;
             Ok(json!({"frame_b64": BASE64_STD.encode(plain)}))
         }
@@ -1830,6 +1858,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             let raw = BASE64_STD
                 .decode(frame_b64.trim())
                 .map_err(|_| EngineError::InvalidRequest)?;
@@ -2050,23 +2081,27 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
     }
 }
 
+#[derive(Deserialize)]
+struct CommandHeader {
+    command: String,
+}
+
 fn allows_large_engine_payload(bytes: &[u8]) -> bool {
     if bytes.len() > MAX_MEDIA_ENGINE_REQUEST_BYTES {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    let Ok(header) = serde_json::from_slice::<CommandHeader>(bytes) else {
         return false;
     };
-    [
-        "attachments_send_voice_note",
-        "accounts_restore",
-        "calls_encrypt_frame",
-        "calls_decrypt_frame",
-        "calls_send_mesh_frame",
-        "mesh_ingest_gatt_frame",
-    ]
-    .iter()
-    .any(|cmd| text.contains(cmd))
+    matches!(
+        header.command.as_str(),
+        "attachments_send_voice_note"
+            | "accounts_restore"
+            | "calls_encrypt_frame"
+            | "calls_decrypt_frame"
+            | "calls_send_mesh_frame"
+            | "mesh_ingest_gatt_frame"
+    )
 }
 
 pub fn request_json(bytes: &[u8]) -> String {
@@ -2094,16 +2129,22 @@ pub fn request_json(bytes: &[u8]) -> String {
 /// be freed exactly once with `relaychat_nostr_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn relaychat_nostr_request(data: *const u8, length: usize) -> *mut c_char {
-    let result = if data.is_null() {
-        r#"{"ok":false,"error":"invalid_request"}"#.to_owned()
-    } else if length > MAX_MEDIA_ENGINE_REQUEST_BYTES {
-        r#"{"ok":false,"error":"payload_too_large"}"#.to_owned()
-    } else {
-        request_json(unsafe { std::slice::from_raw_parts(data, length) })
-    };
-    CString::new(result)
-        .expect("JSON cannot contain unescaped NUL")
-        .into_raw()
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            r#"{"ok":false,"error":"invalid_request"}"#.to_owned()
+        } else if length > MAX_MEDIA_ENGINE_REQUEST_BYTES {
+            r#"{"ok":false,"error":"payload_too_large"}"#.to_owned()
+        } else if length == 0 {
+            request_json(&[])
+        } else {
+            request_json(unsafe { std::slice::from_raw_parts(data, length) })
+        }
+    }))
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"internal_error"}"#.to_owned());
+    match CString::new(result) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => CString::from(c"{\"ok\":false,\"error\":\"internal_error\"}").into_raw(),
+    }
 }
 
 /// # Safety
@@ -2112,6 +2153,8 @@ pub unsafe extern "C" fn relaychat_nostr_request(data: *const u8, length: usize)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn relaychat_nostr_free(value: *mut c_char) {
     if !value.is_null() {
-        drop(unsafe { CString::from_raw(value) });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(unsafe { CString::from_raw(value) });
+        }));
     }
 }

@@ -31,8 +31,10 @@ class _NativeBindings {
 
   String invoke(String encodedJson) {
     final bytes = utf8.encode(encodedJson);
-    final ptr = calloc<Uint8>(bytes.length);
-    ptr.asTypedList(bytes.length).setAll(0, bytes);
+    final ptr = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+    if (bytes.isNotEmpty) {
+      ptr.asTypedList(bytes.length).setAll(0, bytes);
+    }
     Pointer<Utf8> out = nullptr;
     try {
       out = request(ptr, bytes.length);
@@ -133,6 +135,8 @@ void _eventPumpEntry(List<Object?> args) {
             }
           } else if (decoded['error'] == 'session_closed') {
             break;
+          } else {
+            await Future<void>.delayed(const Duration(milliseconds: 50));
           }
         }
       } catch (_) {
@@ -249,81 +253,131 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }) async {
     final resolvedLib = resolveNativeLibraryPath(overridePath: libraryPath);
     final initPort = ReceivePort();
-    final cmdIsolate = await Isolate.spawn(
-      _commandWorkerEntry,
-      [initPort.sendPort, resolvedLib],
-      debugName: 'relaychat-ffi-worker',
-    );
-    final initMsg =
-        await initPort.first.timeout(commandTimeout) as List<Object?>;
-    initPort.close();
-    if (initMsg[0] != 'ok') {
-      cmdIsolate.kill(priority: Isolate.immediate);
-      throw MessagingException(
-        MessagingFailure.nativeUnavailable,
-        'Native library unavailable ($resolvedLib): ${initMsg[1]}',
+    Isolate? cmdIsolate;
+    Isolate? eventIsolate;
+    ReceivePort? replyPort;
+    ReceivePort? steadyReplyPort;
+    ReceivePort? cmdExitPort;
+    ReceivePort? eventRecvPort;
+    ReceivePort? eventCtrlInit;
+    StreamSubscription<Object?>? bootstrapSub;
+    int? openedHandle;
+    SendPort? cmdSendPort;
+
+    try {
+      cmdIsolate = await Isolate.spawn(
+        _commandWorkerEntry,
+        [initPort.sendPort, resolvedLib],
+        debugName: 'relaychat-ffi-worker',
       );
-    }
-    final cmdSendPort = initMsg[1] as SendPort;
-    final replyPort = ReceivePort();
-
-    // Open engine via the persistent command worker isolate.
-    final openCompleter = Completer<String>();
-    late final StreamSubscription<Object?> bootstrapSub;
-    bootstrapSub = replyPort.listen((Object? raw) {
-      if (raw is List<Object?> && raw[0] == 0) {
-        if (raw[1] == true) {
-          openCompleter.complete(raw[2] as String);
-        } else {
-          openCompleter.completeError(
-            MessagingException(
-                MessagingFailure.protocolFailure, raw[2].toString()),
-          );
-        }
+      final initMsg =
+          await initPort.first.timeout(commandTimeout) as List<Object?>;
+      initPort.close();
+      if (initMsg[0] != 'ok') {
+        cmdIsolate.kill(priority: Isolate.immediate);
+        cmdIsolate = null;
+        throw MessagingException(
+          MessagingFailure.nativeUnavailable,
+          'Native library unavailable ($resolvedLib): ${initMsg[1]}',
+        );
       }
-    });
+      cmdSendPort = initMsg[1] as SendPort;
+      replyPort = ReceivePort();
 
-    final openPayload = jsonEncode({
-      'command': 'engine_open',
-      if (dataDir != null && dataDir.trim().isNotEmpty) 'data_dir': dataDir,
-    });
-    cmdSendPort.send([0, replyPort.sendPort, openPayload]);
-    final openRaw = await openCompleter.future.timeout(commandTimeout);
-    await bootstrapSub.cancel();
+      // Open engine via the persistent command worker isolate.
+      final openCompleter = Completer<String>();
+      bootstrapSub = replyPort.listen((Object? raw) {
+        if (raw is List<Object?> && raw[0] == 0) {
+          if (raw[1] == true) {
+            openCompleter.complete(raw[2] as String);
+          } else {
+            openCompleter.completeError(
+              MessagingException(
+                  MessagingFailure.protocolFailure, raw[2].toString()),
+            );
+          }
+        }
+      });
 
-    // Create fresh replyPort & exitPort for steady-state command multiplexing.
-    replyPort.close();
-    final steadyReplyPort = ReceivePort();
-    final cmdExitPort = ReceivePort();
-    cmdIsolate.addOnExitListener(cmdExitPort.sendPort);
+      final openPayload = jsonEncode({
+        'command': 'engine_open',
+        if (dataDir != null && dataDir.trim().isNotEmpty) 'data_dir': dataDir,
+      });
+      cmdSendPort.send([0, replyPort.sendPort, openPayload]);
+      final openRaw = await openCompleter.future.timeout(commandTimeout);
+      await bootstrapSub.cancel();
+      bootstrapSub = null;
+      replyPort.close();
+      replyPort = null;
 
-    final openDecoded = _unwrapEnvelope(openRaw) as Map<String, dynamic>;
-    final handle = (openDecoded['engine_handle'] as num).toInt();
+      final openDecoded = _unwrapEnvelope(openRaw) as Map<String, dynamic>;
+      openedHandle = (openDecoded['engine_handle'] as num).toInt();
 
-    // Spawn dedicated background Event-Pump Isolate.
-    final eventRecvPort = ReceivePort();
-    final eventCtrlInit = ReceivePort();
-    final eventIsolate = await Isolate.spawn(
-      _eventPumpEntry,
-      [eventRecvPort.sendPort, eventCtrlInit.sendPort, resolvedLib, handle],
-      debugName: 'relaychat-event-pump',
-    );
-    final eventStopPort =
-        await eventCtrlInit.first.timeout(commandTimeout) as SendPort;
-    eventCtrlInit.close();
+      // Create fresh replyPort & exitPort for steady-state command multiplexing.
+      steadyReplyPort = ReceivePort();
+      cmdExitPort = ReceivePort();
+      cmdIsolate.addOnExitListener(cmdExitPort.sendPort);
 
-    return WorkerIsolateEngineGateway._(
-      libraryPath: resolvedLib,
-      commandTimeout: commandTimeout,
-      engineHandle: handle,
-      commandIsolate: cmdIsolate,
-      commandSendPort: cmdSendPort,
-      commandReplyPort: steadyReplyPort,
-      commandExitPort: cmdExitPort,
-      eventIsolate: eventIsolate,
-      eventStopPort: eventStopPort,
-      eventReceivePort: eventRecvPort,
-    );
+      // Spawn dedicated background Event-Pump Isolate.
+      eventRecvPort = ReceivePort();
+      eventCtrlInit = ReceivePort();
+      eventIsolate = await Isolate.spawn(
+        _eventPumpEntry,
+        [
+          eventRecvPort.sendPort,
+          eventCtrlInit.sendPort,
+          resolvedLib,
+          openedHandle,
+        ],
+        debugName: 'relaychat-event-pump',
+      );
+      final eventStopPort =
+          await eventCtrlInit.first.timeout(commandTimeout) as SendPort;
+      eventCtrlInit.close();
+      eventCtrlInit = null;
+
+      return WorkerIsolateEngineGateway._(
+        libraryPath: resolvedLib,
+        commandTimeout: commandTimeout,
+        engineHandle: openedHandle,
+        commandIsolate: cmdIsolate,
+        commandSendPort: cmdSendPort,
+        commandReplyPort: steadyReplyPort,
+        commandExitPort: cmdExitPort,
+        eventIsolate: eventIsolate,
+        eventStopPort: eventStopPort,
+        eventReceivePort: eventRecvPort,
+      );
+    } catch (_) {
+      await bootstrapSub?.cancel();
+      initPort.close();
+      replyPort?.close();
+      steadyReplyPort?.close();
+      if (cmdExitPort != null) {
+        cmdIsolate?.removeOnExitListener(cmdExitPort.sendPort);
+        cmdExitPort.close();
+      }
+      eventRecvPort?.close();
+      eventCtrlInit?.close();
+      if (openedHandle != null && cmdSendPort != null) {
+        try {
+          final cleanupPort = ReceivePort();
+          cmdSendPort.send([
+            999999,
+            cleanupPort.sendPort,
+            jsonEncode(
+                {'command': 'engine_close', 'engine_handle': openedHandle}),
+          ]);
+          await cleanupPort.first
+              .timeout(const Duration(milliseconds: 500))
+              .catchError((Object _) => null);
+          cleanupPort.close();
+        } catch (_) {}
+      }
+      eventIsolate?.kill(priority: Isolate.immediate);
+      cmdIsolate?.kill(priority: Isolate.immediate);
+      rethrow;
+    }
   }
 
   void _onWorkerExit(Object? _) {
@@ -378,6 +432,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     if (decoded['ok'] != true) {
       final code = decoded['error']?.toString() ?? 'protocol_failure';
       final failure = switch (code) {
+        'invalid_request' => MessagingFailure.invalidRequest,
         'invalid_recipient' => MessagingFailure.invalidRecipient,
         'empty_message' => MessagingFailure.emptyMessage,
         'payload_too_large' => MessagingFailure.payloadTooLarge,
@@ -387,8 +442,11 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         'delivery_unknown' => MessagingFailure.deliveryUnknown,
         'idempotency_conflict' => MessagingFailure.idempotencyConflict,
         'session_closed' => MessagingFailure.sessionChanged,
+        'account_locked' => MessagingFailure.accountLocked,
         'permission_required' => MessagingFailure.permissionRequired,
         'identity_changed' => MessagingFailure.identityChanged,
+        'crypto_failure' => MessagingFailure.cryptoFailure,
+        'unsupported_capability' => MessagingFailure.unsupportedCapability,
         'resource_limit' => MessagingFailure.resourceLimit,
         _ => MessagingFailure.protocolFailure,
       };
@@ -402,6 +460,12 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     Map<String, Object?> args = const {},
     bool includeHandle = true,
   ]) async {
+    if (_closing != null) {
+      throw const MessagingException(
+        MessagingFailure.sessionChanged,
+        'Engine gateway is closed',
+      );
+    }
     final handle = _engineHandle;
     if (includeHandle && handle == null) {
       throw const MessagingException(MessagingFailure.sessionChanged);

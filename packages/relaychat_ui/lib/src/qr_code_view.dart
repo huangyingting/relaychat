@@ -10,11 +10,13 @@ class QrCodeView extends StatelessWidget {
     required this.data,
     this.size = 200,
     this.quietZoneModules = 3,
+    this.semanticLabel,
   });
 
   final String data;
   final double size;
   final int quietZoneModules;
+  final String? semanticLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -41,19 +43,25 @@ class QrCodeView extends StatelessWidget {
       );
     }
 
-    return Container(
-      width: size,
-      height: size,
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFFFFF),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
-      ),
-      child: CustomPaint(
-        key: const Key('rendered-qr-custom-paint'),
-        size: Size.square(size - 16),
-        painter: _QrMatrixPainter(matrix: matrix, quietZone: quietZoneModules),
+    return Semantics(
+      label: semanticLabel ?? '安全核验二维码 (${matrix.size}x${matrix.size})',
+      image: true,
+      child: Container(
+        width: size,
+        height: size,
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFFFFF),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: Theme.of(context).colorScheme.outlineVariant,
+          ),
+        ),
+        child: CustomPaint(
+          key: const Key('rendered-qr-custom-paint'),
+          size: Size.square(size - 16),
+          painter: _QrMatrixPainter(matrix: matrix, quietZone: quietZoneModules),
+        ),
       ),
     );
   }

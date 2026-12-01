@@ -38,10 +38,26 @@ const (
 )
 
 var (
-	reHex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	reETag  = regexp.MustCompile(`^"([1-9][0-9]*)"$`)
-	reCap43 = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	reHex64     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	reETag      = regexp.MustCompile(`^"([1-9][0-9]*)"$`)
+	reCap43     = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	reAPNsToken = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	reFCMToken  = regexp.MustCompile(`^[A-Za-z0-9_:.-]+$`)
 )
+
+func isValidPushToken(provider, token string) bool {
+	if len(token) < 16 || len(token) > 4096 || strings.Contains(token, "..") {
+		return false
+	}
+	switch provider {
+	case "apns":
+		return reAPNsToken.MatchString(token)
+	case "fcm":
+		return reFCMToken.MatchString(token)
+	default:
+		return false
+	}
+}
 
 type Config struct {
 	PublicBaseURL         string
@@ -266,7 +282,7 @@ func (s *Server) exactURL(r *http.Request) string {
 		return strings.TrimRight(s.cfg.PublicBaseURL, "/") + r.URL.RequestURI()
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if r.TLS != nil || (s.cfg.TrustForwardedHeaders && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
 		scheme = "https"
 	}
 	return fmt.Sprintf("%s://%s%s", scheme, r.Host, r.URL.RequestURI())
@@ -277,7 +293,7 @@ func (s *Server) serverOrigin(r *http.Request) string {
 		return strings.TrimRight(s.cfg.PublicBaseURL, "/")
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if r.TLS != nil || (s.cfg.TrustForwardedHeaders && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
 		scheme = "https"
 	}
 	return fmt.Sprintf("%s://%s", scheme, r.Host)
@@ -670,13 +686,21 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 		ev.ID, ev.PubKey, now.Format(time.RFC3339Nano), now.Add(5*time.Minute).Format(time.RFC3339Nano))
 
 	userID := uuid.NewString()
-	if err := tx.QueryRow(`SELECT user_id FROM service_users WHERE nostr_public_key = ?`, req.NostrPublicKey).Scan(&userID); errors.Is(err, sql.ErrNoRows) {
+	var userDisabled sql.NullString
+	err = tx.QueryRow(`SELECT user_id, disabled_at FROM service_users WHERE nostr_public_key = ?`, req.NostrPublicKey).Scan(&userID, &userDisabled)
+	if errors.Is(err, sql.ErrNoRows) {
 		userID = uuid.NewString()
 		if _, err := tx.Exec(`INSERT INTO service_users(user_id, nostr_public_key, created_at) VALUES (?, ?, ?)`,
 			userID, req.NostrPublicKey, now.Format(time.RFC3339Nano)); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "insert user failed", true)
 			return
 		}
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "query user failed", true)
+		return
+	} else if userDisabled.Valid {
+		writeError(w, http.StatusForbidden, "forbidden", "user account has been disabled", false)
+		return
 	}
 
 	deviceID := uuid.NewString()
@@ -1232,10 +1256,22 @@ func (s *Server) handlePutPreferences(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusPreconditionFailed, "stale_revision", "revision mismatch", false)
 			return
 		}
-		_, _ = s.store.Exec(`INSERT INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 2, ?)`,
+		res, insErr := s.store.Exec(`INSERT INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 2, ?) ON CONFLICT(user_id) DO NOTHING`,
 			sess.UserID, string(valBytes), now.Format(time.RFC3339Nano))
+		if insErr != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "persist preferences failed", true)
+			return
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			writeError(w, http.StatusPreconditionFailed, "stale_revision", "revision mismatch", false)
+			return
+		}
 		w.Header().Set("ETag", `"2"`)
 		writeJSON(w, http.StatusOK, map[string]any{"value": req, "revision": 2, "updated_at": now.Format(time.RFC3339)})
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "query preferences failed", true)
 		return
 	}
 	if curRev != expectedRev {
@@ -1243,8 +1279,16 @@ func (s *Server) handlePutPreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newRev := curRev + 1
-	_, _ = s.store.Exec(`UPDATE service_preferences SET value_json = ?, revision = ?, updated_at = ? WHERE user_id = ? AND revision = ?`,
+	res, updErr := s.store.Exec(`UPDATE service_preferences SET value_json = ?, revision = ?, updated_at = ? WHERE user_id = ? AND revision = ?`,
 		string(valBytes), newRev, now.Format(time.RFC3339Nano), sess.UserID, expectedRev)
+	if updErr != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "update preferences failed", true)
+		return
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		writeError(w, http.StatusPreconditionFailed, "stale_revision", "revision mismatch", false)
+		return
+	}
 	w.Header().Set("ETag", fmt.Sprintf(`"%d"`, newRev))
 	writeJSON(w, http.StatusOK, map[string]any{"value": req, "revision": newRev, "updated_at": now.Format(time.RFC3339)})
 }
@@ -1276,7 +1320,7 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request) {
 		Consent     bool   `json:"consent"`
 		ConsentedAt string `json:"consented_at"`
 	}
-	if err := decodeStrictJSON(raw, &req); err != nil || !req.Consent || (req.Provider != "apns" && req.Provider != "fcm") || len(req.Token) < 16 || len(req.Token) > 4096 {
+	if err := decodeStrictJSON(raw, &req); err != nil || !req.Consent || !isValidPushToken(req.Provider, req.Token) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid push registration", false)
 		return
 	}
@@ -1433,7 +1477,7 @@ func (s *Server) dispatchWakePushForPubKeys(pubKeys []string, wakeReason string)
 					}
 				}
 			case "apns":
-				if s.cfg.APNsEndpoint == "" {
+				if s.cfg.APNsEndpoint == "" || !reAPNsToken.MatchString(token) {
 					continue
 				}
 				url := strings.TrimRight(s.cfg.APNsEndpoint, "/") + "/3/device/" + token
@@ -1536,6 +1580,10 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeStrictJSON(raw, &req); err != nil || !req.Consent {
 		writeError(w, http.StatusBadRequest, "invalid_request", "diagnostics rejected (strict allowlist)", false)
+		return
+	}
+	if _, err := time.Parse(time.RFC3339, req.ConsentedAt); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid consented_at", false)
 		return
 	}
 	if req.Platform != "ios" && req.Platform != "android" && req.Platform != "web" && req.Platform != "desktop" {
@@ -1861,8 +1909,8 @@ func (s *Server) handleGetCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	callID := r.PathValue("call_id")
-	respObj, rev, owner, _, _, err := s.loadCallResponse(callID)
-	if err != nil {
+	respObj, rev, owner, _, expTime, err := s.loadCallResponse(callID)
+	if err != nil || !expTime.After(s.now()) {
 		writeError(w, http.StatusNotFound, "not_found", "call unavailable", false)
 		return
 	}
@@ -1914,11 +1962,15 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	callID := r.PathValue("call_id")
-	var owner, state string
+	var owner, state, expStr string
 	var curRev, curEpoch int64
-	if err := s.store.QueryRow(`SELECT owner_public_key, state, revision, key_epoch FROM call_sessions WHERE call_id = ?`, callID).
-		Scan(&owner, &state, &curRev, &curEpoch); err != nil {
+	if err := s.store.QueryRow(`SELECT owner_public_key, state, revision, key_epoch, expires_at FROM call_sessions WHERE call_id = ?`, callID).
+		Scan(&owner, &state, &curRev, &curEpoch, &expStr); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "call not found", false)
+		return
+	}
+	if expTime, err := time.Parse(time.RFC3339Nano, expStr); err != nil || !expTime.After(s.now()) {
+		writeError(w, http.StatusNotFound, "not_found", "call expired", false)
 		return
 	}
 	if ev.PubKey != owner {
@@ -1969,8 +2021,16 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, _ = tx.Exec(`UPDATE call_sessions SET join_capability_digest = ?, key_epoch = ?, revision = ? WHERE call_id = ?`,
-		capDigestBytes, req.KeyEpoch, newRev, callID)
+	updRes, err := tx.Exec(`UPDATE call_sessions SET join_capability_digest = ?, key_epoch = ?, revision = ? WHERE call_id = ? AND revision = ? AND state <> 'ended'`,
+		capDigestBytes, req.KeyEpoch, newRev, callID, expectedRev)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "update call failed", true)
+		return
+	}
+	if n, _ := updRes.RowsAffected(); n != 1 {
+		writeError(w, http.StatusPreconditionFailed, "stale_revision", "revision mismatch", false)
+		return
+	}
 	// Revoke all non-owner first, then un-revoke / insert current invitees, and disconnect removed participants
 	_, _ = tx.Exec(`UPDATE call_allowlist SET revoked_at = ? WHERE call_id = ? AND public_key <> ?`, nowStr, callID, owner)
 	for pk := range newSet {
@@ -2284,11 +2344,14 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	_, _ = s.store.Exec(`
+	if _, err := s.store.Exec(`
 		INSERT INTO blossom_blobs(sha256, uploader_pubkey, size_bytes, mime_type, uploaded_unix)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(sha256) DO NOTHING`,
-		actualSHA, ev.PubKey, len(raw), mime, uploadedUnix)
+		actualSHA, ev.PubKey, len(raw), mime, uploadedUnix); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "record blob metadata failed", true)
+		return
+	}
 
 	blobURL := s.serverOrigin(r) + "/" + actualSHA
 	writeJSON(w, http.StatusOK, map[string]any{

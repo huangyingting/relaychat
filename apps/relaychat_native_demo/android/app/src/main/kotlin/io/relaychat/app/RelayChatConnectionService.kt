@@ -22,6 +22,14 @@ class RelayChatConnectionService : ConnectionService() {
 
         @Volatile
         var eventListener: ((Map<String, Any?>) -> Unit)? = null
+
+        fun dismissFromEngine() {
+            val conn = activeConnection ?: return
+            activeConnection = null
+            activeCallId = null
+            conn.setDisconnected(DisconnectCause(DisconnectCause.REMOTE))
+            conn.destroy()
+        }
     }
 
     override fun onCreateIncomingConnection(

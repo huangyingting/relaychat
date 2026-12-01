@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -474,6 +476,16 @@ func Open(dsn string) (*Store, error) {
 }
 
 func OpenSQLite(dsn string) (*Store, error) {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed != "" && trimmed != ":memory:" && !strings.HasPrefix(trimmed, "file:") {
+		if dir := filepath.Dir(trimmed); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o700)
+		}
+		if f, err := os.OpenFile(trimmed, os.O_RDWR|os.O_CREATE, 0o600); err == nil {
+			_ = f.Chmod(0o600)
+			_ = f.Close()
+		}
+	}
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

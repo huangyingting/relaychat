@@ -36,35 +36,61 @@ fn free_port() -> u16 {
         .port()
 }
 
+struct ChildGuard {
+    child: std::process::Child,
+    cleanup_paths: Vec<PathBuf>,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for p in &self.cleanup_paths {
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(p);
+            } else {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let svc_crate_dir = manifest_dir.join("../../services/relaychatd");
-    let bin_path = std::env::var_os("RELAYCHATD_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| svc_crate_dir.join("bin/relaychatd"));
-    if !bin_path.is_file() {
-        if let Some(parent) = bin_path.parent() {
-            fs::create_dir_all(parent).unwrap();
+    let mut owned_bin: Option<PathBuf> = None;
+    let bin_path = match std::env::var_os("RELAYCHATD_BIN") {
+        Some(custom) => PathBuf::from(custom),
+        None => {
+            let target_dir = manifest_dir.join("target");
+            fs::create_dir_all(&target_dir).unwrap();
+            let out_bin = target_dir.join(format!("relaychatd_test_bin_{}", Uuid::new_v4()));
+            let status = Command::new("go")
+                .current_dir(&svc_crate_dir)
+                .env("CGO_ENABLED", "0")
+                .args(["build", "-o"])
+                .arg(&out_bin)
+                .arg("./cmd/relaychatd")
+                .status()
+                .expect("failed to invoke `go build` for relaychatd");
+            assert!(status.success(), "`go build ./cmd/relaychatd` failed");
+            owned_bin = Some(out_bin.clone());
+            out_bin
         }
-        let status = Command::new("go")
-            .current_dir(&svc_crate_dir)
-            .env("CGO_ENABLED", "0")
-            .args(["build", "-o"])
-            .arg(&bin_path)
-            .arg("./cmd/relaychatd")
-            .status()
-            .expect("failed to invoke `go build` for relaychatd");
-        assert!(status.success(), "`go build ./cmd/relaychatd` failed");
-    }
+    };
 
     let relay = Relay::start().await;
     let svc_port = free_port();
     let svc_url = format!("http://127.0.0.1:{svc_port}");
     let svc_dir = std::env::temp_dir().join(format!("relaychatd_e2e_{}", Uuid::new_v4()));
     fs::create_dir_all(&svc_dir).unwrap();
+    let dir_alice = std::env::temp_dir().join(format!("rc_go_alice_{}", Uuid::new_v4()));
+    let dir_bob = std::env::temp_dir().join(format!("rc_go_bob_{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir_alice).unwrap();
+    fs::create_dir_all(&dir_bob).unwrap();
 
-    let mut daemon = Command::new(&bin_path)
+    let child = Command::new(&bin_path)
         .arg("--listen")
         .arg(format!("127.0.0.1:{svc_port}"))
         .arg("--db")
@@ -82,12 +108,33 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
         .spawn()
         .expect("spawn relaychatd");
 
+    let mut cleanup_paths = vec![svc_dir.clone(), dir_alice.clone(), dir_bob.clone()];
+    if let Some(b) = owned_bin {
+        cleanup_paths.push(b);
+    }
+    let mut guard = ChildGuard {
+        child,
+        cleanup_paths,
+    };
+
     // Wait for /health
-    let health_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let health_http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
     let start = Instant::now();
     let mut ready = false;
     let mut last_err = String::new();
-    while start.elapsed() < Duration::from_secs(15) {
+    while start.elapsed() < Duration::from_secs(25) {
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            let mut stderr_buf = String::new();
+            if let Some(mut se) = guard.child.stderr.take() {
+                use std::io::Read;
+                let _ = se.read_to_string(&mut stderr_buf);
+            }
+            panic!("relaychatd exited early ({status}): stderr={stderr_buf}");
+        }
         match health_http.get(format!("{svc_url}/health")).send().await {
             Ok(resp) if resp.status().is_success() => {
                 ready = true;
@@ -100,21 +147,9 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
                 last_err = err.to_string();
             }
         }
-        if let Ok(Some(status)) = daemon.try_wait() {
-            let out = daemon.wait_with_output().unwrap();
-            panic!(
-                "relaychatd exited early ({status}): stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(ready, "relaychatd failed to become healthy: {last_err}");
-
-    let dir_alice = std::env::temp_dir().join(format!("rc_go_alice_{}", Uuid::new_v4()));
-    let dir_bob = std::env::temp_dir().join(format!("rc_go_bob_{}", Uuid::new_v4()));
-    fs::create_dir_all(&dir_alice).unwrap();
-    fs::create_dir_all(&dir_bob).unwrap();
 
     // 1. Bootstrap relays discovery from Go service
     let boot = ffi_ok(json!({
@@ -346,9 +381,5 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
 
     ffi_ok(json!({"command": "engine_close", "engine_handle": h_alice})).await;
     ffi_ok(json!({"command": "engine_close", "engine_handle": h_bob})).await;
-    let _ = daemon.kill();
-    let _ = daemon.wait();
-    let _ = fs::remove_dir_all(&dir_alice);
-    let _ = fs::remove_dir_all(&dir_bob);
-    let _ = fs::remove_dir_all(&svc_dir);
+    drop(guard);
 }

@@ -69,6 +69,7 @@ done
 if [[ "$BUILD_LINUX" -eq 1 ]]; then
   echo "[RelayChat] Building Linux release engine (librelaychat_nostr.so)..."
   (cd "$CRATE_DIR" && cargo build --release --lib)
+  test -s "$CRATE_DIR/target/release/librelaychat_nostr.so"
   echo "[RelayChat] Linux artifact ready: $CRATE_DIR/target/release/librelaychat_nostr.so"
 fi
 
@@ -96,6 +97,7 @@ if [[ "$BUILD_ANDROID" -eq 1 ]]; then
     cd "$CRATE_DIR"
     rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
     cargo ndk \
+      -P 26 \
       -t arm64-v8a \
       -t armeabi-v7a \
       -t x86_64 \

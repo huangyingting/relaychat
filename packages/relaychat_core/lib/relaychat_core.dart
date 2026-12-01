@@ -8,6 +8,8 @@ enum DeliveryState { pending, relayAccepted, failed, unknown }
 enum MessagingFailure {
   sessionRequired,
   sessionChanged,
+  accountLocked,
+  invalidRequest,
   invalidRecipient,
   emptyMessage,
   relayRejected,
@@ -18,6 +20,8 @@ enum MessagingFailure {
   idempotencyConflict,
   permissionRequired,
   identityChanged,
+  cryptoFailure,
+  unsupportedCapability,
   nativeUnavailable,
   resourceLimit,
   protocolFailure,
@@ -37,6 +41,10 @@ class MessagingException implements Exception {
           'Create or import an identity first.',
         MessagingFailure.sessionChanged =>
           'Your identity changed. Return to the inbox before continuing.',
+        MessagingFailure.accountLocked =>
+          'The encrypted vault is locked. Unlock it with your PIN first.',
+        MessagingFailure.invalidRequest =>
+          'The request parameters were invalid or malformed.',
         MessagingFailure.invalidRecipient =>
           'Enter a valid npub or 64-character public key.',
         MessagingFailure.emptyMessage => 'Enter a message first.',
@@ -57,6 +65,10 @@ class MessagingException implements Exception {
           'Explicit user audience confirmation is required before sharing across planes.',
         MessagingFailure.identityChanged =>
           'Peer cryptographic identity changed; re-verify QR before continuing.',
+        MessagingFailure.cryptoFailure =>
+          'Cryptographic verification or decryption failed.',
+        MessagingFailure.unsupportedCapability =>
+          'This transport plane does not support the requested capability.',
         MessagingFailure.nativeUnavailable =>
           'The native engine could not be loaded. Build it and check the library path.',
         MessagingFailure.resourceLimit =>

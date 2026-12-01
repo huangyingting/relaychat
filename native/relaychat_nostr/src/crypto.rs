@@ -12,7 +12,7 @@ use nostr_sdk::prelude::*;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::session::EngineError;
 
@@ -124,14 +124,14 @@ pub fn derive_passphrase_key(
     Ok(out)
 }
 
-pub fn hash_pin_argon2id(pin: &str, salt: &[u8; 16]) -> Result<[u8; 32], EngineError> {
+pub fn hash_pin_argon2id(pin: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>, EngineError> {
     let trimmed = pin.trim();
     if trimmed.len() < 4 || trimmed.len() > 64 {
         return Err(EngineError::InvalidRequest);
     }
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     Argon2::default()
-        .hash_password_into(trimmed.as_bytes(), salt, &mut out)
+        .hash_password_into(trimmed.as_bytes(), salt, out.as_mut())
         .map_err(|_| EngineError::CryptoFailure)?;
     Ok(out)
 }
@@ -230,6 +230,13 @@ pub struct EncryptedBlobMaterial {
     pub nonce_hex: String,
     pub ciphertext_sha256: String,
     pub plaintext_sha256: String,
+}
+
+impl Drop for EncryptedBlobMaterial {
+    fn drop(&mut self) {
+        self.key_hex.zeroize();
+        self.nonce_hex.zeroize();
+    }
 }
 
 /// NIP-17 kind-15 AES-256-GCM attachment encryption with fresh per-blob key and 12-byte nonce.
@@ -332,8 +339,8 @@ pub fn build_bud11_authorization(
     Ok(format!("Nostr {}", BASE64_URL.encode(event.as_json())))
 }
 
-pub fn generate_ed25519_device_keypair() -> ([u8; 32], String) {
-    let secret = random_bytes::<32>();
+pub fn generate_ed25519_device_keypair() -> (Zeroizing<[u8; 32]>, String) {
+    let secret = Zeroizing::new(random_bytes::<32>());
     let signing = SigningKey::from_bytes(&secret);
     let pub_b64 = BASE64_URL.encode(signing.verifying_key().as_bytes());
     (secret, pub_b64)

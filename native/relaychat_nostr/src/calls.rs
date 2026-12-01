@@ -1,25 +1,82 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::{
-    decrypt_field, derive_subkey, encrypt_field, random_bytes, sha256_hex, sign_device_proof_jws,
-};
+use crate::crypto::{decrypt_field, encrypt_field, random_bytes, sha256_hex, sign_device_proof_jws};
 use crate::nostr_ext::AccountNostrSigner;
 use crate::session::EngineError;
 use crate::store::{ClientStore, now_ms};
 use nostr_sdk::prelude::{EventBuilder, Kind, Tag, Timestamp};
 
-fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError> {
-    let mut b = reqwest::Client::builder();
-    if base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]") {
+const MEDIA_FRAME_V2_MAGIC: u8 = 0xF2;
+
+pub(crate) fn is_loopback_http_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+pub(crate) fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError> {
+    let parsed = reqwest::Url::parse(base.trim()).map_err(|_| EngineError::InvalidRelay)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EngineError::InvalidRelay);
+    }
+    let host = parsed.host_str().ok_or(EngineError::InvalidRelay)?;
+    let is_loopback = is_loopback_http_host(host);
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => return Err(EngineError::InvalidRelay),
+    }
+    let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20));
+    if is_loopback {
         b = b.no_proxy();
     }
     b.build().map_err(|_| EngineError::RelayRejected)
+}
+
+fn ratchet_media_secret(current: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+    let fresh_salt = Zeroizing::new(random_bytes::<32>());
+    let hk = Hkdf::<Sha256>::new(Some(fresh_salt.as_ref()), current);
+    let mut next = Zeroizing::new([0u8; 32]);
+    hk.expand(b"relaychat-media-ratchet-v2", next.as_mut())
+        .map_err(|_| EngineError::CryptoFailure)?;
+    Ok(next)
+}
+
+fn check_replay_window(max_seq: u64, bitmap: u64, seq: u64) -> Result<(u64, u64), EngineError> {
+    if seq == 0 {
+        return Err(EngineError::InvalidRequest);
+    }
+    if seq > max_seq {
+        let shift = seq - max_seq;
+        let next_bitmap = if shift >= 64 {
+            1u64
+        } else {
+            (bitmap << shift) | 1u64
+        };
+        Ok((seq, next_bitmap))
+    } else {
+        let diff = max_seq - seq;
+        if diff >= 64 {
+            return Err(EngineError::IdempotencyConflict);
+        }
+        let mask = 1u64 << diff;
+        if (bitmap & mask) != 0 {
+            return Err(EngineError::IdempotencyConflict);
+        }
+        Ok((max_seq, bitmap | mask))
+    }
 }
 
 pub(crate) async fn build_nip98_authorization_for_signer(
@@ -81,8 +138,24 @@ pub struct CallSignalPayload {
 }
 
 struct ActiveCallState {
+    account_id: Option<String>,
     view: CallSessionViewDto,
     media_secret: [u8; 32],
+    prev_media_secret: Option<(u64, [u8; 32])>,
+    tx_frame_seq: u64,
+    rx_max_seq: u64,
+    rx_window_bitmap: u64,
+    prev_rx_max_seq: u64,
+    prev_rx_bitmap: u64,
+}
+
+impl Drop for ActiveCallState {
+    fn drop(&mut self) {
+        self.media_secret.zeroize();
+        if let Some((_, ref mut prev)) = self.prev_media_secret {
+            prev.zeroize();
+        }
+    }
 }
 
 pub struct CallSubsystem {
@@ -112,8 +185,25 @@ impl CallSubsystem {
         let conv = store.get_conversation(account_id, conversation_id)?;
         let endpoints = store.get_endpoints(account_id)?;
         let participants = store.list_participants(account_id, conversation_id)?;
-        let media_secret = random_bytes::<32>();
-        let key_fp = sha256_hex(&media_secret);
+        if conv.kind == "direct"
+            && let Ok(peers) = store.list_peers(account_id, None)
+            && let Some(peer) = peers.iter().find(|p| {
+                p.external_id.eq_ignore_ascii_case(&conv.external_id)
+                    || p.fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| fp.eq_ignore_ascii_case(&conv.external_id))
+                    || p.peer_id == conv.external_id
+            })
+        {
+            if peer.trust == "blocked" {
+                return Err(EngineError::InvalidRecipient);
+            }
+            if peer.trust == "changed" {
+                return Err(EngineError::IdentityChanged);
+            }
+        }
+        let media_secret = Zeroizing::new(random_bytes::<32>());
+        let key_fp = sha256_hex(media_secret.as_ref());
         let invitation_capability = BASE64_URL.encode(random_bytes::<32>());
         let join_capability_digest = sha256_hex(invitation_capability.as_bytes());
         let client_call_id = Uuid::new_v4().to_string();
@@ -133,6 +223,7 @@ impl CallSubsystem {
 
             let mut invitees: Vec<String> = participants
                 .into_iter()
+                .filter(|p| p.membership == "join" && p.trust != "blocked")
                 .map(|p| p.external_id)
                 .filter(|pk| pk.len() == 64 && pk != &my_pk)
                 .collect();
@@ -246,8 +337,15 @@ impl CallSubsystem {
         guard.insert(
             call_id,
             ActiveCallState {
+                account_id: Some(account_id.to_owned()),
                 view: view.clone(),
-                media_secret,
+                media_secret: *media_secret,
+                prev_media_secret: None,
+                tx_frame_seq: 0,
+                rx_max_seq: 0,
+                rx_window_bitmap: 0,
+                prev_rx_max_seq: 0,
+                prev_rx_bitmap: 0,
             },
         );
         Ok(view)
@@ -343,8 +441,16 @@ impl CallSubsystem {
 
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         if let Some(existing) = guard.get_mut(call_id) {
+            if let Some(ref existing_aid) = existing.account_id
+                && existing_aid != account_id
+            {
+                return Err(EngineError::InvalidRequest);
+            }
+            existing.account_id = Some(account_id.to_owned());
             existing.view.state = "connected".into();
-            existing.view.revision = revision;
+            existing.view.revision = revision.max(existing.view.revision);
+            existing.view.key_epoch = key_epoch.max(existing.view.key_epoch);
+            existing.view.participant_id = Some(participant_id);
             if sfu_url.is_some() {
                 existing.view.sfu_url = sfu_url;
             }
@@ -353,7 +459,7 @@ impl CallSubsystem {
             }
             return Ok(existing.view.clone());
         }
-        let media_secret = random_bytes::<32>();
+        let media_secret = Zeroizing::new(random_bytes::<32>());
         let view = CallSessionViewDto {
             call_id: call_id.to_owned(),
             conversation_id: conversation_id.to_owned(),
@@ -363,7 +469,7 @@ impl CallSubsystem {
             camera_enabled: false,
             revision,
             key_epoch,
-            key_fingerprint: sha256_hex(&media_secret),
+            key_fingerprint: sha256_hex(media_secret.as_ref()),
             participant_id: Some(participant_id),
             invitation_capability: resolved_capability,
             sfu_url,
@@ -372,8 +478,15 @@ impl CallSubsystem {
         guard.insert(
             call_id.to_owned(),
             ActiveCallState {
+                account_id: Some(account_id.to_owned()),
                 view: view.clone(),
-                media_secret,
+                media_secret: *media_secret,
+                prev_media_secret: None,
+                tx_frame_seq: 0,
+                rx_max_seq: 0,
+                rx_window_bitmap: 0,
+                prev_rx_max_seq: 0,
+                prev_rx_bitmap: 0,
             },
         );
         Ok(view)
@@ -398,49 +511,96 @@ impl CallSubsystem {
     }
 
     /// Ratchets the client-held E2EE media frame key (required on participant join/leave).
-    /// Media keys NEVER leave the client or touch the SFU / Go call-admission service.
+    /// Mixes fresh CSPRNG entropy so removed participants cannot derive subsequent epoch keys.
     pub fn rotate_media_keys(&self, call_id: &str) -> Result<CallSessionViewDto, EngineError> {
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
-        let next = derive_subkey(&st.media_secret, b"relaychat-media-ratchet-v1")?;
+        let next = ratchet_media_secret(&st.media_secret)?;
+        let prev_epoch = st.view.key_epoch;
+        let prev_secret = st.media_secret;
+        st.prev_media_secret = Some((prev_epoch, prev_secret));
+        st.prev_rx_max_seq = st.rx_max_seq;
+        st.prev_rx_bitmap = st.rx_window_bitmap;
         st.media_secret.copy_from_slice(next.as_ref());
+        st.tx_frame_seq = 0;
+        st.rx_max_seq = 0;
+        st.rx_window_bitmap = 0;
         st.view.key_epoch += 1;
         st.view.key_fingerprint = sha256_hex(&st.media_secret);
         Ok(st.view.clone())
     }
 
-    /// Encrypts an encoded audio/video frame with the current E2EE media key so an SFU only
-    /// forwards opaque AEAD ciphertext.
+    /// Encrypts an encoded audio/video frame with the current E2EE media key and monotonic
+    /// sequence counter so an SFU only forwards replay-protected AEAD ciphertext.
     pub fn encrypt_media_frame(&self, call_id: &str, frame: &[u8]) -> Result<String, EngineError> {
-        let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
-        let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
-        let cipher = encrypt_field(
-            &st.media_secret,
-            call_id,
-            "media_frame",
-            &st.view.key_epoch.to_string(),
-            frame,
-        )?;
-        Ok(BASE64_STD.encode(cipher))
+        let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
+        st.tx_frame_seq = st
+            .tx_frame_seq
+            .checked_add(1)
+            .ok_or(EngineError::CryptoFailure)?;
+        let seq = st.tx_frame_seq;
+        let aad_field = format!("{}:{seq}", st.view.key_epoch);
+        let cipher = encrypt_field(&st.media_secret, call_id, "media_frame_v2", &aad_field, frame)?;
+        let mut framed = Vec::with_capacity(1 + 8 + cipher.len());
+        framed.push(MEDIA_FRAME_V2_MAGIC);
+        framed.extend_from_slice(&seq.to_be_bytes());
+        framed.extend_from_slice(&cipher);
+        Ok(BASE64_STD.encode(framed))
     }
 
-    /// Decrypts an E2EE media frame encrypted under the same epoch and call_id.
+    /// Decrypts an E2EE media frame encrypted under the active epoch (or immediately preceding
+    /// non-revoked epoch during live key rotation) and enforces a 64-packet anti-replay window.
     pub fn decrypt_media_frame(
         &self,
         call_id: &str,
         cipher_b64: &str,
     ) -> Result<Vec<u8>, EngineError> {
-        let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
-        let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
-        let cipher = BASE64_STD
+        let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
+        let raw = BASE64_STD
             .decode(cipher_b64.trim())
             .map_err(|_| EngineError::InvalidRequest)?;
+        if raw.first() == Some(&MEDIA_FRAME_V2_MAGIC) {
+            if raw.len() < 1 + 8 + 29 {
+                return Err(EngineError::InvalidRequest);
+            }
+            let seq = u64::from_be_bytes(
+                raw[1..9]
+                    .try_into()
+                    .map_err(|_| EngineError::InvalidRequest)?,
+            );
+            let aead = &raw[9..];
+            let cur_aad = format!("{}:{seq}", st.view.key_epoch);
+            if let Ok(plain) =
+                decrypt_field(&st.media_secret, call_id, "media_frame_v2", &cur_aad, aead)
+            {
+                let (next_max, next_bmap) =
+                    check_replay_window(st.rx_max_seq, st.rx_window_bitmap, seq)?;
+                st.rx_max_seq = next_max;
+                st.rx_window_bitmap = next_bmap;
+                return Ok(plain);
+            }
+            if let Some((prev_epoch, ref prev_secret)) = st.prev_media_secret {
+                let prev_aad = format!("{prev_epoch}:{seq}");
+                if let Ok(plain) =
+                    decrypt_field(prev_secret, call_id, "media_frame_v2", &prev_aad, aead)
+                {
+                    let (next_max, next_bmap) =
+                        check_replay_window(st.prev_rx_max_seq, st.prev_rx_bitmap, seq)?;
+                    st.prev_rx_max_seq = next_max;
+                    st.prev_rx_bitmap = next_bmap;
+                    return Ok(plain);
+                }
+            }
+            return Err(EngineError::CryptoFailure);
+        }
         decrypt_field(
             &st.media_secret,
             call_id,
             "media_frame",
             &st.view.key_epoch.to_string(),
-            &cipher,
+            &raw,
         )
     }
 
@@ -453,9 +613,11 @@ impl CallSubsystem {
     ) -> Result<CallSessionViewDto, EngineError> {
         let maybe_pid = {
             let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
-            guard
-                .get(call_id)
-                .and_then(|s| s.view.participant_id.clone())
+            let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
+            if st.account_id.as_deref().is_some_and(|aid| aid != account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
+            st.view.participant_id.clone()
         };
 
         let endpoints = store.get_endpoints(account_id)?;
@@ -492,9 +654,10 @@ impl CallSubsystem {
             }
         }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
-        let mut st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
-        st.view.state = "ended".into();
-        Ok(st.view)
+        let st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
+        let mut view = st.view.clone();
+        view.state = "ended".into();
+        Ok(view)
     }
 
     pub fn list_active_calls(&self) -> Vec<CallSessionViewDto> {
@@ -502,6 +665,46 @@ impl CallSubsystem {
             return Vec::new();
         };
         guard.values().map(|s| s.view.clone()).collect()
+    }
+
+    pub fn list_active_calls_for_account(&self, account_id: &str) -> Vec<CallSessionViewDto> {
+        let Ok(guard) = self.calls.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|s| s.account_id.as_deref().is_none_or(|aid| aid == account_id))
+            .map(|s| s.view.clone())
+            .collect()
+    }
+
+    pub fn call_belongs_to_account(&self, call_id: &str, account_id: &str) -> bool {
+        let Ok(guard) = self.calls.lock() else {
+            return false;
+        };
+        guard
+            .get(call_id)
+            .is_some_and(|s| s.account_id.as_deref().is_none_or(|aid| aid == account_id))
+    }
+
+    pub fn terminate_calls_for_account(&self, account_id: &str) -> Vec<CallSessionViewDto> {
+        let Ok(mut guard) = self.calls.lock() else {
+            return Vec::new();
+        };
+        let ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, s)| s.account_id.as_deref() == Some(account_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut ended = Vec::with_capacity(ids.len());
+        for cid in ids {
+            if let Some(st) = guard.remove(&cid) {
+                let mut v = st.view.clone();
+                v.state = "ended".into();
+                ended.push(v);
+            }
+        }
+        ended
     }
 
     pub fn get_call(&self, call_id: &str) -> Result<CallSessionViewDto, EngineError> {
@@ -562,7 +765,16 @@ impl CallSubsystem {
         signal: &CallSignalPayload,
         override_conversation_id: Option<&str>,
     ) -> Result<CallSessionViewDto, EngineError> {
-        if signal.relaychat_call_signal != 1 {
+        self.ingest_call_signal_for_account(None, signal, override_conversation_id)
+    }
+
+    pub fn ingest_call_signal_for_account(
+        &self,
+        account_id: Option<&str>,
+        signal: &CallSignalPayload,
+        override_conversation_id: Option<&str>,
+    ) -> Result<CallSessionViewDto, EngineError> {
+        if signal.relaychat_call_signal != 1 || signal.call_id.trim().is_empty() {
             return Err(EngineError::InvalidRequest);
         }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
@@ -572,18 +784,37 @@ impl CallSubsystem {
 
         match signal.action.as_str() {
             "invite" => {
-                // If another call is already connected or dialing, keep existing call untouched and report busy view
+                // Idempotent duplicate invite delivery: never clobber an active ringing/connected session.
+                if let Some(existing) = guard.get(&signal.call_id) {
+                    if existing.view.conversation_id != conv_id {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    return Ok(existing.view.clone());
+                }
+                let sec_b64 = signal
+                    .media_secret_b64
+                    .as_deref()
+                    .ok_or(EngineError::InvalidRequest)?;
+                let decoded = Zeroizing::new(
+                    BASE64_STD
+                        .decode(sec_b64.trim())
+                        .map_err(|_| EngineError::InvalidRequest)?,
+                );
+                if decoded.len() != 32 {
+                    return Err(EngineError::InvalidRequest);
+                }
+                let mut media_secret = Zeroizing::new([0u8; 32]);
+                media_secret.copy_from_slice(&decoded);
+
+                // Busy if this account (or shared engine when unscoped) already has another ringing/dialing/connected call.
                 let already_busy = guard.values().any(|c| {
                     c.view.call_id != signal.call_id
-                        && matches!(c.view.state.as_str(), "connected" | "dialing")
+                        && match (account_id, c.account_id.as_deref()) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        }
+                        && matches!(c.view.state.as_str(), "connected" | "dialing" | "ringing")
                 });
-                let mut media_secret = random_bytes::<32>();
-                if let Some(ref sec_b64) = signal.media_secret_b64
-                    && let Ok(decoded) = BASE64_STD.decode(sec_b64.trim())
-                    && decoded.len() == 32
-                {
-                    media_secret.copy_from_slice(&decoded);
-                }
                 let initial_state = if already_busy { "busy" } else { "ringing" };
                 let view = CallSessionViewDto {
                     call_id: signal.call_id.clone(),
@@ -594,7 +825,7 @@ impl CallSubsystem {
                     camera_enabled: signal.video,
                     revision: signal.revision.max(1),
                     key_epoch: signal.key_epoch.max(1),
-                    key_fingerprint: sha256_hex(&media_secret),
+                    key_fingerprint: sha256_hex(media_secret.as_ref()),
                     participant_id: None,
                     invitation_capability: signal.invitation_capability.clone(),
                     sfu_url: signal.sfu_url.clone(),
@@ -604,8 +835,15 @@ impl CallSubsystem {
                     guard.insert(
                         signal.call_id.clone(),
                         ActiveCallState {
+                            account_id: account_id.map(str::to_owned),
                             view: view.clone(),
-                            media_secret,
+                            media_secret: *media_secret,
+                            prev_media_secret: None,
+                            tx_frame_seq: 0,
+                            rx_max_seq: 0,
+                            rx_window_bitmap: 0,
+                            prev_rx_max_seq: 0,
+                            prev_rx_bitmap: 0,
                         },
                     );
                 }
@@ -640,13 +878,14 @@ impl CallSubsystem {
                 {
                     return Err(EngineError::InvalidRequest);
                 }
-                if let Some(mut st) = guard.remove(&signal.call_id) {
-                    st.view.state = match signal.action.as_str() {
+                if let Some(st) = guard.remove(&signal.call_id) {
+                    let mut view = st.view.clone();
+                    view.state = match signal.action.as_str() {
                         "reject" => "rejected".into(),
                         "busy" => "busy".into(),
                         _ => "ended".into(),
                     };
-                    Ok(st.view)
+                    Ok(view)
                 } else {
                     Ok(CallSessionViewDto {
                         call_id: signal.call_id.clone(),
@@ -679,13 +918,23 @@ impl CallSubsystem {
                     .media_secret_b64
                     .as_deref()
                     .ok_or(EngineError::InvalidRequest)?;
-                let decoded = BASE64_STD
-                    .decode(sec_b64.trim())
-                    .map_err(|_| EngineError::InvalidRequest)?;
+                let decoded = Zeroizing::new(
+                    BASE64_STD
+                        .decode(sec_b64.trim())
+                        .map_err(|_| EngineError::InvalidRequest)?,
+                );
                 if decoded.len() != 32 {
                     return Err(EngineError::InvalidRequest);
                 }
+                let prev_epoch = st.view.key_epoch;
+                let prev_secret = st.media_secret;
+                st.prev_media_secret = Some((prev_epoch, prev_secret));
+                st.prev_rx_max_seq = st.rx_max_seq;
+                st.prev_rx_bitmap = st.rx_window_bitmap;
                 st.media_secret.copy_from_slice(&decoded);
+                st.tx_frame_seq = 0;
+                st.rx_max_seq = 0;
+                st.rx_window_bitmap = 0;
                 st.view.key_epoch = signal.key_epoch;
                 st.view.revision = signal.revision.max(st.view.revision);
                 st.view.key_fingerprint = sha256_hex(&st.media_secret);
@@ -704,13 +953,14 @@ impl CallSubsystem {
         busy: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
-        let mut st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
-        st.view.state = if busy {
+        let st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
+        let mut view = st.view.clone();
+        view.state = if busy {
             "busy".into()
         } else {
             "rejected".into()
         };
-        Ok(st.view)
+        Ok(view)
     }
 
     /// Updates call membership via `PATCH /v1/calls/{call_id}` (optimistic revision CAS)
@@ -726,6 +976,9 @@ impl CallSubsystem {
         let (current_rev, current_epoch) = {
             let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
             let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
+            if st.account_id.as_deref().is_some_and(|aid| aid != account_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             (st.view.revision, st.view.key_epoch)
         };
         let endpoints = store.get_endpoints(account_id)?;
@@ -739,13 +992,7 @@ impl CallSubsystem {
             && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let mut http_builder = reqwest::Client::builder();
-            if base.contains("127.0.0.1") || base.contains("localhost") {
-                http_builder = http_builder.no_proxy();
-            }
-            let http = http_builder
-                .build()
-                .map_err(|_| EngineError::RelayRejected)?;
+            let http = http_client_for(base)?;
 
             // Fetch current call state (`invitees`, `revision`) first.
             let get_url = format!("{base}/v1/calls/{call_id}");
@@ -835,8 +1082,25 @@ impl CallSubsystem {
 
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
-        let next = derive_subkey(&st.media_secret, b"relaychat-media-ratchet-v1")?;
+        let next = ratchet_media_secret(&st.media_secret)?;
+        if !remove_participants.is_empty() {
+            if let Some((_, ref mut prev)) = st.prev_media_secret {
+                prev.zeroize();
+            }
+            st.prev_media_secret = None;
+            st.prev_rx_max_seq = 0;
+            st.prev_rx_bitmap = 0;
+        } else {
+            let prev_epoch = st.view.key_epoch;
+            let prev_secret = st.media_secret;
+            st.prev_media_secret = Some((prev_epoch, prev_secret));
+            st.prev_rx_max_seq = st.rx_max_seq;
+            st.prev_rx_bitmap = st.rx_window_bitmap;
+        }
         st.media_secret.copy_from_slice(next.as_ref());
+        st.tx_frame_seq = 0;
+        st.rx_max_seq = 0;
+        st.rx_window_bitmap = 0;
         st.view.revision = new_rev;
         st.view.key_epoch = next_epoch;
         st.view.key_fingerprint = sha256_hex(&st.media_secret);
@@ -951,13 +1215,7 @@ pub async fn fetch_bootstrap_relays(service_url: &str) -> Result<serde_json::Val
     if base.is_empty() {
         return Err(EngineError::InvalidRelay);
     }
-    let mut http_builder = reqwest::Client::builder();
-    if base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]") {
-        http_builder = http_builder.no_proxy();
-    }
-    let http = http_builder
-        .build()
-        .map_err(|_| EngineError::RelayRejected)?;
+    let http = http_client_for(base)?;
     let primary = http
         .get(format!("{base}/v1/relays/bootstrap"))
         .send()

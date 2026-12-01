@@ -25,6 +25,7 @@ final class RelayChatHostPlugin: NSObject,
     private var scannerController: UIViewController?
     private var captureSession: AVCaptureSession?
     private var callEventSink: FlutterEventSink?
+    private(set) var screenPrivacyEnabled: Bool = true
 
     private lazy var callProvider: CXProvider = {
         let config = CXProviderConfiguration(localizedName: "RelayChat")
@@ -143,7 +144,7 @@ final class RelayChatHostPlugin: NSObject,
                     self.audioRecorder = nil
                     if let wavData = try? Data(contentsOf: tempUrl) {
                         try? FileManager.default.removeItem(at: tempUrl)
-                        let rawPcm = wavData.count > 44 ? wavData.subdata(in: 44..<wavData.count) : wavData
+                        let rawPcm = Self.extractWavDataChunk(from: wavData)
                         result([
                             "pcm_base64": rawPcm.base64EncodedString(),
                             "duration_ms": durationMs,
@@ -160,6 +161,41 @@ final class RelayChatHostPlugin: NSObject,
         }
     }
 
+    /// Walks RIFF/WAVE chunks so CoreAudio `FLLR` 4 KB alignment filler chunks are skipped
+    /// cleanly instead of leaking header bytes into the captured 16-bit PCM voice frame.
+    private static func extractWavDataChunk(from wav: Data) -> Data {
+        guard wav.count >= 12,
+              String(data: wav.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+              String(data: wav.subdata(in: 8..<12), encoding: .ascii) == "WAVE"
+        else {
+            return wav.count > 44 ? wav.subdata(in: 44..<wav.count) : wav
+        }
+        var offset = 12
+        while offset + 8 <= wav.count {
+            let chunkId = String(data: wav.subdata(in: offset..<(offset + 4)), encoding: .ascii) ?? ""
+            let lenBytes = wav.subdata(in: (offset + 4)..<(offset + 8))
+            let chunkLen = lenBytes.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                let b0 = Int(base[0])
+                let b1 = Int(base[1]) << 8
+                let b2 = Int(base[2]) << 16
+                let b3 = Int(base[3]) << 24
+                return b0 | b1 | b2 | b3
+            }
+            let dataStart = offset + 8
+            if chunkLen < 0 || dataStart > wav.count {
+                break
+            }
+            let clampedEnd = min(dataStart + chunkLen, wav.count)
+            if chunkId == "data" {
+                return wav.subdata(in: dataStart..<clampedEnd)
+            }
+            let padded = chunkLen + (chunkLen % 2)
+            offset = dataStart + padded
+        }
+        return wav.count > 44 ? wav.subdata(in: 44..<wav.count) : wav
+    }
+
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         let cb = pendingPickResult
         pendingPickResult = nil
@@ -168,11 +204,24 @@ final class RelayChatHostPlugin: NSObject,
             return
         }
         let maxBytes = 20 * 1024 * 1024
-        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxBytes {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        if values?.isSymbolicLink == true || values?.isRegularFile == false {
             try? FileManager.default.removeItem(at: url)
             cb?(nil)
             return
         }
+        if let size = values?.fileSize, size > maxBytes {
+            try? FileManager.default.removeItem(at: url)
+            cb?(nil)
+            return
+        }
+        try? FileManager.default.setAttributes(
+            [
+                .posixPermissions: NSNumber(value: Int16(0o600)),
+                .protectionKey: FileProtectionType.completeUnlessOpen,
+            ],
+            ofItemAtPath: url.path
+        )
         cb?(url.path)
     }
 
@@ -187,6 +236,10 @@ final class RelayChatHostPlugin: NSObject,
     private func handleScanner(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard call.method == "scanQrCode" else {
             result(FlutterMethodNotImplemented)
+            return
+        }
+        guard pendingScanResult == nil else {
+            result(FlutterError(code: "busy", message: "QR scanner already active", details: nil))
             return
         }
         guard let presenter = rootController,
@@ -258,6 +311,11 @@ final class RelayChatHostPlugin: NSObject,
 
     private func handleBiometrics(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         let args = call.arguments as? [String: Any]
+        if call.method == "setScreenPrivacy" {
+            screenPrivacyEnabled = (args?["enabled"] as? Bool) ?? true
+            result(true)
+            return
+        }
         guard let accountId = args?["account_id"] as? String else {
             result(nil)
             return
@@ -287,9 +345,6 @@ final class RelayChatHostPlugin: NSObject,
             ]
             let status = SecItemDelete(query as CFDictionary)
             result(status == errSecSuccess || status == errSecItemNotFound)
-
-        case "setScreenPrivacy":
-            result(true)
 
         case "unlockPin":
             let context = LAContext()

@@ -12,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,8 +57,12 @@ func newIdentity(t *testing.T) testIdentity {
 }
 
 func (id testIdentity) signEvent(t *testing.T, kind int, tags [][]string, content string) string {
+	return id.signEventAt(t, kind, tags, content, time.Now().UTC())
+}
+
+func (id testIdentity) signEventAt(t *testing.T, kind int, tags [][]string, content string, at time.Time) string {
 	t.Helper()
-	created := time.Now().UTC().Unix()
+	created := at.UTC().Unix()
 	arr := []any{0, id.pubHex, created, kind, tags, content}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -84,12 +90,16 @@ func (id testIdentity) signEvent(t *testing.T, kind int, tags [][]string, conten
 }
 
 func (id testIdentity) nip98Header(t *testing.T, exactURL, method string, body []byte) string {
+	return id.nip98HeaderAt(t, exactURL, method, body, time.Now().UTC())
+}
+
+func (id testIdentity) nip98HeaderAt(t *testing.T, exactURL, method string, body []byte, at time.Time) string {
 	t.Helper()
-	evJSON := id.signEvent(t, 27235, [][]string{
+	evJSON := id.signEventAt(t, 27235, [][]string{
 		{"u", exactURL},
 		{"method", strings.ToUpper(method)},
 		{"payload", nostrauth.SHA256Hex(body)},
-	}, "")
+	}, "", at)
 	return "Nostr " + base64.StdEncoding.EncodeToString([]byte(evJSON))
 }
 
@@ -106,6 +116,10 @@ func (id testIdentity) bud11Header(t *testing.T, origin, action, shaHex string) 
 }
 
 func (id testIdentity) deviceJWS(t *testing.T, challengeID, nonce, aud string) string {
+	return id.deviceProofJWS(t, challengeID, nonce, aud, time.Now().UTC().Add(2*time.Minute).Unix())
+}
+
+func (id testIdentity) deviceProofJWS(t *testing.T, challengeID, nonce, aud string, expUnix int64) string {
 	t.Helper()
 	hdr, _ := json.Marshal(map[string]string{"alg": "EdDSA", "typ": "JWT"})
 	claims, _ := json.Marshal(map[string]any{
@@ -114,7 +128,7 @@ func (id testIdentity) deviceJWS(t *testing.T, challengeID, nonce, aud string) s
 		"aud":               aud,
 		"nostr_public_key":  id.pubHex,
 		"device_public_key": id.devPubB64,
-		"exp":               time.Now().UTC().Add(2 * time.Minute).Unix(),
+		"exp":               expUnix,
 	})
 	signingInput := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	sig := ed25519.Sign(id.devPriv, []byte(signingInput))
@@ -1336,5 +1350,219 @@ func TestV5DuplicateTagCursorBindingAndEvictedJoinHardening(t *testing.T) {
 	_ = jResp2.Body.Close()
 	if jResp2.StatusCode != http.StatusForbidden {
 		t.Fatalf("evicted participant replayed joinCall Idempotency-Key and got %d instead of 403!", jResp2.StatusCode)
+	}
+}
+
+func TestV6AuditHardening(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbFile := filepath.Join(tmpDir, "v6_hardening.sqlite3")
+	store, err := db.Open(dbFile)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	// 1. Verify SQLite database file is created with private 0o600 permissions on Unix
+	if fi, statErr := os.Stat(dbFile); statErr != nil {
+		t.Fatalf("stat sqlite file: %v", statErr)
+	} else if fi.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected private 0600 sqlite mode, got %o", fi.Mode().Perm())
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	var mu sync.Mutex
+	curNow := now
+
+	srv, err := server.New(store, server.Config{
+		BlobDir:               filepath.Join(tmpDir, "blobs"),
+		RateLimitRPS:          -1,
+		RateLimitBurst:        -1,
+		TrustForwardedHeaders: false,
+		NowFunc: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curNow
+		},
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	client := ts.Client()
+
+	alice := newIdentity(t)
+	bob := newIdentity(t)
+
+	// 2. X-Forwarded-Proto MUST NOT be trusted when TrustForwardedHeaders == false
+	bootReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/relays/bootstrap", nil)
+	bootReq.Header.Set("X-Forwarded-Proto", "https")
+	bootResp, err := client.Do(bootReq)
+	if err != nil {
+		t.Fatalf("bootstrap request: %v", err)
+	}
+	var bootJSON map[string]any
+	_ = json.NewDecoder(bootResp.Body).Decode(&bootJSON)
+	_ = bootResp.Body.Close()
+	if !strings.HasPrefix(bootJSON["service_url"].(string), "http://") {
+		t.Fatalf("untrusted X-Forwarded-Proto spoofed service_url to %v", bootJSON["service_url"])
+	}
+
+	// Establish session for Alice
+	chBody, _ := json.Marshal(map[string]string{
+		"nostr_public_key":  alice.pubHex,
+		"device_public_key": alice.devPubB64,
+	})
+	chResp, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(chBody))
+	var ch struct {
+		ChallengeID string `json:"challenge_id"`
+		Nonce       string `json:"nonce"`
+		Audience    string `json:"audience"`
+	}
+	_ = json.NewDecoder(chResp.Body).Decode(&ch)
+	_ = chResp.Body.Close()
+	jws := alice.deviceProofJWS(t, ch.ChallengeID, ch.Nonce, ch.Audience, curNow.Add(2*time.Minute).Unix())
+	sBody, _ := json.Marshal(map[string]string{
+		"challenge_id":      ch.ChallengeID,
+		"nostr_public_key":  alice.pubHex,
+		"device_public_key": alice.devPubB64,
+		"device_label":      "Alice V6",
+		"device_proof_jws":  jws,
+	})
+	sessURL := ts.URL + "/v1/sessions"
+	sReq, _ := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(sBody))
+	sReq.Header.Set("Authorization", alice.nip98HeaderAt(t, sessURL, http.MethodPost, sBody, curNow))
+	sReq.Header.Set("Idempotency-Key", uuid.NewString())
+	sResp, _ := client.Do(sReq)
+	var sess struct {
+		AccessToken string `json:"access_token"`
+		DeviceID    string `json:"device_id"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&sess)
+	_ = sResp.Body.Close()
+
+	// 3. APNs / FCM push token path-traversal & query-injection MUST be rejected with 400
+	for _, bad := range []struct {
+		provider string
+		token    string
+	}{
+		{"apns", "../../admin/secret-endpoint?leak=1"},
+		{"apns", "apns-token-with/slash-0123456789"},
+		{"fcm", "fcm-token-with..dotdot-0123456789"},
+		{"fcm", "fcm-token-with?query=1&pad=0123456789"},
+	} {
+		pb, _ := json.Marshal(map[string]any{
+			"provider":     bad.provider,
+			"token":        bad.token,
+			"consent":      true,
+			"consented_at": curNow.Format(time.RFC3339),
+		})
+		pr, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/devices/"+sess.DeviceID+"/push", bytes.NewReader(pb))
+		pr.Header.Set("Authorization", "Bearer "+sess.AccessToken)
+		pr.Header.Set("Idempotency-Key", uuid.NewString())
+		resp, _ := client.Do(pr)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malicious %s token %q, got %d", bad.provider, bad.token, resp.StatusCode)
+		}
+	}
+
+	// 4. Diagnostics MUST reject non-RFC3339 consented_at
+	diagBad, _ := json.Marshal(map[string]any{
+		"consent":      true,
+		"consented_at": "not-a-timestamp",
+		"platform":     "desktop",
+		"app_version":  "6.0.0",
+		"counters":     map[string]int{"sync_failures": 1},
+	})
+	dReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/diagnostics", bytes.NewReader(diagBad))
+	dReq.Header.Set("Authorization", "Bearer "+sess.AccessToken)
+	dReq.Header.Set("Idempotency-Key", uuid.NewString())
+	dResp, _ := client.Do(dReq)
+	_ = dResp.Body.Close()
+	if dResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid diagnostics consented_at, got %d", dResp.StatusCode)
+	}
+
+	// 5. BUD-11 with immortal 10-year expiration MUST be rejected with 401
+	blob := []byte("v6-ciphertext-blob")
+	blobSHA := nostrauth.SHA256Hex(blob)
+	immortalBUD11 := alice.signEventAt(t, 24242, [][]string{
+		{"t", "upload"},
+		{"x", blobSHA},
+		{"expiration", fmt.Sprintf("%d", curNow.Add(3650*24*time.Hour).Unix())},
+	}, "", curNow)
+	upReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/upload", bytes.NewReader(blob))
+	upReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString([]byte(immortalBUD11)))
+	upReq.Header.Set("X-SHA-256", blobSHA)
+	upResp, _ := client.Do(upReq)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for 10-year BUD-11 expiration, got %d", upResp.StatusCode)
+	}
+
+	// 6. Expired call MUST return 404 on GET and PATCH
+	_, capDigest, _ := nostrauth.RandomTokenBase64URL(32)
+	ccBody, _ := json.Marshal(map[string]any{
+		"client_call_id":         uuid.NewString(),
+		"invitees":               []string{bob.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest[:]),
+		"video":                  false,
+		"media_e2ee_required":    true,
+		"expires_in":             60,
+	})
+	ccURL := ts.URL + "/v1/calls"
+	ccReq, _ := http.NewRequest(http.MethodPost, ccURL, bytes.NewReader(ccBody))
+	ccReq.Header.Set("Authorization", alice.nip98HeaderAt(t, ccURL, http.MethodPost, ccBody, curNow))
+	ccReq.Header.Set("Idempotency-Key", uuid.NewString())
+	ccResp, _ := client.Do(ccReq)
+	var ccOut struct {
+		CallID string `json:"call_id"`
+	}
+	_ = json.NewDecoder(ccResp.Body).Decode(&ccOut)
+	_ = ccResp.Body.Close()
+
+	mu.Lock()
+	curNow = curNow.Add(61 * time.Second)
+	later := curNow
+	mu.Unlock()
+
+	getCallURL := ts.URL + "/v1/calls/" + ccOut.CallID
+	gReq, _ := http.NewRequest(http.MethodGet, getCallURL, nil)
+	gReq.Header.Set("Authorization", alice.nip98HeaderAt(t, getCallURL, http.MethodGet, nil, later))
+	gResp, _ := client.Do(gReq)
+	_ = gResp.Body.Close()
+	if gResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on GET expired call, got %d", gResp.StatusCode)
+	}
+
+	// 7. Disabled user MUST be blocked from establishing new sessions (403 Forbidden)
+	_, err = store.Exec(`UPDATE service_users SET disabled_at = ? WHERE nostr_public_key = ?`, later.Format(time.RFC3339Nano), alice.pubHex)
+	if err != nil {
+		t.Fatalf("disable alice: %v", err)
+	}
+	chResp2, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(chBody))
+	var ch2 struct {
+		ChallengeID string `json:"challenge_id"`
+		Nonce       string `json:"nonce"`
+		Audience    string `json:"audience"`
+	}
+	_ = json.NewDecoder(chResp2.Body).Decode(&ch2)
+	_ = chResp2.Body.Close()
+	jws2 := alice.deviceProofJWS(t, ch2.ChallengeID, ch2.Nonce, ch2.Audience, later.Add(2*time.Minute).Unix())
+	sBody2, _ := json.Marshal(map[string]string{
+		"challenge_id":      ch2.ChallengeID,
+		"nostr_public_key":  alice.pubHex,
+		"device_public_key": alice.devPubB64,
+		"device_label":      "Alice Disabled",
+		"device_proof_jws":  jws2,
+	})
+	sReq2, _ := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(sBody2))
+	sReq2.Header.Set("Authorization", alice.nip98HeaderAt(t, sessURL, http.MethodPost, sBody2, later))
+	sReq2.Header.Set("Idempotency-Key", uuid.NewString())
+	sResp2, _ := client.Do(sReq2)
+	_ = sResp2.Body.Close()
+	if sResp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden establishing session for disabled user, got %d", sResp2.StatusCode)
 	}
 }

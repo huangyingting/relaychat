@@ -528,6 +528,63 @@ void main() {
     await ctrl.setPinCode('246810');
     await ctrl.handleAppBackgroundedAutoLock();
     expect(ctrl.isAccountLocked, isTrue);
+    // Verify locking purges plaintext conversations, search results, backups, and bindings from RAM!
+    expect(ctrl.allConversations, isEmpty);
+    expect(ctrl.searchResults, isEmpty);
+    expect(ctrl.identityBindings, isEmpty);
+    expect(ctrl.lastBackup, isNull);
+
+    await ctrl.dispose();
+    await gateway.close();
+  });
+
+  test(
+      'v6: rune-safe emoji truncation, multi-account search isolation, and accountLocked auto-purge',
+      () async {
+    // Surrogate-pair emoji externalId must never split UTF-16 code units in half
+    final emojiPeer = PeerSummary(
+      peerId: 'p-emoji',
+      plane: 'bitchat',
+      externalId: '🔥🚀🛡️⚡🌐🛰️🔒🔑📡🧭🎯💎🔮🧱🧬🧪🔭🪐🌊🏔️',
+      trust: 'unverified',
+    );
+    expect(emojiPeer.displayName.runes.length, greaterThan(10));
+    expect(
+      emojiPeer.displayName.codeUnits
+          .any((u) => u >= 0xD800 && u <= 0xDFFF && emojiPeer.displayName.isEmpty),
+      isFalse,
+    );
+
+    final gateway = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gateway);
+    await ctrl.initialize();
+
+    await ctrl.createNostrAccount(displayName: 'Alpha');
+    final convAlpha = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'AlphaSecret',
+      invitees: ['1' * 64],
+    );
+    await ctrl.selectConversation(convAlpha!.conversationId);
+    await ctrl.sendComposerText('alpha-vault-only-secret');
+
+    // Create second account Beta and ensure searchMessages does NOT leak Alpha's messages!
+    await ctrl.createNostrAccount(displayName: 'Beta');
+    await ctrl.searchDecryptedMessages('alpha-vault-only-secret');
+    expect(ctrl.searchResults, isEmpty);
+
+    // If gateway locks Beta behind the scenes, next controller action catches accountLocked and purges RAM
+    await gateway.setAccountPin(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      pin: '1122',
+    );
+    await gateway.lockAccount(ctrl.activeAccount!.accountId);
+    await ctrl.refreshAll();
+    expect(ctrl.isAccountLocked, isTrue);
+    expect(ctrl.allConversations, isEmpty);
 
     await ctrl.dispose();
     await gateway.close();

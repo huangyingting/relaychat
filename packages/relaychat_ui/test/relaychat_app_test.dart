@@ -977,4 +977,152 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'v6 UI: active-call cross-conversation jump, failed-send draft retention, QR semantics, and destructive wipe confirmation guard',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gateway = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Sovereign V6',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('onboarding-submit-button')),
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // 1. Create two conversations, start call in Conv 1, switch to Conv 2, jump back via active-call bar
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Call Room Alpha',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        '1' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('start-audio-call-btn')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Other Chat Beta',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        '2' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('jump-to-active-call-conv-btn')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('jump-to-active-call-conv-btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('jump-to-active-call-conv-btn')),
+        findsNothing,
+      );
+
+      // 2. Block peer of Call Room Alpha and verify failed send preserves user's composer draft!
+      final acct = (await gateway.listAccounts()).first;
+      await gateway.upsertPeer(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        plane: 'nostr',
+        externalId: '1' * 64,
+        name: 'BlockedPeer',
+      );
+      final peers = await gateway.listPeers(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      final targetPeer = peers.firstWhere((p) => p.externalId == '1' * 64);
+      await gateway.setPeerTrust(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        peerId: targetPeer.peerId,
+        trust: 'blocked',
+      );
+
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        'Unsent precious draft',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+      final composerField = tester.widget<TextField>(
+        find.byKey(const Key('composer-input')),
+      );
+      expect(composerField.controller?.text, 'Unsent precious draft');
+
+      // 3. Settings: QR semantics + destructive wipe confirmation dialog (Cancel keeps account, Confirm wipes)
+      if (find.text('知道了').evaluate().isNotEmpty) {
+        await tester.tap(find.text('知道了'));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      final settingsScrollable = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-export-device-pair-btn')),
+        220,
+        scrollable: settingsScrollable,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-export-device-pair-btn')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('settings-export-device-pair-btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel(RegExp(r'安全核验二维码')), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-wipe-btn')),
+        250,
+        scrollable: settingsScrollable,
+      );
+      await tester.ensureVisible(find.byKey(const Key('settings-wipe-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-wipe-btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('confirm-wipe-account-dialog')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('cancel-wipe-account-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Sovereign V6'), findsWidgets);
+
+      await tester.ensureVisible(find.byKey(const Key('settings-wipe-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-wipe-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-wipe-account-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('RelayChat · 去中心化全栈加密通信'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

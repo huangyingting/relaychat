@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -161,6 +162,7 @@ class _SettingsViewState extends State<SettingsView> {
                         title: const Text('Nostr 公开身份 (npub)'),
                         subtitle: SelectableText(acct.npub!),
                         trailing: IconButton(
+                          tooltip: '复制 npub 公开身份',
                           icon: const Icon(Icons.copy),
                           onPressed: () => Clipboard.setData(
                             ClipboardData(text: acct.npub!),
@@ -173,6 +175,7 @@ class _SettingsViewState extends State<SettingsView> {
                       title: const Text('RelayMesh 节点指纹 (SHA-256)'),
                       subtitle: SelectableText(acct.meshFingerprint),
                       trailing: IconButton(
+                        tooltip: '复制 RelayMesh 节点指纹',
                         icon: const Icon(Icons.copy),
                         onPressed: () => Clipboard.setData(
                           ClipboardData(text: acct.meshFingerprint),
@@ -372,12 +375,15 @@ class _SettingsViewState extends State<SettingsView> {
                                   if (v.isEmpty) return;
                                   _pinCtrl.clear();
                                   await ctrl.setPinCode(v);
-                                  unawaited(
-                                    widget.store.mediaBridge.saveBiometricPin(
-                                      accountId: acct.accountId,
-                                      pin: v,
-                                    ),
-                                  );
+                                  if (ctrl.errorMessage == null &&
+                                      (ctrl.activeAccount?.hasPin ?? false)) {
+                                    unawaited(
+                                      widget.store.mediaBridge.saveBiometricPin(
+                                        accountId: acct.accountId,
+                                        pin: v,
+                                      ),
+                                    );
+                                  }
                                 },
                           child: Text(acct.hasPin ? '更新 PIN' : '启用 PIN'),
                         ),
@@ -391,11 +397,15 @@ class _SettingsViewState extends State<SettingsView> {
                                     if (v.isEmpty) return;
                                     _pinCtrl.clear();
                                     await ctrl.clearPinCode(v);
-                                    unawaited(
-                                      widget.store.mediaBridge.clearBiometricPin(
-                                        accountId: acct.accountId,
-                                      ),
-                                    );
+                                    if (ctrl.errorMessage == null &&
+                                        !(ctrl.activeAccount?.hasPin ?? true)) {
+                                      unawaited(
+                                        widget.store.mediaBridge
+                                            .clearBiometricPin(
+                                              accountId: acct.accountId,
+                                            ),
+                                      );
+                                    }
                                   },
                             child: const Text('解除 PIN'),
                           ),
@@ -688,9 +698,27 @@ class _SettingsViewState extends State<SettingsView> {
                                 : () {
                                     final tok = _pushTokenCtrl.text.trim();
                                     if (tok.isEmpty) return;
+                                    final currentDev = ctrl.serviceDevices
+                                            .where((d) => d.current)
+                                            .firstOrNull ??
+                                        ctrl.localDevices
+                                            .where((d) => d.current)
+                                            .firstOrNull;
+                                    final devPlatform = currentDev?.platform ??
+                                        '';
+                                    final pushPlatform =
+                                        const {'fcm', 'apns'}.contains(
+                                          devPlatform,
+                                        )
+                                        ? devPlatform
+                                        : Platform.isIOS
+                                        ? 'apns'
+                                        : 'fcm';
                                     ctrl.registerPushToken(
-                                      deviceId: 'primary-device',
-                                      platform: 'fcm',
+                                      deviceId:
+                                          currentDev?.deviceId ??
+                                          'primary-device',
+                                      platform: pushPlatform,
                                       token: tok,
                                     );
                                   },
@@ -797,6 +825,43 @@ class _SettingsViewState extends State<SettingsView> {
                           onPressed: ctrl.busy
                               ? null
                               : () async {
+                                  final confirmed = await showDialog<bool>(
+                                    context: context,
+                                    builder: (ctx) => AlertDialog(
+                                      key: const Key(
+                                        'confirm-wipe-account-dialog',
+                                      ),
+                                      title: const Text('确认彻底擦除本地账户？'),
+                                      content: Text(
+                                        '此操作将永久销毁本地加密保险箱中的账户（${acct.title}）私钥、MLS 群组树状态与全部解密历史记录，且无法恢复。请确保您已妥善保存加密备份包。',
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          key: const Key(
+                                            'cancel-wipe-account-btn',
+                                          ),
+                                          onPressed: () =>
+                                              Navigator.pop(ctx, false),
+                                          child: const Text('取消'),
+                                        ),
+                                        FilledButton(
+                                          key: const Key(
+                                            'confirm-wipe-account-btn',
+                                          ),
+                                          style: FilledButton.styleFrom(
+                                            backgroundColor:
+                                                theme.colorScheme.error,
+                                            foregroundColor:
+                                                theme.colorScheme.onError,
+                                          ),
+                                          onPressed: () =>
+                                              Navigator.pop(ctx, true),
+                                          child: const Text('确认永久销毁'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (confirmed != true || !mounted) return;
                                   unawaited(
                                     widget.store.mediaBridge.clearBiometricPin(
                                       accountId: acct.accountId,

@@ -1,5 +1,12 @@
 // Immutable multi-plane domain models matching Rust `relaychat_nostr` FFI DTOs.
 
+String _truncateRunesMiddle(String input, {int head = 12, int tail = 6}) {
+  final runes = input.runes.toList(growable: false);
+  if (runes.length <= head + tail + 1) return input;
+  return '${String.fromCharCodes(runes.take(head))}…'
+      '${String.fromCharCodes(runes.skip(runes.length - tail))}';
+}
+
 class AccountSummary {
   const AccountSummary({
     required this.accountId,
@@ -70,11 +77,12 @@ class AccountSummary {
     if (displayName != null && displayName!.trim().isNotEmpty) {
       return displayName!.trim();
     }
-    if (npub != null && npub!.length > 16) {
-      return '${npub!.substring(0, 12)}…${npub!.substring(npub!.length - 6)}';
+    if (npub != null && npub!.runes.length > 16) {
+      return _truncateRunesMiddle(npub!, head: 12, tail: 6);
     }
-    if (meshFingerprint.length >= 12) {
-      return 'Mesh ${meshFingerprint.substring(0, 12)}…';
+    if (meshFingerprint.runes.length >= 12) {
+      final head = String.fromCharCodes(meshFingerprint.runes.take(12));
+      return 'Mesh $head…';
     }
     return accountId;
   }
@@ -254,8 +262,8 @@ class ConversationSummary {
 
   String get displayTitle {
     if (title.trim().isNotEmpty) return title.trim();
-    if (externalId.length > 16) {
-      return '${externalId.substring(0, 10)}…${externalId.substring(externalId.length - 6)}';
+    if (externalId.runes.length > 16) {
+      return _truncateRunesMiddle(externalId, head: 10, tail: 6);
     }
     return externalId.isEmpty ? conversationId : externalId;
   }
@@ -348,8 +356,8 @@ class PeerSummary {
 
   String get displayName {
     if (name != null && name!.trim().isNotEmpty) return name!.trim();
-    if (externalId.length > 16) {
-      return '${externalId.substring(0, 12)}…${externalId.substring(externalId.length - 6)}';
+    if (externalId.runes.length > 16) {
+      return _truncateRunesMiddle(externalId, head: 12, tail: 6);
     }
     return externalId;
   }

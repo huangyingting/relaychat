@@ -79,6 +79,9 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
   }
 
   Future<void> _boot() async {
+    if (mounted && _bootError != null) {
+      setState(() => _bootError = null);
+    }
     try {
       final gw =
           widget.gatewayOverride ??
@@ -143,7 +146,19 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
               body: Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
-                  child: SelectableText('无法加载原生加密引擎：\n$_bootError'),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SelectableText('无法加载原生加密引擎：\n$_bootError'),
+                      const SizedBox(height: 16),
+                      FilledButton.icon(
+                        key: const Key('boot-retry-btn'),
+                        onPressed: () => unawaited(_boot()),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('重试加载引擎'),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             )
@@ -306,7 +321,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                     ),
                     content: Text(
                       '收到端到端加密${incomingCall.video ? '视频' : '语音'}来电 · '
-                      '来自 ${incomingCall.callerPubkey.length > 14 ? '${incomingCall.callerPubkey.substring(0, 14)}…' : incomingCall.callerPubkey}',
+                      '来自 ${incomingCall.callerPubkey.runes.length > 14 ? '${String.fromCharCodes(incomingCall.callerPubkey.runes.take(14))}…' : incomingCall.callerPubkey}',
                     ),
                     actions: [
                       TextButton(

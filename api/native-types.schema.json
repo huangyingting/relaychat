@@ -7,7 +7,7 @@
     "AccountRef": {
       "type":"object","additionalProperties":false,
       "required":["account_id","kind","session_generation"],
-      "properties":{"account_id":{"type":"string","format":"uuid"},"kind":{"enum":["nostr","local"]},"session_generation":{"type":"integer","minimum":1}}
+      "properties":{"account_id":{"type":"string","format":"uuid"},"kind":{"enum":["nostr","local"]},"session_generation":{"type":"integer","minimum":1},"locked":{"type":"boolean"},"has_pin":{"type":"boolean"}}
     },
     "ConversationRef": {
       "type":"object","additionalProperties":false,
