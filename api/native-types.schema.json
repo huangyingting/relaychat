@@ -12,7 +12,7 @@
     "ConversationRef": {
       "type":"object","additionalProperties":false,
       "required":["conversation_id","plane","external_id","crypto_suite"],
-      "properties":{"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"external_id":{"type":"string","minLength":1,"maxLength":512},"crypto_suite":{"enum":["nip17","marmot","noise","bitchat","public","legacy_nip04"]},"archived":{"type":"boolean"}},
+      "properties":{"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"external_id":{"type":"string","minLength":1,"maxLength":512},"crypto_suite":{"enum":["nip17","marmot","noise","bitchat","public","legacy_nip04"]},"archived":{"type":"boolean"},"pinned":{"type":"boolean"},"muted":{"type":"boolean"},"unread_count":{"type":"integer","minimum":0}},
       "oneOf":[
         {"properties":{"plane":{"const":"nostr"},"crypto_suite":{"enum":["nip17","public","legacy_nip04"]}}},
         {"properties":{"plane":{"const":"marmot"},"crypto_suite":{"const":"marmot"}}},
@@ -47,6 +47,11 @@
       "required":["items","has_more"],
       "properties":{"items":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/MessageView"}},"has_more":{"type":"boolean"},"next_cursor":{"type":"string","minLength":1,"maxLength":2048}},
       "allOf":[{"if":{"properties":{"has_more":{"const":true}}},"then":{"required":["next_cursor"]}}]
+    },
+    "IdentityBindingView": {
+      "type":"object","additionalProperties":false,
+      "required":["binding_id","nostr_pubkey","mesh_fingerprint","verified_by","created_at_ms"],
+      "properties":{"binding_id":{"type":"string","minLength":1,"maxLength":256},"nostr_pubkey":{"type":"string","pattern":"^[0-9a-f]{64}$"},"mesh_fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$"},"verified_by":{"enum":["qr"]},"created_at_ms":{"type":"integer","minimum":0},"expires_at_ms":{"type":"integer","minimum":0}}
     },
     "BridgeEvent": {
       "type":"object","additionalProperties":false,

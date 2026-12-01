@@ -1,9 +1,11 @@
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ::url::Url;
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +14,7 @@ use crate::nostr_ext::AccountNostrSigner;
 use crate::session::EngineError;
 use crate::store::{AttachmentDescriptor, AttachmentView, ClientStore, now_ms};
 
-async fn build_bud11_authorization_for_signer(
+pub async fn build_bud11_authorization_for_signer(
     signer: &AccountNostrSigner,
     server_origin: &str,
     action: &str,
@@ -32,7 +34,138 @@ async fn build_bud11_authorization_for_signer(
         .tags(tags)
         .custom_created_at(Timestamp::from(now_secs));
     let ev = signer.sign_builder(builder).await?;
-    Ok(format!("Nostr {}", BASE64_STD.encode(ev.as_json())))
+    Ok(format!("Nostr {}", BASE64_URL.encode(ev.as_json())))
+}
+
+fn is_publicly_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 0b0100_0000;
+            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !is_cgnat
+                && !is_benchmark
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_publicly_routable_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_doc = seg0 == 0x2001 && v6.segments()[1] == 0x0db8;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ula
+                && !is_link_local
+                && !is_doc
+        }
+    }
+}
+
+fn build_blossom_http_client(allow_loopback_no_proxy: bool) -> Result<reqwest::Client, EngineError> {
+    let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(25));
+    if allow_loopback_no_proxy {
+        b = b.no_proxy();
+    }
+    b.build().map_err(|_| EngineError::RelayRejected)
+}
+
+async fn validate_blossom_url_ssrf(
+    candidate_url: &str,
+    configured_origins: &[String],
+) -> Result<Url, EngineError> {
+    let parsed = Url::parse(candidate_url.trim()).map_err(|_| EngineError::InvalidRequest)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(EngineError::InvalidRelay);
+    }
+    let candidate_origin = parsed.origin().ascii_serialization();
+    let explicitly_configured_origin = configured_origins
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(&candidate_origin));
+
+    let host = parsed.host_str().ok_or(EngineError::InvalidRelay)?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_publicly_routable_ip(ip) || (ip.is_loopback() && explicitly_configured_origin) {
+            return Ok(parsed);
+        }
+        return Err(EngineError::InvalidRelay);
+    }
+    let addrs = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    let mut resolved_any = false;
+    for sock in addrs {
+        resolved_any = true;
+        let ip = sock.ip();
+        if !(is_publicly_routable_ip(ip) || (ip.is_loopback() && explicitly_configured_origin)) {
+            return Err(EngineError::InvalidRelay);
+        }
+    }
+    if !resolved_any {
+        return Err(EngineError::RelayRejected);
+    }
+    Ok(parsed)
+}
+
+fn validate_confined_staging_file(
+    file_url_str: &str,
+    expected_sha256: &str,
+    require_own_dir: Option<&Path>,
+) -> Result<PathBuf, EngineError> {
+    if expected_sha256.len() != 64
+        || !expected_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(EngineError::InvalidRequest);
+    }
+    let file_url = Url::parse(file_url_str).map_err(|_| EngineError::InvalidRequest)?;
+    if file_url.scheme() != "file" {
+        return Err(EngineError::InvalidRequest);
+    }
+    let raw_path = file_url
+        .to_file_path()
+        .map_err(|_| EngineError::InvalidRequest)?;
+    let canon = fs::canonicalize(&raw_path).map_err(|_| EngineError::InvalidRequest)?;
+    let meta = fs::metadata(&canon).map_err(|_| EngineError::InvalidRequest)?;
+    if !meta.is_file() || meta.len() > MAX_ATTACHMENT_BYTES + 64 {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    let fname = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(EngineError::InvalidRequest)?;
+    let parent_name = canon
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .ok_or(EngineError::InvalidRequest)?;
+    if parent_name != "blossom_staging" || !fname.eq_ignore_ascii_case(expected_sha256) {
+        return Err(EngineError::InvalidRequest);
+    }
+    if let Some(own_base) = require_own_dir {
+        let canon_own = fs::canonicalize(own_base).map_err(|_| EngineError::InvalidRequest)?;
+        if !canon.starts_with(&canon_own) {
+            return Err(EngineError::InvalidRequest);
+        }
+    }
+    Ok(canon)
 }
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -142,7 +275,10 @@ pub async fn encrypt_and_upload_attachment(
             .unwrap_or_else(|_| format!("file://{}", cipher_path.display()))
     } else {
         let signer = nostr_signer.ok_or(EngineError::InvalidRequest)?;
-        let http = reqwest::Client::new();
+        let has_local = mirrors.iter().any(|m| {
+            m.contains("127.0.0.1") || m.contains("localhost") || m.contains("[::1]")
+        });
+        let http = build_blossom_http_client(has_local)?;
         let mut uploaded_url = None;
         let mut last_err = EngineError::RelayRejected;
         for base in mirrors {
@@ -300,26 +436,40 @@ pub async fn download_and_decrypt_attachment(
     }
 
     let ciphertext = if desc.url.starts_with("file://") {
-        let file_url = Url::parse(&desc.url).map_err(|_| EngineError::InvalidRequest)?;
-        let file_path = file_url
-            .to_file_path()
-            .map_err(|_| EngineError::InvalidRequest)?;
-        fs::read(file_path).map_err(|_| EngineError::RelayRejected)?
+        if !blossom_url.trim().is_empty() {
+            return Err(EngineError::InvalidRelay);
+        }
+        let confined_path =
+            validate_confined_staging_file(&desc.url, &desc.ciphertext_sha256, None)?;
+        fs::read(confined_path).map_err(|_| EngineError::RelayRejected)?
     } else {
-        let http = reqwest::Client::new();
-        let mut candidate_urls = vec![desc.url.clone()];
-        for mirror_base in blossom_url
+        let configured_mirrors: Vec<&str> = blossom_url
             .split(',')
             .map(|s| s.trim().trim_end_matches('/'))
             .filter(|s| !s.is_empty())
-        {
+            .collect();
+        let configured_origins: Vec<String> = configured_mirrors
+            .iter()
+            .filter_map(|m| server_origin_string(m).ok())
+            .collect();
+        let has_local_mirror = configured_origins.iter().any(|o| {
+            o.contains("127.0.0.1") || o.contains("localhost") || o.contains("[::1]")
+        });
+        let http = build_blossom_http_client(has_local_mirror)?;
+        let mut candidate_urls = vec![desc.url.clone()];
+        for mirror_base in configured_mirrors {
             let mirror_url = format!("{mirror_base}/{}", desc.ciphertext_sha256);
             if !candidate_urls.contains(&mirror_url) {
                 candidate_urls.push(mirror_url);
             }
         }
         let mut fetched = None;
+        let mut saw_ssrf_or_size_err: Option<EngineError> = None;
         for candidate in candidate_urls {
+            if let Err(e) = validate_blossom_url_ssrf(&candidate, &configured_origins).await {
+                saw_ssrf_or_size_err.get_or_insert(e);
+                continue;
+            }
             let mut req = http.get(&candidate);
             if let (Some(signer), Ok(origin)) = (nostr_signer, server_origin_string(&candidate))
                 && let Ok(auth) = build_bud11_authorization_for_signer(
@@ -333,18 +483,36 @@ pub async fn download_and_decrypt_attachment(
             {
                 req = req.header("Authorization", auth);
             }
-            if let Ok(resp) = req.send().await
+            if let Ok(mut resp) = req.send().await
                 && resp.status().is_success()
-                && let Ok(bytes) = resp.bytes().await
             {
-                if bytes.len() as u64 > MAX_ATTACHMENT_BYTES + 64 {
+                if let Some(cl) = resp.content_length()
+                    && cl > MAX_ATTACHMENT_BYTES + 64
+                {
                     return Err(EngineError::PayloadTooLarge);
                 }
-                fetched = Some(bytes.to_vec());
-                break;
+                let mut body_buf = Vec::new();
+                let mut stream_ok = true;
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if (body_buf.len() + chunk.len()) as u64 > MAX_ATTACHMENT_BYTES + 64 {
+                        return Err(EngineError::PayloadTooLarge);
+                    }
+                    body_buf.extend_from_slice(&chunk);
+                    if body_buf.len() as u64 > MAX_ATTACHMENT_BYTES + 64 {
+                        stream_ok = false;
+                        break;
+                    }
+                }
+                if stream_ok {
+                    fetched = Some(body_buf);
+                    break;
+                }
             }
         }
-        fetched.ok_or(EngineError::RelayRejected)?
+        match fetched {
+            Some(bytes) => bytes,
+            None => return Err(saw_ssrf_or_size_err.unwrap_or(EngineError::RelayRejected)),
+        }
     };
 
     let expected_plain =
@@ -403,7 +571,10 @@ pub async fn delete_remote_blossom_blob(
             120,
         )
         .await?;
-        let resp = reqwest::Client::new()
+        let is_local = origin.contains("127.0.0.1")
+            || origin.contains("localhost")
+            || origin.contains("[::1]");
+        let resp = build_blossom_http_client(is_local)?
             .delete(format!("{base}/{ciphertext_sha256}"))
             .header("Authorization", auth)
             .send()
@@ -431,10 +602,11 @@ pub async fn delete_attachment_everywhere(
         let _ = fs::remove_file(cache_path);
     }
     if desc.url.starts_with("file://") {
-        if let Ok(u) = Url::parse(&desc.url)
-            && let Ok(p) = u.to_file_path()
+        let own_staging = store.data_dir().join("blossom_staging");
+        if let Ok(confined) =
+            validate_confined_staging_file(&desc.url, &desc.ciphertext_sha256, Some(&own_staging))
         {
-            let _ = fs::remove_file(p);
+            let _ = fs::remove_file(confined);
         }
     } else if !blossom_url.trim().is_empty()
         && let Some(signer) = nostr_signer

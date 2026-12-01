@@ -316,6 +316,34 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  Future<bool> clearBiometricPin({required String accountId}) async {
+    if (!_hasMobileHostPlugin || accountId.isEmpty) return false;
+    try {
+      final ok = await _biometrics.invokeMethod<bool>('clearPin', {
+        'account_id': accountId,
+      });
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  Future<bool> setScreenPrivacy({required bool enabled}) async {
+    if (!_hasMobileHostPlugin) return false;
+    try {
+      final ok = await _biometrics.invokeMethod<bool>('setScreenPrivacy', {
+        'enabled': enabled,
+      });
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   Future<void> syncIncomingCallSystemUi(IncomingCallInvitation? invite) async {
     if (!_hasMobileHostPlugin) return;
     try {

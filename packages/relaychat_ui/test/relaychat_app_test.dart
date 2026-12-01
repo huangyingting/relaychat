@@ -623,6 +623,8 @@ void main() {
         bioCalls.add(call);
         if (call.method == 'savePin') return true;
         if (call.method == 'unlockPin') return '1357';
+        if (call.method == 'clearPin') return true;
+        if (call.method == 'setScreenPrivacy') return true;
         return null;
       },
     );
@@ -709,6 +711,18 @@ void main() {
     expect(savedBio, isTrue);
     expect(bioCalls.any((c) => c.method == 'savePin'), isTrue);
 
+    final privacyOk = await hostStore.mediaBridge.setScreenPrivacy(
+      enabled: true,
+    );
+    expect(privacyOk, isTrue);
+    expect(bioCalls.any((c) => c.method == 'setScreenPrivacy'), isTrue);
+
+    final clearedBio = await hostStore.mediaBridge.clearBiometricPin(
+      accountId: hostCtrl.activeAccount!.accountId,
+    );
+    expect(clearedBio, isTrue);
+    expect(bioCalls.any((c) => c.method == 'clearPin'), isTrue);
+
     // Emit incoming call -> verify CallKit reportIncomingCall -> emit OS CallKit 'answer', 'mute', 'end'
     hostGw.emitTestEvent(
       BridgeEvent(
@@ -756,4 +770,211 @@ void main() {
     await hostCtrl.dispose();
     await hostGw.close();
   });
+
+  testWidgets(
+    'v5 UI: pin/mute conversation badges, honest delivery status, controlled cross-plane share guard, call member rekey, identity binding revocation, and background PIN auto-lock',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gateway = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Sovereign V5',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('onboarding-submit-button')),
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // 1. Create NIP-17 DM and RelayMesh DM
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Nostr Peer V5',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        'a' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('RelayMesh 离线私聊').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Mesh Peer V5',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        'b' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      // 2. Select Nostr Peer V5, pin & mute it via header menu, verify icons
+      await tester.tap(find.text('Nostr Peer V5').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-pin-item')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-mute-item')));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.push_pin), findsOneWidget);
+      expect(find.byIcon(Icons.notifications_off_outlined), findsOneWidget);
+
+      // 3. Send message -> verify protocol-honest delivery label ('中继已接收') -> controlled cross-plane share
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        'Confidential cross-plane note',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('中继已接收'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('msg-menu-msg-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('msg-share-msg-1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cross-plane-share-dialog')), findsOneWidget);
+
+      // Confirm button disabled until audience checkbox ticked
+      final confirmBtnBefore = tester.widget<FilledButton>(
+        find.byKey(const Key('confirm-cross-plane-share-btn')),
+      );
+      expect(confirmBtnBefore.onPressed, isNull);
+
+      await tester.tap(
+        find.byKey(const Key('share-audience-confirm-checkbox')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-cross-plane-share-btn')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Mesh Peer V5').first);
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Confidential cross-plane note'),
+        findsOneWidget,
+      );
+
+      // 4. Start encrypted audio call -> manage participants & rotate key epoch
+      await tester.tap(find.byKey(const Key('start-audio-call-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('call-manage-members-chip')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('call-add-member-input')),
+        'c' * 64,
+      );
+      await tester.tap(find.byKey(const Key('call-add-member-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Epoch #2'), findsWidgets);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+
+      // 5. Nearby tab: verify QR binding renders in Identity Bindings list and can be revoked
+      await tester.tap(find.text('附近'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('generate-mesh-qr-btn')));
+      await tester.tap(find.byKey(const Key('generate-mesh-qr-btn')));
+      await tester.pumpAndSettle();
+
+      final acct = (await gateway.listAccounts()).first;
+      final peerQr = await gateway.generateMeshQr(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        includeNostrBinding: true,
+      );
+      final nearbyScrollable = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('verify-mesh-qr-input')),
+        180,
+        scrollable: nearbyScrollable,
+      );
+      await tester.ensureVisible(find.byKey(const Key('verify-mesh-qr-input')));
+      await tester.enterText(
+        find.byKey(const Key('verify-mesh-qr-input')),
+        peerQr,
+      );
+      await tester.tap(find.byKey(const Key('verify-mesh-qr-btn')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.textContaining('已授权跨平面身份绑定'),
+        150,
+        scrollable: nearbyScrollable,
+      );
+      expect(find.textContaining('已授权跨平面身份绑定'), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.text('撤销绑定'),
+        150,
+        scrollable: nearbyScrollable,
+      );
+      await tester.ensureVisible(find.text('撤销绑定'));
+      await tester.tap(find.text('撤销绑定'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('已授权跨平面身份绑定'), findsNothing);
+
+      // 6. Settings: enable PIN -> simulate OS AppLifecycleState.paused -> verify automatic vault lock!
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      final settingsScrollable = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-pin-input')),
+        180,
+        scrollable: settingsScrollable,
+      );
+      await tester.ensureVisible(find.byKey(const Key('settings-pin-input')));
+      await tester.enterText(
+        find.byKey(const Key('settings-pin-input')),
+        '9753',
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-set-pin-btn')),
+        120,
+        scrollable: settingsScrollable,
+      );
+      await tester.ensureVisible(find.byKey(const Key('settings-set-pin-btn')));
+      await tester.tap(find.byKey(const Key('settings-set-pin-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('appbar-lock-vault-btn')), findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('加密保险箱已锁定'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

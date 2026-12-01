@@ -343,5 +343,64 @@ void main() {
     final flushRes = await c1.flushPendingOutbox();
     expect(flushRes, isNotNull);
     expect(flushRes!.remaining, 0);
+
+    // 7. v5 FFI: conversations_pin / conversations_mute, mesh_list_bindings / mesh_revoke_binding,
+    //    and messages_share_cross_plane (permission_required guard + confirmed share)
+    await c1.pinConversation(ch1.conversationId, pinned: true);
+    await c1.muteConversation(ch1.conversationId, muted: true);
+    final pinnedConv = c1.allConversations
+        .firstWhere((c) => c.conversationId == ch1.conversationId);
+    expect(pinnedConv.pinned, isTrue);
+    expect(pinnedConv.muted, isTrue);
+
+    final c2Qr = await gw2.generateMeshQr(
+      accountId: c2.activeAccount!.accountId,
+      sessionGeneration: c2.activeAccount!.sessionGeneration,
+      includeNostrBinding: true,
+    );
+    await gw1.verifyMeshQr(
+      accountId: c1.activeAccount!.accountId,
+      sessionGeneration: c1.activeAccount!.sessionGeneration,
+      qrJson: c2Qr,
+      consentNostrBinding: true,
+    );
+    await c1.refreshIdentityBindings();
+    expect(c1.identityBindings, isNotEmpty);
+    final bId = c1.identityBindings.first.bindingId;
+    await c1.revokeIdentityBinding(bId);
+    expect(c1.identityBindings.any((b) => b.bindingId == bId), isFalse);
+
+    final relayMeshTarget = await c1.createConversation(
+      plane: 'relaymesh',
+      cryptoSuite: 'noise',
+      kind: 'direct',
+      title: 'Mesh Share Target',
+      invitees: [c2.activeAccount!.meshFingerprint],
+    );
+    final srcMessage = c1.timelineFor(ch1.conversationId).first;
+    await expectLater(
+      gw1.shareMessageCrossPlane(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+        sourceMessageId: srcMessage.messageId,
+        targetConversationId: relayMeshTarget!.conversationId,
+        clientId: 'cid-v5-share-denied',
+        audienceConfirmed: false,
+      ),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'failure',
+          MessagingFailure.permissionRequired,
+        ),
+      ),
+    );
+    await c1.shareMessageCrossPlane(
+      sourceMessageId: srcMessage.messageId,
+      targetConversationId: relayMeshTarget.conversationId,
+      audienceConfirmed: true,
+    );
+    expect(c1.errorMessage, isNull);
+    expect(c1.timelineFor(relayMeshTarget.conversationId), isNotEmpty);
   });
 }

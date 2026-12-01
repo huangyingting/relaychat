@@ -429,4 +429,107 @@ void main() {
     await ctrl.dispose();
     await gateway.close();
   });
+
+  test(
+      'v5 audit: pin/mute ordering, cross-plane share guard, identity binding revocation, honest delivery badges, and PIN auto-lock',
+      () async {
+    final gateway = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gateway);
+    await ctrl.initialize();
+    await ctrl.createNostrAccount(displayName: 'AliceV5');
+
+    final convOlder = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'Older Peer',
+      invitees: ['1' * 64],
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    final convNewer = await ctrl.createConversation(
+      plane: 'relaymesh',
+      cryptoSuite: 'noise',
+      kind: 'direct',
+      title: 'Newer Mesh Peer',
+      invitees: ['2' * 64],
+    );
+    expect(ctrl.filteredConversations.first.conversationId,
+        convNewer!.conversationId);
+
+    // 1. Pinning the older conversation moves it above newer unpinned conversations
+    await ctrl.pinConversation(convOlder!.conversationId, pinned: true);
+    expect(ctrl.filteredConversations.first.conversationId,
+        convOlder.conversationId);
+    expect(ctrl.filteredConversations.first.pinned, isTrue);
+
+    await ctrl.muteConversation(convOlder.conversationId, muted: true);
+    expect(ctrl.filteredConversations.first.muted, isTrue);
+
+    // 2. Honest delivery labels per plane
+    await ctrl.selectConversation(convOlder.conversationId);
+    await ctrl.sendComposerText('Top secret NIP-17 note');
+    final srcMsg = ctrl.timelineFor(convOlder.conversationId).single;
+    expect(srcMsg.honestDeliveryLabel, '中继已接收');
+
+    // 3. Cross-plane share without audience confirmation fails with permissionRequired
+    await expectLater(
+      gateway.shareMessageCrossPlane(
+        accountId: ctrl.activeAccount!.accountId,
+        sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+        sourceMessageId: srcMsg.messageId,
+        targetConversationId: convNewer.conversationId,
+        clientId: 'cid-unconfirmed-v5',
+        audienceConfirmed: false,
+      ),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'failure',
+          MessagingFailure.permissionRequired,
+        ),
+      ),
+    );
+
+    // With explicit audienceConfirmed == true, cross-plane forward succeeds
+    await ctrl.shareMessageCrossPlane(
+      sourceMessageId: srcMsg.messageId,
+      targetConversationId: convNewer.conversationId,
+      audienceConfirmed: true,
+    );
+    expect(ctrl.errorMessage, isNull);
+    expect(
+      ctrl
+          .timelineFor(convNewer.conversationId)
+          .any((m) => (m.decryptedBody ?? '').contains('Top secret NIP-17 note')),
+      isTrue,
+    );
+
+    // 4. Identity binding list & revoke
+    final qr = await gateway.generateMeshQr(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      includeNostrBinding: true,
+    );
+    await gateway.verifyMeshQr(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      qrJson: qr,
+      consentNostrBinding: true,
+    );
+    await ctrl.refreshIdentityBindings();
+    expect(ctrl.identityBindings, isNotEmpty);
+    final bindingId = ctrl.identityBindings.first.bindingId;
+    await ctrl.revokeIdentityBinding(bindingId);
+    expect(ctrl.identityBindings.where((b) => b.bindingId == bindingId), isEmpty);
+
+    // 5. Background auto-lock triggers only when PIN is configured
+    await ctrl.handleAppBackgroundedAutoLock();
+    expect(ctrl.isAccountLocked, isFalse);
+    await ctrl.setPinCode('246810');
+    await ctrl.handleAppBackgroundedAutoLock();
+    expect(ctrl.isAccountLocked, isTrue);
+
+    await ctrl.dispose();
+    await gateway.close();
+  });
 }

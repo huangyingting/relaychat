@@ -61,6 +61,7 @@ class RelayChatController {
   List<RelayPolicyEntry> _nip65Relays = const [];
   List<PairedDeviceSummary> _localDevices = const [];
   List<PairedDeviceSummary> _serviceDevices = const [];
+  List<IdentityBindingSummary> _identityBindings = const [];
   String? _lastDevicePairingToken;
   SyncedPreferences? _syncedPreferences;
   OutboxFlushResult? _lastOutboxFlush;
@@ -93,6 +94,10 @@ class RelayChatController {
   List<RelayPolicyEntry> get nip65Relays => _nip65Relays;
   List<PairedDeviceSummary> get localDevices => _localDevices;
   List<PairedDeviceSummary> get serviceDevices => _serviceDevices;
+  List<IdentityBindingSummary> get identityBindings => _identityBindings;
+  int get totalUnreadCount => _conversations
+      .where((c) => !c.archived && !c.muted)
+      .fold<int>(0, (sum, c) => sum + c.unreadCount);
   String? get lastDevicePairingToken => _lastDevicePairingToken;
   SyncedPreferences? get syncedPreferences => _syncedPreferences;
   OutboxFlushResult? get lastOutboxFlush => _lastOutboxFlush;
@@ -137,11 +142,18 @@ class RelayChatController {
   String? get errorMessage => _errorMessage;
 
   List<ConversationSummary> get filteredConversations {
-    return _conversations.where((c) {
+    final items = _conversations.where((c) {
       if (!_showArchived && c.archived) return false;
       if (_planeFilter != 'all' && c.plane != _planeFilter) return false;
       return true;
-    }).toList(growable: false);
+    }).toList();
+    items.sort((a, b) {
+      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+      final cmp = b.lastActivityMs.compareTo(a.lastActivityMs);
+      if (cmp != 0) return cmp;
+      return a.conversationId.compareTo(b.conversationId);
+    });
+    return List.unmodifiable(items);
   }
 
   List<PeerSummary> get blockedPeers =>
@@ -512,6 +524,134 @@ class RelayChatController {
         _statusMessage = '已永久删除本地会话记录';
       }
     });
+  }
+
+  Future<void> pinConversation(
+    String conversationId, {
+    required bool pinned,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.setConversationPinned(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: conversationId,
+        pinned: pinned,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        _statusMessage = pinned ? '已置顶会话' : '已取消置顶会话';
+      }
+    });
+  }
+
+  Future<void> muteConversation(
+    String conversationId, {
+    required bool muted,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.setConversationMuted(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: conversationId,
+        muted: muted,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        _statusMessage = muted ? '已开启会话免打扰' : '已恢复会话通知';
+      }
+    });
+  }
+
+  Future<void> refreshIdentityBindings() async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    await _runGuarded(() async {
+      final list = await gateway.listIdentityBindings(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      if (_isCurrentSession(acct)) {
+        _identityBindings = list;
+      }
+    });
+  }
+
+  Future<void> revokeIdentityBinding(String bindingId) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      final revoked = await gateway.revokeIdentityBinding(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        bindingId: bindingId,
+      );
+      if (_isCurrentSession(acct)) {
+        _identityBindings = await gateway.listIdentityBindings(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+        );
+        _statusMessage = revoked ? '已撤销跨平面身份绑定' : '未找到该身份绑定';
+      }
+    });
+  }
+
+  Future<void> shareMessageCrossPlane({
+    required String sourceMessageId,
+    required String targetConversationId,
+    required bool audienceConfirmed,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
+    await _runGuarded(() async {
+      await gateway.shareMessageCrossPlane(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sourceMessageId: sourceMessageId,
+        targetConversationId: targetConversationId,
+        clientId: _generateClientId(),
+        audienceConfirmed: audienceConfirmed,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        await _loadConversationDetails(acct, targetConversationId);
+        _statusMessage = '已完成跨会话受控转发（已通过受众二次确认）';
+      }
+    });
+  }
+
+  Future<void> updateActiveCallParticipants({
+    List<String> addParticipants = const [],
+    List<String> removeParticipants = const [],
+  }) async {
+    final acct = _activeAccount;
+    final call = activeCall;
+    if (acct == null || call == null) return;
+    await _runGuarded(() async {
+      final updated = await gateway.updateCallMembership(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        callId: call.callId,
+        addParticipants: addParticipants,
+        removeParticipants: removeParticipants,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        _statusMessage =
+            '已完成通话成员变更与媒体密钥轮换 (Epoch ${updated.keyEpoch})';
+      }
+    });
+  }
+
+  /// Automatically locks the vault when the app transitions to background
+  /// if the active account has a PIN configured.
+  Future<void> handleAppBackgroundedAutoLock() async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked || !acct.hasPin) return;
+    await lockCurrentAccount();
   }
 
   Future<void> loadOlderMessages([String? conversationId]) async {
@@ -1584,6 +1724,10 @@ class RelayChatController {
     _peers = snap.peers;
     _mesh = snap.mesh;
     _calls = snap.calls;
+    _identityBindings = await gateway.listIdentityBindings(
+      accountId: acct.accountId,
+      sessionGeneration: acct.sessionGeneration,
+    );
   }
 
   Future<void> _loadConversationDetails(
@@ -1610,6 +1754,13 @@ class RelayChatController {
     _timelineHasMore[conversationId] = page.hasMore;
     _members[conversationId] = List.unmodifiable(members);
     if (sorted.isNotEmpty) {
+      final idx = _conversations
+          .indexWhere((c) => c.conversationId == conversationId);
+      if (idx != -1 && _conversations[idx].unreadCount > 0) {
+        final copy = List<ConversationSummary>.of(_conversations);
+        copy[idx] = copy[idx].copyWith(unreadCount: 0);
+        _conversations = List.unmodifiable(copy);
+      }
       unawaited(gateway
           .markRead(
             accountId: acct.accountId,
@@ -1717,6 +1868,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   final _nip65 = <String, List<RelayPolicyEntry>>{};
   final _localDevices = <String, List<PairedDeviceSummary>>{};
   final _serviceDevices = <String, List<PairedDeviceSummary>>{};
+  final _identityBindings = <String, List<IdentityBindingSummary>>{};
   final _pushTokens = <String, Map<String, String>>{};
   SyncedPreferences _syncedPrefs =
       const SyncedPreferences(revision: 1, preferences: {});
@@ -2370,6 +2522,13 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String messageId,
   }) async {
     _requireAccount(accountId, sessionGeneration);
+    final list = _conversations[accountId];
+    if (list != null) {
+      final idx = list.indexWhere((c) => c.conversationId == conversationId);
+      if (idx != -1 && list[idx].unreadCount > 0) {
+        list[idx] = list[idx].copyWith(unreadCount: 0);
+      }
+    }
   }
 
   @override
@@ -2532,6 +2691,19 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final list = _peers.putIfAbsent(accountId, () => []);
     list.removeWhere((p) => p.externalId == fp);
     list.add(peer);
+    final nostrPub = decoded['nostr_public_key'] as String?;
+    if (consentNostrBinding && nostrPub != null && nostrPub.isNotEmpty) {
+      final bindings = _identityBindings.putIfAbsent(accountId, () => []);
+      final bindingId = 'bind-$nostrPub-$fp';
+      bindings.removeWhere((b) => b.bindingId == bindingId);
+      bindings.add(IdentityBindingSummary(
+        bindingId: bindingId,
+        nostrPubkey: nostrPub,
+        meshFingerprint: fp,
+        verifiedBy: 'qr',
+        createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+    }
     return peer;
   }
 
@@ -2611,7 +2783,13 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String conversationId,
     bool video = false,
   }) async {
-    _requireAccount(accountId, sessionGeneration);
+    final acct = _requireAccount(accountId, sessionGeneration);
+    final members = (_members[conversationId] ?? const [])
+        .map((m) => m.externalId)
+        .toList();
+    if (!members.contains(acct.primaryExternalId)) {
+      members.insert(0, acct.primaryExternalId);
+    }
     final call = CallSessionView(
       callId: 'call-${_calls.length + 1}',
       conversationId: conversationId,
@@ -2622,6 +2800,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       revision: 1,
       keyEpoch: 1,
       keyFingerprint: '9f86d081884c7d659a2feaa0c55ad015',
+      participants: List.unmodifiable(members),
       invitationCapability: 'cap-preview-token',
       sfuUrl: 'wss://sfu.relaychat.local',
     );
@@ -2698,6 +2877,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       revision: old.revision,
       keyEpoch: old.keyEpoch,
       keyFingerprint: old.keyFingerprint,
+      participants: old.participants,
       invitationCapability: old.invitationCapability,
       sfuUrl: old.sfuUrl,
     );
@@ -2724,6 +2904,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       revision: old.revision,
       keyEpoch: old.keyEpoch,
       keyFingerprint: old.keyFingerprint,
+      participants: old.participants,
       invitationCapability: old.invitationCapability,
       sfuUrl: old.sfuUrl,
     );
@@ -2749,6 +2930,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       revision: old.revision + 1,
       keyEpoch: old.keyEpoch + 1,
       keyFingerprint: 'ratcheted-epoch-${old.keyEpoch + 1}',
+      participants: old.participants,
       invitationCapability: old.invitationCapability,
       sfuUrl: old.sfuUrl,
     );
@@ -3199,11 +3381,30 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     List<String> addParticipants = const [],
     List<String> removeParticipants = const [],
   }) async {
-    return rotateCallKeys(
-      accountId: accountId,
-      sessionGeneration: sessionGeneration,
-      callId: callId,
+    _requireAccount(accountId, sessionGeneration);
+    final old = _calls[callId]!;
+    final updatedMembers = <String>[
+      for (final p in old.participants)
+        if (!removeParticipants.contains(p)) p,
+      for (final p in addParticipants)
+        if (!old.participants.contains(p)) p,
+    ];
+    final next = CallSessionView(
+      callId: old.callId,
+      conversationId: old.conversationId,
+      state: old.state,
+      mediaE2ee: true,
+      muted: old.muted,
+      cameraEnabled: old.cameraEnabled,
+      revision: old.revision + 1,
+      keyEpoch: old.keyEpoch + 1,
+      keyFingerprint: 'ratcheted-epoch-${old.keyEpoch + 1}',
+      participants: List.unmodifiable(updatedMembers),
+      invitationCapability: old.invitationCapability,
+      sfuUrl: old.sfuUrl,
     );
+    _calls[callId] = next;
+    return next;
   }
 
   @override
@@ -3443,6 +3644,129 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       purged += before - list.length;
     }
     return purged;
+  }
+
+  @override
+  Future<ConversationSummary> setConversationPinned({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool pinned,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final list = _conversations[accountId] ?? [];
+    final idx = list.indexWhere((c) => c.conversationId == conversationId);
+    if (idx == -1) throw StateError('conversation_not_found');
+    final updated = list[idx].copyWith(pinned: pinned);
+    list[idx] = updated;
+    list.sort((a, b) {
+      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+      return b.lastActivityMs.compareTo(a.lastActivityMs);
+    });
+    return updated;
+  }
+
+  @override
+  Future<ConversationSummary> setConversationMuted({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool muted,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final list = _conversations[accountId] ?? [];
+    final idx = list.indexWhere((c) => c.conversationId == conversationId);
+    if (idx == -1) throw StateError('conversation_not_found');
+    final updated = list[idx].copyWith(muted: muted);
+    list[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<List<IdentityBindingSummary>> listIdentityBindings({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return List.unmodifiable(_identityBindings[accountId] ?? const []);
+  }
+
+  @override
+  Future<bool> revokeIdentityBinding({
+    required String accountId,
+    required int sessionGeneration,
+    required String bindingId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final list = _identityBindings[accountId];
+    if (list == null) return false;
+    final before = list.length;
+    list.removeWhere((b) => b.bindingId == bindingId);
+    return list.length < before;
+  }
+
+  @override
+  Future<OperationReceipt> shareMessageCrossPlane({
+    required String accountId,
+    required int sessionGeneration,
+    required String sourceMessageId,
+    required String targetConversationId,
+    required String clientId,
+    required bool audienceConfirmed,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    MessageItem? src;
+    for (final list in _messages.values) {
+      for (final m in list) {
+        if (m.messageId == sourceMessageId) {
+          src = m;
+          break;
+        }
+      }
+      if (src != null) break;
+    }
+    if (src == null || src.isRedacted || (src.decryptedBody ?? '').isEmpty) {
+      throw const MessagingException(MessagingFailure.emptyMessage);
+    }
+    final targetConv = (_conversations[accountId] ?? const [])
+        .where((c) => c.conversationId == targetConversationId)
+        .firstOrNull;
+    if (targetConv == null) {
+      throw const MessagingException(MessagingFailure.invalidRecipient);
+    }
+    final crossesBoundary =
+        src.conversationId != targetConversationId || src.plane != targetConv.plane;
+    if (crossesBoundary && !audienceConfirmed) {
+      throw const MessagingException(MessagingFailure.permissionRequired);
+    }
+    final body = '[转发自 ${src.plane}] ${src.decryptedBody!}';
+    final msgId = 'msg-fwd-${_seq++}';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final item = MessageItem(
+      messageId: msgId,
+      conversationId: targetConversationId,
+      plane: targetConv.plane,
+      clientId: clientId,
+      senderExternalId: acct.primaryExternalId,
+      kind: 'text',
+      createdAtMs: now,
+      contentState: 'decrypted',
+      deliveryState: simulateOfflineQueue ? 'queued' : 'accepted',
+      decryptedBody: body,
+    );
+    _messages.putIfAbsent(targetConversationId, () => []).add(item);
+    final convList = _conversations[accountId]!;
+    final cIdx =
+        convList.indexWhere((c) => c.conversationId == targetConversationId);
+    if (cIdx != -1) {
+      convList[cIdx] = convList[cIdx].copyWith(lastActivityMs: now);
+    }
+    return OperationReceipt(
+      operationId: 'op-$clientId',
+      clientId: clientId,
+      state: simulateOfflineQueue ? 'queued' : 'accepted',
+      messageId: msgId,
+    );
   }
 
   @override

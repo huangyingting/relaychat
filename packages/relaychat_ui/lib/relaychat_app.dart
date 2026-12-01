@@ -164,9 +164,30 @@ class RelayChatAdaptiveShell extends StatefulWidget {
   State<RelayChatAdaptiveShell> createState() => _RelayChatAdaptiveShellState();
 }
 
-class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
+class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
+    with WidgetsBindingObserver {
   int _tabIndex = 0;
   bool _addingAccount = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      unawaited(widget.store.controller.handleAppBackgroundedAutoLock());
+    }
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -326,23 +347,35 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
                               onDestinationSelected: (i) =>
                                   setState(() => _tabIndex = i),
                               labelType: NavigationRailLabelType.all,
-                              destinations: const [
+                              destinations: [
                                 NavigationRailDestination(
-                                  icon: Icon(Icons.chat_outlined),
-                                  selectedIcon: Icon(Icons.chat),
-                                  label: Text('聊天'),
+                                  icon: ctrl.totalUnreadCount > 0
+                                      ? Badge.count(
+                                          count: ctrl.totalUnreadCount,
+                                          child: const Icon(
+                                            Icons.chat_outlined,
+                                          ),
+                                        )
+                                      : const Icon(Icons.chat_outlined),
+                                  selectedIcon: ctrl.totalUnreadCount > 0
+                                      ? Badge.count(
+                                          count: ctrl.totalUnreadCount,
+                                          child: const Icon(Icons.chat),
+                                        )
+                                      : const Icon(Icons.chat),
+                                  label: const Text('聊天'),
                                 ),
-                                NavigationRailDestination(
+                                const NavigationRailDestination(
                                   icon: Icon(Icons.radar_outlined),
                                   selectedIcon: Icon(Icons.radar),
                                   label: Text('附近'),
                                 ),
-                                NavigationRailDestination(
+                                const NavigationRailDestination(
                                   icon: Icon(Icons.contacts_outlined),
                                   selectedIcon: Icon(Icons.contacts),
                                   label: Text('联系人'),
                                 ),
-                                NavigationRailDestination(
+                                const NavigationRailDestination(
                                   icon: Icon(Icons.settings_outlined),
                                   selectedIcon: Icon(Icons.settings),
                                   label: Text('设置'),
@@ -362,23 +395,33 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell> {
                 : NavigationBar(
                     selectedIndex: _tabIndex,
                     onDestinationSelected: (i) => setState(() => _tabIndex = i),
-                    destinations: const [
+                    destinations: [
                       NavigationDestination(
-                        icon: Icon(Icons.chat_outlined),
-                        selectedIcon: Icon(Icons.chat),
+                        icon: ctrl.totalUnreadCount > 0
+                            ? Badge.count(
+                                count: ctrl.totalUnreadCount,
+                                child: const Icon(Icons.chat_outlined),
+                              )
+                            : const Icon(Icons.chat_outlined),
+                        selectedIcon: ctrl.totalUnreadCount > 0
+                            ? Badge.count(
+                                count: ctrl.totalUnreadCount,
+                                child: const Icon(Icons.chat),
+                              )
+                            : const Icon(Icons.chat),
                         label: '聊天',
                       ),
-                      NavigationDestination(
+                      const NavigationDestination(
                         icon: Icon(Icons.radar_outlined),
                         selectedIcon: Icon(Icons.radar),
                         label: '附近',
                       ),
-                      NavigationDestination(
+                      const NavigationDestination(
                         icon: Icon(Icons.contacts_outlined),
                         selectedIcon: Icon(Icons.contacts),
                         label: '联系人',
                       ),
-                      NavigationDestination(
+                      const NavigationDestination(
                         icon: Icon(Icons.settings_outlined),
                         selectedIcon: Icon(Icons.settings),
                         label: '设置',

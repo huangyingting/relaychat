@@ -57,6 +57,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
         private const val KEYSTORE_ALIAS = "io.relaychat.vault.pin.v2"
         private const val CALL_NOTIF_CHANNEL = "io.relaychat.calls"
         private const val CALL_NOTIF_ID = 42017
+        private const val MAX_PICKED_FILE_BYTES = 20L * 1024L * 1024L
 
         fun registerWith(flutterEngine: FlutterEngine, activity: Activity): RelayChatHostPlugin {
             val plugin = RelayChatHostPlugin(activity)
@@ -213,6 +214,23 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val pin = call.argument<String>("pin") ?: return result.success(false)
                 result.success(encryptPinToPrefs(accountId, pin))
             }
+            "clearPin" -> {
+                val accountId = call.argument<String>("account_id") ?: return result.success(false)
+                activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
+                    .edit()
+                    .remove("pin_$accountId")
+                    .apply()
+                result.success(true)
+            }
+            "setScreenPrivacy" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: true
+                if (enabled) {
+                    activity.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    activity.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                result.success(true)
+            }
             "unlockPin" -> {
                 val accountId = call.argument<String>("account_id") ?: return result.success(null)
                 val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
@@ -355,9 +373,27 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 .take(96)
                 .ifEmpty { "picked_${System.currentTimeMillis()}.bin" }
             val outFile = File(activity.cacheDir, "${System.currentTimeMillis()}_$safeName")
+            var totalBytes = 0L
             activity.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(outFile).use { output -> input.copyTo(output) }
-            }
+                FileOutputStream(outFile).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        totalBytes += read
+                        if (totalBytes > MAX_PICKED_FILE_BYTES) {
+                            output.close()
+                            outFile.delete()
+                            return null
+                        }
+                        output.write(buf, 0, read)
+                    }
+                }
+            } ?: return null
+            outFile.setReadable(false, false)
+            outFile.setReadable(true, true)
+            outFile.setWritable(false, false)
+            outFile.setWritable(true, true)
             outFile.absolutePath
         } catch (_: Exception) {
             null

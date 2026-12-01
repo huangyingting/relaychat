@@ -512,6 +512,20 @@ impl CallSubsystem {
             .ok_or(EngineError::InvalidRequest)
     }
 
+    pub fn active_call_ids_for_conversation(&self, conversation_id: &str) -> Vec<String> {
+        let Ok(guard) = self.calls.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|s| {
+                s.view.conversation_id == conversation_id
+                    && !matches!(s.view.state.as_str(), "ended" | "rejected" | "busy")
+            })
+            .map(|s| s.view.call_id.clone())
+            .collect()
+    }
+
     /// Builds an E2EE call signaling payload (`invite` / `ringing` / `accept` / `reject` / `busy` / `hangup` / `rekey`)
     /// to be delivered inside NIP-17 Gift Wrap, OpenMLS `kind 445`, or Mesh Noise ciphertext.
     pub fn build_call_signal(
@@ -530,7 +544,7 @@ impl CallSubsystem {
             conversation_id: st.view.conversation_id.clone(),
             video: st.view.camera_enabled,
             sfu_url: st.view.sfu_url.clone(),
-            invitation_capability: if action == "invite" {
+            invitation_capability: if include_secret {
                 st.view.invitation_capability.clone()
             } else {
                 None
@@ -601,6 +615,9 @@ impl CallSubsystem {
                 let st = guard
                     .get_mut(&signal.call_id)
                     .ok_or(EngineError::InvalidRequest)?;
+                if st.view.conversation_id != conv_id {
+                    return Err(EngineError::InvalidRequest);
+                }
                 if st.view.state == "dialing" {
                     st.view.state = "ringing".into();
                 }
@@ -610,11 +627,19 @@ impl CallSubsystem {
                 let st = guard
                     .get_mut(&signal.call_id)
                     .ok_or(EngineError::InvalidRequest)?;
+                if st.view.conversation_id != conv_id {
+                    return Err(EngineError::InvalidRequest);
+                }
                 st.view.state = "connected".into();
                 st.view.revision = st.view.revision.max(signal.revision);
                 Ok(st.view.clone())
             }
             "reject" | "busy" | "hangup" => {
+                if let Some(existing) = guard.get(&signal.call_id)
+                    && existing.view.conversation_id != conv_id
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
                 if let Some(mut st) = guard.remove(&signal.call_id) {
                     st.view.state = match signal.action.as_str() {
                         "reject" => "rejected".into(),
@@ -644,17 +669,28 @@ impl CallSubsystem {
                 let st = guard
                     .get_mut(&signal.call_id)
                     .ok_or(EngineError::InvalidRequest)?;
-                if let Some(ref sec_b64) = signal.media_secret_b64 {
-                    let decoded = BASE64_STD
-                        .decode(sec_b64.trim())
-                        .map_err(|_| EngineError::InvalidRequest)?;
-                    if decoded.len() != 32 {
-                        return Err(EngineError::InvalidRequest);
-                    }
-                    st.media_secret.copy_from_slice(&decoded);
-                    st.view.key_epoch = signal.key_epoch.max(st.view.key_epoch + 1);
-                    st.view.revision = signal.revision.max(st.view.revision);
-                    st.view.key_fingerprint = sha256_hex(&st.media_secret);
+                if st.view.conversation_id != conv_id {
+                    return Err(EngineError::InvalidRequest);
+                }
+                if signal.key_epoch <= st.view.key_epoch {
+                    return Err(EngineError::IdempotencyConflict);
+                }
+                let sec_b64 = signal
+                    .media_secret_b64
+                    .as_deref()
+                    .ok_or(EngineError::InvalidRequest)?;
+                let decoded = BASE64_STD
+                    .decode(sec_b64.trim())
+                    .map_err(|_| EngineError::InvalidRequest)?;
+                if decoded.len() != 32 {
+                    return Err(EngineError::InvalidRequest);
+                }
+                st.media_secret.copy_from_slice(&decoded);
+                st.view.key_epoch = signal.key_epoch;
+                st.view.revision = signal.revision.max(st.view.revision);
+                st.view.key_fingerprint = sha256_hex(&st.media_secret);
+                if let Some(ref cap) = signal.invitation_capability {
+                    st.view.invitation_capability = Some(cap.clone());
                 }
                 Ok(st.view.clone())
             }
@@ -802,7 +838,7 @@ impl CallSubsystem {
         let next = derive_subkey(&st.media_secret, b"relaychat-media-ratchet-v1")?;
         st.media_secret.copy_from_slice(next.as_ref());
         st.view.revision = new_rev;
-        st.view.key_epoch += 1;
+        st.view.key_epoch = next_epoch;
         st.view.key_fingerprint = sha256_hex(&st.media_secret);
         if let Some(cap) = new_cap {
             st.view.invitation_capability = Some(cap);

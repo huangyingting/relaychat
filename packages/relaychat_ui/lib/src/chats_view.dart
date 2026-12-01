@@ -384,6 +384,215 @@ class _ChatsViewState extends State<ChatsView> {
     }
   }
 
+  Future<void> _openCallMembersDialog(CallSessionView call) async {
+    final ctrl = widget.store.controller;
+    final addPeerCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => ListenableBuilder(
+        listenable: widget.store,
+        builder: (ctx, _) {
+          final latest = ctrl.activeCall ?? call;
+          return AlertDialog(
+            key: const Key('call-members-dialog'),
+            title: Text('通话参与者与媒体密钥轮换 · Epoch #${latest.keyEpoch}'),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final p in latest.participants)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.person_outline),
+                        title: Text(
+                          p,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: p == ctrl.activeAccount?.primaryExternalId
+                            ? const Chip(label: Text('本机'))
+                            : IconButton(
+                                tooltip: '移出通话并立即轮换媒体密钥',
+                                icon: const Icon(Icons.person_remove_outlined),
+                                onPressed: ctrl.busy
+                                    ? null
+                                    : () => ctrl.updateActiveCallParticipants(
+                                        removeParticipants: [p],
+                                      ),
+                              ),
+                      ),
+                    const Divider(height: 16),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('call-add-member-input'),
+                            controller: addPeerCtrl,
+                            decoration: const InputDecoration(
+                              labelText: '邀请新参与者 (64位公钥/指纹)',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          key: const Key('call-add-member-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  final v = addPeerCtrl.text.trim();
+                                  if (v.isEmpty) return;
+                                  addPeerCtrl.clear();
+                                  await ctrl.updateActiveCallParticipants(
+                                    addParticipants: [v],
+                                  );
+                                },
+                          child: const Text('添加并轮换'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('关闭'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    addPeerCtrl.dispose();
+  }
+
+  Future<void> _openShareCrossPlaneDialog(MessageItem msg) async {
+    final ctrl = widget.store.controller;
+    final candidates = ctrl.allConversations
+        .where((c) => !c.archived)
+        .toList(growable: false);
+    if (candidates.isEmpty) return;
+    var targetId = candidates
+            .where((c) => c.conversationId != msg.conversationId)
+            .firstOrNull
+            ?.conversationId ??
+        candidates.first.conversationId;
+    var confirmedAudience = false;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final targetConv = candidates.firstWhere(
+            (c) => c.conversationId == targetId,
+          );
+          final isCrossPlane = targetConv.plane != msg.plane;
+          final isPublicTarget = targetConv.isPublicBroadcast;
+          return AlertDialog(
+            key: const Key('cross-plane-share-dialog'),
+            title: const Text('受控跨会话 / 跨平面消息转发'),
+            content: SizedBox(
+              width: 460,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    DropdownButtonFormField<String>(
+                      key: const Key('share-target-dropdown'),
+                      isExpanded: true,
+                      initialValue: targetId,
+                      decoration: const InputDecoration(
+                        labelText: '目标会话',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: [
+                        for (final c in candidates)
+                          DropdownMenuItem(
+                            value: c.conversationId,
+                            child: Text(
+                              '${c.displayTitle} (${c.protocolBadge})',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) {
+                          setModalState(() {
+                            targetId = v;
+                            confirmedAudience = false;
+                          });
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: isPublicTarget
+                            ? Theme.of(ctx).colorScheme.errorContainer
+                            : Theme.of(ctx).colorScheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        isPublicTarget
+                            ? '⚠️ 安全提醒：目标会话为公开未加密广播频道（${targetConv.protocolBadge}），转发后所有人均可阅读！'
+                            : isCrossPlane
+                            ? '提示：消息将跨平面从 ${msg.plane} 转发至 ${targetConv.protocolBadge}，请核验目标受众与加密策略。'
+                            : '提示：消息将转发至 ${targetConv.displayTitle}（${targetConv.protocolBadge}）。',
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    CheckboxListTile(
+                      key: const Key('share-audience-confirm-checkbox'),
+                      contentPadding: EdgeInsets.zero,
+                      value: confirmedAudience,
+                      title: const Text('我已核实目标会话受众与隐私加密边界'),
+                      onChanged: (v) =>
+                          setModalState(() => confirmedAudience = v ?? false),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                key: const Key('confirm-cross-plane-share-btn'),
+                onPressed: confirmedAudience
+                    ? () => Navigator.pop(ctx, true)
+                    : null,
+                child: const Text('确认转发'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (ok == true && confirmedAudience && mounted) {
+      await ctrl.shareMessageCrossPlane(
+        sourceMessageId: msg.messageId,
+        targetConversationId: targetId,
+        audienceConfirmed: true,
+      );
+    }
+  }
+
   Future<void> _openMlsInspector(ConversationSummary conv) async {
     final ctrl = widget.store.controller;
     final addPeerCtrl = TextEditingController();
@@ -717,32 +926,67 @@ class _ChatsViewState extends State<ChatsView> {
                       final c = convs[idx];
                       final selected =
                           c.conversationId == ctrl.selectedConversationId;
-                      return ListTile(
-                        selected: wide && selected,
-                        leading: CircleAvatar(
-                          child: Icon(switch (c.plane) {
-                            'marmot' => Icons.groups_2_outlined,
-                            'relaymesh' => Icons.radar,
-                            'bitchat' => Icons.bluetooth_audio,
-                            _ =>
-                              c.kind == 'channel'
-                                  ? Icons.tag
-                                  : Icons.lock_outline,
-                          }),
+                      return Semantics(
+                        label:
+                            '会话 ${c.displayTitle}, ${c.protocolBadge}${c.pinned ? ", 已置顶" : ""}${c.muted ? ", 免打扰" : ""}${c.unreadCount > 0 ? ", 未读 ${c.unreadCount} 条" : ""}',
+                        child: ListTile(
+                          key: Key('conv-tile-${c.conversationId}'),
+                          selected: wide && selected,
+                          leading: CircleAvatar(
+                            child: Icon(switch (c.plane) {
+                              'marmot' => Icons.groups_2_outlined,
+                              'relaymesh' => Icons.radar,
+                              'bitchat' => Icons.bluetooth_audio,
+                              _ =>
+                                c.kind == 'channel'
+                                    ? Icons.tag
+                                    : Icons.lock_outline,
+                            }),
+                          ),
+                          title: Row(
+                            children: [
+                              if (c.pinned) ...[
+                                Icon(
+                                  Icons.push_pin,
+                                  key: Key('conv-pinned-icon-${c.conversationId}'),
+                                  size: 15,
+                                  color: Theme.of(ctx).colorScheme.primary,
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  c.archived
+                                      ? '[已归档] ${c.displayTitle}'
+                                      : c.displayTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              if (c.muted) ...[
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.notifications_off_outlined,
+                                  key: Key('conv-muted-icon-${c.conversationId}'),
+                                  size: 15,
+                                  color: Theme.of(ctx).colorScheme.outline,
+                                ),
+                              ],
+                            ],
+                          ),
+                          subtitle: Text(
+                            c.protocolBadge,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: c.unreadCount > 0
+                              ? Badge.count(
+                                  key: Key('conv-unread-badge-${c.conversationId}'),
+                                  count: c.unreadCount,
+                                )
+                              : null,
+                          onTap: () => ctrl.selectConversation(c.conversationId),
                         ),
-                        title: Text(
-                          c.archived
-                              ? '[已归档] ${c.displayTitle}'
-                              : c.displayTitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          c.protocolBadge,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        onTap: () => ctrl.selectConversation(c.conversationId),
                       );
                     },
                   ),
@@ -867,6 +1111,16 @@ class _ChatsViewState extends State<ChatsView> {
                         );
                       case 'join_call':
                         await _openJoinCallDialog(conv.conversationId);
+                      case 'pin':
+                        await ctrl.pinConversation(
+                          conv.conversationId,
+                          pinned: !conv.pinned,
+                        );
+                      case 'mute':
+                        await ctrl.muteConversation(
+                          conv.conversationId,
+                          muted: !conv.muted,
+                        );
                       case 'flush_outbox':
                         await ctrl.flushPendingOutbox();
                       case 'archive':
@@ -889,6 +1143,16 @@ class _ChatsViewState extends State<ChatsView> {
                         value: 'join_call',
                         child: Text('使用邀请令牌加入通话'),
                       ),
+                    PopupMenuItem(
+                      key: const Key('conv-pin-item'),
+                      value: 'pin',
+                      child: Text(conv.pinned ? '取消置顶会话' : '置顶此会话'),
+                    ),
+                    PopupMenuItem(
+                      key: const Key('conv-mute-item'),
+                      value: 'mute',
+                      child: Text(conv.muted ? '关闭免打扰' : '开启免打扰'),
+                    ),
                     const PopupMenuItem(
                       key: Key('conv-flush-outbox-item'),
                       value: 'flush_outbox',
@@ -1154,6 +1418,12 @@ class _ChatsViewState extends State<ChatsView> {
                   label: const Text('棘轮轮换媒体密钥'),
                   onPressed: () => ctrl.rotateCallMediaKeys(call.callId),
                 ),
+                ActionChip(
+                  key: const Key('call-manage-members-chip'),
+                  avatar: const Icon(Icons.group_add_outlined, size: 16),
+                  label: Text('成员轮换 (${call.participants.length})'),
+                  onPressed: () => _openCallMembersDialog(call),
+                ),
                 if (ctrl.selectedConversation?.plane == 'relaymesh')
                   ActionChip(
                     key: const Key('send-mesh-call-frame-btn'),
@@ -1202,10 +1472,11 @@ class _ChatsViewState extends State<ChatsView> {
             msg.deliveryState == 'failed');
     final statusBadge = outgoing
         ? switch (msg.deliveryState) {
-            'read' => '✓✓ 已读 · 状态: read',
-            'delivered' || 'carried' => '✓✓ 已送达 · 状态: ${msg.deliveryState}',
-            'accepted' => '✓ 状态: accepted',
-            _ => '状态: ${msg.deliveryState}',
+            'read' => '✓✓ 已读 · 状态: read (${msg.honestDeliveryLabel})',
+            'delivered' || 'carried' =>
+              '✓✓ 已送达 · 状态: ${msg.deliveryState} (${msg.honestDeliveryLabel})',
+            'accepted' => '✓ 状态: accepted · ${msg.honestDeliveryLabel}',
+            _ => '状态: ${msg.deliveryState} · ${msg.honestDeliveryLabel}',
           }
         : '状态: ${msg.deliveryState}';
     return Align(
@@ -1258,6 +1529,8 @@ class _ChatsViewState extends State<ChatsView> {
                             case 'edit':
                               ctrl.setEditingMessage(msg);
                               _composerCtrl.text = msg.decryptedBody ?? '';
+                            case 'share':
+                              _openShareCrossPlaneDialog(msg);
                             case 'redact':
                               ctrl.redactMessage(msg.messageId);
                           }
@@ -1274,6 +1547,11 @@ class _ChatsViewState extends State<ChatsView> {
                           const PopupMenuItem(
                             value: 'react_fire',
                             child: Text('回应 🔥'),
+                          ),
+                          PopupMenuItem(
+                            key: Key('msg-share-${msg.messageId}'),
+                            value: 'share',
+                            child: const Text('跨平面受控转发…'),
                           ),
                           if (outgoing) ...const [
                             PopupMenuItem(value: 'edit', child: Text('编辑消息')),

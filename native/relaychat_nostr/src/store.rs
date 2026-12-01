@@ -179,9 +179,42 @@ pub struct ConversationView {
     pub encryption_enabled: bool,
     pub title: String,
     pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub unread_count: u32,
     pub last_activity_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mls_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ConversationMetaState {
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    muted: bool,
+    #[serde(default)]
+    last_read_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityBindingViewDto {
+    pub binding_id: String,
+    pub peer_id: String,
+    pub peer_plane: String,
+    pub peer_external_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_name: Option<String>,
+    pub linked_plane: String,
+    pub linked_identity: String,
+    pub proof_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consented_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1548,6 +1581,19 @@ impl ClientStore {
             .unwrap_or_else(|_| external_id.to_owned()),
             None => external_id.to_owned(),
         };
+        let meta_key = format!("conv_meta:{conversation_id}");
+        let meta = conn
+            .query_row(
+                "SELECT value_cipher FROM settings WHERE account_id = ?1 AND name = ?2",
+                params![account_id, meta_key],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|blob| decrypt_field(&pk, account_id, "settings", &meta_key, &blob).ok())
+            .and_then(|raw| serde_json::from_slice::<ConversationMetaState>(&raw).ok())
+            .unwrap_or_default();
         Ok(ConversationView {
             conversation_id,
             plane: plane.to_owned(),
@@ -1558,9 +1604,77 @@ impl ClientStore {
             encryption_enabled: encryption_enabled != 0,
             title: decoded_title,
             archived,
+            pinned: meta.pinned,
+            muted: meta.muted,
+            unread_count: 0,
             last_activity_ms,
             mls_epoch,
         })
+    }
+
+    fn load_conversation_meta_inner(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+    ) -> Result<ConversationMetaState, EngineError> {
+        let key = format!("conv_meta:{conversation_id}");
+        Ok(self
+            .get_setting(account_id, &key)?
+            .and_then(|raw| serde_json::from_str::<ConversationMetaState>(&raw).ok())
+            .unwrap_or_default())
+    }
+
+    fn save_conversation_meta_inner(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        meta: &ConversationMetaState,
+    ) -> Result<(), EngineError> {
+        let key = format!("conv_meta:{conversation_id}");
+        let json_str = serde_json::to_string(meta).map_err(|_| EngineError::CryptoFailure)?;
+        self.put_setting(account_id, &key, &json_str)?;
+        Ok(())
+    }
+
+    pub fn set_conversation_pinned(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        pinned: bool,
+    ) -> Result<ConversationView, EngineError> {
+        let _ = self.get_conversation(account_id, conversation_id)?;
+        let mut meta = self.load_conversation_meta_inner(account_id, conversation_id)?;
+        meta.pinned = pinned;
+        self.save_conversation_meta_inner(account_id, conversation_id, &meta)?;
+        self.get_conversation(account_id, conversation_id)
+    }
+
+    pub fn set_conversation_muted(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        muted: bool,
+    ) -> Result<ConversationView, EngineError> {
+        let _ = self.get_conversation(account_id, conversation_id)?;
+        let mut meta = self.load_conversation_meta_inner(account_id, conversation_id)?;
+        meta.muted = muted;
+        self.save_conversation_meta_inner(account_id, conversation_id, &meta)?;
+        self.get_conversation(account_id, conversation_id)
+    }
+
+    pub fn mark_conversation_read_up_to(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        read_at_ms: u64,
+    ) -> Result<(), EngineError> {
+        let mut meta = self.load_conversation_meta_inner(account_id, conversation_id)?;
+        let next_ts = read_at_ms.max(now_ms()).max(meta.last_read_ms);
+        if next_ts != meta.last_read_ms {
+            meta.last_read_ms = next_ts;
+            self.save_conversation_meta_inner(account_id, conversation_id, &meta)?;
+        }
+        Ok(())
     }
 
     pub fn get_conversation(
@@ -1636,6 +1750,10 @@ impl ClientStore {
             if deleted == 0 {
                 return Err(EngineError::InvalidRequest);
             }
+            let _ = conn.execute(
+                "DELETE FROM settings WHERE account_id = ?1 AND name = ?2",
+                params![account_id, format!("conv_meta:{conversation_id}")],
+            );
             paths
         };
         for p in cache_paths {
@@ -1649,9 +1767,30 @@ impl ClientStore {
         account_id: &str,
         include_archived: bool,
     ) -> Result<Vec<ConversationView>, EngineError> {
+        let acct = self.get_account(account_id)?;
+        let my_nostr = acct.nostr_public_key.unwrap_or_default();
+        let my_mesh = acct.mesh_fingerprint;
         let secrets = self.load_account_secrets(account_id)?;
         let pk = secrets.projection_key()?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+
+        let mut meta_map: std::collections::HashMap<String, ConversationMetaState> =
+            std::collections::HashMap::new();
+        if let Ok(mut mstmt) = conn.prepare(
+            "SELECT name, value_cipher FROM settings WHERE account_id = ?1 AND name LIKE 'conv_meta:%'",
+        ) && let Ok(mrows) = mstmt.query_map(params![account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        }) {
+            for mr in mrows.flatten() {
+                if let Some(cid) = mr.0.strip_prefix("conv_meta:")
+                    && let Ok(raw) = decrypt_field(&pk, account_id, "settings", &mr.0, &mr.1)
+                    && let Ok(parsed) = serde_json::from_slice::<ConversationMetaState>(&raw)
+                {
+                    meta_map.insert(cid.to_owned(), parsed);
+                }
+            }
+        }
+
         let mut stmt = conn
             .prepare(
                 "SELECT c.conversation_id, c.plane, c.external_id, c.crypto_suite, c.kind, c.privacy,
@@ -1695,6 +1834,40 @@ impl ClientStore {
                 .unwrap_or_else(|_| ext.clone()),
                 None => ext.clone(),
             };
+            let meta = meta_map.get(&cid).cloned().unwrap_or_default();
+            let my_self_id = if matches!(plane.as_str(), "relaymesh" | "bitchat") {
+                my_mesh.as_str()
+            } else {
+                my_nostr.as_str()
+            };
+            let unread_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM messages m
+                     WHERE m.account_id = ?1
+                       AND m.conversation_id = ?2
+                       AND m.content_state = 'available'
+                       AND m.created_at_ms > ?3
+                       AND m.sender_external_id != ?4
+                       AND m.sender_external_id != ?5
+                       AND NOT EXISTS (
+                           SELECT 1 FROM receipts r
+                           WHERE r.account_id = m.account_id
+                             AND r.message_id = m.message_id
+                             AND r.peer_external_id = ?6
+                             AND r.kind = 'read'
+                       )",
+                    params![
+                        account_id,
+                        cid,
+                        meta.last_read_ms as i64,
+                        my_nostr,
+                        my_mesh,
+                        my_self_id,
+                    ],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
             out.push(ConversationView {
                 conversation_id: cid,
                 plane,
@@ -1705,10 +1878,19 @@ impl ClientStore {
                 encryption_enabled: enc != 0,
                 title,
                 archived: arch != 0,
+                pinned: meta.pinned,
+                muted: meta.muted,
+                unread_count: unread_count.max(0) as u32,
                 last_activity_ms: last_ms as u64,
                 mls_epoch: epoch.map(|e| e as u64),
             });
         }
+        out.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
         Ok(out)
     }
 
@@ -2191,11 +2373,9 @@ impl ClientStore {
         let Some(cur) = current else {
             return Ok(());
         };
-        let effective = if rank(&cur) > rank(next_state) && rank(&cur) >= 4 {
-            cur.as_str()
-        } else {
-            next_state
-        };
+        let keep_current = (cur == "expired" && rank(next_state) < 5)
+            || (rank(&cur) >= 3 && rank(&cur) > rank(next_state) && next_state != "expired");
+        let effective = if keep_current { cur.as_str() } else { next_state };
         conn.execute(
             "UPDATE messages
              SET delivery_state = ?1,
@@ -2865,6 +3045,28 @@ impl ClientStore {
         })
     }
 
+    pub fn update_outbox_payload_json(
+        &self,
+        account_id: &str,
+        operation_id: &str,
+        payload_json: &str,
+        provider_operation_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let cipher = encrypt_field(&pk, account_id, "outbox", operation_id, payload_json.as_bytes())?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "UPDATE outbox
+             SET payload_cipher = ?1,
+                 provider_operation_id = COALESCE(provider_operation_id, ?2)
+             WHERE account_id = ?3 AND operation_id = ?4",
+            params![cipher, provider_operation_id, account_id, operation_id],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
     pub fn record_outbox_attempt(
         &self,
         account_id: &str,
@@ -2875,8 +3077,8 @@ impl ClientStore {
         error_code: Option<&str>,
     ) -> Result<(), EngineError> {
         let norm_state = match next_state {
-            "queued" | "sending" | "accepted" | "carried" | "uncertain" | "failed" | "expired"
-            | "cancelled" => next_state,
+            "queued" | "sending" | "accepted" | "carried" | "delivered" | "read" | "uncertain"
+            | "failed" | "expired" => next_state,
             _ => "uncertain",
         };
         let norm_outcome = match outcome {
@@ -3013,6 +3215,100 @@ impl ClientStore {
         )
         .map_err(|_| EngineError::InvalidRequest)?;
         Ok(binding_id)
+    }
+
+    pub fn list_identity_bindings(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<IdentityBindingViewDto>, EngineError> {
+        let now = now_ms() as i64;
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.binding_id, b.peer_id, p.plane, p.external_id, p.name_cipher,
+                        b.linked_plane, b.linked_identity_cipher, b.proof_kind,
+                        b.consented_at_ms, b.expires_at_ms
+                 FROM identity_bindings b
+                 JOIN peers p ON p.account_id = b.account_id AND p.peer_id = b.peer_id
+                 WHERE b.account_id = ?1
+                   AND (b.expires_at_ms IS NULL OR b.expires_at_ms > ?2)
+                 ORDER BY COALESCE(b.consented_at_ms, 0) DESC, b.binding_id ASC",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                binding_id,
+                peer_id,
+                peer_plane,
+                peer_ext,
+                name_blob,
+                linked_plane,
+                linked_blob,
+                proof_kind,
+                consented,
+                expires,
+            ) = row.map_err(|_| EngineError::CryptoFailure)?;
+            let linked_identity = String::from_utf8(decrypt_field(
+                &pk,
+                account_id,
+                "identity_bindings",
+                &binding_id,
+                &linked_blob,
+            )?)
+            .map_err(|_| EngineError::CryptoFailure)?;
+            let peer_name = name_blob.and_then(|b| {
+                decrypt_field(&pk, account_id, "peers", &peer_id, &b)
+                    .ok()
+                    .and_then(|raw| String::from_utf8(raw).ok())
+            });
+            out.push(IdentityBindingViewDto {
+                binding_id,
+                peer_id,
+                peer_plane,
+                peer_external_id: peer_ext,
+                peer_name,
+                linked_plane,
+                linked_identity,
+                proof_kind,
+                consented_at_ms: consented.map(|v| v as u64),
+                expires_at_ms: expires.map(|v| v as u64),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_identity_binding(
+        &self,
+        account_id: &str,
+        binding_id: &str,
+    ) -> Result<bool, EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM identity_bindings WHERE account_id = ?1 AND binding_id = ?2",
+                params![account_id, binding_id],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(deleted > 0)
     }
 
     pub fn mark_mesh_seen(
@@ -3157,6 +3453,11 @@ impl ClientStore {
                 }
                 if let Ok(raw) = decrypt_field(&pk, account_id, "attachments", &aid, &desc_blob)
                     && let Ok(desc) = serde_json::from_slice::<AttachmentDescriptor>(&raw)
+                    && desc.ciphertext_sha256.len() == 64
+                    && desc
+                        .ciphertext_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
                 {
                     let staging = self
                         .data_dir
@@ -3177,6 +3478,11 @@ impl ClientStore {
             "UPDATE outbox SET state = 'expired'
              WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2
                AND state IN ('queued', 'sending', 'carried', 'uncertain')",
+            params![account_id, now],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        conn.execute(
+            "DELETE FROM identity_bindings WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
             params![account_id, now],
         )
         .map_err(|_| EngineError::CryptoFailure)?;

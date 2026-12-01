@@ -127,15 +127,14 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
     COMPONENT Runtime)
 endif()
 
-# Bundle Rust native multi-plane engine (librelaychat_nostr.so) into lib/ when built.
+# Bundle Rust native multi-plane engine (librelaychat_nostr.so) into lib/ at install time
+# so rebuilds of native/relaychat_nostr are always picked up without re-running CMake configure.
 set(RELAYCHAT_RUST_RELEASE_SO "${CMAKE_CURRENT_SOURCE_DIR}/../../../native/relaychat_nostr/target/release/librelaychat_nostr.so")
 set(RELAYCHAT_RUST_DEBUG_SO "${CMAKE_CURRENT_SOURCE_DIR}/../../../native/relaychat_nostr/target/debug/librelaychat_nostr.so")
-if(EXISTS "${RELAYCHAT_RUST_RELEASE_SO}")
-  install(FILES "${RELAYCHAT_RUST_RELEASE_SO}"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
-elseif(EXISTS "${RELAYCHAT_RUST_DEBUG_SO}")
-  install(FILES "${RELAYCHAT_RUST_DEBUG_SO}"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
-endif()
+install(CODE "
+  if(EXISTS \"${RELAYCHAT_RUST_RELEASE_SO}\")
+    file(INSTALL DESTINATION \"${INSTALL_BUNDLE_LIB_DIR}\" TYPE SHARED_LIBRARY FILES \"${RELAYCHAT_RUST_RELEASE_SO}\")
+  elseif(EXISTS \"${RELAYCHAT_RUST_DEBUG_SO}\")
+    file(INSTALL DESTINATION \"${INSTALL_BUNDLE_LIB_DIR}\" TYPE SHARED_LIBRARY FILES \"${RELAYCHAT_RUST_DEBUG_SO}\")
+  endif()
+" COMPONENT Runtime)

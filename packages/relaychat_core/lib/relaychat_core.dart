@@ -16,6 +16,8 @@ enum MessagingFailure {
   payloadTooLarge,
   invalidRelay,
   idempotencyConflict,
+  permissionRequired,
+  identityChanged,
   nativeUnavailable,
   resourceLimit,
   protocolFailure,
@@ -51,6 +53,10 @@ class MessagingException implements Exception {
           'Use wss:// relay URLs, or ws:// with a loopback IP for local testing.',
         MessagingFailure.idempotencyConflict =>
           'Client message ID already exists with different parameters.',
+        MessagingFailure.permissionRequired =>
+          'Explicit user audience confirmation is required before sharing across planes.',
+        MessagingFailure.identityChanged =>
+          'Peer cryptographic identity changed; re-verify QR before continuing.',
         MessagingFailure.nativeUnavailable =>
           'The native engine could not be loaded. Build it and check the library path.',
         MessagingFailure.resourceLimit =>

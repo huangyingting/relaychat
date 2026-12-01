@@ -344,7 +344,7 @@ struct MeshRuntimeState {
     mode: String,
     bluetooth_state: String,
     reassembly: HashMap<(u16, u32), ReassemblySlot>,
-    bitchat_fragments: HashMap<(String, [u8; 8]), ReassemblySlot>,
+    bitchat_fragments: HashMap<(String, [u8; 8], [u8; 8]), ReassemblySlot>,
     sessions: HashMap<(String, String), PeerNoiseState>,
     bitchat_sessions: HashMap<(String, [u8; 8]), PeerNoiseState>,
     bitchat_pending: BitchatPendingQueue,
@@ -429,6 +429,9 @@ impl MeshSubsystem {
                 }
                 return Ok(Some(chunk.to_vec()));
             }
+            if chunk.len() > 1024 {
+                return Err(EngineError::PayloadTooLarge);
+            }
             let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
             let now = now_ms();
             guard
@@ -449,6 +452,15 @@ impl MeshSubsystem {
                         .map(|(k, _)| *k)
                 {
                     guard.reassembly.remove(&oldest_key);
+                }
+                if guard.reassembly.len() >= 256
+                    && let Some(oldest_global) = guard
+                        .reassembly
+                        .iter()
+                        .min_by_key(|(_, s)| s.started_at_ms)
+                        .map(|(k, _)| *k)
+                {
+                    guard.reassembly.remove(&oldest_global);
                 }
             }
             let slot = guard
@@ -1808,13 +1820,17 @@ impl MeshSubsystem {
         let (mut env, cbor_slice) =
             if packet.len() >= RELAYMESH_BINARY_HEADER_LEN && &packet[0..4] == RELAYMESH_MAGIC {
                 let (hdr, inner_cbor) = Rcm1BinaryHeader::decode_with_payload(packet)?;
+                if hdr.expires_at_ms > 0 && hdr.expires_at_ms < now_ms() {
+                    return Ok(MeshIngestOutcome::DuplicateOrIgnored);
+                }
                 let mut decoded: MeshWireEnvelope =
                     ciborium::from_reader(inner_cbor).map_err(|_| EngineError::InvalidRequest)?;
-                decoded.hop_ttl = hdr.hops_remaining;
+                decoded.hop_ttl = hdr.hops_remaining.min(MAX_MESH_HOPS);
                 (decoded, inner_cbor)
             } else {
-                let decoded: MeshWireEnvelope =
+                let mut decoded: MeshWireEnvelope =
                     ciborium::from_reader(packet).map_err(|_| EngineError::InvalidRequest)?;
+                decoded.hop_ttl = decoded.hop_ttl.min(MAX_MESH_HOPS);
                 (decoded, packet)
             };
         let _ = cbor_slice;
@@ -2574,6 +2590,7 @@ impl MeshSubsystem {
         if pkt.sender_id == our_sender_id {
             return Ok(MeshIngestOutcome::DuplicateOrIgnored);
         }
+        pkt.ttl = pkt.ttl.min(MAX_MESH_HOPS);
 
         let env_id = sha256_hex(&pkt.to_binary_for_signing()?);
         let sender_route_hex = hex::encode(pkt.sender_id);
@@ -2614,15 +2631,45 @@ impl MeshSubsystem {
         if pkt.msg_type == BITCHAT_TYPE_FRAGMENT {
             let frag_raw = pkt.decompressed_payload()?;
             let frag = BitchatFragmentFrame::decode(&frag_raw)?;
+            if frag.chunk.len() > 1024 {
+                return Err(EngineError::PayloadTooLarge);
+            }
+            let frag_key = (account_id.to_owned(), pkt.sender_id, frag.fragment_id);
             let completed_bytes = {
                 let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
                 let now = now_ms();
                 guard
                     .bitchat_fragments
                     .retain(|_, s| now.saturating_sub(s.started_at_ms) < 30_000);
+                if !guard.bitchat_fragments.contains_key(&frag_key) {
+                    let active_for_sender = guard
+                        .bitchat_fragments
+                        .keys()
+                        .filter(|(acc, sid, _)| acc == account_id && *sid == pkt.sender_id)
+                        .count();
+                    if active_for_sender >= MAX_STREAMS_PER_SOURCE
+                        && let Some(oldest_k) = guard
+                            .bitchat_fragments
+                            .iter()
+                            .filter(|((acc, sid, _), _)| acc == account_id && *sid == pkt.sender_id)
+                            .min_by_key(|(_, s)| s.started_at_ms)
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.bitchat_fragments.remove(&oldest_k);
+                    }
+                    if guard.bitchat_fragments.len() >= 256
+                        && let Some(oldest_global) = guard
+                            .bitchat_fragments
+                            .iter()
+                            .min_by_key(|(_, s)| s.started_at_ms)
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.bitchat_fragments.remove(&oldest_global);
+                    }
+                }
                 let slot = guard
                     .bitchat_fragments
-                    .entry((account_id.to_owned(), frag.fragment_id))
+                    .entry(frag_key.clone())
                     .or_insert_with(|| ReassemblySlot {
                         total_chunks: frag.total,
                         chunks: HashMap::new(),
@@ -2633,10 +2680,7 @@ impl MeshSubsystem {
                 }
                 slot.chunks.insert(frag.index, frag.chunk);
                 if slot.chunks.len() == usize::from(frag.total) {
-                    let done = guard
-                        .bitchat_fragments
-                        .remove(&(account_id.to_owned(), frag.fragment_id))
-                        .unwrap();
+                    let done = guard.bitchat_fragments.remove(&frag_key).unwrap();
                     let mut joined = Vec::new();
                     for idx in 0..frag.total {
                         let part = done.chunks.get(&idx).ok_or(EngineError::InvalidRequest)?;
@@ -2702,6 +2746,9 @@ impl MeshSubsystem {
                             .is_some_and(|f| f.starts_with(&sender_route_hex))
                     });
                 let sender_fp = if let Some(ref p) = known_peer {
+                    if p.trust == "changed" {
+                        return Err(EngineError::IdentityChanged);
+                    }
                     if let Some(sign_pk) = parse_bitchat_peer_sign_pub(&p.external_id) {
                         pkt.verify_signature(&sign_pk)?;
                     }
@@ -3126,9 +3173,15 @@ fn persist_mesh_inline_attachment(
                 '_'
             }
         })
+        .take(64)
         .collect();
     let cached_plain_path = cache_dir.join(format!("{}_{}", &inline.sha256_hex[..16], safe_name));
     fs::write(&cached_plain_path, raw_bytes).map_err(|_| EngineError::CryptoFailure)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&cached_plain_path, fs::Permissions::from_mode(0o600));
+    }
     let cache_str = cached_plain_path.to_string_lossy().into_owned();
     let (duration_ms, waveform) = if inline.mime_type.starts_with("audio/") {
         crate::media::extract_wav_metadata(raw_bytes)

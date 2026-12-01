@@ -5,6 +5,7 @@ import UIKit
 @objc class AppDelegate: FlutterAppDelegate {
     private var blePlugin: RelayMeshBlePlugin?
     private var hostPlugin: RelayChatHostPlugin?
+    private var privacyBlurView: UIVisualEffectView?
 
     override func application(
         _ application: UIApplication,
@@ -20,5 +21,22 @@ import UIKit
             )
         }
         return ok
+    }
+
+    override func applicationWillResignActive(_ application: UIApplication) {
+        if privacyBlurView == nil, let win = window {
+            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+            blur.frame = win.bounds
+            blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            win.addSubview(blur)
+            privacyBlurView = blur
+        }
+        super.applicationWillResignActive(application)
+    }
+
+    override func applicationDidBecomeActive(_ application: UIApplication) {
+        privacyBlurView?.removeFromSuperview()
+        privacyBlurView = nil
+        super.applicationDidBecomeActive(application)
     }
 }

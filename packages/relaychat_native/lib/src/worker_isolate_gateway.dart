@@ -387,6 +387,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         'delivery_unknown' => MessagingFailure.deliveryUnknown,
         'idempotency_conflict' => MessagingFailure.idempotencyConflict,
         'session_closed' => MessagingFailure.sessionChanged,
+        'permission_required' => MessagingFailure.permissionRequired,
+        'identity_changed' => MessagingFailure.identityChanged,
         'resource_limit' => MessagingFailure.resourceLimit,
         _ => MessagingFailure.protocolFailure,
       };
@@ -1662,6 +1664,87 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       if (reason != null && reason.isNotEmpty) 'reason': reason,
     }) as Map<String, dynamic>;
     return map;
+  }
+
+  // === v5 Capabilities: Pin/Mute, Identity Binding Revocation & Cross-Plane Share Guard ===
+  @override
+  Future<ConversationSummary> setConversationPinned({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool pinned,
+  }) async {
+    final map = await _invoke('conversations_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'conversation_id': conversationId,
+      'pinned': pinned,
+    }) as Map<String, dynamic>;
+    return ConversationSummary.fromJson(map);
+  }
+
+  @override
+  Future<ConversationSummary> setConversationMuted({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool muted,
+  }) async {
+    final map = await _invoke('conversations_mute', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'conversation_id': conversationId,
+      'muted': muted,
+    }) as Map<String, dynamic>;
+    return ConversationSummary.fromJson(map);
+  }
+
+  @override
+  Future<List<IdentityBindingSummary>> listIdentityBindings({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final list = await _invoke('mesh_list_bindings', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as List<dynamic>;
+    return list
+        .map((e) => IdentityBindingSummary.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false);
+  }
+
+  @override
+  Future<bool> revokeIdentityBinding({
+    required String accountId,
+    required int sessionGeneration,
+    required String bindingId,
+  }) async {
+    final map = await _invoke('mesh_revoke_binding', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'binding_id': bindingId,
+    }) as Map<String, dynamic>;
+    return map['revoked'] as bool? ?? false;
+  }
+
+  @override
+  Future<OperationReceipt> shareMessageCrossPlane({
+    required String accountId,
+    required int sessionGeneration,
+    required String sourceMessageId,
+    required String targetConversationId,
+    required String clientId,
+    required bool audienceConfirmed,
+  }) async {
+    final map = await _invoke('messages_share_cross_plane', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'source_message_id': sourceMessageId,
+      'target_conversation_id': targetConversationId,
+      'client_id': clientId,
+      'audience_confirmed': audienceConfirmed,
+    }) as Map<String, dynamic>;
+    return OperationReceipt.fromJson(map);
   }
 
   @override

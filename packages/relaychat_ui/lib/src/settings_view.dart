@@ -36,6 +36,7 @@ class _SettingsViewState extends State<SettingsView> {
   final _profileAboutCtrl = TextEditingController();
   final _pairAcceptCtrl = TextEditingController();
   final _pushTokenCtrl = TextEditingController();
+  bool _screenPrivacyEnabled = true;
   String? _loadedForAccountId;
 
   @override
@@ -390,6 +391,11 @@ class _SettingsViewState extends State<SettingsView> {
                                     if (v.isEmpty) return;
                                     _pinCtrl.clear();
                                     await ctrl.clearPinCode(v);
+                                    unawaited(
+                                      widget.store.mediaBridge.clearBiometricPin(
+                                        accountId: acct.accountId,
+                                      ),
+                                    );
                                   },
                             child: const Text('解除 PIN'),
                           ),
@@ -403,6 +409,24 @@ class _SettingsViewState extends State<SettingsView> {
                           ),
                         ],
                       ],
+                    ),
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      key: const Key('settings-screen-privacy-switch'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('防截屏与后台应用切换器模糊保护'),
+                      subtitle: const Text(
+                        'Android FLAG_SECURE 截屏阻断 · iOS App Switcher 高斯遮罩 · 后台自动锁库',
+                      ),
+                      value: _screenPrivacyEnabled,
+                      onChanged: (val) {
+                        setState(() => _screenPrivacyEnabled = val);
+                        unawaited(
+                          widget.store.mediaBridge.setScreenPrivacy(
+                            enabled: val,
+                          ),
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -772,9 +796,16 @@ class _SettingsViewState extends State<SettingsView> {
                           ),
                           onPressed: ctrl.busy
                               ? null
-                              : () => ctrl.logoutCurrentAccount(
-                                  eraseLocalData: true,
-                                ),
+                              : () async {
+                                  unawaited(
+                                    widget.store.mediaBridge.clearBiometricPin(
+                                      accountId: acct.accountId,
+                                    ),
+                                  );
+                                  await ctrl.logoutCurrentAccount(
+                                    eraseLocalData: true,
+                                  );
+                                },
                           icon: const Icon(Icons.delete_forever_outlined),
                           label: const Text('彻底擦除本地账户与密文库'),
                         ),

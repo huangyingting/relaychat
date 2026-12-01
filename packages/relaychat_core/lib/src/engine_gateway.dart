@@ -526,5 +526,40 @@ abstract interface class RelayChatEngineGateway {
     String? reason,
   });
 
+  // === v5 Capabilities: Pin/Mute, Identity Binding Revocation & Cross-Plane Share Guard ===
+  Future<ConversationSummary> setConversationPinned({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool pinned,
+  });
+
+  Future<ConversationSummary> setConversationMuted({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required bool muted,
+  });
+
+  Future<List<IdentityBindingSummary>> listIdentityBindings({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<bool> revokeIdentityBinding({
+    required String accountId,
+    required int sessionGeneration,
+    required String bindingId,
+  });
+
+  Future<OperationReceipt> shareMessageCrossPlane({
+    required String accountId,
+    required int sessionGeneration,
+    required String sourceMessageId,
+    required String targetConversationId,
+    required String clientId,
+    required bool audienceConfirmed,
+  });
+
   Future<void> close();
 }

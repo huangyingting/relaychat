@@ -508,15 +508,22 @@ impl RelayChatEngine {
 
         let mut notifications = client.notifications();
 
-        // Subscribe to NIP-59 GiftWraps (`1059`), Marmot group messages (`445`), and NIP-28 public channels (`42`).
-        let _ = client
-            .subscribe(
-                Filter::new()
-                    .pubkey(my_pubkey)
-                    .kind(Kind::GiftWrap)
-                    .limit(200),
-            )
-            .await;
+        // Subscribe to NIP-59 GiftWraps (`1059`) with 2-day (`172800`s) randomized-timestamp overlap,
+        // Marmot group messages (`445`), and NIP-28 public channels (`42`).
+        let mut giftwrap_filter = Filter::new().pubkey(my_pubkey).kind(Kind::GiftWrap).limit(500);
+        if let Ok(Some(raw_sync)) = self.store.get_setting(account_id, "nostr_giftwrap_sync_secs")
+            && let Ok(sync_secs) = raw_sync.trim().parse::<u64>()
+            && sync_secs > 0
+        {
+            giftwrap_filter =
+                giftwrap_filter.since(Timestamp::from_secs(sync_secs.saturating_sub(172_800)));
+        }
+        let _ = client.subscribe(giftwrap_filter).await;
+        let _ = self.store.put_setting(
+            account_id,
+            "nostr_giftwrap_sync_secs",
+            &Timestamp::now().as_secs().to_string(),
+        );
         let _ = client
             .subscribe(
                 Filter::new()
@@ -1080,13 +1087,36 @@ impl RelayChatEngine {
                     new_epoch,
                     members,
                 }) => {
+                    let self_still_member = members.iter().any(|m| m == &my_pubkey_hex);
+                    if !self_still_member {
+                        for cid in self.calls.active_call_ids_for_conversation(&conversation_id) {
+                            if let Ok(ended) = self
+                                .calls
+                                .end_or_leave_call(&self.store, account_id, &cid, false)
+                                .await
+                            {
+                                self.events.emit(
+                                    account_id,
+                                    acct.session_generation,
+                                    "callState",
+                                    json!({"call": &ended, "reason": "marmot_self_removed"}),
+                                );
+                                self.events.emit(
+                                    account_id,
+                                    acct.session_generation,
+                                    "callStateChanged",
+                                    json!({"call": &ended, "reason": "marmot_self_removed"}),
+                                );
+                            }
+                        }
+                    }
                     self.events.emit(
                         account_id,
                         acct.session_generation,
                         "timelineChanged",
                         json!({
                             "conversation_id": conversation_id,
-                            "reason": "marmot_epoch_advanced",
+                            "reason": if self_still_member { "marmot_epoch_advanced" } else { "marmot_removed_from_group" },
                             "epoch": new_epoch,
                             "members": members,
                         }),
@@ -1569,9 +1599,20 @@ impl RelayChatEngine {
                             )
                             .tag(Tag::public_key(pk))
                             .finalize_unsigned(keys.public_key());
-                            let _ = publish_gift_wrap(&client, &keys, pk, rumor).await;
+                            let dm_relays = self
+                                .discover_recipient_dm_relays(account_id, &client, pk, &endpoints)
+                                .await;
+                            if let Ok(wrap) = keys.wrap_nip59_gift(pk, rumor).await {
+                                let _ =
+                                    send_event_to_relays_or_all(&client, &dm_relays, &wrap).await;
+                            }
                         }
                     }
+                }
+                for cid in self.calls.active_call_ids_for_conversation(conversation_id) {
+                    let _ = self
+                        .update_call_membership(account_id, &cid, &added_pks, &[])
+                        .await;
                 }
                 self.events.emit(
                     account_id,
@@ -1593,6 +1634,16 @@ impl RelayChatEngine {
                     let (client, _) = self.ensure_nostr_connected(account_id, &endpoints).await?;
                     let _ =
                         publish_marmot_group_frame(&client, &conv.external_id, commit_b64).await;
+                }
+                for cid in self.calls.active_call_ids_for_conversation(conversation_id) {
+                    let _ = self
+                        .update_call_membership(
+                            account_id,
+                            &cid,
+                            &[],
+                            std::slice::from_ref(&target_pk),
+                        )
+                        .await;
                 }
                 self.events.emit(
                     account_id,
@@ -1618,6 +1669,9 @@ impl RelayChatEngine {
                 );
             }
             "leave" => {
+                for cid in self.calls.active_call_ids_for_conversation(conversation_id) {
+                    let _ = self.end_call(account_id, &cid, false).await;
+                }
                 let (routing_id, leave_b64) =
                     self.mls
                         .leave_group(&self.store, account_id, my_pk, conversation_id)?;
@@ -1738,78 +1792,176 @@ impl RelayChatEngine {
                     });
                 }
                 let (client, keys) = self.ensure_nostr_connected(account_id, &endpoints).await?;
-                let mut tags = vec![
-                    Tag::public_key(peer_pk),
-                    Tag::parse(["client-id", client_id])
-                        .map_err(|_| EngineError::InvalidRequest)?,
-                ];
-                if let Some(r) = reply_to {
-                    let wire_r = self.resolve_wire_target(account_id, r);
-                    tags.push(Tag::parse(["e", &wire_r]).map_err(|_| EngineError::InvalidRequest)?);
+                let peer_dm_relays = self
+                    .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                    .await;
+                let strict_dm_relays = self
+                    .store
+                    .get_setting(account_id, "require_recipient_dm_relays")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == "true");
+                if strict_dm_relays && peer_dm_relays.is_empty() {
+                    self.store.update_message_delivery(
+                        account_id,
+                        &msg.message_id,
+                        "failed",
+                        None,
+                    )?;
+                    self.store.record_outbox_attempt(
+                        account_id,
+                        &outbox.operation_id,
+                        "failed",
+                        "rejected",
+                        None,
+                        Some("recipient_not_ready"),
+                    )?;
+                    return Err(EngineError::RecipientNotReady);
                 }
-                if let Some(exp_ms) = expires_at_ms {
-                    let exp_secs = exp_ms
-                        .div_ceil(1000)
-                        .max(Timestamp::now().as_secs().saturating_add(1));
-                    tags.push(
-                        Tag::parse(["expiration", &exp_secs.to_string()])
+
+                let mut prev_json = serde_json::from_str::<Value>(&outbox.payload_json)
+                    .unwrap_or_else(|_| {
+                        json!({"text": trimmed, "reply_to": reply_to, "expires_at_ms": expires_at_ms})
+                    });
+                let (rumor_id, peer_wrap, self_wrap, mut peer_sent, mut self_sent) = if let (
+                    Some(rid),
+                    Some(pw_json),
+                    Some(sw_json),
+                ) = (
+                    prev_json
+                        .get("rumor_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    prev_json.get("peer_wrap_json").and_then(|v| v.as_str()),
+                    prev_json.get("self_wrap_json").and_then(|v| v.as_str()),
+                )
+                    && let (Ok(pw), Ok(sw)) = (Event::from_json(pw_json), Event::from_json(sw_json))
+                {
+                    let ps = prev_json
+                        .get("peer_sent")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let ss = prev_json
+                        .get("self_sent")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    (rid, pw, sw, ps, ss)
+                } else {
+                    let mut tags = vec![
+                        Tag::public_key(peer_pk),
+                        Tag::parse(["client-id", client_id])
                             .map_err(|_| EngineError::InvalidRequest)?,
-                    );
-                }
-                let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, trimmed)
-                    .tags(tags)
-                    .finalize_unsigned(my_pk);
-                let rumor_id = rumor.id().to_hex();
-                let send_res = publish_gift_wrap(&client, &keys, peer_pk, rumor.clone()).await;
-                match send_res {
-                    Ok(_) => {
-                        let _ = publish_gift_wrap(&client, &keys, my_pk, rumor).await;
-                        self.store.update_message_delivery(
-                            account_id,
-                            &msg.message_id,
-                            "accepted",
-                            Some(&rumor_id),
-                        )?;
-                        self.store.record_outbox_attempt(
-                            account_id,
-                            &outbox.operation_id,
-                            "accepted",
-                            "accepted",
-                            Some(&rumor_id),
-                            None,
-                        )?;
-                        let updated = self.store.get_message(account_id, &msg.message_id)?;
-                        self.events.emit(
-                            account_id,
-                            acct.session_generation,
-                            "timelineChanged",
-                            json!({"conversation_id": conversation_id, "message": updated}),
+                    ];
+                    if let Some(r) = reply_to {
+                        let wire_r = self.resolve_wire_target(account_id, r);
+                        tags.push(
+                            Tag::parse(["e", &wire_r]).map_err(|_| EngineError::InvalidRequest)?,
                         );
-                        Ok(OperationDto {
-                            operation_id: outbox.operation_id,
-                            client_id: client_id.to_owned(),
-                            state: "accepted".into(),
-                            message_id: Some(msg.message_id),
-                            provider_event_id: Some(rumor_id),
-                        })
                     }
-                    Err(_) => {
-                        self.store.update_message_delivery(
-                            account_id,
-                            &msg.message_id,
-                            "uncertain",
-                            Some(&rumor_id),
-                        )?;
-                        self.store.record_outbox_attempt(
-                            account_id,
-                            &outbox.operation_id,
-                            "uncertain",
-                            "uncertain",
-                            Some(&rumor_id),
-                            Some("relay_rejected"),
-                        )?;
-                        Err(EngineError::RelayRejected)
+                    if let Some(exp_ms) = expires_at_ms {
+                        let exp_secs = exp_ms
+                            .div_ceil(1000)
+                            .max(Timestamp::now().as_secs().saturating_add(1));
+                        tags.push(
+                            Tag::parse(["expiration", &exp_secs.to_string()])
+                                .map_err(|_| EngineError::InvalidRequest)?,
+                        );
                     }
+                    let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, trimmed)
+                        .tags(tags)
+                        .finalize_unsigned(my_pk);
+                    let rid = rumor.id().to_hex();
+                    let pw = keys.wrap_nip59_gift(peer_pk, rumor.clone()).await?;
+                    let sw = keys.wrap_nip59_gift(my_pk, rumor).await?;
+                    if let Some(obj) = prev_json.as_object_mut() {
+                        obj.insert("prepared_kind".into(), json!("nip17_wraps"));
+                        obj.insert("message_id".into(), json!(msg.message_id));
+                        obj.insert("peer_pubkey".into(), json!(peer_pk.to_hex()));
+                        obj.insert("rumor_id".into(), json!(rid));
+                        obj.insert("peer_wrap_json".into(), json!(pw.as_json()));
+                        obj.insert("self_wrap_json".into(), json!(sw.as_json()));
+                        obj.insert("peer_sent".into(), json!(false));
+                        obj.insert("self_sent".into(), json!(false));
+                    }
+                    self.store.update_outbox_payload_json(
+                        account_id,
+                        &outbox.operation_id,
+                        &prev_json.to_string(),
+                        Some(&rid),
+                    )?;
+                    (rid, pw, sw, false, false)
+                };
+
+                if !peer_sent
+                    && send_event_to_relays_or_all(&client, &peer_dm_relays, &peer_wrap)
+                        .await
+                        .is_ok()
+                {
+                    peer_sent = true;
+                }
+                if peer_sent
+                    && !self_sent
+                    && send_event_to_relays_or_all(&client, &endpoints.dm_relays, &self_wrap)
+                        .await
+                        .is_ok()
+                {
+                    self_sent = true;
+                }
+                if let Some(obj) = prev_json.as_object_mut() {
+                    obj.insert("peer_sent".into(), json!(peer_sent));
+                    obj.insert("self_sent".into(), json!(self_sent));
+                }
+                let _ = self.store.update_outbox_payload_json(
+                    account_id,
+                    &outbox.operation_id,
+                    &prev_json.to_string(),
+                    Some(&rumor_id),
+                );
+                if peer_sent {
+                    self.store.update_message_delivery(
+                        account_id,
+                        &msg.message_id,
+                        "accepted",
+                        Some(&rumor_id),
+                    )?;
+                    self.store.record_outbox_attempt(
+                        account_id,
+                        &outbox.operation_id,
+                        "accepted",
+                        "accepted",
+                        Some(&rumor_id),
+                        None,
+                    )?;
+                    let updated = self.store.get_message(account_id, &msg.message_id)?;
+                    self.events.emit(
+                        account_id,
+                        acct.session_generation,
+                        "timelineChanged",
+                        json!({"conversation_id": conversation_id, "message": updated}),
+                    );
+                    Ok(OperationDto {
+                        operation_id: outbox.operation_id,
+                        client_id: client_id.to_owned(),
+                        state: "accepted".into(),
+                        message_id: Some(msg.message_id),
+                        provider_event_id: Some(rumor_id),
+                    })
+                } else {
+                    self.store.update_message_delivery(
+                        account_id,
+                        &msg.message_id,
+                        "uncertain",
+                        Some(&rumor_id),
+                    )?;
+                    self.store.record_outbox_attempt(
+                        account_id,
+                        &outbox.operation_id,
+                        "uncertain",
+                        "uncertain",
+                        Some(&rumor_id),
+                        Some("relay_rejected"),
+                    )?;
+                    Err(EngineError::RelayRejected)
                 }
             }
             ("nostr", "public") => {
@@ -1877,35 +2029,58 @@ impl RelayChatEngine {
                 let send_res: Result<String, EngineError> = async {
                     let (client, keys) =
                         self.ensure_nostr_connected(account_id, &endpoints).await?;
-                    let mut tags = vec![
-                        Tag::parse(["e", &conv.external_id, "", "root"])
-                            .map_err(|_| EngineError::InvalidRequest)?,
-                        Tag::parse(["client-id", client_id])
-                            .map_err(|_| EngineError::InvalidRequest)?,
-                    ];
-                    if let Some(r) = reply_to {
-                        let wire_r = self.resolve_wire_target(account_id, r);
-                        tags.push(
-                            Tag::parse(["e", &wire_r, "", "reply"])
+                    let mut prev_json = serde_json::from_str::<Value>(&outbox.payload_json)
+                        .unwrap_or_else(|_| {
+                            json!({"text": trimmed, "reply_to": reply_to, "expires_at_ms": expires_at_ms})
+                        });
+                    let ev = if let Some(ev_json) =
+                        prev_json.get("signed_event_json").and_then(|v| v.as_str())
+                        && let Ok(parsed) = Event::from_json(ev_json)
+                    {
+                        parsed
+                    } else {
+                        let mut tags = vec![
+                            Tag::parse(["e", &conv.external_id, "", "root"])
                                 .map_err(|_| EngineError::InvalidRequest)?,
-                        );
-                    }
-                    if let Some(exp_ms) = expires_at_ms {
-                        let exp_secs = exp_ms
-                            .div_ceil(1000)
-                            .max(Timestamp::now().as_secs().saturating_add(1));
-                        tags.push(
-                            Tag::parse(["expiration", &exp_secs.to_string()])
+                            Tag::parse(["client-id", client_id])
                                 .map_err(|_| EngineError::InvalidRequest)?,
-                        );
-                    }
-                    let ev_id = publish_signed(
-                        &client,
-                        &keys,
-                        EventBuilder::new(Kind::ChannelMessage, trimmed).tags(tags),
-                    )
-                    .await?;
-                    Ok(ev_id.to_hex())
+                        ];
+                        if let Some(r) = reply_to {
+                            let wire_r = self.resolve_wire_target(account_id, r);
+                            tags.push(
+                                Tag::parse(["e", &wire_r, "", "reply"])
+                                    .map_err(|_| EngineError::InvalidRequest)?,
+                            );
+                        }
+                        if let Some(exp_ms) = expires_at_ms {
+                            let exp_secs = exp_ms
+                                .div_ceil(1000)
+                                .max(Timestamp::now().as_secs().saturating_add(1));
+                            tags.push(
+                                Tag::parse(["expiration", &exp_secs.to_string()])
+                                    .map_err(|_| EngineError::InvalidRequest)?,
+                            );
+                        }
+                        let signed = keys
+                            .sign_builder(EventBuilder::new(Kind::ChannelMessage, trimmed).tags(tags))
+                            .await?;
+                        let ev_hex = signed.id.to_hex();
+                        if let Some(obj) = prev_json.as_object_mut() {
+                            obj.insert("prepared_kind".into(), json!("signed_nostr"));
+                            obj.insert("message_id".into(), json!(msg.message_id));
+                            obj.insert("provider_event_id".into(), json!(ev_hex));
+                            obj.insert("signed_event_json".into(), json!(signed.as_json()));
+                        }
+                        self.store.update_outbox_payload_json(
+                            account_id,
+                            &outbox.operation_id,
+                            &prev_json.to_string(),
+                            Some(&ev_hex),
+                        )?;
+                        signed
+                    };
+                    send_signed_event(&client, &ev).await?;
+                    Ok(ev.id.to_hex())
                 }
                 .await;
                 match send_res {
@@ -2023,26 +2198,51 @@ impl RelayChatEngine {
                 let wire_reply = reply_to.map(|r| self.resolve_wire_target(account_id, r));
                 let send_res: Result<String, EngineError> = async {
                     let (client, _) = self.ensure_nostr_connected(account_id, &endpoints).await?;
-                    let payload = MarmotApplicationPayload {
-                        client_id: client_id.to_owned(),
-                        kind: "text".into(),
-                        text: trimmed.to_owned(),
-                        reply_to: wire_reply,
-                        target_id: None,
-                        attachment: None,
-                        expires_at_ms,
-                        created_at_ms: created_ms,
+                    let mut prev_json = serde_json::from_str::<Value>(&outbox.payload_json)
+                        .unwrap_or_else(|_| {
+                            json!({"text": trimmed, "reply_to": reply_to, "expires_at_ms": expires_at_ms})
+                        });
+                    let ev = if let Some(ev_json) =
+                        prev_json.get("signed_event_json").and_then(|v| v.as_str())
+                        && let Ok(parsed) = Event::from_json(ev_json)
+                    {
+                        parsed
+                    } else {
+                        let payload = MarmotApplicationPayload {
+                            client_id: client_id.to_owned(),
+                            kind: "text".into(),
+                            text: trimmed.to_owned(),
+                            reply_to: wire_reply,
+                            target_id: None,
+                            attachment: None,
+                            expires_at_ms,
+                            created_at_ms: created_ms,
+                        };
+                        let (routing_id, cipher_b64, _epoch) = self.mls.encrypt_group_application(
+                            &self.store,
+                            account_id,
+                            my_pk_hex,
+                            conversation_id,
+                            &payload,
+                        )?;
+                        let built = build_marmot_group_event(&routing_id, cipher_b64)?;
+                        let ev_hex = built.id.to_hex();
+                        if let Some(obj) = prev_json.as_object_mut() {
+                            obj.insert("prepared_kind".into(), json!("marmot_frame"));
+                            obj.insert("message_id".into(), json!(msg.message_id));
+                            obj.insert("provider_event_id".into(), json!(ev_hex));
+                            obj.insert("signed_event_json".into(), json!(built.as_json()));
+                        }
+                        self.store.update_outbox_payload_json(
+                            account_id,
+                            &outbox.operation_id,
+                            &prev_json.to_string(),
+                            Some(&ev_hex),
+                        )?;
+                        built
                     };
-                    let (routing_id, cipher_b64, _epoch) = self.mls.encrypt_group_application(
-                        &self.store,
-                        account_id,
-                        my_pk_hex,
-                        conversation_id,
-                        &payload,
-                    )?;
-                    let sent_id =
-                        publish_marmot_group_frame(&client, &routing_id, cipher_b64).await?;
-                    Ok(sent_id.to_hex())
+                    send_signed_event(&client, &ev).await?;
+                    Ok(ev.id.to_hex())
                 }
                 .await;
                 match send_res {
@@ -2694,41 +2894,121 @@ impl RelayChatEngine {
         .await?;
 
         let mkind = message_kind_for_mime(&prepared.descriptor.mime_type);
+        let outbox = self.store.enqueue_or_load_outbox(
+            account_id,
+            &conv.plane,
+            conversation_id,
+            client_id,
+            &json!({
+                "text": prepared.descriptor.file_name,
+                "expires_at_ms": expires_at_ms,
+                "attachment_only": true,
+            })
+            .to_string(),
+            expires_at_ms,
+        )?;
+        let msg = self.store.insert_or_get_message(
+            account_id,
+            &conv.plane,
+            conversation_id,
+            outbox.provider_operation_id.as_deref(),
+            Some(client_id),
+            my_pk_hex,
+            mkind,
+            Some(&MessageBodyEnvelope {
+                text: prepared.descriptor.file_name.clone(),
+                reply_to: None,
+                reactions: Default::default(),
+                edited: false,
+            }),
+            "available",
+            None,
+            now_ms(),
+            expires_at_ms,
+            "queued",
+        )?;
+        let cache_str = prepared.local_cache_path.to_string_lossy().into_owned();
+        let att_view = self.store.insert_attachment(
+            account_id,
+            &msg.message_id,
+            &prepared.descriptor,
+            Some(&cache_str),
+            "available",
+        )?;
+
         let mut ev_id = None;
         let mut dstate = "queued";
 
-        if conv.plane == "nostr" && !endpoints.relays.is_empty() {
-            let (client, rt_signer) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        if conv.plane == "nostr" {
             let my_pk = PublicKey::from_hex(my_pk_hex).map_err(|_| EngineError::CryptoFailure)?;
             if conv.kind == "channel" {
-                let chan_id = EventId::from_hex(&conv.external_id)
-                    .map_err(|_| EngineError::InvalidRecipient)?;
-                let mut tags = vec![
-                    Tag::parse(["e", &chan_id.to_hex(), "", "root"])
-                        .map_err(|_| EngineError::InvalidRequest)?,
-                    Tag::parse(["client-id", client_id])
-                        .map_err(|_| EngineError::InvalidRequest)?,
-                ];
-                if let Some(exp_ms) = expires_at_ms {
-                    let exp_secs = exp_ms
-                        .div_ceil(1000)
-                        .max(Timestamp::now().as_secs().saturating_add(1));
-                    tags.push(
-                        Tag::parse(["expiration", &exp_secs.to_string()])
+                if let Some(ref local_or_remote_signer) = signer {
+                    let chan_id = EventId::from_hex(&conv.external_id)
+                        .map_err(|_| EngineError::InvalidRecipient)?;
+                    let mut tags = vec![
+                        Tag::parse(["e", &chan_id.to_hex(), "", "root"])
                             .map_err(|_| EngineError::InvalidRequest)?,
-                    );
+                        Tag::parse(["client-id", client_id])
+                            .map_err(|_| EngineError::InvalidRequest)?,
+                    ];
+                    if let Some(exp_ms) = expires_at_ms {
+                        let exp_secs = exp_ms
+                            .div_ceil(1000)
+                            .max(Timestamp::now().as_secs().saturating_add(1));
+                        tags.push(
+                            Tag::parse(["expiration", &exp_secs.to_string()])
+                                .map_err(|_| EngineError::InvalidRequest)?,
+                        );
+                    }
+                    let builder =
+                        EventBuilder::new(Kind::ChannelMessage, prepared.descriptor.url.clone())
+                            .tags(tags);
+                    if let Ok(ev) = local_or_remote_signer.sign_builder(builder).await {
+                        let hex_id = ev.id.to_hex();
+                        let _ = self.store.update_outbox_payload_json(
+                            account_id,
+                            &outbox.operation_id,
+                            &json!({
+                                "text": prepared.descriptor.file_name,
+                                "expires_at_ms": expires_at_ms,
+                                "prepared_kind": "signed_nostr",
+                                "message_id": msg.message_id,
+                                "provider_event_id": hex_id,
+                                "signed_event_json": ev.as_json(),
+                            })
+                            .to_string(),
+                            Some(&hex_id),
+                        );
+                        ev_id = Some(hex_id.clone());
+                        if !endpoints.relays.is_empty()
+                            && let Ok((client, _)) =
+                                self.ensure_nostr_connected(account_id, &endpoints).await
+                        {
+                            if send_signed_event(&client, &ev).await.is_ok() {
+                                dstate = "accepted";
+                                let _ = self.store.record_outbox_attempt(
+                                    account_id,
+                                    &outbox.operation_id,
+                                    "accepted",
+                                    "accepted",
+                                    Some(&hex_id),
+                                    None,
+                                );
+                            } else {
+                                dstate = "uncertain";
+                                let _ = self.store.record_outbox_attempt(
+                                    account_id,
+                                    &outbox.operation_id,
+                                    "uncertain",
+                                    "uncertain",
+                                    Some(&hex_id),
+                                    Some("relay_rejected"),
+                                );
+                            }
+                        }
+                    }
                 }
-                let builder =
-                    EventBuilder::new(Kind::ChannelMessage, prepared.descriptor.url.clone())
-                        .tags(tags);
-                if let Ok(ev) = rt_signer.sign_builder(builder).await
-                    && let Ok(out) = client.send_event(&ev).await
-                    && !out.success.is_empty()
-                {
-                    ev_id = Some(ev.id.to_hex());
-                    dstate = "accepted";
-                }
-            } else {
+            } else if let Some(ref local_or_remote_signer) = signer {
                 let peer_pk = PublicKey::from_hex(&conv.external_id)
                     .map_err(|_| EngineError::InvalidRecipient)?;
                 let exp_secs = expires_at_ms.map(|ms| {
@@ -2746,14 +3026,75 @@ impl RelayChatEngine {
                         .tags(tags)
                         .finalize_unsigned(my_pk);
                 let rid = rumor.id().to_hex();
-                if publish_gift_wrap(&client, &rt_signer, peer_pk, rumor.clone())
-                    .await
-                    .is_ok()
+                let pw = local_or_remote_signer
+                    .wrap_nip59_gift(peer_pk, rumor.clone())
+                    .await?;
+                let sw = local_or_remote_signer
+                    .wrap_nip59_gift(my_pk, rumor)
+                    .await?;
+                let mut peer_sent = false;
+                let mut self_sent = false;
+                if !endpoints.relays.is_empty()
+                    && let Ok((client, _)) =
+                        self.ensure_nostr_connected(account_id, &endpoints).await
                 {
-                    let _ = publish_gift_wrap(&client, &rt_signer, my_pk, rumor).await;
-                    ev_id = Some(rid);
-                    dstate = "accepted";
+                    let peer_dm_relays = self
+                        .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                        .await;
+                    if send_event_to_relays_or_all(&client, &peer_dm_relays, &pw)
+                        .await
+                        .is_ok()
+                    {
+                        peer_sent = true;
+                        dstate = "accepted";
+                        if send_event_to_relays_or_all(&client, &endpoints.dm_relays, &sw)
+                            .await
+                            .is_ok()
+                        {
+                            self_sent = true;
+                        }
+                    } else {
+                        dstate = "uncertain";
+                    }
                 }
+                let _ = self.store.update_outbox_payload_json(
+                    account_id,
+                    &outbox.operation_id,
+                    &json!({
+                        "text": prepared.descriptor.file_name,
+                        "expires_at_ms": expires_at_ms,
+                        "prepared_kind": "nip17_wraps",
+                        "message_id": msg.message_id,
+                        "peer_pubkey": peer_pk.to_hex(),
+                        "rumor_id": rid,
+                        "peer_wrap_json": pw.as_json(),
+                        "self_wrap_json": sw.as_json(),
+                        "peer_sent": peer_sent,
+                        "self_sent": self_sent,
+                    })
+                    .to_string(),
+                    Some(&rid),
+                );
+                if dstate == "accepted" {
+                    let _ = self.store.record_outbox_attempt(
+                        account_id,
+                        &outbox.operation_id,
+                        "accepted",
+                        "accepted",
+                        Some(&rid),
+                        None,
+                    );
+                } else if dstate == "uncertain" {
+                    let _ = self.store.record_outbox_attempt(
+                        account_id,
+                        &outbox.operation_id,
+                        "uncertain",
+                        "uncertain",
+                        Some(&rid),
+                        Some("relay_rejected"),
+                    );
+                }
+                ev_id = Some(rid);
             }
         } else if conv.plane == "marmot" {
             let payload = MarmotApplicationPayload {
@@ -2773,45 +3114,52 @@ impl RelayChatEngine {
                 conversation_id,
                 &payload,
             )?;
-            if !endpoints.relays.is_empty() {
-                let (client, _) = self.ensure_nostr_connected(account_id, &endpoints).await?;
-                if let Ok(sent_id) =
-                    publish_marmot_group_frame(&client, &routing_id, cipher_b64).await
-                {
-                    ev_id = Some(sent_id.to_hex());
+            let ev = build_marmot_group_event(&routing_id, cipher_b64)?;
+            let hex_id = ev.id.to_hex();
+            let _ = self.store.update_outbox_payload_json(
+                account_id,
+                &outbox.operation_id,
+                &json!({
+                    "text": prepared.descriptor.file_name,
+                    "expires_at_ms": expires_at_ms,
+                    "prepared_kind": "marmot_frame",
+                    "message_id": msg.message_id,
+                    "provider_event_id": hex_id,
+                    "signed_event_json": ev.as_json(),
+                })
+                .to_string(),
+                Some(&hex_id),
+            );
+            ev_id = Some(hex_id.clone());
+            if !endpoints.relays.is_empty()
+                && let Ok((client, _)) = self.ensure_nostr_connected(account_id, &endpoints).await
+            {
+                if send_signed_event(&client, &ev).await.is_ok() {
                     dstate = "accepted";
+                    let _ = self.store.record_outbox_attempt(
+                        account_id,
+                        &outbox.operation_id,
+                        "accepted",
+                        "accepted",
+                        Some(&hex_id),
+                        None,
+                    );
+                } else {
+                    dstate = "uncertain";
+                    let _ = self.store.record_outbox_attempt(
+                        account_id,
+                        &outbox.operation_id,
+                        "uncertain",
+                        "uncertain",
+                        Some(&hex_id),
+                        Some("relay_rejected"),
+                    );
                 }
             }
         }
 
-        let msg = self.store.insert_or_get_message(
-            account_id,
-            &conv.plane,
-            conversation_id,
-            ev_id.as_deref(),
-            Some(client_id),
-            my_pk_hex,
-            mkind,
-            Some(&MessageBodyEnvelope {
-                text: prepared.descriptor.file_name.clone(),
-                reply_to: None,
-                reactions: Default::default(),
-                edited: false,
-            }),
-            "available",
-            None,
-            now_ms(),
-            expires_at_ms,
-            dstate,
-        )?;
-        let cache_str = prepared.local_cache_path.to_string_lossy().into_owned();
-        let att_view = self.store.insert_attachment(
-            account_id,
-            &msg.message_id,
-            &prepared.descriptor,
-            Some(&cache_str),
-            "available",
-        )?;
+        self.store
+            .update_message_delivery(account_id, &msg.message_id, dstate, ev_id.as_deref())?;
         let refreshed = self.store.get_message(account_id, &msg.message_id)?;
         self.events.emit(
             account_id,
@@ -2827,7 +3175,7 @@ impl RelayChatEngine {
         );
         Ok((
             OperationDto {
-                operation_id: Uuid::new_v4().to_string(),
+                operation_id: outbox.operation_id,
                 client_id: client_id.to_owned(),
                 state: dstate.into(),
                 message_id: Some(msg.message_id),
@@ -2973,6 +3321,9 @@ impl RelayChatEngine {
         let _ =
             self.store
                 .record_receipt(account_id, &conv.plane, message_id, &me, "read", proof)?;
+        let _ = self
+            .store
+            .mark_conversation_read_up_to(account_id, conversation_id, msg.created_at_ms);
         if let Ok(updated) = self.store.get_message(account_id, &msg.message_id) {
             self.events.emit(
                 account_id,
@@ -3003,7 +3354,12 @@ impl RelayChatEngine {
                     let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "")
                         .tags([Tag::public_key(peer_pk), rtag])
                         .finalize_unsigned(my_pk);
-                    let _ = publish_gift_wrap(&client, &keys, peer_pk, rumor).await;
+                    if let Ok(wrap) = keys.wrap_nip59_gift(peer_pk, rumor).await {
+                        let peer_dm = self
+                            .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                            .await;
+                        let _ = send_event_to_relays_or_all(&client, &peer_dm, &wrap).await;
+                    }
                 }
             }
             ("marmot", "marmot") if !endpoints.relays.is_empty() => {
@@ -4198,6 +4554,119 @@ impl RelayChatEngine {
         self.store.search_messages(account_id, query, limit)
     }
 
+    pub fn set_conversation_pinned(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        pinned: bool,
+    ) -> Result<ConversationView, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let conv = self
+            .store
+            .set_conversation_pinned(account_id, conversation_id, pinned)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "timelineChanged",
+            json!({"conversation_id": conversation_id, "pinned": pinned}),
+        );
+        Ok(conv)
+    }
+
+    pub fn set_conversation_muted(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        muted: bool,
+    ) -> Result<ConversationView, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let conv = self
+            .store
+            .set_conversation_muted(account_id, conversation_id, muted)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "timelineChanged",
+            json!({"conversation_id": conversation_id, "muted": muted}),
+        );
+        Ok(conv)
+    }
+
+    pub fn list_identity_bindings(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<crate::store::IdentityBindingViewDto>, EngineError> {
+        self.store.list_identity_bindings(account_id)
+    }
+
+    pub fn revoke_identity_binding(
+        &self,
+        account_id: &str,
+        binding_id: &str,
+    ) -> Result<bool, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let revoked = self.store.revoke_identity_binding(account_id, binding_id)?;
+        if revoked {
+            self.events.emit(
+                account_id,
+                acct.session_generation,
+                "capabilitiesChanged",
+                json!({"revoked_binding_id": binding_id}),
+            );
+        }
+        Ok(revoked)
+    }
+
+    /// Explicitly shares/forwards a decrypted message across planes ONLY after explicit user
+    /// confirmation of the new audience/privacy boundary (`audience_confirmed == true`).
+    pub async fn share_message_cross_plane(
+        self: &Arc<Self>,
+        account_id: &str,
+        source_message_id: &str,
+        target_conversation_id: &str,
+        client_id: &str,
+        audience_confirmed: bool,
+    ) -> Result<OperationDto, EngineError> {
+        if !audience_confirmed {
+            return Err(EngineError::PermissionRequired);
+        }
+        let src_msg = self.store.get_message(account_id, source_message_id)?;
+        if src_msg.content_state != "available" {
+            return Err(EngineError::InvalidRequest);
+        }
+        let body = src_msg
+            .decrypted_body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(EngineError::EmptyMessage)?;
+        if src_msg.conversation_id == target_conversation_id {
+            return Err(EngineError::InvalidRequest);
+        }
+        let target_conv = self
+            .store
+            .get_conversation(account_id, target_conversation_id)?;
+        let forwarded_text = if matches!(target_conv.plane.as_str(), "bitchat") {
+            let max_body = 210usize;
+            let mut clipped = body.to_owned();
+            while clipped.len() > max_body {
+                clipped.pop();
+            }
+            format!("[转发:{}] {}", src_msg.plane, clipped)
+        } else {
+            format!("[跨平面转发自 {}] {}", src_msg.plane, body)
+        };
+        self.send_text_in_conversation(
+            account_id,
+            target_conversation_id,
+            client_id,
+            &forwarded_text,
+            None,
+            None,
+        )
+        .await
+    }
+
     fn resolve_wire_target(&self, account_id: &str, local_or_wire_id: &str) -> String {
         if let Ok(msg) = self.store.get_message(account_id, local_or_wire_id) {
             msg.provider_event_id
@@ -4205,6 +4674,263 @@ impl RelayChatEngine {
                 .unwrap_or(msg.message_id)
         } else {
             local_or_wire_id.to_owned()
+        }
+    }
+
+    async fn discover_recipient_dm_relays(
+        &self,
+        account_id: &str,
+        client: &Client,
+        peer_pk: PublicKey,
+        endpoints: &crate::store::EndpointConfig,
+    ) -> Vec<String> {
+        let cache_key = format!("dm_relays:{}", peer_pk.to_hex());
+        if let Ok(Some(cached_raw)) = self.store.get_setting(account_id, &cache_key)
+            && let Ok(cached_val) = serde_json::from_str::<Value>(&cached_raw)
+            && let Some(exp_ms) = cached_val.get("expires_at_ms").and_then(|n| n.as_u64())
+            && exp_ms > now_ms()
+            && let Some(arr) = cached_val.get("relays").and_then(|a| a.as_array())
+        {
+            let urls: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !urls.is_empty() {
+                for u in &urls {
+                    let _ = client.add_relay(u).and_connect().await;
+                }
+                return urls;
+            }
+        }
+
+        let allow_local = endpoints
+            .relays
+            .iter()
+            .chain(endpoints.dm_relays.iter())
+            .any(|r| {
+                r.contains("127.0.0.1")
+                    || r.contains("localhost")
+                    || r.contains("[::1]")
+            });
+
+        let mut discovered = Vec::new();
+        if let Ok(events) = client
+            .fetch_events(
+                Filter::new()
+                    .author(peer_pk)
+                    .kind(Kind::InboxRelays)
+                    .limit(4),
+            )
+            .timeout(Duration::from_millis(650))
+            .await
+            && let Some(latest) = events
+                .into_iter()
+                .filter(|ev| ev.pubkey == peer_pk && ev.kind == Kind::InboxRelays && ev.verify().is_ok())
+                .max_by_key(|ev| (ev.created_at, ev.id))
+        {
+            for tag in latest.tags.iter() {
+                let s = tag.as_slice();
+                if s.len() >= 2 && (s[0] == "relay" || s[0] == "r") {
+                    let candidate = s[1].trim();
+                    if let Ok(parsed) = ::url::Url::parse(candidate)
+                        && matches!(parsed.scheme(), "ws" | "wss")
+                    {
+                        let host = parsed.host_str().unwrap_or("");
+                        let is_local = host.eq_ignore_ascii_case("localhost")
+                            || host == "127.0.0.1"
+                            || host == "::1";
+                        if (allow_local || !is_local)
+                            && !discovered.iter().any(|u: &String| u == candidate)
+                        {
+                            discovered.push(candidate.to_owned());
+                            if discovered.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !discovered.is_empty() {
+            for u in &discovered {
+                let _ = client.add_relay(u).and_connect().await;
+            }
+            let _ = self.store.put_setting(
+                account_id,
+                &cache_key,
+                &json!({
+                    "relays": discovered,
+                    "expires_at_ms": now_ms().saturating_add(600_000),
+                })
+                .to_string(),
+            );
+        }
+        discovered
+    }
+
+    async fn replay_prepared_outbox_item(
+        self: &Arc<Self>,
+        account_id: &str,
+        item: &crate::store::OutboxRecord,
+        payload_val: &mut Value,
+    ) -> Result<Option<OperationDto>, EngineError> {
+        let Some(prepared_kind) = payload_val
+            .get("prepared_kind")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        let endpoints = self.store.get_endpoints(account_id)?;
+        if endpoints.relays.is_empty() {
+            return Err(EngineError::RelayRejected);
+        }
+        let (client, _) = self.ensure_nostr_connected(account_id, &endpoints).await?;
+        let message_id = payload_val
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+
+        match prepared_kind.as_str() {
+            "nip17_wraps" => {
+                let rid = payload_val
+                    .get("rumor_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or(EngineError::InvalidRequest)?
+                    .to_owned();
+                let pw_json = payload_val
+                    .get("peer_wrap_json")
+                    .and_then(|v| v.as_str())
+                    .ok_or(EngineError::InvalidRequest)?;
+                let sw_json = payload_val
+                    .get("self_wrap_json")
+                    .and_then(|v| v.as_str())
+                    .ok_or(EngineError::InvalidRequest)?;
+                let pw = Event::from_json(pw_json).map_err(|_| EngineError::CryptoFailure)?;
+                let sw = Event::from_json(sw_json).map_err(|_| EngineError::CryptoFailure)?;
+                let mut peer_sent = payload_val
+                    .get("peer_sent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut self_sent = payload_val
+                    .get("self_sent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let peer_dm_relays = if let Some(pk_hex) =
+                    payload_val.get("peer_pubkey").and_then(|v| v.as_str())
+                    && let Ok(peer_pk) = PublicKey::from_hex(pk_hex)
+                {
+                    self.discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                        .await
+                } else {
+                    Vec::new()
+                };
+                if !peer_sent
+                    && send_event_to_relays_or_all(&client, &peer_dm_relays, &pw)
+                        .await
+                        .is_ok()
+                {
+                    peer_sent = true;
+                }
+                if peer_sent
+                    && !self_sent
+                    && send_event_to_relays_or_all(&client, &endpoints.dm_relays, &sw)
+                        .await
+                        .is_ok()
+                {
+                    self_sent = true;
+                }
+                if let Some(obj) = payload_val.as_object_mut() {
+                    obj.insert("peer_sent".into(), json!(peer_sent));
+                    obj.insert("self_sent".into(), json!(self_sent));
+                }
+                let _ = self.store.update_outbox_payload_json(
+                    account_id,
+                    &item.operation_id,
+                    &payload_val.to_string(),
+                    Some(&rid),
+                );
+                if peer_sent {
+                    if let Some(ref mid) = message_id {
+                        let _ = self.store.update_message_delivery(
+                            account_id,
+                            mid,
+                            "accepted",
+                            Some(&rid),
+                        );
+                    }
+                    self.store.record_outbox_attempt(
+                        account_id,
+                        &item.operation_id,
+                        "accepted",
+                        "accepted",
+                        Some(&rid),
+                        None,
+                    )?;
+                    Ok(Some(OperationDto {
+                        operation_id: item.operation_id.clone(),
+                        client_id: item.client_id.clone(),
+                        state: "accepted".into(),
+                        message_id,
+                        provider_event_id: Some(rid),
+                    }))
+                } else {
+                    self.store.record_outbox_attempt(
+                        account_id,
+                        &item.operation_id,
+                        "uncertain",
+                        "uncertain",
+                        Some(&rid),
+                        Some("relay_rejected"),
+                    )?;
+                    Err(EngineError::RelayRejected)
+                }
+            }
+            "signed_nostr" | "marmot_frame" => {
+                let ev_json = payload_val
+                    .get("signed_event_json")
+                    .and_then(|v| v.as_str())
+                    .ok_or(EngineError::InvalidRequest)?;
+                let ev = Event::from_json(ev_json).map_err(|_| EngineError::CryptoFailure)?;
+                let ev_hex = ev.id.to_hex();
+                if send_signed_event(&client, &ev).await.is_ok() {
+                    if let Some(ref mid) = message_id {
+                        let _ = self.store.update_message_delivery(
+                            account_id,
+                            mid,
+                            "accepted",
+                            Some(&ev_hex),
+                        );
+                    }
+                    self.store.record_outbox_attempt(
+                        account_id,
+                        &item.operation_id,
+                        "accepted",
+                        "accepted",
+                        Some(&ev_hex),
+                        None,
+                    )?;
+                    Ok(Some(OperationDto {
+                        operation_id: item.operation_id.clone(),
+                        client_id: item.client_id.clone(),
+                        state: "accepted".into(),
+                        message_id,
+                        provider_event_id: Some(ev_hex),
+                    }))
+                } else {
+                    self.store.record_outbox_attempt(
+                        account_id,
+                        &item.operation_id,
+                        "uncertain",
+                        "uncertain",
+                        Some(&ev_hex),
+                        Some("relay_rejected"),
+                    )?;
+                    Err(EngineError::RelayRejected)
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -4218,8 +4944,8 @@ impl RelayChatEngine {
         for owner in ["nostr", "mdk", "mesh"] {
             let pending = self.store.list_pending_outbox(account_id, owner)?;
             for item in pending {
-                let (text, reply_to, expires_at_ms) = if let Ok(v) =
-                    serde_json::from_str::<Value>(&item.payload_json)
+                let mut parsed_val = serde_json::from_str::<Value>(&item.payload_json).ok();
+                let (text, reply_to, expires_at_ms, attachment_only) = if let Some(ref v) = parsed_val
                     && let Some(t) = v.get("text").and_then(|s| s.as_str())
                 {
                     let r = v
@@ -4227,9 +4953,13 @@ impl RelayChatEngine {
                         .and_then(|s| s.as_str())
                         .map(str::to_owned);
                     let exp = v.get("expires_at_ms").and_then(|n| n.as_u64());
-                    (t.to_owned(), r, exp)
+                    let att = v
+                        .get("attachment_only")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    (t.to_owned(), r, exp, att)
                 } else {
-                    (item.payload_json.clone(), None, item.expires_at_ms)
+                    (item.payload_json.clone(), None, item.expires_at_ms, false)
                 };
                 let rem_ttl = expires_at_ms.and_then(|exp| {
                     let now = now_ms();
@@ -4244,6 +4974,52 @@ impl RelayChatEngine {
                         None,
                         Some("expired"),
                     );
+                    continue;
+                }
+                if let Some(ref mut pv) = parsed_val
+                    && pv.get("prepared_kind").is_some()
+                {
+                    match self
+                        .replay_prepared_outbox_item(account_id, &item, pv)
+                        .await
+                    {
+                        Ok(Some(op)) if matches!(op.state.as_str(), "accepted" | "carried") => {
+                            flushed += 1;
+                            if let Some(ref mid) = op.message_id
+                                && let Ok(updated) = self.store.get_message(account_id, mid)
+                            {
+                                self.events.emit(
+                                    account_id,
+                                    acct.session_generation,
+                                    "timelineChanged",
+                                    json!({
+                                        "conversation_id": item.conversation_id,
+                                        "message": updated,
+                                    }),
+                                );
+                            }
+                            self.events.emit(
+                                account_id,
+                                acct.session_generation,
+                                "operationChanged",
+                                json!({
+                                    "operation_id": op.operation_id,
+                                    "client_id": op.client_id,
+                                    "state": op.state,
+                                    "message_id": op.message_id,
+                                }),
+                            );
+                            continue;
+                        }
+                        Ok(None) => {}
+                        _ => {
+                            remaining += 1;
+                            continue;
+                        }
+                    }
+                }
+                if attachment_only {
+                    remaining += 1;
                     continue;
                 }
                 match self
@@ -4343,19 +5119,21 @@ fn extract_nip28_root_and_reply(tags: &Tags) -> (Option<String>, Option<String>)
     (root, reply)
 }
 
-async fn publish_marmot_group_frame(
-    client: &Client,
+fn build_marmot_group_event(
     routing_id_hex: &str,
     ciphertext_b64: String,
-) -> Result<EventId, EngineError> {
+) -> Result<Event, EngineError> {
     let ephem_keys = Keys::generate();
     let h_tag = Tag::parse(["h", routing_id_hex]).map_err(|_| EngineError::InvalidRequest)?;
-    let ev = EventBuilder::new(Kind::Custom(KIND_MLS_GROUP_MESSAGE), ciphertext_b64)
+    EventBuilder::new(Kind::Custom(KIND_MLS_GROUP_MESSAGE), ciphertext_b64)
         .tag(h_tag)
         .finalize(&ephem_keys)
-        .map_err(|_| EngineError::CryptoFailure)?;
+        .map_err(|_| EngineError::CryptoFailure)
+}
+
+async fn send_signed_event(client: &Client, ev: &Event) -> Result<EventId, EngineError> {
     let out = client
-        .send_event(&ev)
+        .send_event(ev)
         .await
         .map_err(|_| EngineError::RelayRejected)?;
     if out.success.is_empty() {
@@ -4363,6 +5141,38 @@ async fn publish_marmot_group_frame(
     } else {
         Ok(ev.id)
     }
+}
+
+async fn send_event_to_relays_or_all(
+    client: &Client,
+    target_relays: &[String],
+    ev: &Event,
+) -> Result<EventId, EngineError> {
+    let clean: Vec<&str> = target_relays
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean.is_empty() {
+        for r in &clean {
+            let _ = client.add_relay(*r).and_connect().await;
+        }
+        if let Ok(out) = client.send_event(ev).to(clean).await
+            && !out.success.is_empty()
+        {
+            return Ok(ev.id);
+        }
+    }
+    send_signed_event(client, ev).await
+}
+
+async fn publish_marmot_group_frame(
+    client: &Client,
+    routing_id_hex: &str,
+    ciphertext_b64: String,
+) -> Result<EventId, EngineError> {
+    let ev = build_marmot_group_event(routing_id_hex, ciphertext_b64)?;
+    send_signed_event(client, &ev).await
 }
 
 async fn publish_signed(

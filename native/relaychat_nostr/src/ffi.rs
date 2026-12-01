@@ -730,6 +730,51 @@ enum Request {
         #[serde(default)]
         reason: Option<String>,
     },
+    #[serde(alias = "conversations.pin")]
+    ConversationsPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        pinned: bool,
+    },
+    #[serde(alias = "conversations.mute")]
+    ConversationsMute {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        muted: bool,
+    },
+    #[serde(alias = "mesh.listBindings")]
+    MeshListBindings {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    #[serde(alias = "mesh.revokeBinding")]
+    MeshRevokeBinding {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        binding_id: String,
+    },
+    #[serde(alias = "messages.shareCrossPlane")]
+    MessagesShareCrossPlane {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        source_message_id: String,
+        target_conversation_id: String,
+        client_id: String,
+        #[serde(default)]
+        audience_confirmed: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -1929,6 +1974,78 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.verify_generation(&account_id, session_generation)?;
             inst.aux_wake_push(&account_id, &recipients, reason.as_deref())
                 .await
+        }
+        Request::ConversationsPin {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            pinned,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.set_conversation_pinned(
+                &account_id,
+                &conversation_id,
+                pinned,
+            )?))
+        }
+        Request::ConversationsMute {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            muted,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.set_conversation_muted(
+                &account_id,
+                &conversation_id,
+                muted,
+            )?))
+        }
+        Request::MeshListBindings {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(inst.list_identity_bindings(&account_id)?))
+        }
+        Request::MeshRevokeBinding {
+            engine_handle,
+            account_id,
+            session_generation,
+            binding_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let revoked = inst.revoke_identity_binding(&account_id, &binding_id)?;
+            Ok(json!({"revoked": revoked, "binding_id": binding_id}))
+        }
+        Request::MessagesShareCrossPlane {
+            engine_handle,
+            account_id,
+            session_generation,
+            source_message_id,
+            target_conversation_id,
+            client_id,
+            audience_confirmed,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.share_message_cross_plane(
+                    &account_id,
+                    &source_message_id,
+                    &target_conversation_id,
+                    &client_id,
+                    audience_confirmed,
+                )
+                .await?
+            ))
         }
     }
 }

@@ -187,6 +187,9 @@ class ConversationSummary {
     required this.title,
     required this.archived,
     required this.lastActivityMs,
+    this.pinned = false,
+    this.muted = false,
+    this.unreadCount = 0,
     this.mlsEpoch,
   });
 
@@ -202,6 +205,9 @@ class ConversationSummary {
         title: json['title'] as String? ?? '',
         archived: json['archived'] as bool? ?? false,
         lastActivityMs: (json['last_activity_ms'] as num?)?.toInt() ?? 0,
+        pinned: json['pinned'] as bool? ?? false,
+        muted: json['muted'] as bool? ?? false,
+        unreadCount: (json['unread_count'] as num?)?.toInt() ?? 0,
         mlsEpoch: (json['mls_epoch'] as num?)?.toInt(),
       );
 
@@ -215,12 +221,18 @@ class ConversationSummary {
   final String title;
   final bool archived;
   final int lastActivityMs;
+  final bool pinned;
+  final bool muted;
+  final int unreadCount;
   final int? mlsEpoch;
 
   ConversationSummary copyWith({
     String? title,
     bool? archived,
     int? lastActivityMs,
+    bool? pinned,
+    bool? muted,
+    int? unreadCount,
     int? mlsEpoch,
   }) =>
       ConversationSummary(
@@ -234,6 +246,9 @@ class ConversationSummary {
         title: title ?? this.title,
         archived: archived ?? this.archived,
         lastActivityMs: lastActivityMs ?? this.lastActivityMs,
+        pinned: pinned ?? this.pinned,
+        muted: muted ?? this.muted,
+        unreadCount: unreadCount ?? this.unreadCount,
         mlsEpoch: mlsEpoch ?? this.mlsEpoch,
       );
 
@@ -479,6 +494,23 @@ class MessageItem {
     if (isRedacted) return '🚫 消息已撤回 / 已销毁';
     return decryptedBody ?? '';
   }
+
+  /// Protocol-honest delivery status label (never fakes end-to-end delivery
+  /// when only relay acceptance or BLE broadcast occurred).
+  String get honestDeliveryLabel => switch ((plane, deliveryState)) {
+        (_, 'queued') => '待发队列',
+        (_, 'sending') => '加密发送中…',
+        (_, 'uncertain') => '确认超时 · 待重发',
+        (_, 'failed') => '发送失败',
+        (_, 'expired') => '到期已销毁',
+        ('relaymesh', 'carried') || (_, 'carried') => '信使携行中',
+        ('bitchat', 'accepted') => '近场已广播 (无回执)',
+        ('relaymesh', 'accepted') => '近场已发出',
+        (_, 'accepted') => '中继已接收',
+        (_, 'delivered') => '对端已送达',
+        (_, 'read') => '对端已读',
+        _ => deliveryState,
+      };
 }
 
 class TimelinePage {
@@ -567,6 +599,7 @@ class CallSessionView {
     required this.revision,
     required this.keyEpoch,
     required this.keyFingerprint,
+    this.participants = const [],
     this.participantId,
     this.invitationCapability,
     this.sfuUrl,
@@ -584,6 +617,9 @@ class CallSessionView {
         revision: (json['revision'] as num?)?.toInt() ?? 1,
         keyEpoch: (json['key_epoch'] as num?)?.toInt() ?? 1,
         keyFingerprint: json['key_fingerprint'] as String? ?? '',
+        participants: (json['participants'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false),
         participantId: json['participant_id'] as String?,
         invitationCapability: json['invitation_capability'] as String?,
         sfuUrl: json['sfu_url'] as String?,
@@ -599,6 +635,7 @@ class CallSessionView {
   final int revision;
   final int keyEpoch;
   final String keyFingerprint;
+  final List<String> participants;
   final String? participantId;
   final String? invitationCapability;
   final String? sfuUrl;
@@ -895,4 +932,34 @@ class OutboxFlushResult {
         'failed': failed,
         'remaining': remaining,
       };
+}
+
+class IdentityBindingSummary {
+  const IdentityBindingSummary({
+    required this.bindingId,
+    required this.nostrPubkey,
+    required this.meshFingerprint,
+    required this.verifiedBy,
+    required this.createdAtMs,
+    this.expiresAtMs,
+  });
+
+  factory IdentityBindingSummary.fromJson(Map<String, dynamic> json) =>
+      IdentityBindingSummary(
+        bindingId: json['binding_id'] as String? ?? '',
+        nostrPubkey: json['nostr_pubkey'] as String? ?? '',
+        meshFingerprint: json['mesh_fingerprint'] as String? ?? '',
+        verifiedBy: json['verified_by'] as String? ?? 'qr',
+        createdAtMs: (json['created_at_ms'] as num?)?.toInt() ??
+            (json['verified_at_ms'] as num?)?.toInt() ??
+            0,
+        expiresAtMs: (json['expires_at_ms'] as num?)?.toInt(),
+      );
+
+  final String bindingId;
+  final String nostrPubkey;
+  final String meshFingerprint;
+  final String verifiedBy;
+  final int createdAtMs;
+  final int? expiresAtMs;
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -916,22 +917,112 @@ func (s *Server) handleRevokeCurrentSession(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNoContent)
 }
 
+type deviceCursorPayload struct {
+	CreatedAt string `json:"created_at"`
+	DeviceID  string `json:"device_id"`
+}
+
+func (s *Server) encodeDeviceCursor(userID, createdAt, deviceID string) string {
+	raw, _ := json.Marshal(deviceCursorPayload{
+		CreatedAt: createdAt,
+		DeviceID:  deviceID,
+	})
+	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, s.cfg.AtRestMasterKey[:])
+	mac.Write([]byte("devices_cursor:"))
+	mac.Write([]byte(userID))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(payloadB64))
+	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payloadB64 + "." + sigB64
+}
+
+func (s *Server) decodeDeviceCursor(userID, cursor string) (*deviceCursorPayload, error) {
+	parts := strings.Split(strings.TrimSpace(cursor), ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return nil, errors.New("invalid cursor")
+	}
+	gotSig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, errors.New("invalid cursor")
+	}
+	mac := hmac.New(sha256.New, s.cfg.AtRestMasterKey[:])
+	mac.Write([]byte("devices_cursor:"))
+	mac.Write([]byte(userID))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(parts[0]))
+	if !hmac.Equal(gotSig, mac.Sum(nil)) {
+		return nil, errors.New("invalid cursor")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, errors.New("invalid cursor")
+	}
+	var payload deviceCursorPayload
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.CreatedAt == "" || payload.DeviceID == "" {
+		return nil, errors.New("invalid cursor")
+	}
+	return &payload, nil
+}
+
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	sess, err := s.requireBearerSession(r)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid session", false)
 		return
 	}
-	rows, err := s.store.Query(`
-		SELECT device_id, label, revision, created_at, revoked_at
-		FROM service_devices WHERE user_id = ? ORDER BY created_at ASC LIMIT 100`, sess.UserID)
+	q := r.URL.Query()
+	limit := 50
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > 100 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be 1..100", false)
+			return
+		}
+		limit = parsed
+	}
+	var cursor *deviceCursorPayload
+	if rawCursor := strings.TrimSpace(q.Get("cursor")); rawCursor != "" {
+		parsed, err := s.decodeDeviceCursor(sess.UserID, rawCursor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid or foreign pagination cursor", false)
+			return
+		}
+		cursor = parsed
+	}
+
+	var rows *sql.Rows
+	if cursor != nil {
+		rows, err = s.store.Query(`
+			SELECT device_id, label, revision, created_at, revoked_at
+			FROM service_devices
+			WHERE user_id = ? AND (created_at > ? OR (created_at = ? AND device_id > ?))
+			ORDER BY created_at ASC, device_id ASC
+			LIMIT ?`,
+			sess.UserID, cursor.CreatedAt, cursor.CreatedAt, cursor.DeviceID, limit+1,
+		)
+	} else {
+		rows, err = s.store.Query(`
+			SELECT device_id, label, revision, created_at, revoked_at
+			FROM service_devices
+			WHERE user_id = ?
+			ORDER BY created_at ASC, device_id ASC
+			LIMIT ?`,
+			sess.UserID, limit+1,
+		)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "query devices failed", true)
 		return
 	}
 	defer rows.Close()
 
-	items := make([]map[string]any, 0)
+	type devEntry struct {
+		rawCreated string
+		deviceID   string
+		payload    map[string]any
+	}
+	entries := make([]devEntry, 0, limit+1)
 	for rows.Next() {
 		var id, label, created string
 		var rev int64
@@ -946,15 +1037,29 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		cTime, _ := time.Parse(time.RFC3339Nano, created)
-		items = append(items, map[string]any{
-			"device_id":  id,
-			"label":      label,
-			"revision":   rev,
-			"created_at": cTime.Format(time.RFC3339),
-			"revoked_at": revVal,
+		entries = append(entries, devEntry{
+			rawCreated: created,
+			deviceID:   id,
+			payload: map[string]any{
+				"device_id":  id,
+				"label":      label,
+				"revision":   rev,
+				"created_at": cTime.Format(time.RFC3339),
+				"revoked_at": revVal,
+			},
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nil})
+	var nextCursor any = nil
+	if len(entries) > limit {
+		last := entries[limit-1]
+		nextCursor = s.encodeDeviceCursor(sess.UserID, last.rawCreated, last.deviceID)
+		entries = entries[:limit]
+	}
+	items := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		items = append(items, e.payload)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nextCursor})
 }
 
 func (s *Server) handleRenameDevice(w http.ResponseWriter, r *http.Request) {
@@ -1045,6 +1150,7 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE user_id = ? AND device_id = ?`, now, sess.UserID, targetID)
 	_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE user_id = ? AND device_id = ?`, now, sess.UserID, targetID)
+	_, _ = s.store.Exec(`DELETE FROM service_push_subscriptions WHERE user_id = ? AND device_id = ?`, sess.UserID, targetID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1933,6 +2039,25 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid NIP-98 proof", false)
 		return
 	}
+	callID := r.PathValue("call_id")
+	respObj, curRev, owner, capDigest, expTime, err := s.loadCallResponse(callID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "call not found", false)
+		return
+	}
+	now := s.now()
+	if respObj["state"] == "ended" || !expTime.After(now) {
+		writeError(w, http.StatusNotFound, "not_found", "call ended or expired", false)
+		return
+	}
+	if ev.PubKey != owner {
+		var allowed int
+		if err := s.store.QueryRow(`SELECT 1 FROM call_allowlist WHERE call_id = ? AND public_key = ? AND revoked_at IS NULL`, callID, ev.PubKey).Scan(&allowed); err != nil {
+			writeError(w, http.StatusForbidden, "forbidden", "pubkey not admitted to call", false)
+			return
+		}
+	}
+
 	reqDigest := nostrauth.SHA256Bytes(raw)
 	hit, status, cached, idemErr := s.checkCallIdempotency(ev.PubKey, "joinCall", idemKey, reqDigest)
 	if idemErr != nil {
@@ -1964,25 +2089,6 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 	if _, err := uuid.Parse(req.ParticipantID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid participant_id", false)
 		return
-	}
-
-	callID := r.PathValue("call_id")
-	respObj, curRev, owner, capDigest, expTime, err := s.loadCallResponse(callID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "not_found", "call not found", false)
-		return
-	}
-	now := s.now()
-	if respObj["state"] == "ended" || !expTime.After(now) {
-		writeError(w, http.StatusNotFound, "not_found", "call ended or expired", false)
-		return
-	}
-	if ev.PubKey != owner {
-		var allowed int
-		if err := s.store.QueryRow(`SELECT 1 FROM call_allowlist WHERE call_id = ? AND public_key = ? AND revoked_at IS NULL`, callID, ev.PubKey).Scan(&allowed); err != nil {
-			writeError(w, http.StatusForbidden, "forbidden", "pubkey not admitted to call", false)
-			return
-		}
 	}
 	providedDigest := sha256.Sum256([]byte(req.InvitationCapability))
 	if !hmac.Equal(providedDigest[:], capDigest) {
@@ -2234,8 +2340,13 @@ func (s *Server) handleBlossomList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
-		if _, err := nostrauth.VerifyBUD11(auth, "list", s.serverOrigin(r), "", s.now()); err != nil {
+		ev, err := nostrauth.VerifyBUD11(auth, "list", s.serverOrigin(r), "", s.now())
+		if err != nil {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid BUD-11 list proof", false)
+			return
+		}
+		if ev.PubKey != pubParam {
+			writeError(w, http.StatusForbidden, "forbidden", "BUD-11 list pubkey mismatch", false)
 			return
 		}
 	}

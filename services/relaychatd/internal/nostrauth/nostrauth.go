@@ -19,7 +19,10 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 )
 
-const MaxAuthHeaderBytes = 16 * 1024
+const (
+	MaxAuthHeaderBytes = 16 * 1024
+	MaxEventTags       = 64
+)
 
 var (
 	ErrUnauthorized    = errors.New("unauthorized")
@@ -87,6 +90,9 @@ func ParseAndVerifyNostrEvent(authHeader string) (*NostrEvent, error) {
 	if err := json.Unmarshal(rawJSON, &ev); err != nil {
 		return nil, ErrUnauthorized
 	}
+	if len(ev.Tags) > MaxEventTags {
+		return nil, ErrUnauthorized
+	}
 	ev.PubKey = strings.ToLower(strings.TrimSpace(ev.PubKey))
 	ev.ID = strings.ToLower(strings.TrimSpace(ev.ID))
 	ev.Sig = strings.ToLower(strings.TrimSpace(ev.Sig))
@@ -143,17 +149,23 @@ func serializeCanonicalEvent(ev *NostrEvent) ([]byte, error) {
 	return out, nil
 }
 
-func tagValue(tags [][]string, key string) (string, bool) {
+func uniqueTagValue(tags [][]string, key string) (string, bool, bool) {
+	var val string
+	found := false
 	for _, t := range tags {
-		if len(t) >= 2 && t[0] == key {
-			return t[1], true
+		if len(t) >= 1 && t[0] == key {
+			if len(t) < 2 || found {
+				return "", found, true
+			}
+			val = t[1]
+			found = true
 		}
 	}
-	return "", false
+	return val, found, false
 }
 
 // VerifyNIP98 verifies kind 27235, exact URL, exact HTTP method, |now - created_at| <= 60s,
-// and mandatory SHA-256 payload binding over exact request body bytes.
+// absence of duplicate critical tags, and mandatory SHA-256 payload binding over exact request body bytes.
 func VerifyNIP98(authHeader, exactURL, method string, body []byte, now time.Time) (*NostrEvent, error) {
 	ev, err := ParseAndVerifyNostrEvent(authHeader)
 	if err != nil {
@@ -166,15 +178,18 @@ func VerifyNIP98(authHeader, exactURL, method string, body []byte, now time.Time
 	if diff < -60 || diff > 60 {
 		return nil, ErrUnauthorized
 	}
-	uTag, ok := tagValue(ev.Tags, "u")
-	if !ok || uTag != exactURL {
+	uTag, ok, dup := uniqueTagValue(ev.Tags, "u")
+	if dup || !ok || uTag != exactURL {
 		return nil, ErrUnauthorized
 	}
-	mTag, ok := tagValue(ev.Tags, "method")
-	if !ok || !strings.EqualFold(mTag, method) {
+	mTag, ok, dup := uniqueTagValue(ev.Tags, "method")
+	if dup || !ok || !strings.EqualFold(mTag, method) {
 		return nil, ErrUnauthorized
 	}
-	pTag, ok := tagValue(ev.Tags, "payload")
+	pTag, ok, dup := uniqueTagValue(ev.Tags, "payload")
+	if dup {
+		return nil, ErrUnauthorized
+	}
 	if len(body) > 0 {
 		if !ok || !strings.EqualFold(pTag, SHA256Hex(body)) {
 			return nil, ErrUnauthorized
@@ -185,7 +200,8 @@ func VerifyNIP98(authHeader, exactURL, method string, body []byte, now time.Time
 	return ev, nil
 }
 
-// VerifyBUD11 verifies Blossom kind 24242 authorization scoped to action, server origin, expiration, and optional sha256.
+// VerifyBUD11 verifies Blossom kind 24242 authorization scoped to action, server origin, expiration,
+// absence of duplicate critical tags, and optional sha256.
 func VerifyBUD11(authHeader, expectedAction, expectedOrigin, expectedSHA256 string, now time.Time) (*NostrEvent, error) {
 	ev, err := ParseAndVerifyNostrEvent(authHeader)
 	if err != nil {
@@ -194,36 +210,52 @@ func VerifyBUD11(authHeader, expectedAction, expectedOrigin, expectedSHA256 stri
 	if ev.Kind != 24242 {
 		return nil, ErrUnauthorized
 	}
-	if tTag, ok := tagValue(ev.Tags, "t"); !ok || tTag != expectedAction {
+	if ev.CreatedAt > now.Unix()+300 {
 		return nil, ErrUnauthorized
 	}
-	expStr, ok := tagValue(ev.Tags, "expiration")
-	if !ok {
+	if tTag, ok, dup := uniqueTagValue(ev.Tags, "t"); dup || !ok || tTag != expectedAction {
+		return nil, ErrUnauthorized
+	}
+	expStr, ok, dup := uniqueTagValue(ev.Tags, "expiration")
+	if dup || !ok {
 		return nil, ErrUnauthorized
 	}
 	var expUnix int64
 	if _, err := fmt.Sscanf(expStr, "%d", &expUnix); err != nil || expUnix <= now.Unix() {
 		return nil, ErrUnauthorized
 	}
-	if expectedOrigin != "" {
-		if srv, ok := tagValue(ev.Tags, "server"); ok && srv != "" && !strings.EqualFold(strings.TrimRight(srv, "/"), strings.TrimRight(expectedOrigin, "/")) {
-			return nil, ErrUnauthorized
-		}
+	srv, srvPresent, srvDup := uniqueTagValue(ev.Tags, "server")
+	if srvDup {
+		return nil, ErrUnauthorized
 	}
-	if expectedSHA256 != "" {
-		xMatched := false
-		hasX := false
-		for _, tag := range ev.Tags {
-			if len(tag) >= 2 && tag[0] == "x" {
-				hasX = true
-				if strings.EqualFold(tag[1], expectedSHA256) {
-					xMatched = true
-				}
+	if expectedOrigin != "" && srvPresent && srv != "" && !strings.EqualFold(strings.TrimRight(srv, "/"), strings.TrimRight(expectedOrigin, "/")) {
+		return nil, ErrUnauthorized
+	}
+	seenX := map[string]struct{}{}
+	xMatched := false
+	hasX := false
+	for _, tag := range ev.Tags {
+		if len(tag) >= 1 && tag[0] == "x" {
+			if len(tag) < 2 {
+				return nil, ErrUnauthorized
+			}
+			normX := strings.ToLower(strings.TrimSpace(tag[1]))
+			rawX, err := hex.DecodeString(normX)
+			if err != nil || len(rawX) != 32 {
+				return nil, ErrUnauthorized
+			}
+			if _, dupX := seenX[normX]; dupX {
+				return nil, ErrUnauthorized
+			}
+			seenX[normX] = struct{}{}
+			hasX = true
+			if expectedSHA256 != "" && strings.EqualFold(normX, expectedSHA256) {
+				xMatched = true
 			}
 		}
-		if !hasX || !xMatched {
-			return nil, ErrUnauthorized
-		}
+	}
+	if expectedSHA256 != "" && (!hasX || !xMatched) {
+		return nil, ErrUnauthorized
 	}
 	return ev, nil
 }

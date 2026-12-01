@@ -398,6 +398,34 @@ class _NearbyViewState extends State<NearbyView> {
                         ),
                       ],
                     ),
+                    if (ctrl.identityBindings.isNotEmpty) ...[
+                      const Divider(height: 24),
+                      Text(
+                        '已授权跨平面身份绑定 (${ctrl.identityBindings.length})',
+                        style: theme.textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 6),
+                      for (final b in ctrl.identityBindings)
+                        ListTile(
+                          key: Key('identity-binding-tile-${b.bindingId}'),
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.link, size: 18),
+                          title: Text(
+                            'Nostr ${b.nostrPubkey.length > 12 ? "${b.nostrPubkey.substring(0, 12)}…" : b.nostrPubkey} ↔ Mesh ${b.meshFingerprint.length > 12 ? "${b.meshFingerprint.substring(0, 12)}…" : b.meshFingerprint}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text('核验方式: ${b.verifiedBy}'),
+                          trailing: OutlinedButton(
+                            key: Key('revoke-binding-${b.bindingId}'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () => ctrl.revokeIdentityBinding(b.bindingId),
+                            child: const Text('撤销绑定'),
+                          ),
+                        ),
+                    ],
                   ],
                 ),
               ),

@@ -163,7 +163,17 @@ final class RelayChatHostPlugin: NSObject,
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         let cb = pendingPickResult
         pendingPickResult = nil
-        cb?(urls.first?.path)
+        guard let url = urls.first else {
+            cb?(nil)
+            return
+        }
+        let maxBytes = 20 * 1024 * 1024
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxBytes {
+            try? FileManager.default.removeItem(at: url)
+            cb?(nil)
+            return
+        }
+        cb?(url.path)
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -268,6 +278,18 @@ final class RelayChatHostPlugin: NSObject,
             addQuery[kSecValueData as String] = data
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             result(SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess)
+
+        case "clearPin":
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "io.relaychat.vault.pin",
+                kSecAttrAccount as String: accountId,
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            result(status == errSecSuccess || status == errSecItemNotFound)
+
+        case "setScreenPrivacy":
+            result(true)
 
         case "unlockPin":
             let context = LAContext()

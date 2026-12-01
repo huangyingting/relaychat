@@ -1113,3 +1113,228 @@ func TestV4HardeningBootstrapRangeRevocationPruneAndProxyLimiter(t *testing.T) {
 		t.Fatalf("spoofed X-Forwarded-For bypassed rate limit! got %d", res2.StatusCode)
 	}
 }
+
+func TestV5DuplicateTagCursorBindingAndEvictedJoinHardening(t *testing.T) {
+	ts, store := setupTestServer(t)
+	client := ts.Client()
+
+	alice := newIdentity(t)
+	aliceDev2 := newIdentity(t)
+	aliceDev2.priv = alice.priv
+	aliceDev2.pubHex = alice.pubHex
+	bob := newIdentity(t)
+
+	establishSession := func(id testIdentity, label string) (access string, deviceID string) {
+		cBody, _ := json.Marshal(map[string]string{
+			"nostr_public_key":  id.pubHex,
+			"device_public_key": id.devPubB64,
+		})
+		cResp, err := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(cBody))
+		if err != nil || cResp.StatusCode != http.StatusCreated {
+			t.Fatalf("challenge failed: %v", err)
+		}
+		var chal struct {
+			ChallengeID string `json:"challenge_id"`
+			Nonce       string `json:"nonce"`
+			Audience    string `json:"audience"`
+		}
+		_ = json.NewDecoder(cResp.Body).Decode(&chal)
+		_ = cResp.Body.Close()
+
+		sessURL := ts.URL + "/v1/sessions"
+		sBody, _ := json.Marshal(map[string]string{
+			"challenge_id":      chal.ChallengeID,
+			"nostr_public_key":  id.pubHex,
+			"device_public_key": id.devPubB64,
+			"device_label":      label,
+			"device_proof_jws":  id.deviceJWS(t, chal.ChallengeID, chal.Nonce, chal.Audience),
+		})
+		sReq, _ := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(sBody))
+		sReq.Header.Set("Authorization", id.nip98Header(t, sessURL, http.MethodPost, sBody))
+		sReq.Header.Set("Idempotency-Key", uuid.NewString())
+		sReq.Header.Set("Content-Type", "application/json")
+		sResp, err := client.Do(sReq)
+		if err != nil || sResp.StatusCode != http.StatusCreated {
+			t.Fatalf("session failed: %v", err)
+		}
+		var out struct {
+			AccessToken string `json:"access_token"`
+			DeviceID    string `json:"device_id"`
+		}
+		_ = json.NewDecoder(sResp.Body).Decode(&out)
+		_ = sResp.Body.Close()
+		return out.AccessToken, out.DeviceID
+	}
+
+	// 1. Duplicate critical tags in NIP-98 and BUD-11 MUST be rejected with 401
+	wakeURL := ts.URL + "/v1/push/wake"
+	wakeBody, _ := json.Marshal(map[string]any{"recipients": []string{bob.pubHex}, "reason": "sync"})
+	dupNIP98 := alice.signEvent(t, 27235, [][]string{
+		{"u", wakeURL},
+		{"u", "https://attacker.example/v1/push/wake"},
+		{"method", "POST"},
+		{"payload", nostrauth.SHA256Hex(wakeBody)},
+	}, "")
+	dupReq, _ := http.NewRequest(http.MethodPost, wakeURL, bytes.NewReader(wakeBody))
+	dupReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString([]byte(dupNIP98)))
+	dupResp, _ := client.Do(dupReq)
+	_ = dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for duplicate NIP-98 u tag, got %d", dupResp.StatusCode)
+	}
+
+	blob := []byte("v5-bud11-dup-tag-check")
+	blobSHA := nostrauth.SHA256Hex(blob)
+	dupBUD11 := alice.signEvent(t, 24242, [][]string{
+		{"t", "upload"},
+		{"t", "delete"},
+		{"expiration", fmt.Sprintf("%d", time.Now().UTC().Add(2*time.Minute).Unix())},
+		{"server", ts.URL},
+		{"x", blobSHA},
+	}, "upload")
+	upReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/upload", bytes.NewReader(blob))
+	upReq.Header.Set("Authorization", "Nostr "+base64.RawURLEncoding.EncodeToString([]byte(dupBUD11)))
+	upReq.Header.Set("X-SHA-256", blobSHA)
+	upResp, _ := client.Do(upReq)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for duplicate BUD-11 t tag, got %d", upResp.StatusCode)
+	}
+
+	// 2. Principal-bound HMAC cursor pagination on GET /v1/devices + push purge on device revoke
+	aliceAcc1, _ := establishSession(alice, "Alice Primary")
+	aliceAcc2, aliceDev2ID := establishSession(aliceDev2, "Alice Secondary")
+	bobAcc, _ := establishSession(bob, "Bob Phone")
+
+	// Register push token on Alice's secondary device, then revoke it from primary and verify row deletion
+	pushBody, _ := json.Marshal(map[string]any{
+		"provider":     "fcm",
+		"token":        "fcm-token-alice-secondary-0123456789abcdef",
+		"consent":      true,
+		"consented_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	pReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/devices/"+aliceDev2ID+"/push", bytes.NewReader(pushBody))
+	pReq.Header.Set("Authorization", "Bearer "+aliceAcc2)
+	pReq.Header.Set("Idempotency-Key", uuid.NewString())
+	pResp, _ := client.Do(pReq)
+	_ = pResp.Body.Close()
+	if pResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 push register, got %d", pResp.StatusCode)
+	}
+
+	page1Req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/devices?limit=1", nil)
+	page1Req.Header.Set("Authorization", "Bearer "+aliceAcc1)
+	page1Resp, _ := client.Do(page1Req)
+	if page1Resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 devices page 1, got %d", page1Resp.StatusCode)
+	}
+	var page1 struct {
+		Items      []map[string]any `json:"items"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	_ = json.NewDecoder(page1Resp.Body).Decode(&page1)
+	_ = page1Resp.Body.Close()
+	if len(page1.Items) != 1 || page1.NextCursor == "" {
+		t.Fatalf("expected 1 item + next_cursor, got %+v", page1)
+	}
+
+	// Bob replaying Alice's cursor MUST fail with 400 (cursor HMAC bound to user_id)
+	crossReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/devices?limit=1&cursor="+page1.NextCursor, nil)
+	crossReq.Header.Set("Authorization", "Bearer "+bobAcc)
+	crossResp, _ := client.Do(crossReq)
+	_ = crossResp.Body.Close()
+	if crossResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when replaying foreign user cursor, got %d", crossResp.StatusCode)
+	}
+
+	// Alice advancing with her valid cursor gets page 2 cleanly
+	page2Req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/devices?limit=1&cursor="+page1.NextCursor, nil)
+	page2Req.Header.Set("Authorization", "Bearer "+aliceAcc1)
+	page2Resp, _ := client.Do(page2Req)
+	var page2 struct {
+		Items      []map[string]any `json:"items"`
+		NextCursor *string          `json:"next_cursor"`
+	}
+	_ = json.NewDecoder(page2Resp.Body).Decode(&page2)
+	_ = page2Resp.Body.Close()
+	if len(page2.Items) != 1 || page2.NextCursor != nil {
+		t.Fatalf("expected final page 2 with 1 item and nil next_cursor, got %+v", page2)
+	}
+
+	// Revoke Alice's secondary device -> push subscription row wiped immediately
+	revReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/v1/devices/"+aliceDev2ID, nil)
+	revReq.Header.Set("Authorization", "Bearer "+aliceAcc1)
+	revResp, _ := client.Do(revReq)
+	_ = revResp.Body.Close()
+	var remainingSubs int
+	_ = store.SQL.QueryRow(`SELECT COUNT(*) FROM service_push_subscriptions WHERE device_id = ?`, aliceDev2ID).Scan(&remainingSubs)
+	if remainingSubs != 0 {
+		t.Fatalf("expected 0 push subscriptions after device revocation, got %d", remainingSubs)
+	}
+
+	// 3. Evicted call participant replaying old joinCall Idempotency-Key MUST receive 403, not cached 200
+	capTok, capDigest, _ := nostrauth.RandomTokenBase64URL(32)
+	createCallURL := ts.URL + "/v1/calls"
+	createBody, _ := json.Marshal(map[string]any{
+		"client_call_id":         uuid.NewString(),
+		"invitees":               []string{bob.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest[:]),
+		"video":                  false,
+		"media_e2ee_required":    true,
+	})
+	ccReq, _ := http.NewRequest(http.MethodPost, createCallURL, bytes.NewReader(createBody))
+	ccReq.Header.Set("Authorization", alice.nip98Header(t, createCallURL, http.MethodPost, createBody))
+	ccReq.Header.Set("Idempotency-Key", uuid.NewString())
+	ccResp, _ := client.Do(ccReq)
+	var createdCall struct {
+		CallID string `json:"call_id"`
+	}
+	_ = json.NewDecoder(ccResp.Body).Decode(&createdCall)
+	_ = ccResp.Body.Close()
+
+	joinURL := ts.URL + "/v1/calls/" + createdCall.CallID + "/join"
+	bobJoinIdem := uuid.NewString()
+	joinBody, _ := json.Marshal(map[string]any{
+		"participant_id":        uuid.NewString(),
+		"invitation_capability": capTok,
+		"expected_revision":     1,
+		"media_e2ee_supported":  true,
+	})
+	jReq1, _ := http.NewRequest(http.MethodPost, joinURL, bytes.NewReader(joinBody))
+	jReq1.Header.Set("Authorization", bob.nip98Header(t, joinURL, http.MethodPost, joinBody))
+	jReq1.Header.Set("Idempotency-Key", bobJoinIdem)
+	jResp1, _ := client.Do(jReq1)
+	_ = jResp1.Body.Close()
+	if jResp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 initial Bob join, got %d", jResp1.StatusCode)
+	}
+
+	// Alice evicts Bob (replaces invitees with Carol)
+	carol := newIdentity(t)
+	_, capDigest2, _ := nostrauth.RandomTokenBase64URL(32)
+	patchURL := ts.URL + "/v1/calls/" + createdCall.CallID
+	patchBody, _ := json.Marshal(map[string]any{
+		"invitees":               []string{carol.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest2[:]),
+		"key_epoch":              2,
+	})
+	patchReq, _ := http.NewRequest(http.MethodPatch, patchURL, bytes.NewReader(patchBody))
+	patchReq.Header.Set("Authorization", alice.nip98Header(t, patchURL, http.MethodPatch, patchBody))
+	patchReq.Header.Set("If-Match", `"1"`)
+	patchResp, _ := client.Do(patchReq)
+	_ = patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 call membership patch, got %d", patchResp.StatusCode)
+	}
+
+	// Bob replays the exact earlier joinBody + bobJoinIdem under a fresh NIP-98 signature -> MUST get 403!
+	time.Sleep(10 * time.Millisecond)
+	jReq2, _ := http.NewRequest(http.MethodPost, joinURL, bytes.NewReader(joinBody))
+	jReq2.Header.Set("Authorization", bob.nip98Header(t, joinURL, http.MethodPost, joinBody))
+	jReq2.Header.Set("Idempotency-Key", bobJoinIdem)
+	jResp2, _ := client.Do(jReq2)
+	_ = jResp2.Body.Close()
+	if jResp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("evicted participant replayed joinCall Idempotency-Key and got %d instead of 403!", jResp2.StatusCode)
+	}
+}
