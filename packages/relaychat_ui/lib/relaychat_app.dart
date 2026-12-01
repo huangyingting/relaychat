@@ -17,18 +17,29 @@ export 'src/lock_screen.dart';
 export 'src/qr_code_view.dart';
 export 'src/store.dart';
 
-String _defaultVaultDirectory() {
+Future<String> _resolveVaultDirectory(RelayChatMediaHostBridge mediaBridge) async {
   const envDir = String.fromEnvironment('RELAYCHAT_DATA_DIR');
   if (envDir.isNotEmpty) return envDir;
   final rtEnv = Platform.environment['RELAYCHAT_DATA_DIR'];
   if (rtEnv != null && rtEnv.trim().isNotEmpty) return rtEnv.trim();
 
+  final hostDir = await mediaBridge.getVaultDirectory();
+  if (hostDir != null && hostDir.isNotEmpty) {
+    return hostDir;
+  }
+
   if (Platform.isAndroid) {
+    // Fallback only if host channel is absent; avoid cache subdirectories.
+    final tmp = Directory.systemTemp.path;
+    final idx = tmp.indexOf('/cache');
+    if (idx > 0) {
+      return '${tmp.substring(0, idx)}/no_backup/relaychat';
+    }
     return '${Directory.systemTemp.parent.path}/files/relaychat';
   }
   if (Platform.isIOS) {
     final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
-    return '$home/Documents/RelayChat';
+    return '$home/Library/Application Support/RelayChat';
   }
   if (Platform.isWindows) {
     final appData =
@@ -83,14 +94,15 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
       setState(() => _bootError = null);
     }
     try {
+      final mediaBridge = RelayChatMediaHostBridge();
       final gw =
           widget.gatewayOverride ??
           await WorkerIsolateEngineGateway.open(
-            dataDir: widget.dataDir ?? _defaultVaultDirectory(),
+            dataDir: widget.dataDir ?? await _resolveVaultDirectory(mediaBridge),
           );
       _ownsGateway = widget.gatewayOverride == null;
       final ctrl = RelayChatController(gw);
-      final store = RelayChatStore(ctrl);
+      final store = RelayChatStore(ctrl, mediaBridge: mediaBridge);
       await ctrl.initialize();
       if (!mounted) {
         store.dispose();
@@ -200,6 +212,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      unawaited(widget.store.mediaBridge.stopAudioPlayback());
       unawaited(widget.store.controller.handleAppBackgroundedAutoLock());
     }
   }

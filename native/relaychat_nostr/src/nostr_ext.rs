@@ -277,6 +277,20 @@ impl AccountNostrSigner {
         if rumor.pubkey != seal.pubkey {
             return Err(EngineError::CryptoFailure);
         }
+        if rumor.tags.len() > 128 || rumor.created_at.as_secs() > now_secs.saturating_add(600) {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut seen_exp = false;
+        for t in rumor.tags.iter() {
+            let s = t.as_slice();
+            if s.first().map(String::as_str) == Some("expiration") {
+                if seen_exp || s.len() != 2 || !s[1].parse::<u64>().is_ok_and(|exp| exp > now_secs)
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
+                seen_exp = true;
+            }
+        }
         let _ = rumor.id();
         rumor.verify_id().map_err(|_| EngineError::CryptoFailure)?;
         Ok((seal.pubkey, rumor))
@@ -315,6 +329,7 @@ pub fn parse_kind0_metadata_event(event: &Event) -> Result<ProfileMetadataDto, E
     if event.kind != Kind::Metadata {
         return Err(EngineError::InvalidRequest);
     }
+    event.verify().map_err(|_| EngineError::CryptoFailure)?;
     serde_json::from_str(&event.content).map_err(|_| EngineError::InvalidRequest)
 }
 
@@ -345,7 +360,7 @@ pub fn build_kind3_contacts_event(
 
 /// Parses `p` tags from a NIP-02 `kind 3` contact list event.
 pub fn parse_kind3_contacts_event(event: &Event) -> Vec<ContactEntryDto> {
-    if event.kind != Kind::ContactList {
+    if event.kind != Kind::ContactList || event.verify().is_err() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -418,7 +433,7 @@ pub fn build_kind10002_relay_list_event(
 
 /// Parses a NIP-65 `kind 10002` relay list event.
 pub fn parse_kind10002_relay_list_event(event: &Event) -> Vec<RelayPolicyEntryDto> {
-    if event.kind.as_u16() != 10002 {
+    if event.kind.as_u16() != 10002 || event.verify().is_err() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -427,6 +442,10 @@ pub fn parse_kind10002_relay_list_event(event: &Event) -> Vec<RelayPolicyEntryDt
         if slice.first().map(String::as_str) == Some("r")
             && let Some(url) = slice.get(1)
         {
+            let trimmed = url.trim();
+            if !is_valid_nostr_relay_url(trimmed) {
+                continue;
+            }
             let (read, write) = match slice.get(2).map(String::as_str) {
                 Some("read") => (true, false),
                 Some("write") => (false, true),
@@ -434,13 +453,52 @@ pub fn parse_kind10002_relay_list_event(event: &Event) -> Vec<RelayPolicyEntryDt
                 _ => continue,
             };
             out.push(RelayPolicyEntryDto {
-                url: url.clone(),
+                url: trimmed.to_owned(),
                 read,
                 write,
             });
         }
     }
     out
+}
+
+/// Validates an untrusted relay URL discovered from a peer's `kind 10050` or NIP-05 record,
+/// enforcing `wss://` on non-loopback hosts and blocking RFC1918/CGNAT/link-local/metadata SSRF IPs.
+pub async fn is_safe_discovered_relay_url(input: &str, allow_loopback: bool) -> bool {
+    let trimmed = input.trim();
+    if trimmed.len() > 512 || !is_valid_nostr_relay_url(trimmed) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.query().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return allow_loopback;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return !is_ssrf_blocked_ip(ip, allow_loopback);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((bare, port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let resolved: Vec<std::net::SocketAddr> = addrs.collect();
+    !resolved.is_empty()
+        && resolved
+            .iter()
+            .all(|sa| !is_ssrf_blocked_ip(sa.ip(), allow_loopback))
 }
 
 fn is_ssrf_blocked_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
@@ -588,7 +646,9 @@ pub async fn verify_nip05_identifier(
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_owned))
+                .filter_map(|x| x.as_str().map(str::trim))
+                .filter(|u| is_valid_nostr_relay_url(u))
+                .map(str::to_owned)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -830,7 +890,11 @@ pub async fn spawn_nip46_bunker_daemon(
     }
 
     let handle = tokio::spawn(async move {
-        let mut seen = std::collections::HashSet::new();
+        const MAX_BUNKER_SEEN: usize = 2048;
+        let mut seen = std::collections::HashSet::with_capacity(128);
+        let mut seen_order = std::collections::VecDeque::with_capacity(128);
+        let mut authorized_clients: std::collections::HashSet<PublicKey> =
+            std::collections::HashSet::new();
         while let Some(notif) = notifications.next().await {
             let maybe_ev = match notif {
                 ClientNotification::Event { event, .. } => Some(*event),
@@ -849,12 +913,42 @@ pub async fn spawn_nip46_bunker_daemon(
             if !seen.insert(ev.id) || ev.verify().is_err() {
                 continue;
             }
+            seen_order.push_back(ev.id);
+            if seen_order.len() > MAX_BUNKER_SEEN
+                && let Some(evicted) = seen_order.pop_front()
+            {
+                seen.remove(&evicted);
+            }
             let Ok(plain) = nip44::decrypt(user_keys.secret_key(), &ev.pubkey, &ev.content) else {
                 continue;
             };
             let Ok(req) = serde_json::from_str::<Nip46RpcRequest>(&plain) else {
                 continue;
             };
+            if expected_secret.is_some()
+                && !matches!(req.method.as_str(), "connect" | "ping")
+                && !authorized_clients.contains(&ev.pubkey)
+            {
+                let unauthorized = Nip46RpcResponse {
+                    id: req.id,
+                    result: None,
+                    error: Some("unauthorized_client".into()),
+                };
+                if let Ok(resp_json) = serde_json::to_string(&unauthorized)
+                    && let Ok(enc) = nip44::encrypt(
+                        user_keys.secret_key(),
+                        &ev.pubkey,
+                        &resp_json,
+                        nip44::Version::V2,
+                    )
+                    && let Ok(reply_ev) = EventBuilder::new(Kind::Custom(24133), enc)
+                        .tag(Tag::public_key(ev.pubkey))
+                        .finalize(&user_keys)
+                {
+                    let _ = client.send_event(&reply_ev).await;
+                }
+                continue;
+            }
             let resp = match req.method.as_str() {
                 "ping" => Nip46RpcResponse {
                     id: req.id,
@@ -867,6 +961,7 @@ pub async fn spawn_nip46_bunker_daemon(
                         None => true,
                     };
                     if secret_ok {
+                        authorized_clients.insert(ev.pubkey);
                         Nip46RpcResponse {
                             id: req.id,
                             result: Some("ack".into()),

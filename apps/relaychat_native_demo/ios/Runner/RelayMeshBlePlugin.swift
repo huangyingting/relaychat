@@ -225,6 +225,10 @@ final class RelayMeshBlePlugin: NSObject,
         }
     }
 
+    private static func peerSourceTag(_ uuid: UUID) -> String {
+        return "ble-\(uuid.uuidString.prefix(8).lowercased())"
+    }
+
     func centralManager(
         _ central: CBCentralManager,
         didDiscover peripheral: CBPeripheral,
@@ -232,7 +236,7 @@ final class RelayMeshBlePlugin: NSObject,
         rssi RSSI: NSNumber
     ) {
         lastRssi[peripheral.identifier] = RSSI
-        if discoveredPeripherals[peripheral.identifier] == nil {
+        if discoveredPeripherals[peripheral.identifier] == nil, discoveredPeripherals.count < 8 {
             peripheral.delegate = self
             discoveredPeripherals[peripheral.identifier] = peripheral
             central.connect(peripheral, options: nil)
@@ -276,7 +280,11 @@ final class RelayMeshBlePlugin: NSObject,
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let value = characteristic.value, !value.isEmpty {
-            emitInbound(value, rssi: lastRssi[peripheral.identifier])
+            emitInbound(
+                value,
+                rssi: lastRssi[peripheral.identifier],
+                sourceTag: Self.peerSourceTag(peripheral.identifier)
+            )
         }
     }
 
@@ -297,7 +305,11 @@ final class RelayMeshBlePlugin: NSObject,
                 continue
             }
             if let value = req.value, !value.isEmpty, value.count <= 65536 {
-                emitInbound(value, rssi: nil)
+                emitInbound(
+                    value,
+                    rssi: nil,
+                    sourceTag: Self.peerSourceTag(req.central.identifier)
+                )
             }
             peripheral.respond(to: req, withResult: .success)
         }

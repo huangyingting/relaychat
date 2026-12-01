@@ -23,7 +23,10 @@ class RelayChatConnectionService : ConnectionService() {
         @Volatile
         var eventListener: ((Map<String, Any?>) -> Unit)? = null
 
-        fun dismissFromEngine() {
+        fun dismissFromEngine(callId: String? = null) {
+            if (callId != null && activeCallId != null && callId != activeCallId) {
+                return
+            }
             val conn = activeConnection ?: return
             activeConnection = null
             activeCallId = null
@@ -36,6 +39,11 @@ class RelayChatConnectionService : ConnectionService() {
         connectionManagerPhoneAccount: PhoneAccountHandle?,
         request: ConnectionRequest?
     ): Connection {
+        activeConnection?.let { stale ->
+            stale.setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
+            stale.destroy()
+            activeConnection = null
+        }
         val callId = request?.extras?.getString("call_id") ?: "call"
         val caller = request?.extras?.getString("caller_pubkey") ?: "RelayChat E2EE Peer"
         activeCallId = callId

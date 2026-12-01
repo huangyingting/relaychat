@@ -1566,3 +1566,291 @@ func TestV6AuditHardening(t *testing.T) {
 		t.Fatalf("expected 403 Forbidden establishing session for disabled user, got %d", sResp2.StatusCode)
 	}
 }
+
+func TestV7AuditHardening(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbFile := filepath.Join(tmpDir, "v7_hardening.sqlite3")
+	store, err := db.Open(dbFile)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	// Exact second boundary (000000000ns) previously formatted as "...00Z" by RFC3339Nano,
+	// which lexically sorted AFTER "...00.500000000Z". Verify fixed-width SQL timestamp ordering!
+	exactSecond := time.Date(2026, 4, 12, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	curNow := exactSecond
+
+	var redirectFollowed bool
+	redirectTrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stolen" {
+			redirectFollowed = true
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Location", "/stolen")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer redirectTrap.Close()
+
+	srv, err := server.New(store, server.Config{
+		BlobDir:                   filepath.Join(tmpDir, "blobs"),
+		FCMEndpoint:               redirectTrap.URL + "/v1/messages:send",
+		FCMBearerToken:            "top-secret-fcm-bearer",
+		RateLimitRPS:              -1,
+		RateLimitBurst:            -1,
+		RequireAuthForBlossomList: true,
+		NowFunc: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curNow
+		},
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	client := ts.Client()
+
+	alice := newIdentity(t)
+	bob := newIdentity(t)
+
+	establish := func(id testIdentity, label string, at time.Time) (string, string) {
+		t.Helper()
+		chBody, _ := json.Marshal(map[string]string{
+			"nostr_public_key":  id.pubHex,
+			"device_public_key": id.devPubB64,
+		})
+		chResp, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(chBody))
+		var ch struct {
+			ChallengeID string `json:"challenge_id"`
+			Nonce       string `json:"nonce"`
+			Audience    string `json:"audience"`
+		}
+		_ = json.NewDecoder(chResp.Body).Decode(&ch)
+		_ = chResp.Body.Close()
+		jws := id.deviceProofJWS(t, ch.ChallengeID, ch.Nonce, ch.Audience, at.Add(2*time.Minute).Unix())
+		sBody, _ := json.Marshal(map[string]string{
+			"challenge_id":      ch.ChallengeID,
+			"nostr_public_key":  id.pubHex,
+			"device_public_key": id.devPubB64,
+			"device_label":      label,
+			"device_proof_jws":  jws,
+		})
+		sessURL := ts.URL + "/v1/sessions"
+		sReq, _ := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(sBody))
+		sReq.Header.Set("Authorization", id.nip98HeaderAt(t, sessURL, http.MethodPost, sBody, at))
+		sReq.Header.Set("Idempotency-Key", uuid.NewString())
+		sResp, _ := client.Do(sReq)
+		if sResp.StatusCode != http.StatusCreated {
+			t.Fatalf("establish %s failed: %d", label, sResp.StatusCode)
+		}
+		var out struct {
+			AccessToken string `json:"access_token"`
+			DeviceID    string `json:"device_id"`
+		}
+		_ = json.NewDecoder(sResp.Body).Decode(&out)
+		_ = sResp.Body.Close()
+		return out.AccessToken, out.DeviceID
+	}
+
+	// 1. Sub-second vs exact-second device cursor ordering
+	aliceTok1, aliceDev1 := establish(alice, "Device-At-Exact-Second", exactSecond)
+	if aliceDev1 == "" {
+		t.Fatal("missing device 1")
+	}
+
+	aliceDev2 := newIdentity(t)
+	aliceDev2.priv = alice.priv
+	aliceDev2.pubHex = alice.pubHex
+	mu.Lock()
+	curNow = exactSecond.Add(500 * time.Millisecond)
+	tHalf := curNow
+	mu.Unlock()
+	_, _ = establish(aliceDev2, "Device-At-500ms", tHalf)
+
+	devReq1, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/devices?limit=1", nil)
+	devReq1.Header.Set("Authorization", "Bearer "+aliceTok1)
+	devResp1, _ := client.Do(devReq1)
+	if devResp1.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing Referrer-Policy header")
+	}
+	var page1 struct {
+		Items      []map[string]any `json:"items"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	_ = json.NewDecoder(devResp1.Body).Decode(&page1)
+	_ = devResp1.Body.Close()
+	if len(page1.Items) != 1 || page1.Items[0]["label"] != "Device-At-Exact-Second" || page1.NextCursor == "" {
+		t.Fatalf("sub-second cursor page1 wrong order: %+v", page1)
+	}
+	devReq2, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/devices?limit=1&cursor="+page1.NextCursor, nil)
+	devReq2.Header.Set("Authorization", "Bearer "+aliceTok1)
+	devResp2, _ := client.Do(devReq2)
+	var page2 struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.NewDecoder(devResp2.Body).Decode(&page2)
+	_ = devResp2.Body.Close()
+	if len(page2.Items) != 1 || page2.Items[0]["label"] != "Device-At-500ms" {
+		t.Fatalf("sub-second cursor page2 wrong order: %+v", page2)
+	}
+
+	// 2. Outbound HTTP redirect trap MUST NOT follow 307 redirects on wake push
+	pushBody, _ := json.Marshal(map[string]any{
+		"provider":     "fcm",
+		"token":        "valid-fcm-token-0123456789abcdef",
+		"consent":      true,
+		"consented_at": tHalf.Format(time.RFC3339),
+	})
+	pReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/devices/"+aliceDev1+"/push", bytes.NewReader(pushBody))
+	pReq.Header.Set("Authorization", "Bearer "+aliceTok1)
+	pReq.Header.Set("Idempotency-Key", uuid.NewString())
+	pResp, _ := client.Do(pReq)
+	_ = pResp.Body.Close()
+
+	wakeBody, _ := json.Marshal(map[string]any{"recipients": []string{alice.pubHex}, "reason": "sync"})
+	wakeURL := ts.URL + "/v1/push/wake"
+	wReq, _ := http.NewRequest(http.MethodPost, wakeURL, bytes.NewReader(wakeBody))
+	wReq.Header.Set("Authorization", bob.nip98HeaderAt(t, wakeURL, http.MethodPost, wakeBody, tHalf))
+	wResp, _ := client.Do(wReq)
+	_ = wResp.Body.Close()
+	if redirectFollowed {
+		t.Fatalf("HTTP client followed 307 redirect and leaked FCM bearer token!")
+	}
+
+	// 3. Forged JWS omitting device_public_key or setting 10-year exp MUST be rejected
+	chBodyB, _ := json.Marshal(map[string]string{
+		"nostr_public_key":  bob.pubHex,
+		"device_public_key": bob.devPubB64,
+	})
+	chRespB, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(chBodyB))
+	var chB struct {
+		ChallengeID string `json:"challenge_id"`
+		Nonce       string `json:"nonce"`
+		Audience    string `json:"audience"`
+	}
+	_ = json.NewDecoder(chRespB.Body).Decode(&chB)
+	_ = chRespB.Body.Close()
+	hdrB, _ := json.Marshal(map[string]string{"alg": "EdDSA", "typ": "JWT"})
+	claimsNoDev, _ := json.Marshal(map[string]any{
+		"challenge_id":     chB.ChallengeID,
+		"nonce":            chB.Nonce,
+		"aud":              chB.Audience,
+		"nostr_public_key": bob.pubHex,
+		"exp":              tHalf.Add(2 * time.Minute).Unix(),
+	})
+	sigIn := base64.RawURLEncoding.EncodeToString(hdrB) + "." + base64.RawURLEncoding.EncodeToString(claimsNoDev)
+	badJWS := sigIn + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(bob.devPriv, []byte(sigIn)))
+	badSessBody, _ := json.Marshal(map[string]string{
+		"challenge_id":      chB.ChallengeID,
+		"nostr_public_key":  bob.pubHex,
+		"device_public_key": bob.devPubB64,
+		"device_label":      "Bob Missing Claim",
+		"device_proof_jws":  badJWS,
+	})
+	badSessReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/sessions", bytes.NewReader(badSessBody))
+	badSessReq.Header.Set("Authorization", bob.nip98HeaderAt(t, ts.URL+"/v1/sessions", http.MethodPost, badSessBody, tHalf))
+	badSessReq.Header.Set("Idempotency-Key", uuid.NewString())
+	badSessResp, _ := client.Do(badSessReq)
+	_ = badSessResp.Body.Close()
+	if badSessResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for JWS missing device_public_key claim, got %d", badSessResp.StatusCode)
+	}
+
+	// 4. Multi-uploader Blossom reference counting + RequireAuthForBlossomList + DELETE /{sha256}.bin
+	sharedBlob := []byte("v7-shared-deduplicated-ciphertext")
+	sharedSHA := nostrauth.SHA256Hex(sharedBlob)
+	bud11At := func(id testIdentity, action, x string) string {
+		evJSON := id.signEventAt(t, 24242, [][]string{
+			{"t", action},
+			{"expiration", fmt.Sprintf("%d", tHalf.Add(2*time.Minute).Unix())},
+			{"server", ts.URL},
+			{"x", x},
+		}, "Blossom "+action, tHalf)
+		return "Nostr " + base64.RawURLEncoding.EncodeToString([]byte(evJSON))
+	}
+	bud11ListAt := func(id testIdentity) string {
+		evJSON := id.signEventAt(t, 24242, [][]string{
+			{"t", "list"},
+			{"expiration", fmt.Sprintf("%d", tHalf.Add(2*time.Minute).Unix())},
+			{"server", ts.URL},
+		}, "Blossom list", tHalf)
+		return "Nostr " + base64.RawURLEncoding.EncodeToString([]byte(evJSON))
+	}
+	for _, uploader := range []testIdentity{alice, bob} {
+		uReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/upload", bytes.NewReader(sharedBlob))
+		uReq.Header.Set("Authorization", bud11At(uploader, "upload", sharedSHA))
+		uReq.Header.Set("X-SHA-256", sharedSHA)
+		uResp, _ := client.Do(uReq)
+		if uResp.StatusCode != http.StatusOK {
+			t.Fatalf("upload failed: %d", uResp.StatusCode)
+		}
+		_ = uResp.Body.Close()
+	}
+
+	// Unauthenticated list rejected when RequireAuthForBlossomList == true
+	unauthListResp, _ := client.Get(ts.URL + "/list/" + bob.pubHex)
+	_ = unauthListResp.Body.Close()
+	if unauthListResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated list when RequireAuthForBlossomList=true, got %d", unauthListResp.StatusCode)
+	}
+	authListReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/list/"+bob.pubHex, nil)
+	authListReq.Header.Set("Authorization", bud11ListAt(bob))
+	authListResp, _ := client.Do(authListReq)
+	var bobBlobs []map[string]any
+	_ = json.NewDecoder(authListResp.Body).Decode(&bobBlobs)
+	_ = authListResp.Body.Close()
+	if len(bobBlobs) != 1 || bobBlobs[0]["sha256"] != sharedSHA {
+		t.Fatalf("expected Bob's list to contain shared blob, got %+v", bobBlobs)
+	}
+
+	// Alice deletes /{sha256}.bin -> 204, but Bob still owns it so GET /{sha256} stays 200!
+	delAlice, _ := http.NewRequest(http.MethodDelete, ts.URL+"/"+sharedSHA+".bin", nil)
+	delAlice.Header.Set("Authorization", bud11At(alice, "delete", sharedSHA))
+	delAliceResp, _ := client.Do(delAlice)
+	_ = delAliceResp.Body.Close()
+	if delAliceResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on Alice delete with .bin suffix, got %d", delAliceResp.StatusCode)
+	}
+	stillThereResp, _ := client.Get(ts.URL + "/" + sharedSHA)
+	_ = stillThereResp.Body.Close()
+	if stillThereResp.StatusCode != http.StatusOK {
+		t.Fatalf("Alice delete wiped Bob's co-owned blob! got %d", stillThereResp.StatusCode)
+	}
+
+	// Bob deletes /{sha256} -> zero owners left -> GET /{sha256} returns 404!
+	delBob, _ := http.NewRequest(http.MethodDelete, ts.URL+"/"+sharedSHA, nil)
+	delBob.Header.Set("Authorization", bud11At(bob, "delete", sharedSHA))
+	delBobResp, _ := client.Do(delBob)
+	_ = delBobResp.Body.Close()
+	if delBobResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on Bob delete, got %d", delBobResp.StatusCode)
+	}
+	goneResp, _ := client.Get(ts.URL + "/" + sharedSHA)
+	_ = goneResp.Body.Close()
+	if goneResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after all owners deleted blob, got %d", goneResp.StatusCode)
+	}
+
+	// 5. Challenge flood cap per identity (<= 32 pending challenges)
+	carol := newIdentity(t)
+	chBodyC, _ := json.Marshal(map[string]string{
+		"nostr_public_key":  carol.pubHex,
+		"device_public_key": carol.devPubB64,
+	})
+	var got429 bool
+	for i := 0; i < 35; i++ {
+		resp, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(chBodyC))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatalf("expected 429 rate_limited when exceeding 32 pending challenges per identity")
+	}
+}

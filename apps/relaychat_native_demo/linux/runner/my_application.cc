@@ -29,7 +29,8 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
           gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
       GStatBuf st{};
       if (filename != nullptr && g_lstat(filename, &st) == 0 &&
-          S_ISREG(st.st_mode) && st.st_size <= kMaxPickedFileBytes) {
+          S_ISREG(st.st_mode) && st.st_size > 0 &&
+          st.st_size <= kMaxPickedFileBytes) {
         g_autoptr(FlValue) val = fl_value_new_string(filename);
         response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
       } else {

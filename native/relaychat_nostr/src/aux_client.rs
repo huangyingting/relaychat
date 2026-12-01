@@ -39,6 +39,16 @@ fn rfc3339_now() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
+fn is_safe_path_segment(seg: &str) -> bool {
+    let t = seg.trim();
+    !t.is_empty()
+        && t.len() <= 128
+        && t != "."
+        && t != ".."
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn service_base(store: &ClientStore, account_id: &str) -> Result<String, EngineError> {
     let endpoints = store.get_endpoints(account_id)?;
     let base = endpoints
@@ -153,7 +163,20 @@ pub async fn aux_revoke_current_session(
     account_id: &str,
 ) -> Result<(), EngineError> {
     let base = service_base(store, account_id)?;
-    let (token, _) = bearer_access_token(store, account_id).await?;
+    let Some(saved) = store.get_setting(account_id, "aux.session")? else {
+        return Ok(());
+    };
+    if saved.trim().is_empty() {
+        return Ok(());
+    }
+    let Some(token) = serde_json::from_str::<Value>(&saved)
+        .ok()
+        .and_then(|v| v.get("access_token").and_then(|s| s.as_str()).map(str::to_owned))
+        .filter(|s| !s.is_empty())
+    else {
+        let _ = store.put_setting(account_id, "aux.session", "");
+        return Ok(());
+    };
     let resp = http_client_for(&base)?
         .delete(format!("{base}/v1/sessions/current"))
         .bearer_auth(token)
@@ -199,6 +222,9 @@ pub async fn aux_rename_device(
     label: &str,
     expected_revision: u64,
 ) -> Result<Value, EngineError> {
+    if !is_safe_path_segment(device_id) || label.trim().is_empty() || label.trim().len() > 128 {
+        return Err(EngineError::InvalidRequest);
+    }
     let base = service_base(store, account_id)?;
     let client = http_client_for(&base)?;
     let (mut token, _) = bearer_access_token(store, account_id).await?;
@@ -237,6 +263,9 @@ pub async fn aux_revoke_device(
     account_id: &str,
     device_id: &str,
 ) -> Result<(), EngineError> {
+    if !is_safe_path_segment(device_id) {
+        return Err(EngineError::InvalidRequest);
+    }
     let base = service_base(store, account_id)?;
     let client = http_client_for(&base)?;
     let (mut token, _) = bearer_access_token(store, account_id).await?;
@@ -271,7 +300,7 @@ pub async fn aux_upsert_push_registration(
     wake_only: bool,
     _relay_hints: &[String],
 ) -> Result<Value, EngineError> {
-    if !wake_only {
+    if !wake_only || push_token.trim().is_empty() || push_token.trim().len() > 4096 {
         return Err(EngineError::InvalidRequest);
     }
     let base = service_base(store, account_id)?;
@@ -282,7 +311,7 @@ pub async fn aux_upsert_push_registration(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| current_dev_id.clone());
-    if target_dev.is_empty() {
+    if !is_safe_path_segment(&target_dev) {
         return Err(EngineError::InvalidRequest);
     }
     let raw_prov = provider.trim().to_ascii_lowercase();
@@ -339,7 +368,7 @@ pub async fn aux_delete_push_registration(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| current_dev_id.clone());
-    if target_dev.is_empty() {
+    if !is_safe_path_segment(&target_dev) {
         return Err(EngineError::InvalidRequest);
     }
     let mut resp = client

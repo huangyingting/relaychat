@@ -6,6 +6,23 @@ import Security
 import UIKit
 import UniformTypeIdentifiers
 
+private final class ScannerPreviewViewController: UIViewController {
+    var previewLayer: AVCaptureVideoPreviewLayer?
+    var onDismissedBySystem: (() -> Void)?
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed {
+            onDismissedBySystem?()
+        }
+    }
+}
+
 /// Native iOS host bridge for:
 /// - `io.relaychat.media/host` (`pickFile`, `recordVoicePcm`, `playAudio`)
 /// - `io.relaychat.media/scanner` (`scanQrCode`)
@@ -75,6 +92,25 @@ final class RelayChatHostPlugin: NSObject,
     private func handleMedia(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         let args = call.arguments as? [String: Any]
         switch call.method {
+        case "getVaultDir":
+            do {
+                let fm = FileManager.default
+                let appSupport = try fm.url(
+                    for: .applicationSupportDirectory,
+                    in: .userDomainMask,
+                    appropriateFor: nil,
+                    create: true
+                )
+                var vaultUrl = appSupport.appendingPathComponent("RelayChat", isDirectory: true)
+                try fm.createDirectory(at: vaultUrl, withIntermediateDirectories: true)
+                var resourceValues = URLResourceValues()
+                resourceValues.isExcludedFromBackup = true
+                try vaultUrl.setResourceValues(resourceValues)
+                result(vaultUrl.path)
+            } catch {
+                result(FlutterError(code: "io_error", message: error.localizedDescription, details: nil))
+            }
+
         case "pickFile":
             guard let presenter = rootController, pendingPickResult == nil else {
                 result(nil)
@@ -86,8 +122,13 @@ final class RelayChatHostPlugin: NSObject,
             presenter.present(picker, animated: true)
 
         case "recordVoicePcm":
+            if audioRecorder != nil {
+                result(FlutterError(code: "busy", message: "Voice recording already active", details: nil))
+                return
+            }
             let durationMs = min(max((args?["duration_ms"] as? Int) ?? 1800, 300), 60_000)
-            let sampleRate = Double((args?["sample_rate_hz"] as? Int) ?? 16000)
+            let rawRate = (args?["sample_rate_hz"] as? Int) ?? 16000
+            let sampleRate = Double(min(max(rawRate, 8_000), 48_000))
             captureVoicePcm(durationMs: durationMs, sampleRate: sampleRate, result: result)
 
         case "playAudio":
@@ -210,7 +251,7 @@ final class RelayChatHostPlugin: NSObject,
             cb?(nil)
             return
         }
-        if let size = values?.fileSize, size > maxBytes {
+        if let size = values?.fileSize, (size <= 0 || size > maxBytes) {
             try? FileManager.default.removeItem(at: url)
             cb?(nil)
             return
@@ -260,10 +301,14 @@ final class RelayChatHostPlugin: NSObject,
         output.setMetadataObjectsDelegate(self, queue: .main)
         output.metadataObjectTypes = [.qr]
 
-        let vc = UIViewController()
+        let vc = ScannerPreviewViewController()
         let preview = AVCaptureVideoPreviewLayer(session: session)
         preview.frame = vc.view.bounds
         preview.videoGravity = .resizeAspectFill
+        vc.previewLayer = preview
+        vc.onDismissedBySystem = { [weak self] in
+            self?.finishScan(with: nil)
+        }
         vc.view.layer.addSublayer(preview)
 
         let closeBtn = UIButton(type: .system)
@@ -393,6 +438,10 @@ final class RelayChatHostPlugin: NSObject,
             let callId = (args?["call_id"] as? String) ?? "call"
             let caller = (args?["caller_pubkey"] as? String) ?? "RelayChat Peer"
             let hasVideo = (args?["video"] as? Bool) ?? false
+            if let staleUUID = activeCallUUID {
+                let endStale = CXEndCallAction(call: staleUUID)
+                callController.request(CXTransaction(action: endStale)) { _ in }
+            }
             let uuid = UUID()
             activeCallUUID = uuid
             activeCallId = callId
@@ -405,7 +454,8 @@ final class RelayChatHostPlugin: NSObject,
             }
 
         case "dismissIncomingCall":
-            if let uuid = activeCallUUID {
+            let requestedId = args?["call_id"] as? String
+            if requestedId == nil || requestedId == activeCallId, let uuid = activeCallUUID {
                 let end = CXEndCallAction(call: uuid)
                 callController.request(CXTransaction(action: end)) { _ in }
                 activeCallUUID = nil

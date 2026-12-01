@@ -202,7 +202,7 @@ paths:
         - BUD11Proof: []
       responses:
         '204':
-          description: Ciphertext blob deleted by original uploader.
+          description: Uploader ownership reference released; ciphertext blob physically deleted when zero owners remain.
         '409': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /v1/capabilities:

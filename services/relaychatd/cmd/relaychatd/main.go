@@ -64,6 +64,11 @@ func main() {
 			strings.EqualFold(envOr("RELAYCHATD_TRUST_PROXY", envOr("RELAYCHATD_TRUST_PROXY_HEADERS", "false")), "true"),
 			"Trust X-Forwarded-For and X-Forwarded-Proto headers from reverse proxy",
 		)
+		requireListAuth = flag.Bool(
+			"blossom-require-list-auth",
+			strings.EqualFold(envOr("RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH", "false"), "true"),
+			"Require BUD-11 t=list authorization on Blossom GET /list/{pubkey}",
+		)
 	)
 	flag.Parse()
 
@@ -105,9 +110,10 @@ func main() {
 		AtRestMasterKey:       masterKey,
 		BlobDir:               *blobDir,
 		BootstrapRelays:       rels,
-		RateLimitRPS:          *rlRPS,
-		RateLimitBurst:        *rlBurst,
-		TrustForwardedHeaders: *trustProxy,
+		RateLimitRPS:              *rlRPS,
+		RateLimitBurst:            *rlBurst,
+		TrustForwardedHeaders:     *trustProxy,
+		RequireAuthForBlossomList: *requireListAuth,
 	})
 	if err != nil {
 		log.Fatalf("init relaychatd server: %v", err)

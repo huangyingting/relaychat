@@ -188,9 +188,21 @@ String resolveNativeLibraryPath({String? overridePath}) {
   return candidates[2];
 }
 
+int _sourceTagToU16(String sourceTag) {
+  final parsed = int.tryParse(sourceTag);
+  if (parsed != null) return parsed & 0xffff;
+  var hash = 0x811c9dc5;
+  for (final codeUnit in sourceTag.codeUnits) {
+    hash ^= codeUnit & 0xff;
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  return ((hash >> 16) ^ hash) & 0xffff;
+}
+
 /// Production multi-plane gateway backed by:
-/// 1. A persistent background Command Worker Isolate (zero per-call isolate spawn cost, zero UI jank).
-/// 2. A dedicated Event-Pump Isolate pushing real-time `BridgeEvent`s over `events`.
+/// 1. A persistent background Command Worker Isolate for heavy crypto/network I/O.
+/// 2. A dedicated Realtime Worker Isolate for low-latency local queries, BLE GATT frames, and SFrame media.
+/// 3. A dedicated Event-Pump Isolate pushing real-time `BridgeEvent`s over `events`.
 class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   WorkerIsolateEngineGateway._({
     required this.libraryPath,
@@ -200,6 +212,9 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required SendPort commandSendPort,
     required ReceivePort commandReplyPort,
     required ReceivePort commandExitPort,
+    required Isolate realtimeIsolate,
+    required SendPort realtimeSendPort,
+    required ReceivePort realtimeExitPort,
     required Isolate eventIsolate,
     required SendPort eventStopPort,
     required ReceivePort eventReceivePort,
@@ -208,16 +223,21 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         _commandSendPort = commandSendPort,
         _commandReplyPort = commandReplyPort,
         _commandExitPort = commandExitPort,
+        _realtimeIsolate = realtimeIsolate,
+        _realtimeSendPort = realtimeSendPort,
+        _realtimeExitPort = realtimeExitPort,
         _eventIsolate = eventIsolate,
         _eventStopPort = eventStopPort,
         _eventReceivePort = eventReceivePort {
     _commandReplyPort.listen(_onWorkerReply);
     _commandExitPort.listen(_onWorkerExit);
+    _realtimeExitPort.listen(_onWorkerExit);
     _eventReceivePort.listen(_onPumpEvent);
   }
 
   static const int _maxControlRequestBytes = 65536;
   static const int _maxMediaEngineRequestBytes = 4 * 1024 * 1024;
+  static const int _maxPendingRequests = 512;
   static const Set<String> _largePayloadCommands = {
     'attachments_send_voice_note',
     'accounts_restore',
@@ -225,6 +245,20 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     'calls_decrypt_frame',
     'calls_send_mesh_frame',
     'mesh_ingest_gatt_frame',
+  };
+  static const Set<String> _realtimeCommands = {
+    'state_snapshot',
+    'timeline_page',
+    'conversations_list',
+    'conversations_members',
+    'messages_mark_read',
+    'peers_list',
+    'mesh_status',
+    'mesh_ingest_gatt_frame',
+    'mesh_drain_gatt_frames',
+    'calls_encrypt_frame',
+    'calls_decrypt_frame',
+    'calls_send_mesh_frame',
   };
 
   final String libraryPath;
@@ -234,6 +268,9 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   final SendPort _commandSendPort;
   final ReceivePort _commandReplyPort;
   final ReceivePort _commandExitPort;
+  final Isolate _realtimeIsolate;
+  final SendPort _realtimeSendPort;
+  final ReceivePort _realtimeExitPort;
   final Isolate _eventIsolate;
   final SendPort _eventStopPort;
   final ReceivePort _eventReceivePort;
@@ -253,16 +290,20 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }) async {
     final resolvedLib = resolveNativeLibraryPath(overridePath: libraryPath);
     final initPort = ReceivePort();
+    ReceivePort? rtInitPort;
     Isolate? cmdIsolate;
+    Isolate? rtIsolate;
     Isolate? eventIsolate;
     ReceivePort? replyPort;
     ReceivePort? steadyReplyPort;
     ReceivePort? cmdExitPort;
+    ReceivePort? rtExitPort;
     ReceivePort? eventRecvPort;
     ReceivePort? eventCtrlInit;
     StreamSubscription<Object?>? bootstrapSub;
     int? openedHandle;
     SendPort? cmdSendPort;
+    SendPort? rtSendPort;
 
     try {
       cmdIsolate = await Isolate.spawn(
@@ -282,6 +323,26 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         );
       }
       cmdSendPort = initMsg[1] as SendPort;
+
+      rtInitPort = ReceivePort();
+      rtIsolate = await Isolate.spawn(
+        _commandWorkerEntry,
+        [rtInitPort.sendPort, resolvedLib],
+        debugName: 'relaychat-ffi-realtime',
+      );
+      final rtInitMsg =
+          await rtInitPort.first.timeout(commandTimeout) as List<Object?>;
+      rtInitPort.close();
+      rtInitPort = null;
+      if (rtInitMsg[0] != 'ok') {
+        rtIsolate.kill(priority: Isolate.immediate);
+        rtIsolate = null;
+        throw MessagingException(
+          MessagingFailure.nativeUnavailable,
+          'Native realtime worker unavailable ($resolvedLib): ${rtInitMsg[1]}',
+        );
+      }
+      rtSendPort = rtInitMsg[1] as SendPort;
       replyPort = ReceivePort();
 
       // Open engine via the persistent command worker isolate.
@@ -313,10 +374,12 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       final openDecoded = _unwrapEnvelope(openRaw) as Map<String, dynamic>;
       openedHandle = (openDecoded['engine_handle'] as num).toInt();
 
-      // Create fresh replyPort & exitPort for steady-state command multiplexing.
+      // Create fresh replyPort & exitPorts for steady-state command multiplexing.
       steadyReplyPort = ReceivePort();
       cmdExitPort = ReceivePort();
       cmdIsolate.addOnExitListener(cmdExitPort.sendPort);
+      rtExitPort = ReceivePort();
+      rtIsolate.addOnExitListener(rtExitPort.sendPort);
 
       // Spawn dedicated background Event-Pump Isolate.
       eventRecvPort = ReceivePort();
@@ -344,6 +407,9 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         commandSendPort: cmdSendPort,
         commandReplyPort: steadyReplyPort,
         commandExitPort: cmdExitPort,
+        realtimeIsolate: rtIsolate,
+        realtimeSendPort: rtSendPort,
+        realtimeExitPort: rtExitPort,
         eventIsolate: eventIsolate,
         eventStopPort: eventStopPort,
         eventReceivePort: eventRecvPort,
@@ -351,11 +417,16 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     } catch (_) {
       await bootstrapSub?.cancel();
       initPort.close();
+      rtInitPort?.close();
       replyPort?.close();
       steadyReplyPort?.close();
       if (cmdExitPort != null) {
         cmdIsolate?.removeOnExitListener(cmdExitPort.sendPort);
         cmdExitPort.close();
+      }
+      if (rtExitPort != null) {
+        rtIsolate?.removeOnExitListener(rtExitPort.sendPort);
+        rtExitPort.close();
       }
       eventRecvPort?.close();
       eventCtrlInit?.close();
@@ -375,6 +446,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         } catch (_) {}
       }
       eventIsolate?.kill(priority: Isolate.immediate);
+      rtIsolate?.kill(priority: Isolate.immediate);
       cmdIsolate?.kill(priority: Isolate.immediate);
       rethrow;
     }
@@ -470,6 +542,12 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     if (includeHandle && handle == null) {
       throw const MessagingException(MessagingFailure.sessionChanged);
     }
+    if (_pending.length >= _maxPendingRequests) {
+      throw const MessagingException(
+        MessagingFailure.resourceLimit,
+        'Too many concurrent native engine requests',
+      );
+    }
     final payloadMap = <String, Object?>{
       'command': command,
       if (includeHandle) 'engine_handle': handle,
@@ -485,7 +563,10 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     final reqId = _nextReqId++;
     final completer = Completer<String>();
     _pending[reqId] = completer;
-    _commandSendPort.send([reqId, _commandReplyPort.sendPort, encoded]);
+    final targetPort = _realtimeCommands.contains(command)
+        ? _realtimeSendPort
+        : _commandSendPort;
+    targetPort.send([reqId, _commandReplyPort.sendPort, encoded]);
     final String raw;
     try {
       raw = await completer.future.timeout(commandTimeout);
@@ -1029,10 +1110,10 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String sourceTag,
     required String frameBase64,
   }) async {
-    final numericTag = int.tryParse(sourceTag) ?? (sourceTag.hashCode & 0xffff);
+    final numericTag = _sourceTagToU16(sourceTag);
     await _invoke('mesh_ingest_gatt_frame', {
       'account_id': accountId,
-      'source_tag': numericTag & 0xffff,
+      'source_tag': numericTag,
       'frame_b64': frameBase64,
     });
   }
@@ -1831,6 +1912,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         await completer.future.timeout(const Duration(seconds: 3));
       } catch (_) {}
     }
+    _realtimeSendPort.send('shutdown');
     _commandSendPort.send('shutdown');
     for (final c in _pending.values) {
       if (!c.isCompleted) {
@@ -1840,11 +1922,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     }
     _pending.clear();
     _commandIsolate.removeOnExitListener(_commandExitPort.sendPort);
+    _realtimeIsolate.removeOnExitListener(_realtimeExitPort.sendPort);
     _commandReplyPort.close();
     _commandExitPort.close();
+    _realtimeExitPort.close();
     _eventReceivePort.close();
     await _eventsController.close();
     _eventIsolate.kill(priority: Isolate.immediate);
+    _realtimeIsolate.kill(priority: Isolate.immediate);
     _commandIsolate.kill(priority: Isolate.immediate);
   }
 }

@@ -1171,7 +1171,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 &account_id,
                 &conversation_id,
                 cursor.as_deref(),
-                limit
+                limit.clamp(1, 100)
             )?))
         }
         Request::MessagesSendText {
@@ -1269,7 +1269,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.search_messages(&account_id, &query, limit)?))
+            Ok(json!(inst.search_messages(&account_id, &query, limit.clamp(1, 100))?))
         }
         Request::AttachmentsSend {
             engine_handle,
@@ -1360,13 +1360,19 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             consent_nostr_binding,
         } => {
             let inst = engine(engine_handle)?;
-            inst.verify_generation(&account_id, session_generation)?;
+            let acct = inst.verify_generation(&account_id, session_generation)?;
             let peer = inst.mesh.verify_qr_proof(
                 &inst.store,
                 &account_id,
                 &qr_json,
                 consent_nostr_binding,
             )?;
+            inst.emit_bridge_event(
+                &account_id,
+                acct.session_generation,
+                "peersChanged",
+                json!({"peer_id": peer.peer_id, "trust": peer.trust}),
+            );
             Ok(json!(peer))
         }
         Request::MeshIngestGattFrame {
@@ -1407,20 +1413,27 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             name,
         } => {
             let inst = engine(engine_handle)?;
-            inst.verify_generation(&account_id, session_generation)?;
+            let acct = inst.verify_generation(&account_id, session_generation)?;
             let normalized = if plane == "nostr" {
                 parse_peer(&external_id)?.to_hex()
             } else {
                 external_id
             };
-            Ok(json!(inst.store.upsert_peer(
+            let peer = inst.store.upsert_peer(
                 &account_id,
                 &plane,
                 &normalized,
                 None,
                 name.as_deref(),
-                None
-            )?))
+                None,
+            )?;
+            inst.emit_bridge_event(
+                &account_id,
+                acct.session_generation,
+                "peersChanged",
+                json!({"peer_id": peer.peer_id}),
+            );
+            Ok(json!(peer))
         }
         Request::PeersSetTrust {
             engine_handle,
@@ -1430,12 +1443,15 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             trust,
         } => {
             let inst = engine(engine_handle)?;
-            inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.store.set_peer_trust(
+            let acct = inst.verify_generation(&account_id, session_generation)?;
+            let peer = inst.store.set_peer_trust(&account_id, &peer_id, &trust)?;
+            inst.emit_bridge_event(
                 &account_id,
-                &peer_id,
-                &trust
-            )?))
+                acct.session_generation,
+                "peersChanged",
+                json!({"peer_id": peer.peer_id, "trust": peer.trust}),
+            );
+            Ok(json!(peer))
         }
         Request::CallsStart {
             engine_handle,
@@ -1616,7 +1632,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
         } => {
             let inst = engine(engine_handle)?;
-            Ok(json!(inst.lock_account(&account_id)?))
+            Ok(json!(inst.lock_account(&account_id).await?))
         }
         Request::AccountsUnlock {
             engine_handle,
@@ -1624,7 +1640,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             pin,
         } => {
             let inst = engine(engine_handle)?;
-            Ok(json!(inst.unlock_account(&account_id, &pin)?))
+            Ok(json!(inst.unlock_account(&account_id, &pin).await?))
         }
         Request::ProfilePublish {
             engine_handle,

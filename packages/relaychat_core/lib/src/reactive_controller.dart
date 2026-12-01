@@ -40,6 +40,7 @@ class RelayChatController {
   final Map<String, String?> _timelineCursors = {};
   final Map<String, bool> _timelineHasMore = {};
   final Map<String, List<ParticipantSummary>> _members = {};
+  final Map<String, String> _lastMarkedReadMessageId = {};
 
   String _searchQuery = '';
   List<MessageItem> _searchResults = const [];
@@ -300,6 +301,7 @@ class RelayChatController {
     _timelineCursors.clear();
     _timelineHasMore.clear();
     _members.clear();
+    _lastMarkedReadMessageId.clear();
     _selectedConversationId = null;
     _searchQuery = '';
     _searchResults = const [];
@@ -539,6 +541,7 @@ class RelayChatController {
         _timelineCursors.remove(conversationId);
         _timelineHasMore.remove(conversationId);
         _members.remove(conversationId);
+        _lastMarkedReadMessageId.remove(conversationId);
         if (_selectedConversationId == conversationId) {
           _selectedConversationId = null;
         }
@@ -1273,8 +1276,11 @@ class RelayChatController {
     await _runGuarded(() async {
       res = await gateway.resolveNip05(identifier.trim());
       _lastNip05Verification = res;
+      final pkLabel = res!.pubkeyHex.length >= 12
+          ? '${res!.pubkeyHex.substring(0, 12)}…'
+          : res!.pubkeyHex;
       _statusMessage = res!.verified
-          ? 'NIP-05 域名校验通过：${res!.identifier} -> ${res!.pubkeyHex.substring(0, 12)}…'
+          ? 'NIP-05 域名校验通过：${res!.identifier} -> $pkLabel'
           : 'NIP-05 未匹配有效公钥';
     });
     return res;
@@ -1776,19 +1782,26 @@ class RelayChatController {
     if (sorted.isNotEmpty) {
       final idx = _conversations
           .indexWhere((c) => c.conversationId == conversationId);
-      if (idx != -1 && _conversations[idx].unreadCount > 0) {
+      final hadUnread = idx != -1 && _conversations[idx].unreadCount > 0;
+      if (hadUnread) {
         final copy = List<ConversationSummary>.of(_conversations);
         copy[idx] = copy[idx].copyWith(unreadCount: 0);
         _conversations = List.unmodifiable(copy);
       }
-      unawaited(gateway
-          .markRead(
-            accountId: acct.accountId,
-            sessionGeneration: acct.sessionGeneration,
-            conversationId: conversationId,
-            messageId: sorted.last.messageId,
-          )
-          .catchError((Object _) {}));
+      final latest = sorted.last;
+      if (latest.senderExternalId != acct.primaryExternalId &&
+          (hadUnread ||
+              _lastMarkedReadMessageId[conversationId] != latest.messageId)) {
+        _lastMarkedReadMessageId[conversationId] = latest.messageId;
+        unawaited(gateway
+            .markRead(
+              accountId: acct.accountId,
+              sessionGeneration: acct.sessionGeneration,
+              conversationId: conversationId,
+              messageId: latest.messageId,
+            )
+            .catchError((Object _) {}));
+      }
     }
     _notify();
   }
@@ -1803,9 +1816,25 @@ class RelayChatController {
         event.sessionGeneration != acct.sessionGeneration) {
       return;
     }
-    if (event.type == 'callInviteReceived' || event.type == 'incomingCall') {
+    if (event.type == 'resyncRequired') {
+      final keep = _selectedConversationId;
+      _timelines.removeWhere((k, _) => k != keep);
+      _timelineCursors.removeWhere((k, _) => k != keep);
+      _timelineHasMore.removeWhere((k, _) => k != keep);
+      _members.removeWhere((k, _) => k != keep);
+    } else if (event.type == 'callInviteReceived' ||
+        event.type == 'incomingCall') {
       _incomingCall = IncomingCallInvitation.fromJson(event.payload);
       _notify();
+    } else if (event.type == 'callDismissed') {
+      final cid = event.payload['call_id']?.toString();
+      if (cid == null || _incomingCall?.callId == cid) {
+        _incomingCall = null;
+        if (event.payload['reason'] == 'answered_elsewhere') {
+          _statusMessage = '来电已在您的其他设备上处理';
+        }
+        _notify();
+      }
     } else if (event.type == 'callMediaFrame') {
       _receivedMeshCallFramesCount++;
       _lastMeshCallFrame = event.payload;
@@ -1816,7 +1845,7 @@ class RelayChatController {
       final state = event.payload['state']?.toString();
       if (cid != null &&
           _incomingCall?.callId == cid &&
-          (state == 'ended' || state == 'connected')) {
+          (state == 'ended' || state == 'connected' || state == 'failed')) {
         _incomingCall = null;
       }
     } else if (event.type == 'identityChanged') {
@@ -2446,6 +2475,40 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       'message_id': messageId,
       'delivery_state': 'read',
     });
+  }
+
+  Future<MessageItem?> simulateIncomingMessage({
+    required String accountId,
+    required String conversationId,
+    required String senderExternalId,
+    required String text,
+  }) async {
+    final acct = _accounts[accountId];
+    if (acct == null) return null;
+    final list = _messages.putIfAbsent(conversationId, () => <MessageItem>[]);
+    final conv = (_conversations[accountId] ?? const [])
+        .where((c) => c.conversationId == conversationId)
+        .firstOrNull;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final msg = MessageItem(
+      messageId: 'msg-${list.length + 1}',
+      conversationId: conversationId,
+      plane: conv?.plane ?? 'nostr',
+      providerEventId: 'evt-peer-${list.length + 1}',
+      clientId: 'cid-peer-${list.length + 1}',
+      senderExternalId: senderExternalId,
+      kind: 'text',
+      createdAtMs: now,
+      contentState: 'decrypted',
+      deliveryState: 'delivered',
+      decryptedBody: text,
+    );
+    list.add(msg);
+    _emit(acct, 'timelineChanged', {
+      'conversation_id': conversationId,
+      'message_id': msg.messageId,
+    });
+    return msg;
   }
 
   @override

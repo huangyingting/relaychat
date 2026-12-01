@@ -76,12 +76,14 @@ fi
 if [[ "$BUILD_MACOS" -eq 1 ]]; then
   echo "[RelayChat] Building macOS release engine (librelaychat_nostr.dylib)..."
   (cd "$CRATE_DIR" && cargo build --release --lib)
+  test -s "$CRATE_DIR/target/release/librelaychat_nostr.dylib"
   echo "[RelayChat] macOS artifact ready: $CRATE_DIR/target/release/librelaychat_nostr.dylib"
 fi
 
 if [[ "$BUILD_WINDOWS" -eq 1 ]]; then
   echo "[RelayChat] Building Windows release engine (relaychat_nostr.dll)..."
   (cd "$CRATE_DIR" && cargo build --release --lib)
+  test -s "$CRATE_DIR/target/release/relaychat_nostr.dll"
   echo "[RelayChat] Windows artifact ready: $CRATE_DIR/target/release/relaychat_nostr.dll"
 fi
 
@@ -104,6 +106,9 @@ if [[ "$BUILD_ANDROID" -eq 1 ]]; then
       -o "$JNI_OUT" \
       build --release --lib
   )
+  for abi in arm64-v8a armeabi-v7a x86_64; do
+    test -s "$JNI_OUT/$abi/librelaychat_nostr.so"
+  done
   echo "[RelayChat] Android JNI libraries staged in: $JNI_OUT"
 fi
 
@@ -132,5 +137,6 @@ if [[ "$BUILD_IOS" -eq 1 ]]; then
       -library "$SIM_LIB_DIR/librelaychat_nostr.a" \
       -output "$IOS_OUT/RelayChatNostr.xcframework"
   )
+  test -d "$IOS_OUT/RelayChatNostr.xcframework"
   echo "[RelayChat] iOS XCFramework staged in: $IOS_OUT/RelayChatNostr.xcframework"
 fi

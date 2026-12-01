@@ -27,9 +27,11 @@ use crate::calls::{
     register_device_with_auxiliary,
 };
 use crate::media::{
-    MAX_ATTACHMENT_BYTES, build_nip17_kind15_tags, delete_attachment_everywhere,
-    download_and_decrypt_attachment, encrypt_and_upload_attachment, infer_mime_type,
-    message_kind_for_mime, parse_nip17_kind15_rumor, write_voice_note_wav,
+    MAX_ATTACHMENT_BYTES, build_attachment_metadata_tags, build_nip17_kind15_tags,
+    delete_attachment_everywhere, download_and_decrypt_attachment, encrypt_and_upload_attachment,
+    extract_wav_metadata, infer_mime_type, message_kind_for_mime,
+    parse_attachment_descriptor_from_tags, parse_nip17_kind15_rumor, sanitize_display_filename,
+    write_voice_note_wav,
 };
 use crate::mesh::{
     BITCHAT_MAX_FRAME_BYTES, DEFAULT_GATT_MTU_PAYLOAD, MAX_OFFLINE_ATTACHMENT_BYTES,
@@ -40,9 +42,9 @@ use crate::mls::{
     MarmotEngine, MarmotWelcomeEnvelope, ProcessedMarmotOutcome,
 };
 use crate::nostr_ext::{
-    ContactEntryDto, ProfileMetadataDto, RelayPolicyEntryDto, is_valid_nostr_relay_url,
-    nip46_connect_bunker, parse_kind0_metadata_event, parse_kind3_contacts_event,
-    parse_kind10002_relay_list_event, verify_nip05_identifier,
+    ContactEntryDto, ProfileMetadataDto, RelayPolicyEntryDto, is_safe_discovered_relay_url,
+    is_valid_nostr_relay_url, nip46_connect_bunker, parse_kind0_metadata_event,
+    parse_kind3_contacts_event, parse_kind10002_relay_list_event, verify_nip05_identifier,
 };
 use crate::session::{EngineError, parse_peer};
 use crate::store::{
@@ -117,6 +119,12 @@ impl EventBus {
         self.notify.notify_waiters();
     }
 
+    fn purge_account(&self, account_id: &str) {
+        if let Ok(mut guard) = self.ring.lock() {
+            guard.retain(|e| e.account_id != account_id);
+        }
+    }
+
     async fn wait_after(
         &self,
         account_id: Option<&str>,
@@ -181,6 +189,7 @@ pub struct RelayChatEngine {
     nostr_runtimes: RwLock<HashMap<String, ActiveNostrRuntime>>,
     mesh_udp_runtimes: RwLock<HashMap<String, ActiveMeshUdpRuntime>>,
     mesh_tx_lock: tokio::sync::Mutex<()>,
+    pin_unlock_failures: std::sync::Mutex<HashMap<String, (u32, u64)>>,
 }
 
 impl RelayChatEngine {
@@ -201,6 +210,7 @@ impl RelayChatEngine {
             nostr_runtimes: RwLock::new(HashMap::new()),
             mesh_udp_runtimes: RwLock::new(HashMap::new()),
             mesh_tx_lock: tokio::sync::Mutex::new(()),
+            pin_unlock_failures: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -230,6 +240,7 @@ impl RelayChatEngine {
         let _ = self.stop_mesh(account_id).await;
         self.mesh.purge_account_state(account_id);
         let _ = self.calls.terminate_calls_for_account(account_id);
+        self.events.purge_account(account_id);
     }
 
     pub fn verify_generation(
@@ -288,9 +299,8 @@ impl RelayChatEngine {
         Ok(acct)
     }
 
-    pub fn lock_account(&self, account_id: &str) -> Result<AccountView, EngineError> {
-        self.mesh.purge_account_state(account_id);
-        let _ = self.calls.terminate_calls_for_account(account_id);
+    pub async fn lock_account(&self, account_id: &str) -> Result<AccountView, EngineError> {
+        self.stop_account_runtimes(account_id).await;
         self.store.lock_account(account_id)?;
         let acct = self.store.get_account(account_id)?;
         self.events.emit(
@@ -302,8 +312,49 @@ impl RelayChatEngine {
         Ok(acct)
     }
 
-    pub fn unlock_account(&self, account_id: &str, pin: &str) -> Result<AccountView, EngineError> {
-        let acct = self.store.unlock_account(account_id, Some(pin))?;
+    pub async fn unlock_account(
+        self: &Arc<Self>,
+        account_id: &str,
+        pin: &str,
+    ) -> Result<AccountView, EngineError> {
+        let now = now_ms();
+        if let Ok(guard) = self.pin_unlock_failures.lock()
+            && let Some(&(_, cooldown_until)) = guard.get(account_id)
+            && now < cooldown_until
+        {
+            return Err(EngineError::ResourceLimit);
+        }
+        let acct = match self.store.unlock_account(account_id, Some(pin)) {
+            Ok(acct) => {
+                if let Ok(mut guard) = self.pin_unlock_failures.lock() {
+                    guard.remove(account_id);
+                }
+                acct
+            }
+            Err(err) => {
+                if matches!(err, EngineError::CryptoFailure | EngineError::InvalidRequest)
+                    && let Ok(mut guard) = self.pin_unlock_failures.lock()
+                {
+                    let count = guard.get(account_id).map(|(c, _)| *c).unwrap_or(0).saturating_add(1);
+                    let cooldown = if count >= 8 {
+                        now.saturating_add(15_000)
+                    } else if count >= 5 {
+                        now.saturating_add(5_000)
+                    } else {
+                        0
+                    };
+                    guard.insert(account_id.to_owned(), (count, cooldown));
+                }
+                return Err(err);
+            }
+        };
+        if let Ok(endpoints) = self.store.get_endpoints(account_id)
+            && acct.kind == "nostr"
+            && !endpoints.relays.is_empty()
+        {
+            let _ = self.ensure_nostr_connected(account_id, &endpoints).await;
+            let _ = self.flush_outbox(account_id).await;
+        }
         self.events.emit(
             account_id,
             acct.session_generation,
@@ -386,6 +437,8 @@ impl RelayChatEngine {
                         "device_pairing".into(),
                         "replies".into(),
                         "reactions".into(),
+                        "edit".into(),
+                        "redact".into(),
                         "read_receipts".into(),
                         "blossom_e2ee_attachments".into(),
                         "voice_notes".into(),
@@ -436,6 +489,9 @@ impl RelayChatEngine {
         self: &Arc<Self>,
         account_id: &str,
     ) -> Result<AccountView, EngineError> {
+        if self.store.is_account_locked(account_id) {
+            return Err(EngineError::AccountLocked);
+        }
         let account = self.store.get_account(account_id)?;
         let endpoints = self.store.get_endpoints(account_id)?;
         if account.kind == "nostr" && !endpoints.relays.is_empty() {
@@ -676,6 +732,13 @@ impl RelayChatEngine {
         signer: &crate::nostr_ext::AccountNostrSigner,
         event: Event,
     ) -> Result<(), EngineError> {
+        if self.store.is_account_locked(account_id) {
+            return Err(EngineError::AccountLocked);
+        }
+        if event.as_json().len() > crate::session::MAX_EVENT_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        event.verify().map_err(|_| EngineError::CryptoFailure)?;
         let acct = self.store.get_account(account_id)?;
         let my_pubkey_hex = acct
             .nostr_public_key
@@ -884,15 +947,14 @@ impl RelayChatEngine {
                 }
 
                 if let Some(sig) = try_parse_call_signal(&rumor.content) {
-                    if sender_hex != my_pubkey_hex {
-                        self.process_inbound_call_signal(
-                            account_id,
-                            acct.session_generation,
-                            &conv.conversation_id,
-                            &sig,
-                        )
-                        .await;
-                    }
+                    self.process_inbound_call_signal(
+                        account_id,
+                        acct.session_generation,
+                        &conv.conversation_id,
+                        &sender_hex,
+                        &sig,
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -1066,6 +1128,7 @@ impl RelayChatEngine {
                             account_id,
                             acct.session_generation,
                             &conversation_id,
+                            &sender_nostr_pubkey,
                             &sig,
                         )
                         .await;
@@ -1348,6 +1411,14 @@ impl RelayChatEngine {
             if expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
                 return Ok(());
             }
+            let maybe_att = parse_attachment_descriptor_from_tags(&event.content, &event.tags);
+            let (mkind, body_text) = match &maybe_att {
+                Some(desc) => (
+                    message_kind_for_mime(&desc.mime_type),
+                    desc.file_name.clone(),
+                ),
+                None => ("text", event.content.clone()),
+            };
             let msg = self.store.insert_or_get_message(
                 account_id,
                 "nostr",
@@ -1355,9 +1426,9 @@ impl RelayChatEngine {
                 Some(&event.id.to_hex()),
                 client_id.as_deref(),
                 &sender_hex,
-                "text",
+                mkind,
                 Some(&MessageBodyEnvelope {
-                    text: event.content.clone(),
+                    text: body_text,
                     reply_to: reply_to.clone(),
                     reactions: Default::default(),
                     edited: false,
@@ -1372,6 +1443,24 @@ impl RelayChatEngine {
                     "delivered"
                 },
             )?;
+            let msg = if let Some(ref desc) = maybe_att {
+                if msg.attachments.is_empty() {
+                    let _ = self.store.insert_attachment(
+                        account_id,
+                        &msg.message_id,
+                        desc,
+                        None,
+                        "pending",
+                    );
+                    self.store
+                        .get_message(account_id, &msg.message_id)
+                        .unwrap_or(msg)
+                } else {
+                    msg
+                }
+            } else {
+                msg
+            };
             self.events.emit(
                 account_id,
                 acct.session_generation,
@@ -2909,12 +2998,27 @@ impl RelayChatEngine {
         let expires_at_ms = expires_in_ms.map(|ttl| now_ms().saturating_add(ttl.max(1000)));
         if conv.plane == "relaymesh" && conv.crypto_suite == "noise" {
             let p = Path::new(file_path);
-            let raw_bytes = std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?;
+            let meta = std::fs::metadata(p).map_err(|_| EngineError::InvalidRequest)?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(EngineError::InvalidRequest);
+            }
+            if meta.len() > 262_144 {
+                return Err(EngineError::PayloadTooLarge);
+            }
+            let raw_bytes = zeroize::Zeroizing::new(
+                std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?,
+            );
             let fname = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("attachment.bin");
+                .map(sanitize_display_filename)
+                .unwrap_or_else(|| "attachment.bin".into());
             let resolved_mime = infer_mime_type(p, mime_type);
+            let (dur_ms, _wave) = if resolved_mime.starts_with("audio/") {
+                extract_wav_metadata(&raw_bytes)
+            } else {
+                (None, Vec::new())
+            };
             let (msg, att_view) = {
                 let _tx_guard = self.mesh_tx_lock.lock().await;
                 let (msg, packets) = self.mesh.send_private_attachment(
@@ -2923,10 +3027,10 @@ impl RelayChatEngine {
                     &conv.external_id,
                     client_id,
                     None,
-                    fname,
+                    &fname,
                     &resolved_mime,
                     &raw_bytes,
-                    None,
+                    dur_ms,
                     None,
                     expires_at_ms,
                 )?;
@@ -2972,6 +3076,26 @@ impl RelayChatEngine {
             .nostr_public_key
             .as_deref()
             .ok_or(EngineError::InvalidRequest)?;
+
+        if let Some(existing_msg) = self.store.find_message_by_client_id(
+            account_id,
+            &conv.plane,
+            conversation_id,
+            my_pk_hex,
+            client_id,
+        )? && let Some(existing_att) = existing_msg.attachments.first().cloned()
+        {
+            return Ok((
+                OperationDto {
+                    operation_id: format!("dedup-{}", existing_msg.message_id),
+                    client_id: client_id.to_owned(),
+                    state: existing_msg.delivery_state,
+                    message_id: Some(existing_msg.message_id),
+                    provider_event_id: existing_msg.provider_event_id,
+                },
+                existing_att,
+            ));
+        }
 
         let prepared = encrypt_and_upload_attachment(
             &self.store,
@@ -3041,6 +3165,7 @@ impl RelayChatEngine {
                         Tag::parse(["client-id", client_id])
                             .map_err(|_| EngineError::InvalidRequest)?,
                     ];
+                    tags.extend(build_attachment_metadata_tags(&prepared.descriptor)?);
                     if let Some(exp_ms) = expires_at_ms {
                         let exp_secs = exp_ms
                             .div_ceil(1000)
@@ -3390,11 +3515,20 @@ impl RelayChatEngine {
         duration_ms: u64,
         expires_in_ms: Option<u64>,
     ) -> Result<(OperationDto, AttachmentView), EngineError> {
+        let safe_cid_prefix: String = client_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(16)
+            .collect();
         let voice_dir = self.store.data_dir().join("voice_staging").join(account_id);
         let file_path = voice_dir.join(format!(
             "voice_{}_{}.wav",
             now_ms(),
-            &client_id[..client_id.len().min(12)]
+            if safe_cid_prefix.is_empty() {
+                "note"
+            } else {
+                &safe_cid_prefix
+            }
         ));
         write_voice_note_wav(
             &file_path,
@@ -3792,6 +3926,7 @@ impl RelayChatEngine {
                         account_id,
                         acct.session_generation,
                         &message.conversation_id,
+                        &message.sender_external_id,
                         &sig,
                     )
                     .await;
@@ -3977,8 +4112,17 @@ impl RelayChatEngine {
                     let peer_dm = self
                         .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
                         .await;
-                    if let Ok(wrap) = keys.wrap_nip59_gift(peer_pk, rumor).await {
+                    if let Ok(wrap) = keys.wrap_nip59_gift(peer_pk, rumor.clone()).await {
                         let _ = send_event_to_relays_or_all(&client, &peer_dm, &wrap).await;
+                    }
+                    // Multi-device sync: notify sibling devices when call is answered/rejected/ended.
+                    if peer_pk != my_pk
+                        && matches!(signal.action.as_str(), "accept" | "reject" | "hangup")
+                        && let Ok(self_wrap) = keys.wrap_nip59_gift(my_pk, rumor).await
+                    {
+                        let _ =
+                            send_event_to_relays_or_all(&client, &endpoints.dm_relays, &self_wrap)
+                                .await;
                     }
                 }
             }
@@ -4031,32 +4175,96 @@ impl RelayChatEngine {
         account_id: &str,
         session_generation: u64,
         conversation_id: &str,
+        authenticated_sender: &str,
         signal: &CallSignalPayload,
     ) {
-        let sender = signal.sender_pubkey.trim();
-        if !sender.is_empty() {
-            if let Ok(peers) = self.store.list_peers(account_id, None)
-                && peers.iter().any(|p| {
-                    (p.external_id.eq_ignore_ascii_case(sender)
-                        || p.peer_id == sender
-                        || p.fingerprint
-                            .as_deref()
-                            .is_some_and(|fp| fp.eq_ignore_ascii_case(sender)))
-                        && p.trust == "blocked"
-                })
-            {
-                return;
-            }
-            if let Ok(conv) = self.store.get_conversation(account_id, conversation_id)
-                && let Ok(participants) = self.store.list_participants(account_id, conversation_id)
-            {
-                let authorized = conv.external_id.eq_ignore_ascii_case(sender)
-                    || participants
-                        .iter()
-                        .any(|p| p.membership == "join" && p.external_id.eq_ignore_ascii_case(sender));
-                if !authorized {
-                    return;
+        let sender = authenticated_sender.trim();
+        if sender.is_empty() {
+            return;
+        }
+        let claimed = signal.sender_pubkey.trim();
+        if !claimed.is_empty() && !claimed.eq_ignore_ascii_case(sender) {
+            return;
+        }
+        let Ok(acct) = self.store.get_account(account_id) else {
+            return;
+        };
+        let is_self_device = acct
+            .nostr_public_key
+            .as_deref()
+            .is_some_and(|pk| pk.eq_ignore_ascii_case(sender))
+            || acct.mesh_fingerprint.eq_ignore_ascii_case(sender);
+
+        if is_self_device {
+            match signal.action.as_str() {
+                "accept" => {
+                    if let Some(view) = self.calls.dismiss_answered_elsewhere(
+                        account_id,
+                        &signal.call_id,
+                        conversation_id,
+                    ) {
+                        self.events.emit(
+                            account_id,
+                            session_generation,
+                            "callState",
+                            json!({"call": &view, "action": "answered_elsewhere", "sender": sender}),
+                        );
+                        self.events.emit(
+                            account_id,
+                            session_generation,
+                            "callStateChanged",
+                            json!({"call": &view, "action": "answered_elsewhere", "sender": sender}),
+                        );
+                    }
                 }
+                "reject" | "hangup" => {
+                    if self.calls.get_call(&signal.call_id).is_ok()
+                        && let Ok(view) = self.calls.ingest_call_signal_for_account(
+                            Some(account_id),
+                            signal,
+                            Some(conversation_id),
+                        )
+                    {
+                        self.events.emit(
+                            account_id,
+                            session_generation,
+                            "callState",
+                            json!({"call": &view, "action": &signal.action, "sender": sender}),
+                        );
+                        self.events.emit(
+                            account_id,
+                            session_generation,
+                            "callStateChanged",
+                            json!({"call": &view, "action": &signal.action, "sender": sender}),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if let Ok(peers) = self.store.list_peers(account_id, None)
+            && peers.iter().any(|p| {
+                (p.external_id.eq_ignore_ascii_case(sender)
+                    || p.peer_id == sender
+                    || p.fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| fp.eq_ignore_ascii_case(sender)))
+                    && p.trust == "blocked"
+            })
+        {
+            return;
+        }
+        if let Ok(conv) = self.store.get_conversation(account_id, conversation_id)
+            && let Ok(participants) = self.store.list_participants(account_id, conversation_id)
+        {
+            let authorized = conv.external_id.eq_ignore_ascii_case(sender)
+                || participants
+                    .iter()
+                    .any(|p| p.membership == "join" && p.external_id.eq_ignore_ascii_case(sender));
+            if !authorized {
+                return;
             }
         }
         let had_existing = self.calls.get_call(&signal.call_id).is_ok();
@@ -4066,28 +4274,23 @@ impl RelayChatEngine {
         else {
             return;
         };
-        if signal.action == "invite" && had_existing {
+        if signal.action == "invite" && (had_existing || view.state == "ended") {
             return;
         }
         self.events.emit(
             account_id,
             session_generation,
             "callState",
-            json!({"call": &view, "action": &signal.action, "sender": &signal.sender_pubkey}),
+            json!({"call": &view, "action": &signal.action, "sender": sender}),
         );
         self.events.emit(
             account_id,
             session_generation,
             "callStateChanged",
-            json!({"call": &view, "action": &signal.action, "sender": &signal.sender_pubkey}),
+            json!({"call": &view, "action": &signal.action, "sender": sender}),
         );
         if signal.action == "invite" && matches!(view.state.as_str(), "busy" | "ringing") {
-            let me = self
-                .store
-                .get_account(account_id)
-                .ok()
-                .map(|a| a.nostr_public_key.unwrap_or(a.mesh_fingerprint))
-                .unwrap_or_default();
+            let me = acct.nostr_public_key.unwrap_or(acct.mesh_fingerprint);
             let auto_action = if view.state == "busy" {
                 "busy"
             } else {
@@ -4200,6 +4403,9 @@ impl RelayChatEngine {
         busy: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
         let acct = self.store.get_account(account_id)?;
+        if !self.calls.call_belongs_to_account(call_id, account_id) {
+            return Err(EngineError::InvalidRequest);
+        }
         let sender = acct
             .nostr_public_key
             .clone()
@@ -4893,20 +5099,12 @@ impl RelayChatEngine {
                 let s = tag.as_slice();
                 if s.len() >= 2 && (s[0] == "relay" || s[0] == "r") {
                     let candidate = s[1].trim();
-                    if let Ok(parsed) = ::url::Url::parse(candidate)
-                        && matches!(parsed.scheme(), "ws" | "wss")
+                    if !discovered.iter().any(|u: &String| u == candidate)
+                        && is_safe_discovered_relay_url(candidate, allow_local).await
                     {
-                        let host = parsed.host_str().unwrap_or("");
-                        let is_local = host.eq_ignore_ascii_case("localhost")
-                            || host == "127.0.0.1"
-                            || host == "::1";
-                        if (allow_local || !is_local)
-                            && !discovered.iter().any(|u: &String| u == candidate)
-                        {
-                            discovered.push(candidate.to_owned());
-                            if discovered.len() >= 5 {
-                                break;
-                            }
+                        discovered.push(candidate.to_owned());
+                        if discovered.len() >= 5 {
+                            break;
                         }
                     }
                 }
@@ -4914,8 +5112,10 @@ impl RelayChatEngine {
         }
 
         if !discovered.is_empty() {
-            for u in &discovered {
-                let _ = client.add_relay(u).and_connect().await;
+            if client.relays().await.len() < 48 {
+                for u in &discovered {
+                    let _ = client.add_relay(u).and_connect().await;
+                }
             }
             let _ = self.store.put_setting(
                 account_id,
@@ -5101,6 +5301,7 @@ impl RelayChatEngine {
         let acct = self.store.get_account(account_id)?;
         let _ = self.store.sweep_expired(account_id);
         let mut flushed = 0usize;
+        let mut failed = 0usize;
         let mut remaining = 0usize;
         for owner in ["nostr", "mdk", "mesh"] {
             let pending = self.store.list_pending_outbox(account_id, owner)?;
@@ -5208,7 +5409,11 @@ impl RelayChatEngine {
                             }),
                         );
                     }
-                    _ => {
+                    Err(_) => {
+                        failed += 1;
+                        remaining += 1;
+                    }
+                    Ok(_) => {
                         remaining += 1;
                     }
                 }
@@ -5216,6 +5421,7 @@ impl RelayChatEngine {
         }
         Ok(json!({
             "flushed": flushed,
+            "failed": failed,
             "remaining": remaining,
         }))
     }

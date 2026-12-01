@@ -402,5 +402,48 @@ void main() {
     );
     expect(c1.errorMessage, isNull);
     expect(c1.timelineFor(relayMeshTarget.conversationId), isNotEmpty);
+
+    // 8. v7 FFI: Dual-isolate concurrency (realtime queries remain non-blocking alongside Argon2id backup)
+    //    + deterministic GATT sourceTag + PIN brute-force rate-limit cooldown
+    final concurrentFutures = await Future.wait<Object?>([
+      gw1.exportBackup(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+        passphrase: 'v7-heavy-argon2id-passphrase',
+      ),
+      gw1.loadSnapshot(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+      ),
+      gw1.loadTimeline(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+        conversationId: relayMeshTarget.conversationId,
+        limit: 500, // clamped to 200 inside Rust FFI
+      ),
+    ]);
+    expect(concurrentFutures[0], isA<BackupExportBundle>());
+    expect(concurrentFutures[1], isA<EngineStateSnapshot>());
+    expect(concurrentFutures[2], isA<TimelinePage>());
+
+    // Lock c1 and trigger 5 wrong PIN attempts -> 6th attempt immediately hits exponential cooldown
+    await c1.lockCurrentAccount();
+    expect(c1.isAccountLocked, isTrue);
+    for (var i = 0; i < 5; i++) {
+      await expectLater(
+        gw1.unlockAccount(accountId: acct1.accountId, pin: '000$i'),
+        throwsA(isA<MessagingException>()),
+      );
+    }
+    await expectLater(
+      gw1.unlockAccount(accountId: acct1.accountId, pin: '9182'),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'cooldown failure',
+          MessagingFailure.resourceLimit,
+        ),
+      ),
+    );
   });
 }

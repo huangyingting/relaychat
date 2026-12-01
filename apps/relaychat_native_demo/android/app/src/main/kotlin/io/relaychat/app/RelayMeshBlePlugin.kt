@@ -58,9 +58,16 @@ class RelayMeshBlePlugin(private val context: Context) :
     private var bitchatCharacteristic: BluetoothGattCharacteristic? = null
     private val connectedCentrals = ConcurrentHashMap.newKeySet<BluetoothDevice>()
     private val clientGatts = ConcurrentHashMap<String, BluetoothGatt>()
+    private val pendingCccdWrites = ConcurrentHashMap<String, ArrayDeque<BluetoothGattDescriptor>>()
     private val deviceRssiMap = ConcurrentHashMap<String, Int>()
     private var scanning = false
     private var advertising = false
+
+    private fun peerSourceTag(address: String?): String {
+        if (address.isNullOrEmpty()) return "ble-peer"
+        val masked = address.hashCode().toUInt().toString(16).padStart(8, '0')
+        return "ble-$masked"
+    }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
@@ -298,6 +305,7 @@ class RelayMeshBlePlugin(private val context: Context) :
             g.close()
         }
         clientGatts.clear()
+        pendingCccdWrites.clear()
         deviceRssiMap.clear()
         connectedCentrals.clear()
         gattServer?.close()
@@ -313,7 +321,7 @@ class RelayMeshBlePlugin(private val context: Context) :
             val device = result.device ?: return
             val addr = device.address ?: return
             deviceRssiMap[addr] = result.rssi
-            if (!clientGatts.containsKey(addr)) {
+            if (!clientGatts.containsKey(addr) && clientGatts.size < 8) {
                 val gatt = device.connectGatt(context, false, clientGattCallback, BluetoothDevice.TRANSPORT_LE)
                 if (gatt != null) {
                     clientGatts[addr] = gatt
@@ -328,6 +336,7 @@ class RelayMeshBlePlugin(private val context: Context) :
                 gatt.requestMtu(512)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 clientGatts.remove(gatt.device.address)
+                pendingCccdWrites.remove(gatt.device.address)
                 deviceRssiMap.remove(gatt.device.address)
                 gatt.close()
             }
@@ -338,23 +347,44 @@ class RelayMeshBlePlugin(private val context: Context) :
         }
 
         @Suppress("DEPRECATION")
+        private fun writeNextCccd(gatt: BluetoothGatt) {
+            val queue = pendingCccdWrites[gatt.device.address] ?: return
+            val next = queue.removeFirstOrNull()
+            if (next == null) {
+                pendingCccdWrites.remove(gatt.device.address)
+                return
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(next, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            } else {
+                next.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                gatt.writeDescriptor(next)
+            }
+        }
+
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) return
             val notifyChars = listOfNotNull(
                 gatt.getService(SERVICE_UUID)?.getCharacteristic(TX_CHAR_UUID),
                 gatt.getService(BITCHAT_SERVICE_UUID)?.getCharacteristic(BITCHAT_CHAR_UUID)
             )
+            val descriptors = ArrayDeque<BluetoothGattDescriptor>()
             for (ch in notifyChars) {
                 gatt.setCharacteristicNotification(ch, true)
-                ch.getDescriptor(CCCD_UUID)?.let { desc ->
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                        gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                    } else {
-                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        gatt.writeDescriptor(desc)
-                    }
-                }
+                ch.getDescriptor(CCCD_UUID)?.let { descriptors.addLast(it) }
             }
+            if (descriptors.isNotEmpty()) {
+                pendingCccdWrites[gatt.device.address] = descriptors
+                writeNextCccd(gatt)
+            }
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            writeNextCccd(gatt)
         }
 
         @Deprecated("Deprecated in API 33")
@@ -366,7 +396,11 @@ class RelayMeshBlePlugin(private val context: Context) :
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return
             val value = characteristic.value ?: return
             if (value.isNotEmpty()) {
-                emitInboundFrame(value, deviceRssiMap[gatt.device.address])
+                emitInboundFrame(
+                    value,
+                    deviceRssiMap[gatt.device.address],
+                    peerSourceTag(gatt.device.address)
+                )
             }
         }
 
@@ -376,7 +410,11 @@ class RelayMeshBlePlugin(private val context: Context) :
             value: ByteArray
         ) {
             if (value.isNotEmpty()) {
-                emitInboundFrame(value, deviceRssiMap[gatt.device.address])
+                emitInboundFrame(
+                    value,
+                    deviceRssiMap[gatt.device.address],
+                    peerSourceTag(gatt.device.address)
+                )
             }
         }
     }
@@ -441,7 +479,11 @@ class RelayMeshBlePlugin(private val context: Context) :
                 return
             }
             if (value != null && value.isNotEmpty() && value.size <= 65536) {
-                emitInboundFrame(value, deviceRssiMap[device.address])
+                emitInboundFrame(
+                    value,
+                    deviceRssiMap[device.address],
+                    peerSourceTag(device.address)
+                )
             }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)

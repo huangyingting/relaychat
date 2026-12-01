@@ -207,6 +207,13 @@ CREATE TABLE IF NOT EXISTS blossom_blobs (
     uploaded_unix INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS blossom_blob_owners (
+    sha256 TEXT NOT NULL REFERENCES blossom_blobs(sha256) ON DELETE CASCADE,
+    uploader_pubkey TEXT NOT NULL CHECK (length(uploader_pubkey) = 64),
+    uploaded_unix INTEGER NOT NULL,
+    PRIMARY KEY (sha256, uploader_pubkey)
+);
+
 CREATE INDEX IF NOT EXISTS service_auth_challenges_expiry ON service_auth_challenges(expires_at);
 CREATE INDEX IF NOT EXISTS service_sessions_family ON service_sessions(family_id);
 CREATE INDEX IF NOT EXISTS service_sessions_expiry ON service_sessions(refresh_expires_at);
@@ -218,6 +225,7 @@ CREATE INDEX IF NOT EXISTS call_sessions_expiry ON call_sessions(expires_at);
 CREATE INDEX IF NOT EXISTS call_idempotency_expiry ON call_idempotency(expires_at);
 CREATE INDEX IF NOT EXISTS call_auth_replays_expiry ON call_auth_replays(expires_at);
 CREATE INDEX IF NOT EXISTS blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
+CREATE INDEX IF NOT EXISTS blossom_blob_owners_uploader ON blossom_blob_owners(uploader_pubkey, uploaded_unix DESC);
 `
 
 const postgresSchema = `
@@ -403,6 +411,13 @@ CREATE TABLE IF NOT EXISTS blossom_blobs (
     uploaded_unix BIGINT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS blossom_blob_owners (
+    sha256 TEXT NOT NULL REFERENCES blossom_blobs(sha256) ON DELETE CASCADE,
+    uploader_pubkey TEXT NOT NULL CHECK (char_length(uploader_pubkey) = 64),
+    uploaded_unix BIGINT NOT NULL,
+    PRIMARY KEY (sha256, uploader_pubkey)
+);
+
 CREATE INDEX IF NOT EXISTS service_auth_challenges_expiry ON service_auth_challenges(expires_at);
 CREATE INDEX IF NOT EXISTS service_sessions_family ON service_sessions(family_id);
 CREATE INDEX IF NOT EXISTS service_sessions_expiry ON service_sessions(refresh_expires_at);
@@ -414,6 +429,7 @@ CREATE INDEX IF NOT EXISTS call_sessions_expiry ON call_sessions(expires_at);
 CREATE INDEX IF NOT EXISTS call_idempotency_expiry ON call_idempotency(expires_at);
 CREATE INDEX IF NOT EXISTS call_auth_replays_expiry ON call_auth_replays(expires_at);
 CREATE INDEX IF NOT EXISTS blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
+CREATE INDEX IF NOT EXISTS blossom_blob_owners_uploader ON blossom_blob_owners(uploader_pubkey, uploaded_unix DESC);
 `
 
 func PostgresSchema() string {
@@ -496,7 +512,8 @@ func OpenSQLite(dsn string) (*Store, error) {
 		return nil, fmt.Errorf("apply sqlite schema: %w", err)
 	}
 	st := &Store{SQL: conn, Dialect: DialectSQLite}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
+	_, _ = st.Exec(`INSERT INTO blossom_blob_owners(sha256, uploader_pubkey, uploaded_unix) SELECT sha256, uploader_pubkey, uploaded_unix FROM blossom_blobs ON CONFLICT(sha256, uploader_pubkey) DO NOTHING`)
 	_, _ = st.Exec(`INSERT INTO service_schema_migrations(version, applied_at) VALUES (1, ?) ON CONFLICT(version) DO NOTHING`, now)
 	_, _ = st.Exec(`INSERT INTO call_schema_migrations(version, applied_at) VALUES (1, ?) ON CONFLICT(version) DO NOTHING`, now)
 	return st, nil
@@ -519,7 +536,8 @@ func OpenPostgres(dsn string) (*Store, error) {
 		return nil, fmt.Errorf("apply postgres schema: %w", err)
 	}
 	st := &Store{SQL: conn, Dialect: DialectPostgres}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
+	_, _ = st.Exec(`INSERT INTO blossom_blob_owners(sha256, uploader_pubkey, uploaded_unix) SELECT sha256, uploader_pubkey, uploaded_unix FROM blossom_blobs ON CONFLICT(sha256, uploader_pubkey) DO NOTHING`)
 	_, _ = st.Exec(`INSERT INTO service_schema_migrations(version, applied_at) VALUES (1, ?) ON CONFLICT(version) DO NOTHING`, now)
 	_, _ = st.Exec(`INSERT INTO call_schema_migrations(version, applied_at) VALUES (1, ?) ON CONFLICT(version) DO NOTHING`, now)
 	return st, nil

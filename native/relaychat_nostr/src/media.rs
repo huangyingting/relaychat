@@ -253,9 +253,48 @@ pub struct PreparedAttachment {
     pub local_cache_path: PathBuf,
 }
 
+pub(crate) fn is_safe_mime_type(mime: &str) -> bool {
+    let Some((major, minor)) = mime.split_once('/') else {
+        return false;
+    };
+    let ok_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.' | b'_')
+            })
+    };
+    mime.len() <= 127 && ok_part(major) && ok_part(minor)
+}
+
+pub fn sanitize_display_filename(raw: &str) -> String {
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = tail
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\0'
+                )
+        })
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment.bin".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 pub fn infer_mime_type(path: &Path, explicit: Option<&str>) -> String {
-    if let Some(m) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return m.to_owned();
+    if let Some(m) = explicit.map(str::trim).filter(|s| is_safe_mime_type(s)) {
+        let lower = m.to_ascii_lowercase();
+        if lower == "image/svg+xml" {
+            return "application/octet-stream".into();
+        }
+        return lower;
     }
     match path
         .extension()
@@ -267,7 +306,6 @@ pub fn infer_mime_type(path: &Path, explicit: Option<&str>) -> String {
         Some("jpg" | "jpeg") => "image/jpeg".into(),
         Some("webp") => "image/webp".into(),
         Some("gif") => "image/gif".into(),
-        Some("svg") => "image/svg+xml".into(),
         Some("mp4") => "video/mp4".into(),
         Some("webm") => "video/webm".into(),
         Some("ogg" | "opus") => "audio/ogg".into(),
@@ -325,17 +363,9 @@ pub async fn encrypt_and_upload_attachment(
     let file_name = source_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("attachment.bin")
-        .to_owned();
+        .map(sanitize_display_filename)
+        .unwrap_or_else(|| "attachment.bin".into());
     let encrypted = encrypt_attachment_aes256gcm(&plaintext)?;
-
-    let cache_dir = store.data_dir().join("attachments").join(account_id);
-    let cached_plain_path = cache_dir.join(format!(
-        "{}_{}",
-        &encrypted.ciphertext_sha256[..16],
-        sanitize_filename(&file_name)
-    ));
-    write_private_file(&cached_plain_path, &plaintext)?;
 
     let mirrors: Vec<&str> = blossom_url
         .split(',')
@@ -469,6 +499,16 @@ pub async fn encrypt_and_upload_attachment(
         }
         uploaded_url.ok_or(last_err)?
     };
+
+    // Write local decrypted cache file ONLY after Blossom upload (or local staging) succeeds
+    // so failed uploads never leave orphaned plaintext files on disk!
+    let cache_dir = store.data_dir().join("attachments").join(account_id);
+    let cached_plain_path = cache_dir.join(format!(
+        "{}_{}",
+        &encrypted.ciphertext_sha256[..16],
+        sanitize_filename(&file_name)
+    ));
+    write_private_file(&cached_plain_path, &plaintext)?;
 
     let (duration_ms, waveform) = if mime_type.starts_with("audio/") {
         extract_wav_metadata(&plaintext)
@@ -810,15 +850,10 @@ pub fn write_voice_note_wav(
     Ok(wav.len() as u64)
 }
 
-/// Builds NIP-17 `kind 15` file rumor tags for standard encrypted attachment delivery.
-pub fn build_nip17_kind15_tags(
-    peer_pubkey: PublicKey,
+pub fn build_attachment_metadata_tags(
     desc: &AttachmentDescriptor,
-    reply_to_event: Option<&str>,
-    expires_at_secs: Option<u64>,
 ) -> Result<Vec<Tag>, EngineError> {
     let mut tags = vec![
-        Tag::public_key(peer_pubkey),
         Tag::parse(["file-type", &desc.mime_type]).map_err(|_| EngineError::InvalidRequest)?,
         Tag::parse(["encryption-algorithm", &desc.algorithm])
             .map_err(|_| EngineError::InvalidRequest)?,
@@ -842,6 +877,18 @@ pub fn build_nip17_kind15_tags(
                 .map_err(|_| EngineError::InvalidRequest)?,
         );
     }
+    Ok(tags)
+}
+
+/// Builds NIP-17 `kind 15` file rumor tags for standard encrypted attachment delivery.
+pub fn build_nip17_kind15_tags(
+    peer_pubkey: PublicKey,
+    desc: &AttachmentDescriptor,
+    reply_to_event: Option<&str>,
+    expires_at_secs: Option<u64>,
+) -> Result<Vec<Tag>, EngineError> {
+    let mut tags = vec![Tag::public_key(peer_pubkey)];
+    tags.extend(build_attachment_metadata_tags(desc)?);
     if let Some(reply) = reply_to_event {
         tags.push(Tag::parse(["e", reply]).map_err(|_| EngineError::InvalidRequest)?);
     }
@@ -854,14 +901,16 @@ pub fn build_nip17_kind15_tags(
     Ok(tags)
 }
 
-/// Parses an incoming NIP-17 `kind 15` rumor into an `AttachmentDescriptor`.
-pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescriptor> {
-    let url = rumor.content.trim().to_owned();
-    if url.is_empty() {
+pub fn parse_attachment_descriptor_from_tags(
+    raw_url: &str,
+    tags: &Tags,
+) -> Option<AttachmentDescriptor> {
+    let url = raw_url.trim().to_owned();
+    if url.is_empty() || url.len() > 2048 {
         return None;
     }
     let find_tag = |name: &str| -> Option<String> {
-        rumor.tags.iter().find_map(|t| {
+        tags.iter().find_map(|t| {
             let slice = t.as_slice();
             if slice.len() >= 2 && slice[0] == name {
                 Some(slice[1].clone())
@@ -870,7 +919,17 @@ pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescr
             }
         })
     };
-    let mime_type = find_tag("file-type").unwrap_or_else(|| "application/octet-stream".into());
+    let raw_mime = find_tag("file-type").unwrap_or_else(|| "application/octet-stream".into());
+    let mime_type = if is_safe_mime_type(raw_mime.trim()) {
+        let lower = raw_mime.trim().to_ascii_lowercase();
+        if lower == "image/svg+xml" {
+            "application/octet-stream".into()
+        } else {
+            lower
+        }
+    } else {
+        "application/octet-stream".into()
+    };
     let algorithm = find_tag("encryption-algorithm")
         .unwrap_or_else(|| "aes-gcm".into())
         .to_ascii_lowercase();
@@ -900,8 +959,12 @@ pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescr
     if bytes > MAX_ATTACHMENT_BYTES + 64 {
         return None;
     }
-    let file_name = find_tag("alt").unwrap_or_else(|| "attachment.bin".into());
-    let duration_ms = find_tag("duration-ms").and_then(|s| s.parse::<u64>().ok());
+    let file_name = find_tag("alt")
+        .map(|s| sanitize_display_filename(&s))
+        .unwrap_or_else(|| "attachment.bin".into());
+    let duration_ms = find_tag("duration-ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&d| d <= 86_400_000);
     let waveform = find_tag("waveform-hex")
         .and_then(|h| hex::decode(h).ok())
         .map(|mut v| {
@@ -922,6 +985,11 @@ pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescr
         duration_ms,
         waveform,
     })
+}
+
+/// Parses an incoming NIP-17 `kind 15` rumor into an `AttachmentDescriptor`.
+pub fn parse_nip17_kind15_rumor(rumor: &UnsignedEvent) -> Option<AttachmentDescriptor> {
+    parse_attachment_descriptor_from_tags(&rumor.content, &rumor.tags)
 }
 
 /// Extracts `(duration_ms, 32-bucket RMS waveform)` from a RIFF/WAVE PCM buffer,

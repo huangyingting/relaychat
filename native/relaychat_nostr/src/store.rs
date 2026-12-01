@@ -369,6 +369,33 @@ pub struct PortableMlsGroupEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortablePeerEntry {
+    pub plane: String,
+    pub external_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub trust: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableConversationEntry {
+    pub plane: String,
+    pub external_id: String,
+    pub crypto_suite: String,
+    pub kind: String,
+    pub privacy: String,
+    pub title: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortableAccountBackup {
     pub format: String,
     pub kind: String,
@@ -387,6 +414,12 @@ pub struct PortableAccountBackup {
     pub mls_storage_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mls_groups: Vec<PortableMlsGroupEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PortablePeerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversations: Vec<PortableConversationEntry>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settings: std::collections::BTreeMap<String, String>,
 }
 
 impl Drop for PortableAccountBackup {
@@ -514,6 +547,16 @@ impl ClientStore {
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (1, ?1), (2, ?1)",
             params![now_ms() as i64],
         );
+        // Crash recovery: transition any orphaned in-flight 'sending' outbox & message states
+        // back to 'uncertain' on cold boot so outbox retry loops can safely re-attempt them.
+        let _ = conn.execute(
+            "UPDATE outbox SET state = 'uncertain' WHERE state = 'sending'",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE messages SET delivery_state = 'uncertain' WHERE delivery_state = 'sending'",
+            [],
+        );
         // Any account with a configured PIN starts locked on cold boot until unlocked!
         let mut initial_locked = HashSet::new();
         if let Ok(mut stmt) = conn.prepare("SELECT account_id FROM engine_account_locks")
@@ -550,6 +593,13 @@ impl ClientStore {
             .lock()
             .map(|set| set.contains(account_id))
             .unwrap_or(false)
+    }
+
+    pub fn ensure_unlocked(&self, account_id: &str) -> Result<(), EngineError> {
+        if self.is_account_locked(account_id) {
+            return Err(EngineError::AccountLocked);
+        }
+        Ok(())
     }
 
     pub fn has_account_pin(&self, account_id: &str) -> bool {
@@ -1158,6 +1208,46 @@ impl ClientStore {
             .load_mls_storage(account_id)?
             .map(|raw| base64::engine::general_purpose::STANDARD.encode(raw));
         let mls_groups = self.list_mls_groups_for_backup(account_id)?;
+        let peers = self
+            .list_peers(account_id, None)?
+            .into_iter()
+            .map(|p| PortablePeerEntry {
+                plane: p.plane,
+                external_id: p.external_id,
+                fingerprint: p.fingerprint,
+                name: p.name,
+                trust: p.trust,
+            })
+            .collect();
+        let conversations = self
+            .list_conversations(account_id, true)?
+            .into_iter()
+            .filter(|c| c.plane != "marmot")
+            .map(|c| PortableConversationEntry {
+                plane: c.plane,
+                external_id: c.external_id,
+                crypto_suite: c.crypto_suite,
+                kind: c.kind,
+                privacy: c.privacy,
+                title: c.title,
+                archived: c.archived,
+                pinned: c.pinned,
+                muted: c.muted,
+            })
+            .collect();
+        let mut settings = std::collections::BTreeMap::new();
+        for key in [
+            "profile.nip05",
+            "profile.about",
+            "profile.picture",
+            "mesh.courier_enabled",
+        ] {
+            if let Ok(Some(val)) = self.get_setting(account_id, key)
+                && !val.is_empty()
+            {
+                settings.insert(key.to_owned(), val);
+            }
+        }
         let bundle = PortableAccountBackup {
             format: "relaychat-backup-v1".into(),
             kind: account.kind,
@@ -1171,6 +1261,9 @@ impl ClientStore {
             nip46_client_secret_hex: secrets.nip46_client_secret_hex.clone(),
             mls_storage_b64,
             mls_groups,
+            peers,
+            conversations,
+            settings,
         };
         let payload =
             Zeroizing::new(serde_json::to_vec(&bundle).map_err(|_| EngineError::CryptoFailure)?);
@@ -1259,10 +1352,62 @@ impl ClientStore {
                 );
             }
         }
-        Ok(restored)
+        for p in &bundle.peers {
+            let _ = self.upsert_peer(
+                &restored.account_id,
+                &p.plane,
+                &p.external_id,
+                p.fingerprint.as_deref(),
+                p.name.as_deref(),
+                Some(&p.trust),
+            );
+        }
+        for c in &bundle.conversations {
+            if let Ok(conv) = self.upsert_conversation(
+                &restored.account_id,
+                &c.plane,
+                &c.external_id,
+                &c.crypto_suite,
+                &c.kind,
+                &c.privacy,
+                &c.title,
+            ) {
+                if c.archived {
+                    let _ = self.set_conversation_archived(
+                        &restored.account_id,
+                        &conv.conversation_id,
+                        true,
+                    );
+                }
+                if c.pinned {
+                    let _ = self.set_conversation_pinned(
+                        &restored.account_id,
+                        &conv.conversation_id,
+                        true,
+                    );
+                }
+                if c.muted {
+                    let _ = self.set_conversation_muted(
+                        &restored.account_id,
+                        &conv.conversation_id,
+                        true,
+                    );
+                }
+            }
+        }
+        for (k, v) in &bundle.settings {
+            if matches!(
+                k.as_str(),
+                "profile.nip05" | "profile.about" | "profile.picture" | "mesh.courier_enabled"
+            ) {
+                let _ = self.put_setting(&restored.account_id, k, v);
+            }
+        }
+        self.get_account(&restored.account_id)
     }
 
     pub fn get_endpoints(&self, account_id: &str) -> Result<EndpointConfig, EngineError> {
+        self.ensure_unlocked(account_id)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         let row: Option<(String, String, String, String, String)> = conn
             .query_row(
@@ -1290,6 +1435,7 @@ impl ClientStore {
         account_id: &str,
         config: &EndpointConfig,
     ) -> Result<(), EngineError> {
+        self.ensure_unlocked(account_id)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         conn.execute(
             "INSERT INTO engine_endpoints(account_id, relays_json, dm_relays_json, blossom_url, service_url, call_url)
@@ -1408,6 +1554,7 @@ impl ClientStore {
         peer_id: &str,
         trust: &str,
     ) -> Result<PeerView, EngineError> {
+        self.ensure_unlocked(account_id)?;
         if !matches!(
             trust,
             "unknown" | "pinned" | "verified" | "changed" | "blocked"
@@ -1822,6 +1969,7 @@ impl ClientStore {
         conversation_id: &str,
         archived: bool,
     ) -> Result<ConversationView, EngineError> {
+        self.ensure_unlocked(account_id)?;
         {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
             let changed = conn
@@ -2077,6 +2225,7 @@ impl ClientStore {
         account_id: &str,
         conversation_id: &str,
     ) -> Result<Vec<ParticipantView>, EngineError> {
+        self.ensure_unlocked(account_id)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         let mut stmt = conn
             .prepare(
@@ -2569,20 +2718,24 @@ impl ClientStore {
         kind: &str,
         proof_level: &str,
     ) -> Result<Option<String>, EngineError> {
-        let mid: Option<String> = {
+        self.ensure_unlocked(account_id)?;
+        let found: Option<(String, String)> = {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
-            let found: Option<String> = conn
+            let row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT message_id FROM messages
+                    "SELECT message_id, sender_external_id FROM messages
                      WHERE account_id = ?1 AND plane = ?2
                        AND (message_id = ?3 OR provider_event_id = ?3 OR client_id = ?3)
                      LIMIT 1",
                     params![account_id, plane, message_id_or_event],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|_| EngineError::CryptoFailure)?;
-            if let Some(ref m) = found {
+            if let Some((ref m, ref sender)) = row {
+                if sender == peer_external_id {
+                    return Ok(None);
+                }
                 conn.execute(
                     "INSERT OR REPLACE INTO receipts(account_id, plane, message_id, peer_external_id, kind, proof_level, received_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2590,12 +2743,13 @@ impl ClientStore {
                 )
                 .map_err(|_| EngineError::InvalidRequest)?;
             }
-            found
+            row
         };
-        if let Some(ref m) = mid {
+        if let Some((ref m, _)) = found {
             self.update_message_delivery(account_id, m, kind, None)?;
+            return Ok(Some(m.clone()));
         }
-        Ok(mid)
+        Ok(None)
     }
 
     pub fn insert_attachment(
@@ -2789,6 +2943,33 @@ impl ClientStore {
         self.get_message_internal(account_id, message_id, true)
     }
 
+    pub fn find_message_by_client_id(
+        &self,
+        account_id: &str,
+        plane: &str,
+        conversation_id: &str,
+        sender_external_id: &str,
+        client_id: &str,
+    ) -> Result<Option<MessageViewDto>, EngineError> {
+        self.ensure_unlocked(account_id)?;
+        let mid: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.query_row(
+                "SELECT message_id FROM messages
+                 WHERE account_id = ?1 AND plane = ?2 AND conversation_id = ?3
+                   AND sender_external_id = ?4 AND client_id = ?5",
+                params![account_id, plane, conversation_id, sender_external_id, client_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+        };
+        match mid {
+            Some(id) => self.get_message(account_id, &id).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn get_message_internal(
         &self,
         account_id: &str,
@@ -2968,6 +3149,7 @@ impl ClientStore {
             _ => None,
         };
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let now_ts = now_ms() as i64;
         let fetch_limit = (limit + 1) as i64;
         let mut raw_rows = Vec::new();
         if let Some((before_ts, before_id)) = cursor_parts {
@@ -2978,6 +3160,7 @@ impl ClientStore {
                             relation_target_external_id, created_at_ms, expires_at_ms, delivery_state
                      FROM messages
                      WHERE account_id = ?1 AND conversation_id = ?2
+                       AND (expires_at_ms IS NULL OR expires_at_ms > ?6)
                        AND (created_at_ms < ?3 OR (created_at_ms = ?3 AND message_id < ?4))
                      ORDER BY created_at_ms DESC, message_id DESC
                      LIMIT ?5",
@@ -2990,7 +3173,8 @@ impl ClientStore {
                         conversation_id,
                         before_ts,
                         before_id,
-                        fetch_limit
+                        fetch_limit,
+                        now_ts,
                     ],
                     |r| {
                         Ok((
@@ -3022,28 +3206,32 @@ impl ClientStore {
                             relation_target_external_id, created_at_ms, expires_at_ms, delivery_state
                      FROM messages
                      WHERE account_id = ?1 AND conversation_id = ?2
+                       AND (expires_at_ms IS NULL OR expires_at_ms > ?4)
                      ORDER BY created_at_ms DESC, message_id DESC
                      LIMIT ?3",
                 )
                 .map_err(|_| EngineError::CryptoFailure)?;
             let mapped = stmt
-                .query_map(params![account_id, conversation_id, fetch_limit], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                        r.get(11)?,
-                        r.get(12)?,
-                    ))
-                })
+                .query_map(
+                    params![account_id, conversation_id, fetch_limit, now_ts],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                        ))
+                    },
+                )
                 .map_err(|_| EngineError::CryptoFailure)?;
             for item in mapped {
                 raw_rows.push(item.map_err(|_| EngineError::CryptoFailure)?);
@@ -3600,6 +3788,7 @@ impl ClientStore {
         account_id: &str,
         binding_id: &str,
     ) -> Result<bool, EngineError> {
+        self.ensure_unlocked(account_id)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         let deleted = conn
             .execute(
@@ -3779,13 +3968,77 @@ impl ClientStore {
         Ok(out)
     }
 
+    pub fn take_courier_payloads_for_routing_tag(
+        &self,
+        account_id: &str,
+        plane: &str,
+        routing_tag: &[u8],
+    ) -> Result<Vec<Vec<u8>>, EngineError> {
+        let now = now_ms() as i64;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT envelope_id, sealed_payload, copies_remaining
+                 FROM mesh_couriers
+                 WHERE account_id = ?1 AND plane = ?2 AND routing_tag = ?3
+                   AND expires_at_ms > ?4 AND copies_remaining > 0
+                 ORDER BY created_at_ms ASC LIMIT 16",
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let rows = stmt
+            .query_map(params![account_id, plane, routing_tag, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|_| EngineError::CryptoFailure)?);
+        }
+        drop(stmt);
+        let mut out = Vec::new();
+        for (env_id, payload, rem) in items {
+            if rem <= 1 {
+                let _ = conn.execute(
+                    "DELETE FROM mesh_couriers WHERE account_id = ?1 AND envelope_id = ?2 AND plane = ?3",
+                    params![account_id, env_id, plane],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE mesh_couriers SET copies_remaining = copies_remaining - 1
+                     WHERE account_id = ?1 AND envelope_id = ?2 AND plane = ?3",
+                    params![account_id, env_id, plane],
+                );
+            }
+            out.push(payload);
+        }
+        Ok(out)
+    }
+
+    pub fn count_active_couriers(&self, account_id: &str) -> usize {
+        let now = now_ms() as i64;
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM mesh_couriers WHERE account_id = ?1 AND expires_at_ms > ?2 AND copies_remaining > 0",
+            params![account_id, now],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+
     /// Sweeps expired disappearing messages (and unlinks their decrypted attachment cache files
-    /// from disk before cascading SQLite row deletion!), expired outbox entries, mesh_seen, and
-    /// mesh_couriers.
+    /// from disk before cascading SQLite row deletion, even when the account is locked!),
+    /// expired outbox entries, mesh_seen, and mesh_couriers.
     pub fn sweep_expired(&self, account_id: &str) -> Result<usize, EngineError> {
         let now = now_ms() as i64;
         let maybe_pk = self
-            .load_account_secrets(account_id)
+            .load_account_secrets_unchecked(account_id)
             .ok()
             .and_then(|s| s.projection_key().ok());
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
@@ -4094,6 +4347,7 @@ impl ClientStore {
         account_id: &str,
         attachment_id: &str,
     ) -> Result<(), EngineError> {
+        self.ensure_unlocked(account_id)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         conn.execute(
             "UPDATE attachments SET state = 'deleted', cache_path_cipher = NULL
@@ -4111,6 +4365,7 @@ impl ClientStore {
         mdk_device_ref: &str,
         public_key_b64: &str,
     ) -> Result<serde_json::Value, EngineError> {
+        self.ensure_unlocked(account_id)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         conn.execute(
             "INSERT INTO devices(account_id, device_id, mdk_device_ref, public_key, key_ref, verified)
@@ -4141,10 +4396,8 @@ impl ClientStore {
         &self,
         account_id: &str,
     ) -> Result<Vec<serde_json::Value>, EngineError> {
-        let current_device_id = self
-            .load_account_secrets(account_id)
-            .ok()
-            .map(|s| s.device_id.clone());
+        let secrets = self.load_account_secrets(account_id)?;
+        let current_device_id = Some(secrets.device_id.clone());
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         let mut stmt = conn
             .prepare(

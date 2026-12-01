@@ -93,6 +93,16 @@ func ParseAndVerifyNostrEvent(authHeader string) (*NostrEvent, error) {
 	if len(ev.Tags) > MaxEventTags {
 		return nil, ErrUnauthorized
 	}
+	for _, tag := range ev.Tags {
+		if len(tag) > 16 {
+			return nil, ErrUnauthorized
+		}
+		for _, elem := range tag {
+			if len(elem) > 4096 {
+				return nil, ErrUnauthorized
+			}
+		}
+	}
 	ev.PubKey = strings.ToLower(strings.TrimSpace(ev.PubKey))
 	ev.ID = strings.ToLower(strings.TrimSpace(ev.ID))
 	ev.Sig = strings.ToLower(strings.TrimSpace(ev.Sig))
@@ -333,10 +343,10 @@ func VerifyDeviceProofJWS(
 	if !strings.EqualFold(claims.NostrPublicKey, expectedNostrPubHex) {
 		return ErrInvalidProof
 	}
-	if claims.DevicePublicKey != "" && claims.DevicePublicKey != expectedPubB64 {
+	if claims.DevicePublicKey == "" || claims.DevicePublicKey != expectedPubB64 {
 		return ErrInvalidProof
 	}
-	if claims.Exp <= now.Unix() {
+	if claims.Exp <= now.Unix() || claims.Exp > now.Unix()+600 {
 		return ErrInvalidProof
 	}
 	return nil

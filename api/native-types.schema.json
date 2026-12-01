@@ -56,7 +56,7 @@
     "BridgeEvent": {
       "type":"object","additionalProperties":false,
       "required":["account_id","session_generation","sequence","type","payload"],
-      "properties":{"account_id":{"type":"string","format":"uuid"},"session_generation":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":1},"type":{"enum":["accountState","timelineChanged","operationChanged","peerChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callInviteReceived","callMediaFrame","attachmentProgress","resyncRequired"]},"payload":{"type":"object"}}
+      "properties":{"account_id":{"type":"string","format":"uuid"},"session_generation":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":1},"type":{"enum":["accountState","timelineChanged","operationChanged","peerChanged","peersChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callInviteReceived","callDismissed","callMediaFrame","attachmentProgress","resyncRequired"]},"payload":{"type":"object"}}
     }
   }
 }

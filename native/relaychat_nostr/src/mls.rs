@@ -272,9 +272,11 @@ impl MarmotEngine {
             let mut kps = Vec::with_capacity(member_key_packages_b64.len());
             for kp_str in member_key_packages_b64 {
                 let kp = Self::parse_key_package_b64(&provider, kp_str)?;
-                let member_id = extract_credential_identity(kp.leaf_node().credential());
-                if member_id != nostr_pubkey_hex {
-                    added_pubkeys.push(member_id);
+                if kp.leaf_node().signature_key().as_slice() != signer.public() {
+                    let member_id = extract_credential_identity(kp.leaf_node().credential());
+                    if !added_pubkeys.iter().any(|existing| existing == &member_id) {
+                        added_pubkeys.push(member_id);
+                    }
                     kps.push(kp);
                 }
             }
@@ -445,7 +447,20 @@ impl MarmotEngine {
         let mut added_pubkeys = Vec::new();
         for s in member_key_packages_b64 {
             let kp = Self::parse_key_package_b64(&provider, s)?;
-            added_pubkeys.push(extract_credential_identity(kp.leaf_node().credential()));
+            let kp_sig = kp.leaf_node().signature_key().as_slice();
+            if group
+                .members()
+                .any(|m| m.signature_key.as_slice() == kp_sig)
+                || kps
+                    .iter()
+                    .any(|existing: &KeyPackage| existing.leaf_node().signature_key().as_slice() == kp_sig)
+            {
+                return Err(EngineError::IdempotencyConflict);
+            }
+            let member_id = extract_credential_identity(kp.leaf_node().credential());
+            if !added_pubkeys.iter().any(|existing| existing == &member_id) {
+                added_pubkeys.push(member_id);
+            }
             kps.push(kp);
         }
         if kps.is_empty() {
@@ -523,13 +538,20 @@ impl MarmotEngine {
         if group.pending_commit().is_some() {
             let _ = group.clear_pending_commit(provider.storage());
         }
-        let target_leaf = group
+        let own_idx = group.own_leaf_index();
+        let target_leaves: Vec<LeafNodeIndex> = group
             .members()
-            .find(|m| extract_credential_identity(&m.credential) == target_nostr_pubkey)
+            .filter(|m| {
+                m.index != own_idx
+                    && extract_credential_identity(&m.credential) == target_nostr_pubkey
+            })
             .map(|m| m.index)
-            .ok_or(EngineError::InvalidRecipient)?;
+            .collect();
+        if target_leaves.is_empty() {
+            return Err(EngineError::InvalidRecipient);
+        }
         let (commit_msg, _welcome, _) = group
-            .remove_members(&provider, &signer, &[target_leaf])
+            .remove_members(&provider, &signer, &target_leaves)
             .map_err(|_| EngineError::CryptoFailure)?;
         group
             .merge_pending_commit(&provider)
@@ -754,6 +776,8 @@ impl MarmotEngine {
                     .members()
                     .map(|m| extract_credential_identity(&m.credential))
                     .collect();
+                let own_still_present = group.own_leaf().is_some()
+                    && members.iter().any(|m| m == nostr_pubkey_hex);
                 let (_, _, _, role) = store
                     .get_mls_group_meta(account_id, &conversation_id)?
                     .unwrap_or((
@@ -762,14 +786,27 @@ impl MarmotEngine {
                         new_epoch,
                         "member".into(),
                     ));
-                store.save_mls_group_meta(
-                    account_id,
-                    &conversation_id,
-                    &mls_group_id_hex,
-                    routing_id_hex,
-                    new_epoch,
-                    &role,
-                )?;
+                if own_still_present {
+                    store.save_mls_group_meta(
+                        account_id,
+                        &conversation_id,
+                        &mls_group_id_hex,
+                        routing_id_hex,
+                        new_epoch,
+                        &role,
+                    )?;
+                } else {
+                    let _ = group.delete(provider.storage());
+                    let _ = store.delete_mls_group_meta(account_id, &conversation_id);
+                    let _ = store.upsert_participant(
+                        account_id,
+                        "marmot",
+                        &conversation_id,
+                        nostr_pubkey_hex,
+                        "leave",
+                        &role,
+                    );
+                }
                 let existing = store.list_participants(account_id, &conversation_id)?;
                 for ex in existing {
                     if !members.iter().any(|m| m == &ex.external_id) {

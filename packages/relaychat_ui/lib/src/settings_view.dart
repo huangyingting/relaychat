@@ -82,6 +82,11 @@ class _SettingsViewState extends State<SettingsView> {
     _callCtrl.text = ep.callUrl;
     _profileDisplayCtrl.text = acct?.displayName ?? '';
     _profileNip05Ctrl.text = acct?.nip05 ?? '';
+    _profileAboutCtrl.text = ctrl.currentProfile?.about ?? '';
+    _backupPassCtrl.clear();
+    _pinCtrl.clear();
+    _pairAcceptCtrl.clear();
+    _pushTokenCtrl.clear();
   }
 
   List<String> _parseList(String raw) => raw
@@ -589,10 +594,25 @@ class _SettingsViewState extends State<SettingsView> {
                         ),
                       ),
                       const SizedBox(height: 6),
-                      SelectableText(
-                        ctrl.lastDevicePairingToken!,
-                        maxLines: 2,
-                        style: theme.textTheme.bodySmall,
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SelectableText(
+                              ctrl.lastDevicePairingToken!,
+                              maxLines: 2,
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ),
+                          IconButton(
+                            key: const Key('copy-device-pair-token-btn'),
+                            tooltip: '安全复制配对令牌（45秒后自动清空剪贴板）',
+                            icon: const Icon(Icons.copy, size: 18),
+                            onPressed: () => widget.store.mediaBridge
+                                .copySensitiveToClipboard(
+                                  ctrl.lastDevicePairingToken!,
+                                ),
+                          ),
+                        ],
                       ),
                     ],
                     const SizedBox(height: 12),
@@ -608,6 +628,24 @@ class _SettingsViewState extends State<SettingsView> {
                               isDense: true,
                             ),
                           ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton.outlined(
+                          key: const Key('scan-device-pair-qr-btn'),
+                          tooltip: '扫码导入配对令牌',
+                          onPressed: ctrl.busy
+                              ? null
+                              : () async {
+                                  final raw = await showQrScannerOrPasteDialog(
+                                    context: context,
+                                    store: widget.store,
+                                    title: '扫描新设备 MLS 配对二维码',
+                                  );
+                                  if (raw != null && raw.isNotEmpty) {
+                                    await ctrl.acceptMlsDevicePairing(raw);
+                                  }
+                                },
+                          icon: const Icon(Icons.qr_code_scanner),
                         ),
                         const SizedBox(width: 8),
                         FilledButton.tonal(
@@ -765,6 +803,7 @@ class _SettingsViewState extends State<SettingsView> {
                               : () {
                                   final pass = _backupPassCtrl.text;
                                   if (pass.isEmpty) return;
+                                  _backupPassCtrl.clear();
                                   ctrl.exportBackup(pass);
                                 },
                           icon: const Icon(Icons.enhanced_encryption),
@@ -782,7 +821,25 @@ class _SettingsViewState extends State<SettingsView> {
                     ),
                     if (ctrl.lastBackup != null) ...[
                       const SizedBox(height: 12),
-                      Text('便携全账户加密备份包:', style: theme.textTheme.labelMedium),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '便携全账户加密备份包:',
+                              style: theme.textTheme.labelMedium,
+                            ),
+                          ),
+                          IconButton(
+                            key: const Key('copy-backup-bundle-btn'),
+                            tooltip: '安全复制备份包（45秒后自动清空剪贴板）',
+                            icon: const Icon(Icons.copy, size: 18),
+                            onPressed: () => widget.store.mediaBridge
+                                .copySensitiveToClipboard(
+                                  ctrl.lastBackup!.encryptedBundle,
+                                ),
+                          ),
+                        ],
+                      ),
                       SelectableText(
                         ctrl.lastBackup!.encryptedBundle,
                         maxLines: 3,
@@ -790,9 +847,24 @@ class _SettingsViewState extends State<SettingsView> {
                       ),
                       if (ctrl.lastBackup!.ncryptsec != null) ...[
                         const SizedBox(height: 8),
-                        Text(
-                          'NIP-49 标准私钥密文 (ncryptsec1):',
-                          style: theme.textTheme.labelMedium,
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'NIP-49 标准私钥密文 (ncryptsec1):',
+                                style: theme.textTheme.labelMedium,
+                              ),
+                            ),
+                            IconButton(
+                              key: const Key('copy-ncryptsec-btn'),
+                              tooltip: '安全复制 ncryptsec1（45秒后自动清空剪贴板）',
+                              icon: const Icon(Icons.copy, size: 18),
+                              onPressed: () => widget.store.mediaBridge
+                                  .copySensitiveToClipboard(
+                                    ctrl.lastBackup!.ncryptsec!,
+                                  ),
+                            ),
+                          ],
                         ),
                         SelectableText(
                           ctrl.lastBackup!.ncryptsec!,

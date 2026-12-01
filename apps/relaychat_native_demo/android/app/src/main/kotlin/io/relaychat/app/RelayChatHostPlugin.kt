@@ -92,6 +92,14 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
     private fun onMediaCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "getVaultDir" -> {
+                val dir = File(activity.applicationContext.noBackupFilesDir, "relaychat")
+                if (!dir.exists() && !dir.mkdirs()) {
+                    result.error("io_error", "Unable to create no-backup vault directory", null)
+                    return
+                }
+                result.success(dir.absolutePath)
+            }
             "pickFile" -> {
                 if (pendingFileResult != null) {
                     result.error("busy", "File picker already open", null)
@@ -106,7 +114,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
             }
             "recordVoicePcm" -> {
                 val durationMs = (call.argument<Number>("duration_ms")?.toInt() ?: 1800).coerceIn(300, 60_000)
-                val sampleRate = call.argument<Number>("sample_rate_hz")?.toInt() ?: 16000
+                val sampleRate = (call.argument<Number>("sample_rate_hz")?.toInt() ?: 16000).coerceIn(8_000, 48_000)
                 captureAudioRecordPcm(durationMs, sampleRate, result)
             }
             "playAudio" -> {
@@ -275,7 +283,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 result.success(true)
             }
             "dismissIncomingCall" -> {
-                RelayChatConnectionService.dismissFromEngine()
+                val callId = call.argument<String>("call_id")
+                RelayChatConnectionService.dismissFromEngine(callId)
                 nm?.cancel(CALL_NOTIF_ID)
                 result.success(true)
             }
@@ -367,8 +376,18 @@ class RelayChatHostPlugin(private val activity: Activity) {
         return false
     }
 
+    private fun sweepStalePickedFiles(maxAgeMs: Long = 15L * 60L * 1000L) {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        activity.cacheDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith("relaychat_pick_") && f.lastModified() <= cutoff) {
+                f.delete()
+            }
+        }
+    }
+
     private fun copyUriToCache(uri: Uri): String? {
         return try {
+            sweepStalePickedFiles()
             var displayName: String? = null
             activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
@@ -382,7 +401,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 .replace("..", "_")
                 .take(96)
                 .ifEmpty { "picked_${System.currentTimeMillis()}.bin" }
-            val outFile = File(activity.cacheDir, "${System.currentTimeMillis()}_$safeName")
+            val outFile = File(activity.cacheDir, "relaychat_pick_${System.currentTimeMillis()}_$safeName")
             var totalBytes = 0L
             activity.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(outFile).use { output ->
@@ -400,6 +419,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     }
                 }
             } ?: return null
+            if (totalBytes <= 0L) {
+                outFile.delete()
+                return null
+            }
             outFile.setReadable(false, false)
             outFile.setReadable(true, true)
             outFile.setWritable(false, false)
@@ -480,6 +503,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
         callEventSink = null
         mediaPlayer?.release()
         mediaPlayer = null
+        sweepStalePickedFiles(0L)
         audioExecutor.shutdownNow()
     }
 }

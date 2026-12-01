@@ -149,12 +149,50 @@ class RelayChatMediaHostBridge {
 
   late final bool? _mobileHostOverride;
   Process? _linuxAudioProcess;
+  Timer? _clipboardClearTimer;
 
   bool get _hasMobileHostPlugin =>
       _mobileHostOverride ??
       (!kIsWeb &&
           !Platform.environment.containsKey('FLUTTER_TEST') &&
           (Platform.isAndroid || Platform.isIOS));
+
+  Future<String?> getVaultDirectory() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      final path = await _media.invokeMethod<String>('getVaultDir');
+      if (path != null && path.trim().isNotEmpty) {
+        return path.trim();
+      }
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+    return null;
+  }
+
+  Future<void> copySensitiveToClipboard(
+    String secret, {
+    Duration clearAfter = const Duration(seconds: 45),
+  }) async {
+    if (secret.isEmpty) return;
+    _clipboardClearTimer?.cancel();
+    await Clipboard.setData(ClipboardData(text: secret));
+    _clipboardClearTimer = Timer(clearAfter, () async {
+      try {
+        final current = await Clipboard.getData(Clipboard.kTextPlain);
+        if (current?.text == secret) {
+          await Clipboard.setData(const ClipboardData(text: ''));
+        }
+      } catch (_) {}
+    });
+  }
+
+  void cancelClipboardTimer() {
+    _clipboardClearTimer?.cancel();
+    _clipboardClearTimer = null;
+  }
 
   StreamSubscription<dynamic>? listenSystemCallActions(
     void Function(Map<String, dynamic> event) onAction,
@@ -364,11 +402,23 @@ class RelayChatMediaHostBridge {
     }
   }
 
-  Future<void> syncIncomingCallSystemUi(IncomingCallInvitation? invite) async {
+  Future<void> syncIncomingCallSystemUi(
+    IncomingCallInvitation? invite, {
+    String? dismissedCallId,
+  }) async {
     if (!_hasMobileHostPlugin) return;
     try {
+      if (dismissedCallId != null &&
+          dismissedCallId.isNotEmpty &&
+          dismissedCallId != invite?.callId) {
+        await _callkit.invokeMethod<void>('dismissIncomingCall', {
+          'call_id': dismissedCallId,
+        });
+      }
       if (invite == null) {
-        await _callkit.invokeMethod<void>('dismissIncomingCall');
+        if (dismissedCallId == null || dismissedCallId.isEmpty) {
+          await _callkit.invokeMethod<void>('dismissIncomingCall');
+        }
       } else {
         await _callkit.invokeMethod<void>('reportIncomingCall', {
           'call_id': invite.callId,
@@ -407,10 +457,19 @@ class RelayChatStore extends ChangeNotifier {
   String _lastSyncedBleMode = 'off';
 
   void _onControllerChanged() {
+    if (controller.activeAccount == null || controller.isAccountLocked) {
+      unawaited(mediaBridge.stopAudioPlayback());
+    }
     final incoming = controller.incomingCall;
     if (incoming?.callId != _lastSyncedCallId) {
+      final prevCallId = _lastSyncedCallId;
       _lastSyncedCallId = incoming?.callId;
-      unawaited(mediaBridge.syncIncomingCallSystemUi(incoming));
+      unawaited(
+        mediaBridge.syncIncomingCallSystemUi(
+          incoming,
+          dismissedCallId: prevCallId,
+        ),
+      );
     }
     final desiredBleMode =
         (controller.activeAccount != null &&
@@ -430,9 +489,15 @@ class RelayChatStore extends ChangeNotifier {
     final callId = event['call_id']?.toString() ?? '';
     switch (action) {
       case 'answer':
-        unawaited(controller.acceptIncomingCall());
+        if (controller.incomingCall != null &&
+            (callId.isEmpty || controller.incomingCall!.callId == callId)) {
+          unawaited(controller.acceptIncomingCall());
+        }
       case 'reject':
-        unawaited(controller.declineIncomingCall());
+        if (controller.incomingCall != null &&
+            (callId.isEmpty || controller.incomingCall!.callId == callId)) {
+          unawaited(controller.declineIncomingCall());
+        }
       case 'end':
         if (controller.incomingCall != null &&
             (callId.isEmpty || controller.incomingCall!.callId == callId)) {
@@ -468,6 +533,7 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    mediaBridge.cancelClipboardTimer();
     unawaited(mediaBridge.stopAudioPlayback());
     unawaited(_callkitEventSub?.cancel() ?? Future<void>.value());
     unawaited(bleBridge.stop());

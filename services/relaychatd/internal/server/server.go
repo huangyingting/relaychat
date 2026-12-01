@@ -35,7 +35,13 @@ const (
 	AccessTokenTTL      = 900 * time.Second
 	RefreshTokenTTL     = 7 * 24 * time.Hour
 	ChallengeTTL        = 5 * time.Minute
+	sqlTimeLayout       = "2006-01-02T15:04:05.000000000Z"
+	maxActiveChallenges = 32
 )
+
+func formatSQLTime(t time.Time) string {
+	return t.UTC().Format(sqlTimeLayout)
+}
 
 var (
 	reHex64     = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -60,24 +66,25 @@ func isValidPushToken(provider, token string) bool {
 }
 
 type Config struct {
-	PublicBaseURL         string
-	SFUURL                string
-	LiveKitAPIURL         string
-	LiveKitAPIKey         string
-	LiveKitSecret         string
-	FCMEndpoint           string
-	FCMBearerToken        string
-	APNsEndpoint          string
-	APNsAuthToken         string
-	APNsTopic             string
-	HTTPClient            *http.Client
-	AtRestMasterKey       [32]byte
-	BlobDir               string
-	BootstrapRelays       []string
-	NowFunc               func() time.Time
-	RateLimitRPS          float64
-	RateLimitBurst        int
-	TrustForwardedHeaders bool
+	PublicBaseURL             string
+	SFUURL                    string
+	LiveKitAPIURL             string
+	LiveKitAPIKey             string
+	LiveKitSecret             string
+	FCMEndpoint               string
+	FCMBearerToken            string
+	APNsEndpoint              string
+	APNsAuthToken             string
+	APNsTopic                 string
+	HTTPClient                *http.Client
+	AtRestMasterKey           [32]byte
+	BlobDir                   string
+	BootstrapRelays           []string
+	NowFunc                   func() time.Time
+	RateLimitRPS              float64
+	RateLimitBurst            int
+	TrustForwardedHeaders     bool
+	RequireAuthForBlossomList bool
 }
 
 const maxIPBuckets = 8192
@@ -132,7 +139,12 @@ func New(store *db.Store, cfg Config) (*Server, error) {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 5 * time.Second}
+		hc = &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	s := &Server{
@@ -209,6 +221,8 @@ func (s *Server) allowRequest(ip string, now time.Time) bool {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-SHA-256, X-Content-Length, X-Content-Type, Idempotency-Key, If-Match")
@@ -454,7 +468,7 @@ func (s *Server) checkServiceIdempotency(userID, deviceID, op, idemKey string, r
 		SELECT request_digest, response_cipher, response_status
 		FROM service_idempotency
 		WHERE user_id = ? AND device_id = ? AND operation = ? AND idempotency_key = ? AND expires_at > ?`,
-		userID, deviceID, op, idemKey, s.now().Format(time.RFC3339Nano),
+		userID, deviceID, op, idemKey, formatSQLTime(s.now()),
 	).Scan(&storedDigest, &cipherBlob, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil, nil
@@ -492,7 +506,7 @@ func (s *Server) storeServiceIdempotency(userID, deviceID, op, idemKey string, r
 			created_at = excluded.created_at,
 			expires_at = excluded.expires_at`,
 		userID, deviceID, op, idemKey, reqDigest[:],
-		cipherBlob, status, now.Format(time.RFC3339Nano), now.Add(24*time.Hour).Format(time.RFC3339Nano),
+		cipherBlob, status, formatSQLTime(now), formatSQLTime(now.Add(24*time.Hour)),
 	)
 	return err
 }
@@ -524,13 +538,26 @@ func (s *Server) handleIssueChallenge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := s.now()
+	nowSQL := formatSQLTime(now)
+	var pendingCount int
+	_ = s.store.QueryRow(`
+		SELECT COUNT(*) FROM service_auth_challenges
+		WHERE claimed_nostr_public_key = ? AND consumed_at IS NULL AND expires_at > ?`,
+		req.NostrPublicKey, nowSQL,
+	).Scan(&pendingCount)
+	if pendingCount >= maxActiveChallenges {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many pending auth challenges for identity", true)
+		return
+	}
+
 	nonce, nonceDigest, err := nostrauth.RandomTokenBase64URL(32)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "rng failure", true)
 		return
 	}
 	challengeID := uuid.NewString()
-	now := s.now()
 	exp := now.Add(ChallengeTTL)
 	audience := s.serverOrigin(r) + "/v1/sessions"
 
@@ -539,7 +566,7 @@ func (s *Server) handleIssueChallenge(w http.ResponseWriter, r *http.Request) {
 			challenge_id, claimed_nostr_public_key, device_public_key, nonce_digest, audience, created_at, expires_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		challengeID, req.NostrPublicKey, []byte(devPub), nonceDigest[:], audience,
-		now.Format(time.RFC3339Nano), exp.Format(time.RFC3339Nano),
+		nowSQL, formatSQLTime(exp),
 	); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "persist challenge failed", true)
 		return
@@ -672,7 +699,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.Exec(`UPDATE service_auth_challenges SET consumed_at = ? WHERE challenge_id = ? AND consumed_at IS NULL`,
-		now.Format(time.RFC3339Nano), req.ChallengeID)
+		formatSQLTime(now), req.ChallengeID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "consume challenge failed", true)
 		return
@@ -683,7 +710,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	}
 
 	_, _ = tx.Exec(`INSERT INTO service_auth_replays(event_id, public_key, operation, applied_at, expires_at) VALUES (?, ?, 'establishSession', ?, ?)`,
-		ev.ID, ev.PubKey, now.Format(time.RFC3339Nano), now.Add(5*time.Minute).Format(time.RFC3339Nano))
+		ev.ID, ev.PubKey, formatSQLTime(now), formatSQLTime(now.Add(5*time.Minute)))
 
 	userID := uuid.NewString()
 	var userDisabled sql.NullString
@@ -691,7 +718,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	if errors.Is(err, sql.ErrNoRows) {
 		userID = uuid.NewString()
 		if _, err := tx.Exec(`INSERT INTO service_users(user_id, nostr_public_key, created_at) VALUES (?, ?, ?)`,
-			userID, req.NostrPublicKey, now.Format(time.RFC3339Nano)); err != nil {
+			userID, req.NostrPublicKey, formatSQLTime(now)); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "insert user failed", true)
 			return
 		}
@@ -709,7 +736,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	if errors.Is(err, sql.ErrNoRows) {
 		deviceID = uuid.NewString()
 		if _, err := tx.Exec(`INSERT INTO service_devices(device_id, user_id, public_key, label, revision, created_at) VALUES (?, ?, ?, ?, 1, ?)`,
-			deviceID, userID, []byte(devPub), strings.TrimSpace(req.DeviceLabel), now.Format(time.RFC3339Nano)); err != nil {
+			deviceID, userID, []byte(devPub), strings.TrimSpace(req.DeviceLabel), formatSQLTime(now)); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "insert device failed", true)
 			return
 		}
@@ -734,7 +761,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	refreshExp := now.Add(RefreshTokenTTL)
 
 	if _, err := tx.Exec(`INSERT INTO service_session_families(family_id, user_id, device_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		familyID, userID, deviceID, now.Format(time.RFC3339Nano), refreshExp.Format(time.RFC3339Nano)); err != nil {
+		familyID, userID, deviceID, formatSQLTime(now), formatSQLTime(refreshExp)); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "insert family failed", true)
 		return
 	}
@@ -744,7 +771,7 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 			created_at, access_expires_at, refresh_expires_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sessionID, familyID, userID, deviceID, accessDigest[:], refreshDigest[:],
-		now.Format(time.RFC3339Nano), accessExp.Format(time.RFC3339Nano), refreshExp.Format(time.RFC3339Nano),
+		formatSQLTime(now), formatSQLTime(accessExp), formatSQLTime(refreshExp),
 	); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "insert session failed", true)
 		return
@@ -832,8 +859,8 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 
 	// Replay under another key revokes the ENTIRE session family!
 	if replacedBy.Valid || sessRevoked.Valid || famRevoked.Valid {
-		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
-		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
+		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
+		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
 		writeError(w, http.StatusConflict, "replay_detected", "refresh token replay revoked session family", false)
 		return
 	}
@@ -872,21 +899,21 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 			created_at, access_expires_at, refresh_expires_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		newSessID, familyID, userID, deviceID, accessDigest[:], newRefreshDigest[:],
-		now.Format(time.RFC3339Nano), accessExp.Format(time.RFC3339Nano), newRefreshExp.Format(time.RFC3339Nano),
+		formatSQLTime(now), formatSQLTime(accessExp), formatSQLTime(newRefreshExp),
 	); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "insert rotated session failed", true)
 		return
 	}
 	res, err := tx.Exec(`UPDATE service_sessions SET replaced_by = ?, revoked_at = ? WHERE session_id = ? AND replaced_by IS NULL AND revoked_at IS NULL`,
-		newSessID, now.Format(time.RFC3339Nano), oldSessID)
+		newSessID, formatSQLTime(now), oldSessID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "mark replaced failed", true)
 		return
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		_ = tx.Rollback()
-		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
-		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now.Format(time.RFC3339Nano), familyID)
+		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
+		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
 		writeError(w, http.StatusConflict, "replay_detected", "refresh token replay revoked session family", false)
 		return
 	}
@@ -935,7 +962,7 @@ func (s *Server) handleRevokeCurrentSession(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid session", false)
 		return
 	}
-	now := s.now().Format(time.RFC3339Nano)
+	now := formatSQLTime(s.now())
 	_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, now, sess.FamilyID)
 	_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, now, sess.FamilyID)
 	w.WriteHeader(http.StatusNoContent)
@@ -1161,7 +1188,7 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetID := r.PathValue("device_id")
-	now := s.now().Format(time.RFC3339Nano)
+	now := formatSQLTime(s.now())
 	res, err := s.store.Exec(`UPDATE service_devices SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND device_id = ?`,
 		now, sess.UserID, targetID)
 	if err != nil {
@@ -1205,7 +1232,7 @@ func (s *Server) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
 		defBytes, _ := json.Marshal(def)
 		now := s.now()
 		_, _ = s.store.Exec(`INSERT INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 1, ?) ON CONFLICT(user_id) DO NOTHING`,
-			sess.UserID, string(defBytes), now.Format(time.RFC3339Nano))
+			sess.UserID, string(defBytes), formatSQLTime(now))
 		w.Header().Set("ETag", `"1"`)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"value":      def,
@@ -1257,7 +1284,7 @@ func (s *Server) handlePutPreferences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res, insErr := s.store.Exec(`INSERT INTO service_preferences(user_id, value_json, revision, updated_at) VALUES (?, ?, 2, ?) ON CONFLICT(user_id) DO NOTHING`,
-			sess.UserID, string(valBytes), now.Format(time.RFC3339Nano))
+			sess.UserID, string(valBytes), formatSQLTime(now))
 		if insErr != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "persist preferences failed", true)
 			return
@@ -1280,7 +1307,7 @@ func (s *Server) handlePutPreferences(w http.ResponseWriter, r *http.Request) {
 	}
 	newRev := curRev + 1
 	res, updErr := s.store.Exec(`UPDATE service_preferences SET value_json = ?, revision = ?, updated_at = ? WHERE user_id = ? AND revision = ?`,
-		string(valBytes), newRev, now.Format(time.RFC3339Nano), sess.UserID, expectedRev)
+		string(valBytes), newRev, formatSQLTime(now), sess.UserID, expectedRev)
 	if updErr != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "update preferences failed", true)
 		return
@@ -1359,7 +1386,7 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request) {
 			consented_at = excluded.consented_at,
 			created_at = excluded.created_at,
 			expires_at = excluded.expires_at`,
-		subID, sess.UserID, sess.DeviceID, req.Provider, tokenCipher, req.ConsentedAt, now.Format(time.RFC3339Nano), exp.Format(time.RFC3339Nano))
+		subID, sess.UserID, sess.DeviceID, req.Provider, tokenCipher, req.ConsentedAt, formatSQLTime(now), formatSQLTime(exp))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "persist push failed", true)
 		return
@@ -1399,7 +1426,7 @@ func (s *Server) dispatchWakePushForPubKeys(pubKeys []string, wakeReason string)
 	if wakeReason != "call" {
 		wakeReason = "sync"
 	}
-	nowStr := s.now().Format(time.RFC3339Nano)
+	nowStr := formatSQLTime(s.now())
 	dispatched := 0
 	seen := map[string]struct{}{}
 	for _, rawPK := range pubKeys {
@@ -1621,7 +1648,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		INSERT INTO service_diagnostics(diagnostic_id, user_id, device_id, platform, app_version, counters_json, consented_at, received_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		diagID, sess.UserID, sess.DeviceID, req.Platform, req.AppVersion, string(countersJSON),
-		req.ConsentedAt, now.Format(time.RFC3339Nano), now.Add(7*24*time.Hour).Format(time.RFC3339Nano))
+		req.ConsentedAt, formatSQLTime(now), formatSQLTime(now.Add(7*24*time.Hour)))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "persist diagnostics failed", true)
 		return
@@ -1679,7 +1706,7 @@ func (s *Server) checkCallIdempotency(pubKey, op, idemKey string, reqDigest [32]
 		SELECT request_digest, response_cipher, response_status
 		FROM call_idempotency
 		WHERE public_key = ? AND operation = ? AND idempotency_key = ? AND expires_at > ?`,
-		pubKey, op, idemKey, s.now().Format(time.RFC3339Nano),
+		pubKey, op, idemKey, formatSQLTime(s.now()),
 	).Scan(&storedDigest, &cipherBlob, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil, nil
@@ -1714,7 +1741,7 @@ func (s *Server) storeCallIdempotency(pubKey, op, idemKey string, reqDigest [32]
 			response_status = excluded.response_status,
 			created_at = excluded.created_at,
 			expires_at = excluded.expires_at`,
-		pubKey, op, idemKey, reqDigest[:], cipherBlob, status, now.Format(time.RFC3339Nano), now.Add(8*time.Hour).Format(time.RFC3339Nano))
+		pubKey, op, idemKey, reqDigest[:], cipherBlob, status, formatSQLTime(now), formatSQLTime(now.Add(8*time.Hour)))
 	return err
 }
 
@@ -1723,7 +1750,7 @@ func (s *Server) recordCallAuthReplay(ev *nostrauth.NostrEvent, op string) error
 	_, err := s.store.Exec(`
 		INSERT INTO call_auth_replays(event_id, public_key, operation, applied_at, expires_at)
 		VALUES (?, ?, ?, ?, ?)`,
-		ev.ID, ev.PubKey, op, now.Format(time.RFC3339Nano), now.Add(5*time.Minute).Format(time.RFC3339Nano))
+		ev.ID, ev.PubKey, op, formatSQLTime(now), formatSQLTime(now.Add(5*time.Minute)))
 	return err
 }
 
@@ -1870,7 +1897,7 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 			media_e2ee_required, state, revision, key_epoch, created_at, expires_at
 		) VALUES (?, ?, ?, ?, ?, 1, 'inviting', 1, 1, ?, ?)`,
 		callID, ev.PubKey, req.ClientCallID, capDigestBytes, videoInt,
-		now.Format(time.RFC3339Nano), exp.Format(time.RFC3339Nano),
+		formatSQLTime(now), formatSQLTime(exp),
 	); err != nil {
 		writeError(w, http.StatusConflict, "idempotency_conflict", "duplicate client_call_id", false)
 		return
@@ -2012,7 +2039,7 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 		_ = pRows.Close()
 	}
 
-	nowStr := s.now().Format(time.RFC3339Nano)
+	nowStr := formatSQLTime(s.now())
 	newRev := curRev + 1
 	tx, err := s.store.Begin()
 	if err != nil {
@@ -2076,8 +2103,8 @@ func (s *Server) handleEndCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "owner only", false)
 		return
 	}
-	nowStr := s.now().Format(time.RFC3339Nano)
-	_, _ = s.store.Exec(`UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ?`, callID)
+	nowStr := formatSQLTime(s.now())
+	_, _ = s.store.Exec(`UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ? AND state <> 'ended'`, callID)
 	_, _ = s.store.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ?`, nowStr, callID)
 	s.deleteLiveKitRoom(callID)
 	w.WriteHeader(http.StatusNoContent)
@@ -2175,7 +2202,7 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := formatSQLTime(now)
 	_, err = s.store.Exec(`
 		INSERT INTO call_participants(call_id, participant_id, public_key, joined_at, disconnected_at)
 		VALUES (?, ?, ?, ?, NULL)
@@ -2233,7 +2260,7 @@ func (s *Server) handleLeaveCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.store.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ? AND participant_id = ?`,
-		s.now().Format(time.RFC3339Nano), callID, partID)
+		formatSQLTime(s.now()), callID, partID)
 	s.kickLiveKitParticipant(callID, partID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2352,6 +2379,14 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "record blob metadata failed", true)
 		return
 	}
+	if _, err := s.store.Exec(`
+		INSERT INTO blossom_blob_owners(sha256, uploader_pubkey, uploaded_unix)
+		VALUES (?, ?, ?)
+		ON CONFLICT(sha256, uploader_pubkey) DO UPDATE SET uploaded_unix = excluded.uploaded_unix`,
+		actualSHA, ev.PubKey, uploadedUnix); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "record blob owner failed", true)
+		return
+	}
 
 	blobURL := s.serverOrigin(r) + "/" + actualSHA
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -2402,7 +2437,12 @@ func (s *Server) handleBlossomList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid pubkey", false)
 		return
 	}
-	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if s.cfg.RequireAuthForBlossomList && auth == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "BUD-11 list authorization required", false)
+		return
+	}
+	if auth != "" {
 		ev, err := nostrauth.VerifyBUD11(auth, "list", s.serverOrigin(r), "", s.now())
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid BUD-11 list proof", false)
@@ -2443,10 +2483,11 @@ func (s *Server) handleBlossomList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, err := s.store.Query(`
-		SELECT sha256, size_bytes, mime_type, uploaded_unix
-		FROM blossom_blobs
-		WHERE uploader_pubkey = ? AND uploaded_unix >= ? AND uploaded_unix <= ?
-		ORDER BY uploaded_unix DESC, sha256 ASC
+		SELECT b.sha256, b.size_bytes, b.mime_type, o.uploaded_unix
+		FROM blossom_blob_owners o
+		JOIN blossom_blobs b ON b.sha256 = o.sha256
+		WHERE o.uploader_pubkey = ? AND o.uploaded_unix >= ? AND o.uploaded_unix <= ?
+		ORDER BY o.uploaded_unix DESC, b.sha256 ASC
 		LIMIT ?`,
 		pubParam, sinceUnix, untilUnix, limit,
 	)
@@ -2478,6 +2519,9 @@ func (s *Server) handleBlossomList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 	shaParam := strings.ToLower(strings.TrimSpace(r.PathValue("sha256")))
+	if idx := strings.IndexByte(shaParam, '.'); idx != -1 {
+		shaParam = shaParam[:idx]
+	}
 	if !reHex64.MatchString(shaParam) {
 		writeError(w, http.StatusNotFound, "not_found", "not found", false)
 		return
@@ -2493,17 +2537,18 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "replay_detected", "replayed BUD-11 delete event", false)
 		return
 	}
-	var uploader string
-	if err := s.store.QueryRow(`SELECT uploader_pubkey FROM blossom_blobs WHERE sha256 = ?`, shaParam).Scan(&uploader); err != nil {
+	var blobExists int
+	if err := s.store.QueryRow(`SELECT 1 FROM blossom_blobs WHERE sha256 = ?`, shaParam).Scan(&blobExists); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "blob not found", false)
 		return
 	}
-	if uploader != ev.PubKey {
-		writeError(w, http.StatusForbidden, "forbidden", "only uploader can delete blob", false)
+	var isOwner int
+	if err := s.store.QueryRow(`SELECT 1 FROM blossom_blob_owners WHERE sha256 = ? AND uploader_pubkey = ?`, shaParam, ev.PubKey).Scan(&isOwner); err != nil {
+		writeError(w, http.StatusForbidden, "forbidden", "only an uploader of this blob can delete it", false)
 		return
 	}
-	nowStr := now.Format(time.RFC3339Nano)
-	expStr := now.Add(24 * time.Hour).Format(time.RFC3339Nano)
+	nowStr := formatSQLTime(now)
+	expStr := formatSQLTime(now.Add(24 * time.Hour))
 	if _, err := s.store.Exec(`
 		INSERT INTO service_auth_replays(event_id, public_key, operation, applied_at, expires_at)
 		VALUES (?, ?, 'blossomDelete', ?, ?)`,
@@ -2512,14 +2557,19 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "replay_detected", "replayed BUD-11 delete event", false)
 		return
 	}
-	_ = os.Remove(s.blobFilePath(shaParam))
-	_, _ = s.store.Exec(`DELETE FROM blossom_blobs WHERE sha256 = ?`, shaParam)
+	_, _ = s.store.Exec(`DELETE FROM blossom_blob_owners WHERE sha256 = ? AND uploader_pubkey = ?`, shaParam, ev.PubKey)
+	var remainingOwners int
+	_ = s.store.QueryRow(`SELECT COUNT(*) FROM blossom_blob_owners WHERE sha256 = ?`, shaParam).Scan(&remainingOwners)
+	if remainingOwners == 0 {
+		_ = os.Remove(s.blobFilePath(shaParam))
+		_, _ = s.store.Exec(`DELETE FROM blossom_blobs WHERE sha256 = ?`, shaParam)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // PruneExpired sweeps expired challenges, replay markers, idempotency entries, sessions, and call rooms.
 func (s *Server) PruneExpired(now time.Time) (int64, error) {
-	nowStr := now.UTC().Format(time.RFC3339Nano)
+	nowStr := formatSQLTime(now)
 	_, _ = s.store.Exec(
 		`UPDATE service_sessions SET replaced_by = NULL WHERE replaced_by IN (SELECT session_id FROM service_sessions WHERE refresh_expires_at <= ?)`,
 		nowStr,

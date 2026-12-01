@@ -156,5 +156,13 @@ CREATE TABLE blossom_blobs (
 );
 CREATE INDEX blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
 
+CREATE TABLE blossom_blob_owners (
+    sha256 text NOT NULL REFERENCES blossom_blobs(sha256) ON DELETE CASCADE,
+    uploader_pubkey text NOT NULL CHECK (uploader_pubkey ~ '^[0-9a-f]{64}$'),
+    uploaded_unix bigint NOT NULL CHECK (uploaded_unix >= 0),
+    PRIMARY KEY (sha256, uploader_pubkey)
+);
+CREATE INDEX blossom_blob_owners_uploader ON blossom_blob_owners(uploader_pubkey, uploaded_unix DESC);
+
 INSERT INTO service_schema_migrations(version) VALUES (1);
 COMMIT;

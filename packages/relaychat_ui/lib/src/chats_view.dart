@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 import 'store.dart';
@@ -28,11 +27,39 @@ class ChatsView extends StatefulWidget {
 class _ChatsViewState extends State<ChatsView> {
   final _searchCtrl = TextEditingController();
   final _composerCtrl = TextEditingController();
+  String? _lastSelectedConversationId;
+  String? _composerEditingMessageBody;
 
   @override
   void initState() {
     super.initState();
+    _lastSelectedConversationId = widget.store.controller.selectedConversationId;
     _composerCtrl.addListener(_onComposerChanged);
+    widget.store.addListener(_onStoreChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      _lastSelectedConversationId =
+          widget.store.controller.selectedConversationId;
+      widget.store.addListener(_onStoreChanged);
+    }
+  }
+
+  void _onStoreChanged() {
+    final selectedId = widget.store.controller.selectedConversationId;
+    if (selectedId != _lastSelectedConversationId) {
+      final shouldClearEdit = _composerEditingMessageBody != null &&
+          _composerCtrl.text == _composerEditingMessageBody;
+      _composerEditingMessageBody = null;
+      _lastSelectedConversationId = selectedId;
+      if (shouldClearEdit) {
+        _composerCtrl.clear();
+      }
+    }
   }
 
   void _onComposerChanged() {
@@ -41,6 +68,7 @@ class _ChatsViewState extends State<ChatsView> {
 
   @override
   void dispose() {
+    widget.store.removeListener(_onStoreChanged);
     _composerCtrl.removeListener(_onComposerChanged);
     _searchCtrl.dispose();
     _composerCtrl.dispose();
@@ -1409,14 +1437,10 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                 if (call.invitationCapability != null)
                   TextButton.icon(
-                    onPressed: () {
-                      Clipboard.setData(
-                        ClipboardData(
-                          text:
-                              'call_id=${call.callId}\ncapability=${call.invitationCapability}',
+                    onPressed: () => widget.store.mediaBridge
+                        .copySensitiveToClipboard(
+                          'call_id=${call.callId}\ncapability=${call.invitationCapability}',
                         ),
-                      );
-                    },
                     icon: const Icon(Icons.copy, size: 16),
                     label: const Text('复制邀请凭据'),
                   ),
@@ -1563,7 +1587,9 @@ class _ChatsViewState extends State<ChatsView> {
                               ctrl.toggleReaction(msg.messageId, '👍');
                             case 'edit':
                               ctrl.setEditingMessage(msg);
-                              _composerCtrl.text = msg.decryptedBody ?? '';
+                              final body = msg.decryptedBody ?? '';
+                              _composerEditingMessageBody = body;
+                              _composerCtrl.text = body;
                             case 'share':
                               _openShareCrossPlaneDialog(msg);
                             case 'redact':
@@ -1722,13 +1748,13 @@ class _ChatsViewState extends State<ChatsView> {
                     IconButton.filledTonal(
                       key: Key('play-voice-${att.attachmentId}'),
                       icon: const Icon(Icons.play_arrow, size: 18),
-                      onPressed: att.isDownloaded
+                      onPressed: hasLocalFile
                           ? () => widget.store.mediaBridge.playAudioFile(
                               att.localCachePath!,
                             )
                           : () => ctrl.downloadAttachment(att.attachmentId),
                     ),
-                    if (att.isDownloaded)
+                    if (hasLocalFile)
                       IconButton(
                         key: Key('stop-voice-${att.attachmentId}'),
                         visualDensity: VisualDensity.compact,
@@ -1785,7 +1811,7 @@ class _ChatsViewState extends State<ChatsView> {
                 overflow: TextOverflow.ellipsis,
               ),
               subtitle: Text(
-                att.isDownloaded
+                hasLocalFile
                     ? '已解密缓存：${att.localCachePath}'
                     : 'AES-256-GCM 密文 SHA-256: ${_clipRunes(att.ciphertextSha256, 16)}…',
                 maxLines: 1,
@@ -1795,7 +1821,7 @@ class _ChatsViewState extends State<ChatsView> {
                 spacing: 4,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  if (!att.isDownloaded)
+                  if (!hasLocalFile)
                     OutlinedButton(
                       onPressed: ctrl.busy
                           ? null

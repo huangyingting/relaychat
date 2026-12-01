@@ -41,6 +41,42 @@ pub const MAX_REASSEMBLED_PACKET_BYTES: usize = 65_536;
 pub const MAX_STREAMS_PER_SOURCE: usize = 32;
 pub const MAX_OFFLINE_ATTACHMENT_BYTES: usize = 49_152;
 pub const MAX_OUTBOUND_GATT_QUEUE_FRAMES: usize = 2048;
+pub const HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+pub const MAX_PENDING_CLEARTEXT_PER_PEER: usize = 32;
+pub const MAX_NOISE_SESSIONS: usize = 256;
+pub const MAX_PENDING_RESPONDERS: usize = 128;
+pub const MAX_MESH_FUTURE_SKEW_MS: u64 = 300_000;
+
+fn push_bounded_peer_queue<T>(queue: &mut Vec<T>, item: T) {
+    if queue.len() >= MAX_PENDING_CLEARTEXT_PER_PEER {
+        let drop_count = queue.len() + 1 - MAX_PENDING_CLEARTEXT_PER_PEER;
+        queue.drain(0..drop_count);
+    }
+    queue.push(item);
+}
+
+fn clamp_mesh_message_timestamp(ts_ms: u64, now: u64) -> u64 {
+    if ts_ms == 0 || ts_ms > now.saturating_add(MAX_MESH_FUTURE_SKEW_MS) {
+        now
+    } else {
+        ts_ms
+    }
+}
+
+/// Validates live mesh beacon/call timestamps without breaking NTP-less offline disaster radios
+/// whose clocks lag behind wall time: rejects `0` and future-skew (`> now + 5m`) while relying on
+/// `mesh_seen` + AEAD sequence counters for replay defense.
+fn is_fresh_live_mesh_timestamp(ts_ms: u64, now: u64) -> bool {
+    ts_ms > 0 && ts_ms <= now.saturating_add(MAX_MESH_FUTURE_SKEW_MS)
+}
+
+fn sanitize_mesh_channel_name(raw: &str) -> Result<&str, EngineError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return Err(EngineError::InvalidRequest);
+    }
+    Ok(trimmed)
+}
 
 fn push_bounded_gatt_queue(queue: &mut Vec<Vec<u8>>, frame: Vec<u8>) {
     if queue.len() >= MAX_OUTBOUND_GATT_QUEUE_FRAMES {
@@ -304,7 +340,10 @@ struct ReassemblySlot {
 }
 
 enum PeerNoiseState {
-    InitiatorStage1(Box<HandshakeState>),
+    InitiatorStage1 {
+        state: Box<HandshakeState>,
+        started_at_ms: u64,
+    },
     Transport(Box<TransportState>),
 }
 
@@ -354,6 +393,7 @@ pub struct MeshSubsystem {
 
 type BitchatPendingQueue = HashMap<(String, [u8; 8]), Vec<(String, String)>>;
 type RelayMeshPendingQueue = HashMap<(String, String), Vec<(String, MeshApplicationCleartext)>>;
+type PendingResponderMap<K> = HashMap<K, (Box<HandshakeState>, u64)>;
 
 struct MeshRuntimeState {
     enabled: bool,
@@ -362,7 +402,9 @@ struct MeshRuntimeState {
     reassembly: HashMap<(u16, u32), ReassemblySlot>,
     bitchat_fragments: HashMap<(String, [u8; 8], [u8; 8]), ReassemblySlot>,
     sessions: HashMap<(String, String), PeerNoiseState>,
+    pending_responders: PendingResponderMap<(String, String)>,
     bitchat_sessions: HashMap<(String, [u8; 8]), PeerNoiseState>,
+    bitchat_responders: PendingResponderMap<(String, [u8; 8])>,
     bitchat_pending: BitchatPendingQueue,
     pending_private_cleartext: RelayMeshPendingQueue,
     outbound_gatt_queue: Vec<Vec<u8>>,
@@ -385,7 +427,9 @@ impl MeshSubsystem {
                 reassembly: HashMap::new(),
                 bitchat_fragments: HashMap::new(),
                 sessions: HashMap::new(),
+                pending_responders: HashMap::new(),
                 bitchat_sessions: HashMap::new(),
+                bitchat_responders: HashMap::new(),
                 bitchat_pending: HashMap::new(),
                 pending_private_cleartext: HashMap::new(),
                 outbound_gatt_queue: Vec::new(),
@@ -609,13 +653,14 @@ impl MeshSubsystem {
             .list_peers(account_id, Some("bitchat"))
             .unwrap_or_default();
         let courier_enabled = self.is_courier_enabled(store, account_id);
+        let stored_couriers = store.count_active_couriers(account_id);
         let guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
         Ok(MeshStatusDto {
             enabled: guard.enabled,
             mode: guard.mode.clone(),
             bluetooth_state: guard.bluetooth_state.clone(),
             nearby_peer_count: peers.len() + bitchat_peers.len(),
-            courier_queue_len: guard.outbound_gatt_queue.len(),
+            courier_queue_len: guard.outbound_gatt_queue.len() + stored_couriers,
             courier_enabled,
             local_udp_addr,
         })
@@ -638,7 +683,13 @@ impl MeshSubsystem {
         if let Ok(mut guard) = self.state.lock() {
             guard.sessions.retain(|(acc, _), _| acc != account_id);
             guard
+                .pending_responders
+                .retain(|(acc, _), _| acc != account_id);
+            guard
                 .bitchat_sessions
+                .retain(|(acc, _), _| acc != account_id);
+            guard
+                .bitchat_responders
                 .retain(|(acc, _), _| acc != account_id);
             guard
                 .pending_private_cleartext
@@ -903,7 +954,7 @@ impl MeshSubsystem {
         let channel = if channel_name.trim().is_empty() {
             "nearby-general"
         } else {
-            channel_name.trim()
+            sanitize_mesh_channel_name(channel_name)?
         };
         let conv = store.upsert_conversation(
             account_id,
@@ -1172,20 +1223,19 @@ impl MeshSubsystem {
                     buf.truncate(n);
                     (Some(buf), false)
                 }
-                Some(PeerNoiseState::InitiatorStage1(_)) => {
-                    guard
-                        .bitchat_pending
-                        .entry(key.clone())
-                        .or_default()
-                        .push((msg.message_id.clone(), trimmed.to_owned()));
-                    (None, true)
+                Some(PeerNoiseState::InitiatorStage1 { started_at_ms, .. }) => {
+                    let fresh = ts.saturating_sub(*started_at_ms) < HANDSHAKE_TIMEOUT_MS;
+                    push_bounded_peer_queue(
+                        guard.bitchat_pending.entry(key.clone()).or_default(),
+                        (msg.message_id.clone(), trimmed.to_owned()),
+                    );
+                    (None, fresh)
                 }
                 None => {
-                    guard
-                        .bitchat_pending
-                        .entry(key.clone())
-                        .or_default()
-                        .push((msg.message_id.clone(), trimmed.to_owned()));
+                    push_bounded_peer_queue(
+                        guard.bitchat_pending.entry(key.clone()).or_default(),
+                        (msg.message_id.clone(), trimmed.to_owned()),
+                    );
                     (None, false)
                 }
             }
@@ -1227,9 +1277,19 @@ impl MeshSubsystem {
             msg1.truncate(n);
             {
                 let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
-                guard
-                    .bitchat_sessions
-                    .insert(key, PeerNoiseState::InitiatorStage1(Box::new(initiator)));
+                if guard.bitchat_sessions.len() >= MAX_NOISE_SESSIONS
+                    && !guard.bitchat_sessions.contains_key(&key)
+                    && let Some(evict_k) = guard.bitchat_sessions.keys().next().cloned()
+                {
+                    guard.bitchat_sessions.remove(&evict_k);
+                }
+                guard.bitchat_sessions.insert(
+                    key,
+                    PeerNoiseState::InitiatorStage1 {
+                        state: Box::new(initiator),
+                        started_at_ms: ts,
+                    },
+                );
             }
             let hs_pkt = BitchatWirePacket {
                 version: BITCHAT_WIRE_VERSION_V1,
@@ -1347,20 +1407,25 @@ impl MeshSubsystem {
                     out_buf.truncate(len);
                     (Some(out_buf), false)
                 }
-                Some(PeerNoiseState::InitiatorStage1(_)) => {
-                    guard
-                        .pending_private_cleartext
-                        .entry(session_key.clone())
-                        .or_default()
-                        .push((mut_id.clone(), cleartext.clone()));
-                    (None, true)
+                Some(PeerNoiseState::InitiatorStage1 { started_at_ms, .. }) => {
+                    let fresh = ts.saturating_sub(*started_at_ms) < HANDSHAKE_TIMEOUT_MS;
+                    push_bounded_peer_queue(
+                        guard
+                            .pending_private_cleartext
+                            .entry(session_key.clone())
+                            .or_default(),
+                        (mut_id.clone(), cleartext.clone()),
+                    );
+                    (None, fresh)
                 }
                 None => {
-                    guard
-                        .pending_private_cleartext
-                        .entry(session_key.clone())
-                        .or_default()
-                        .push((mut_id.clone(), cleartext.clone()));
+                    push_bounded_peer_queue(
+                        guard
+                            .pending_private_cleartext
+                            .entry(session_key.clone())
+                            .or_default(),
+                        (mut_id.clone(), cleartext.clone()),
+                    );
                     (None, false)
                 }
             }
@@ -1405,9 +1470,18 @@ impl MeshSubsystem {
                 msg1.truncate(len);
                 {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    if guard.sessions.len() >= MAX_NOISE_SESSIONS
+                        && !guard.sessions.contains_key(&session_key)
+                        && let Some(evict_k) = guard.sessions.keys().next().cloned()
+                    {
+                        guard.sessions.remove(&evict_k);
+                    }
                     guard.sessions.insert(
                         session_key,
-                        PeerNoiseState::InitiatorStage1(Box::new(initiator)),
+                        PeerNoiseState::InitiatorStage1 {
+                            state: Box::new(initiator),
+                            started_at_ms: ts,
+                        },
                     );
                 }
                 let hs_id = Uuid::new_v4().to_string();
@@ -1488,6 +1562,7 @@ impl MeshSubsystem {
         target_id: &str,
         text: &str,
     ) -> Result<(Vec<u8>, Vec<Vec<u8>>), EngineError> {
+        let channel = sanitize_mesh_channel_name(channel)?;
         let (_, fp, noise_pub_b64, sign_sk, sign_pub_b64, name) =
             Self::local_identity_material(store, account_id)?;
         let env_id = Uuid::new_v4().to_string();
@@ -1735,20 +1810,25 @@ impl MeshSubsystem {
                     out_buf.truncate(len);
                     (Some(out_buf), false)
                 }
-                Some(PeerNoiseState::InitiatorStage1(_)) => {
-                    guard
-                        .pending_private_cleartext
-                        .entry(session_key.clone())
-                        .or_default()
-                        .push((msg.message_id.clone(), cleartext.clone()));
-                    (None, true)
+                Some(PeerNoiseState::InitiatorStage1 { started_at_ms, .. }) => {
+                    let fresh = ts.saturating_sub(*started_at_ms) < HANDSHAKE_TIMEOUT_MS;
+                    push_bounded_peer_queue(
+                        guard
+                            .pending_private_cleartext
+                            .entry(session_key.clone())
+                            .or_default(),
+                        (msg.message_id.clone(), cleartext.clone()),
+                    );
+                    (None, fresh)
                 }
                 None => {
-                    guard
-                        .pending_private_cleartext
-                        .entry(session_key.clone())
-                        .or_default()
-                        .push((msg.message_id.clone(), cleartext.clone()));
+                    push_bounded_peer_queue(
+                        guard
+                            .pending_private_cleartext
+                            .entry(session_key.clone())
+                            .or_default(),
+                        (msg.message_id.clone(), cleartext.clone()),
+                    );
                     (None, false)
                 }
             }
@@ -1795,9 +1875,18 @@ impl MeshSubsystem {
                 msg1.truncate(len);
                 {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    if guard.sessions.len() >= MAX_NOISE_SESSIONS
+                        && !guard.sessions.contains_key(&session_key)
+                        && let Some(evict_k) = guard.sessions.keys().next().cloned()
+                    {
+                        guard.sessions.remove(&evict_k);
+                    }
                     guard.sessions.insert(
                         session_key,
-                        PeerNoiseState::InitiatorStage1(Box::new(initiator)),
+                        PeerNoiseState::InitiatorStage1 {
+                            state: Box::new(initiator),
+                            started_at_ms: ts,
+                        },
                     );
                 }
                 let hs_id = Uuid::new_v4().to_string();
@@ -1991,6 +2080,10 @@ impl MeshSubsystem {
 
         match env.kind.as_str() {
             "announce" => {
+                let now = now_ms();
+                if !is_fresh_live_mesh_timestamp(env.created_at_ms, now) {
+                    return Err(EngineError::InvalidRequest);
+                }
                 let sig_b64 = env
                     .signature_b64
                     .as_ref()
@@ -2022,13 +2115,34 @@ impl MeshSubsystem {
                     &env.sender_fingerprint,
                     env.sender_name.as_deref(),
                 )?;
+                let mut relay_frames = Vec::new();
+                if !identity_changed {
+                    let routing_tag = &sha256_bytes(env.sender_fingerprint.as_bytes())[..8];
+                    if let Ok(due_couriers) = store.take_courier_payloads_for_routing_tag(
+                        account_id,
+                        "relaymesh",
+                        routing_tag,
+                    ) {
+                        for c_pkt in due_couriers {
+                            let seq = self.next_seq();
+                            if let Ok(frames) =
+                                Self::fragment_gatt_packet(&c_pkt, seq, DEFAULT_GATT_MTU_PAYLOAD)
+                                && let Ok(mut guard) = self.state.lock()
+                            {
+                                extend_bounded_gatt_queue(&mut guard.outbound_gatt_queue, &frames);
+                            }
+                            relay_frames.push(c_pkt);
+                        }
+                    }
+                }
                 Ok(MeshIngestOutcome::PeerDiscovered {
                     peer,
                     identity_changed,
-                    relay_frames: Vec::new(),
+                    relay_frames,
                 })
             }
             "public_msg" => {
+                let safe_channel = sanitize_mesh_channel_name(&env.channel)?.to_owned();
                 let sig_b64 = env
                     .signature_b64
                     .as_ref()
@@ -2083,11 +2197,11 @@ impl MeshSubsystem {
                 let conv = store.upsert_conversation(
                     account_id,
                     "relaymesh",
-                    &format!("channel:{}", env.channel),
+                    &format!("channel:{safe_channel}"),
                     "public",
                     "channel",
                     "public",
-                    &format!("#{}", env.channel),
+                    &format!("#{safe_channel}"),
                 )?;
                 if matches!(cleartext.kind.as_str(), "reaction" | "edit" | "redact") {
                     let target = cleartext
@@ -2149,7 +2263,7 @@ impl MeshSubsystem {
                     }),
                     "available",
                     cleartext.reply_to.as_deref(),
-                    env.created_at_ms,
+                    clamp_mesh_message_timestamp(env.created_at_ms, now_ms()),
                     cleartext.expires_at_ms,
                     "delivered",
                 )?;
@@ -2195,11 +2309,28 @@ impl MeshSubsystem {
                     .map_err(|_| EngineError::CryptoFailure)?;
                 msg2.truncate(len);
                 {
+                    let now = now_ms();
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
-                    guard.sessions.insert(
-                        (account_id.to_owned(), env.sender_fingerprint.clone()),
-                        PeerNoiseState::InitiatorStage1(Box::new(responder)),
-                    );
+                    guard
+                        .pending_responders
+                        .retain(|_, (_, ts)| now.saturating_sub(*ts) < HANDSHAKE_TIMEOUT_MS);
+                    let rkey = (account_id.to_owned(), env.sender_fingerprint.clone());
+                    if guard.pending_responders.len() >= MAX_PENDING_RESPONDERS
+                        && !guard.pending_responders.contains_key(&rkey)
+                        && let Some(oldest_k) = guard
+                            .pending_responders
+                            .iter()
+                            .min_by_key(|(_, (_, ts))| *ts)
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.pending_responders.remove(&oldest_k);
+                    }
+                    // Stage in `pending_responders` so an unauthenticated `noise_xx_1` can NEVER
+                    // clobber an active authenticated `Transport` session or simultaneous outbound
+                    // `InitiatorStage1` ("glare")!
+                    guard
+                        .pending_responders
+                        .insert(rkey, (Box::new(responder), now));
                 }
                 let reply_env = MeshWireEnvelope {
                     magic: "RCM1".into(),
@@ -2237,7 +2368,7 @@ impl MeshSubsystem {
                 let queued: Vec<(String, MeshApplicationCleartext)>;
                 let msg3 = {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
-                    let Some(PeerNoiseState::InitiatorStage1(mut hs)) =
+                    let Some(PeerNoiseState::InitiatorStage1 { state: mut hs, .. }) =
                         guard.sessions.remove(&session_key)
                     else {
                         return Err(EngineError::CryptoFailure);
@@ -2257,6 +2388,7 @@ impl MeshSubsystem {
                     let transport = hs
                         .into_transport_mode()
                         .map_err(|_| EngineError::CryptoFailure)?;
+                    guard.pending_responders.remove(&session_key);
                     guard.sessions.insert(
                         session_key.clone(),
                         PeerNoiseState::Transport(Box::new(transport)),
@@ -2352,10 +2484,11 @@ impl MeshSubsystem {
                     .decode(&env.payload_b64)
                     .map_err(|_| EngineError::InvalidRequest)?;
                 let session_key = (account_id.to_owned(), env.sender_fingerprint.clone());
+                let mut outbound = Vec::new();
+                let queued: Vec<(String, MeshApplicationCleartext)>;
                 {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
-                    let Some(PeerNoiseState::InitiatorStage1(mut responder)) =
-                        guard.sessions.remove(&session_key)
+                    let Some((mut responder, _)) = guard.pending_responders.remove(&session_key)
                     else {
                         return Err(EngineError::CryptoFailure);
                     };
@@ -2372,9 +2505,20 @@ impl MeshSubsystem {
                     let transport = responder
                         .into_transport_mode()
                         .map_err(|_| EngineError::CryptoFailure)?;
-                    guard
-                        .sessions
-                        .insert(session_key, PeerNoiseState::Transport(Box::new(transport)));
+                    if guard.sessions.len() >= MAX_NOISE_SESSIONS
+                        && !guard.sessions.contains_key(&session_key)
+                        && let Some(evict_k) = guard.sessions.keys().next().cloned()
+                    {
+                        guard.sessions.remove(&evict_k);
+                    }
+                    guard.sessions.insert(
+                        session_key.clone(),
+                        PeerNoiseState::Transport(Box::new(transport)),
+                    );
+                    queued = guard
+                        .pending_private_cleartext
+                        .remove(&session_key)
+                        .unwrap_or_default();
                 }
                 let _ = store.mark_mesh_seen(
                     account_id,
@@ -2390,9 +2534,50 @@ impl MeshSubsystem {
                     &env.sender_fingerprint,
                     env.sender_name.as_deref(),
                 )?;
+                for (mid, clear) in queued {
+                    let cipher = {
+                        let mut guard =
+                            self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                        if let Some(PeerNoiseState::Transport(tp)) =
+                            guard.sessions.get_mut(&session_key)
+                        {
+                            let plain = serde_json::to_vec(&(mid.clone(), clear))
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            let mut buf = vec![0u8; plain.len() + 64];
+                            let n = tp
+                                .write_message(&plain, &mut buf)
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            buf.truncate(n);
+                            Some(buf)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(c) = cipher {
+                        let app_env = MeshWireEnvelope {
+                            magic: "RCM1".into(),
+                            version: 1,
+                            plane: "relaymesh".into(),
+                            kind: "noise_msg".into(),
+                            envelope_id: mid,
+                            sender_fingerprint: our_fp.clone(),
+                            sender_noise_pub_b64: our_noise_pub_b64.clone(),
+                            sender_sign_pub_b64: our_sign_pub_b64.clone(),
+                            sender_name: our_name.clone(),
+                            target_fingerprint: Some(env.sender_fingerprint.clone()),
+                            channel: "direct".into(),
+                            hop_ttl: DEFAULT_MESH_HOPS,
+                            created_at_ms: now_ms(),
+                            payload_b64: BASE64_STD.encode(c),
+                            signature_b64: None,
+                        };
+                        let (app_pkt, _) = self.encode_and_fragment(&app_env)?;
+                        outbound.push(app_pkt);
+                    }
+                }
                 Ok(MeshIngestOutcome::HandshakeProgress {
                     peer_fingerprint: env.sender_fingerprint,
-                    outbound_frames: Vec::new(),
+                    outbound_frames: outbound,
                 })
             }
             "noise_msg" => {
@@ -2511,7 +2696,7 @@ impl MeshSubsystem {
                     }),
                     "available",
                     clear.reply_to.as_deref(),
-                    env.created_at_ms,
+                    clamp_mesh_message_timestamp(env.created_at_ms, now_ms()),
                     clear.expires_at_ms,
                     "delivered",
                 )?;
@@ -2729,7 +2914,7 @@ impl MeshSubsystem {
                     }),
                     "available",
                     clear.reply_to.as_deref(),
-                    env.created_at_ms,
+                    clamp_mesh_message_timestamp(env.created_at_ms, now_ms()),
                     clear.expires_at_ms,
                     "delivered",
                 )?;
@@ -2760,6 +2945,9 @@ impl MeshSubsystem {
                 })
             }
             "call_frame" => {
+                if !is_fresh_live_mesh_timestamp(env.created_at_ms, now_ms()) {
+                    return Err(EngineError::InvalidRequest);
+                }
                 let sig_b64 = env
                     .signature_b64
                     .as_ref()
@@ -2969,6 +3157,9 @@ impl MeshSubsystem {
 
         match pkt.msg_type {
             BITCHAT_TYPE_ANNOUNCE => {
+                if !is_fresh_live_mesh_timestamp(pkt.timestamp_ms, now_ms()) {
+                    return Err(EngineError::InvalidRequest);
+                }
                 let raw_tlv = pkt.decompressed_payload()?;
                 let ann = BitchatAnnouncement::decode_tlv(&raw_tlv)?;
                 if bitchat_peer_id_from_noise_pub(&ann.noise_public_key) != pkt.sender_id {
@@ -3067,7 +3258,7 @@ impl MeshSubsystem {
                     }),
                     "available",
                     None,
-                    pkt.timestamp_ms,
+                    clamp_mesh_message_timestamp(pkt.timestamp_ms, now_ms()),
                     None,
                     "delivered",
                 )?;
@@ -3090,166 +3281,229 @@ impl MeshSubsystem {
                 }
                 let key = (account_id.to_owned(), pkt.sender_id);
                 let mut outbound = Vec::new();
+                let now = now_ms();
                 let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
-                match guard.bitchat_sessions.remove(&key) {
-                    None => {
-                        // Act as responder: read msg1 -> write msg2
-                        let builder = snow::Builder::new(
-                            NOISE_PATTERN
-                                .parse()
-                                .map_err(|_| EngineError::CryptoFailure)?,
-                        );
-                        let mut responder = builder
-                            .local_private_key(&noise_sk)
-                            .map_err(|_| EngineError::CryptoFailure)?
-                            .build_responder()
+                guard
+                    .bitchat_responders
+                    .retain(|_, (_, ts)| now.saturating_sub(*ts) < HANDSHAKE_TIMEOUT_MS);
+
+                // 1. If we have an active outbound `InitiatorStage1`, try reading `msg2` first!
+                let mut handled = false;
+                if let Some(PeerNoiseState::InitiatorStage1 {
+                    state: mut hs,
+                    started_at_ms,
+                }) = guard.bitchat_sessions.remove(&key)
+                {
+                    let mut tmp = [0u8; 256];
+                    if hs.read_message(&pkt.payload, &mut tmp).is_ok() {
+                        let remote_s = hs.get_remote_static().ok_or(EngineError::CryptoFailure)?;
+                        if remote_s.len() != 32 {
+                            return Err(EngineError::CryptoFailure);
+                        }
+                        let mut remote_arr = [0u8; 32];
+                        remote_arr.copy_from_slice(remote_s);
+                        if bitchat_peer_id_from_noise_pub(&remote_arr) != pkt.sender_id {
+                            return Err(EngineError::CryptoFailure);
+                        }
+                        if let Some(ref p) = existing_peer
+                            && let Some(ref known_fp) = p.fingerprint
+                            && known_fp.len() == 64
+                            && sha256_hex(&remote_arr) != *known_fp
+                        {
+                            return Err(EngineError::IdentityChanged);
+                        }
+                        let mut msg3 = vec![0u8; 256];
+                        let n = hs
+                            .write_message(&[], &mut msg3)
                             .map_err(|_| EngineError::CryptoFailure)?;
-                        let mut tmp = [0u8; 128];
-                        responder
-                            .read_message(&pkt.payload, &mut tmp)
+                        msg3.truncate(n);
+                        let mut tp = hs
+                            .into_transport_mode()
                             .map_err(|_| EngineError::CryptoFailure)?;
-                        let mut msg2 = vec![0u8; 256];
-                        let n = responder
-                            .write_message(&[], &mut msg2)
-                            .map_err(|_| EngineError::CryptoFailure)?;
-                        msg2.truncate(n);
-                        guard
-                            .bitchat_sessions
-                            .insert(key, PeerNoiseState::InitiatorStage1(Box::new(responder)));
-                        let reply = BitchatWirePacket {
+                        let hs3_raw = BitchatWirePacket {
                             version: BITCHAT_WIRE_VERSION_V1,
                             msg_type: BITCHAT_TYPE_NOISE_HANDSHAKE,
                             ttl: DEFAULT_MESH_HOPS,
-                            timestamp_ms: now_ms(),
+                            timestamp_ms: now,
                             sender_id: our_sender_id,
                             recipient_id: Some(pkt.sender_id),
-                            payload: msg2,
+                            payload: msg3,
                             signature: None,
                             is_compressed: false,
                         }
                         .encode(true)?;
-                        push_bounded_gatt_queue(&mut guard.outbound_gatt_queue, reply.clone());
-                        outbound.push(reply);
-                    }
-                    Some(PeerNoiseState::InitiatorStage1(mut hs)) => {
-                        if hs.is_initiator() {
-                            // Initiator reading msg2 -> verify remote static key -> write msg3 -> transport + flush pending!
-                            let mut tmp = [0u8; 256];
-                            hs.read_message(&pkt.payload, &mut tmp)
+                        push_bounded_gatt_queue(&mut guard.outbound_gatt_queue, hs3_raw.clone());
+                        outbound.push(hs3_raw);
+
+                        let pending = guard.bitchat_pending.remove(&key).unwrap_or_default();
+                        for (mid, content) in pending {
+                            let inner =
+                                BitchatNoisePayload::PrivateMessage(BitchatPrivateMessage {
+                                    message_id: mid,
+                                    content,
+                                })
+                                .encode()?;
+                            let mut buf = vec![0u8; inner.len() + 64];
+                            let len = tp
+                                .write_message(&inner, &mut buf)
                                 .map_err(|_| EngineError::CryptoFailure)?;
-                            let remote_s =
-                                hs.get_remote_static().ok_or(EngineError::CryptoFailure)?;
-                            if remote_s.len() != 32 {
-                                return Err(EngineError::CryptoFailure);
-                            }
-                            let mut remote_arr = [0u8; 32];
-                            remote_arr.copy_from_slice(remote_s);
-                            if bitchat_peer_id_from_noise_pub(&remote_arr) != pkt.sender_id {
-                                return Err(EngineError::CryptoFailure);
-                            }
-                            if let Some(ref p) = existing_peer
-                                && let Some(ref known_fp) = p.fingerprint
-                                && known_fp.len() == 64
-                                && sha256_hex(&remote_arr) != *known_fp
-                            {
-                                return Err(EngineError::IdentityChanged);
-                            }
-                            let mut msg3 = vec![0u8; 256];
-                            let n = hs
-                                .write_message(&[], &mut msg3)
-                                .map_err(|_| EngineError::CryptoFailure)?;
-                            msg3.truncate(n);
-                            let mut tp = hs
-                                .into_transport_mode()
-                                .map_err(|_| EngineError::CryptoFailure)?;
-                            let hs3_raw = BitchatWirePacket {
+                            buf.truncate(len);
+                            let enc_raw = BitchatWirePacket {
                                 version: BITCHAT_WIRE_VERSION_V1,
-                                msg_type: BITCHAT_TYPE_NOISE_HANDSHAKE,
+                                msg_type: BITCHAT_TYPE_NOISE_ENCRYPTED,
                                 ttl: DEFAULT_MESH_HOPS,
-                                timestamp_ms: now_ms(),
+                                timestamp_ms: now,
                                 sender_id: our_sender_id,
                                 recipient_id: Some(pkt.sender_id),
-                                payload: msg3,
+                                payload: buf,
                                 signature: None,
                                 is_compressed: false,
                             }
                             .encode(true)?;
                             push_bounded_gatt_queue(
                                 &mut guard.outbound_gatt_queue,
-                                hs3_raw.clone(),
+                                enc_raw.clone(),
                             );
-                            outbound.push(hs3_raw);
-
-                            let pending = guard.bitchat_pending.remove(&key).unwrap_or_default();
-                            for (mid, content) in pending {
-                                let inner =
-                                    BitchatNoisePayload::PrivateMessage(BitchatPrivateMessage {
-                                        message_id: mid,
-                                        content,
-                                    })
-                                    .encode()?;
-                                let mut buf = vec![0u8; inner.len() + 64];
-                                let len = tp
-                                    .write_message(&inner, &mut buf)
-                                    .map_err(|_| EngineError::CryptoFailure)?;
-                                buf.truncate(len);
-                                let enc_raw = BitchatWirePacket {
-                                    version: BITCHAT_WIRE_VERSION_V1,
-                                    msg_type: BITCHAT_TYPE_NOISE_ENCRYPTED,
-                                    ttl: DEFAULT_MESH_HOPS,
-                                    timestamp_ms: now_ms(),
-                                    sender_id: our_sender_id,
-                                    recipient_id: Some(pkt.sender_id),
-                                    payload: buf,
-                                    signature: None,
-                                    is_compressed: false,
-                                }
-                                .encode(true)?;
-                                push_bounded_gatt_queue(
-                                    &mut guard.outbound_gatt_queue,
-                                    enc_raw.clone(),
-                                );
-                                outbound.push(enc_raw);
-                            }
-                            guard
-                                .bitchat_sessions
-                                .insert(key, PeerNoiseState::Transport(Box::new(tp)));
-                        } else {
-                            // Responder reading msg3 -> verify remote static key -> transport!
-                            let mut tmp = [0u8; 256];
-                            hs.read_message(&pkt.payload, &mut tmp)
-                                .map_err(|_| EngineError::CryptoFailure)?;
-                            let remote_s =
-                                hs.get_remote_static().ok_or(EngineError::CryptoFailure)?;
-                            if remote_s.len() != 32 {
-                                return Err(EngineError::CryptoFailure);
-                            }
-                            let mut remote_arr = [0u8; 32];
-                            remote_arr.copy_from_slice(remote_s);
-                            if bitchat_peer_id_from_noise_pub(&remote_arr) != pkt.sender_id {
-                                return Err(EngineError::CryptoFailure);
-                            }
-                            if let Some(ref p) = existing_peer
-                                && let Some(ref known_fp) = p.fingerprint
-                                && known_fp.len() == 64
-                                && sha256_hex(&remote_arr) != *known_fp
-                            {
-                                return Err(EngineError::IdentityChanged);
-                            }
-                            let tp = hs
-                                .into_transport_mode()
-                                .map_err(|_| EngineError::CryptoFailure)?;
-                            guard
-                                .bitchat_sessions
-                                .insert(key, PeerNoiseState::Transport(Box::new(tp)));
+                            outbound.push(enc_raw);
                         }
-                    }
-                    Some(tp) => {
-                        guard.bitchat_sessions.insert(key, tp);
+                        guard.bitchat_responders.remove(&key);
+                        guard
+                            .bitchat_sessions
+                            .insert(key.clone(), PeerNoiseState::Transport(Box::new(tp)));
+                        handled = true;
+                    } else if now.saturating_sub(started_at_ms) < HANDSHAKE_TIMEOUT_MS {
+                        // Keep our outbound initiator alive in case incoming packet was simultaneous `msg1` ("glare")!
+                        guard.bitchat_sessions.insert(
+                            key.clone(),
+                            PeerNoiseState::InitiatorStage1 {
+                                state: hs,
+                                started_at_ms,
+                            },
+                        );
                     }
                 }
+
+                // 2. If not `msg2` for an active initiator, check if it completes `msg3` on a staged responder!
+                if !handled
+                    && let Some((mut responder, r_started)) = guard.bitchat_responders.remove(&key)
+                {
+                    let mut tmp = [0u8; 256];
+                    if responder.read_message(&pkt.payload, &mut tmp).is_ok() {
+                        let remote_s = responder
+                            .get_remote_static()
+                            .ok_or(EngineError::CryptoFailure)?;
+                        if remote_s.len() != 32 {
+                            return Err(EngineError::CryptoFailure);
+                        }
+                        let mut remote_arr = [0u8; 32];
+                        remote_arr.copy_from_slice(remote_s);
+                        if bitchat_peer_id_from_noise_pub(&remote_arr) != pkt.sender_id {
+                            return Err(EngineError::CryptoFailure);
+                        }
+                        if let Some(ref p) = existing_peer
+                            && let Some(ref known_fp) = p.fingerprint
+                            && known_fp.len() == 64
+                            && sha256_hex(&remote_arr) != *known_fp
+                        {
+                            return Err(EngineError::IdentityChanged);
+                        }
+                        let mut tp = responder
+                            .into_transport_mode()
+                            .map_err(|_| EngineError::CryptoFailure)?;
+                        let pending = guard.bitchat_pending.remove(&key).unwrap_or_default();
+                        for (mid, content) in pending {
+                            let inner =
+                                BitchatNoisePayload::PrivateMessage(BitchatPrivateMessage {
+                                    message_id: mid,
+                                    content,
+                                })
+                                .encode()?;
+                            let mut buf = vec![0u8; inner.len() + 64];
+                            let len = tp
+                                .write_message(&inner, &mut buf)
+                                .map_err(|_| EngineError::CryptoFailure)?;
+                            buf.truncate(len);
+                            let enc_raw = BitchatWirePacket {
+                                version: BITCHAT_WIRE_VERSION_V1,
+                                msg_type: BITCHAT_TYPE_NOISE_ENCRYPTED,
+                                ttl: DEFAULT_MESH_HOPS,
+                                timestamp_ms: now,
+                                sender_id: our_sender_id,
+                                recipient_id: Some(pkt.sender_id),
+                                payload: buf,
+                                signature: None,
+                                is_compressed: false,
+                            }
+                            .encode(true)?;
+                            push_bounded_gatt_queue(
+                                &mut guard.outbound_gatt_queue,
+                                enc_raw.clone(),
+                            );
+                            outbound.push(enc_raw);
+                        }
+                        guard
+                            .bitchat_sessions
+                            .insert(key.clone(), PeerNoiseState::Transport(Box::new(tp)));
+                        handled = true;
+                    } else {
+                        guard
+                            .bitchat_responders
+                            .insert(key.clone(), (responder, r_started));
+                    }
+                }
+
+                // 3. Otherwise treat as fresh `msg1` in `bitchat_responders` without clobbering `bitchat_sessions`!
+                if !handled {
+                    let builder = snow::Builder::new(
+                        NOISE_PATTERN
+                            .parse()
+                            .map_err(|_| EngineError::CryptoFailure)?,
+                    );
+                    let mut responder = builder
+                        .local_private_key(&noise_sk)
+                        .map_err(|_| EngineError::CryptoFailure)?
+                        .build_responder()
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    let mut tmp = [0u8; 128];
+                    responder
+                        .read_message(&pkt.payload, &mut tmp)
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    let mut msg2 = vec![0u8; 256];
+                    let n = responder
+                        .write_message(&[], &mut msg2)
+                        .map_err(|_| EngineError::CryptoFailure)?;
+                    msg2.truncate(n);
+                    if guard.bitchat_responders.len() >= MAX_PENDING_RESPONDERS
+                        && !guard.bitchat_responders.contains_key(&key)
+                        && let Some(oldest_k) = guard
+                            .bitchat_responders
+                            .iter()
+                            .min_by_key(|(_, (_, ts))| *ts)
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.bitchat_responders.remove(&oldest_k);
+                    }
+                    guard
+                        .bitchat_responders
+                        .insert(key, (Box::new(responder), now));
+                    let reply = BitchatWirePacket {
+                        version: BITCHAT_WIRE_VERSION_V1,
+                        msg_type: BITCHAT_TYPE_NOISE_HANDSHAKE,
+                        ttl: DEFAULT_MESH_HOPS,
+                        timestamp_ms: now,
+                        sender_id: our_sender_id,
+                        recipient_id: Some(pkt.sender_id),
+                        payload: msg2,
+                        signature: None,
+                        is_compressed: false,
+                    }
+                    .encode(true)?;
+                    push_bounded_gatt_queue(&mut guard.outbound_gatt_queue, reply.clone());
+                    outbound.push(reply);
+                }
                 drop(guard);
-                let _ = store.mark_mesh_seen(account_id, "bitchat", &sender_seen_key, &env_id, 600_000);
+                let _ =
+                    store.mark_mesh_seen(account_id, "bitchat", &sender_seen_key, &env_id, 600_000);
                 let _ = our_fp;
                 Ok(MeshIngestOutcome::HandshakeProgress {
                     peer_fingerprint: sender_route_hex,
@@ -3310,7 +3564,7 @@ impl MeshSubsystem {
                             }),
                             "available",
                             None,
-                            pkt.timestamp_ms,
+                            clamp_mesh_message_timestamp(pkt.timestamp_ms, now_ms()),
                             None,
                             "delivered",
                         )?;
@@ -3358,32 +3612,46 @@ impl MeshSubsystem {
                         })
                     }
                     BitchatNoisePayload::Delivered(mid) => {
+                        let peer_fp = store
+                            .list_peers(account_id, Some("bitchat"))?
+                            .into_iter()
+                            .find_map(|p| {
+                                p.fingerprint.filter(|f| f.starts_with(&sender_route_hex))
+                            })
+                            .unwrap_or_else(|| sender_route_hex.clone());
                         let _ = store.record_receipt(
                             account_id,
                             "bitchat",
                             &mid,
-                            &sender_route_hex,
+                            &peer_fp,
                             "delivered",
                             "noise",
                         );
                         Ok(MeshIngestOutcome::AckReceived {
                             message_id: mid,
-                            peer_fingerprint: sender_route_hex,
+                            peer_fingerprint: peer_fp,
                             kind: "delivered".into(),
                         })
                     }
                     BitchatNoisePayload::ReadReceipt(mid) => {
+                        let peer_fp = store
+                            .list_peers(account_id, Some("bitchat"))?
+                            .into_iter()
+                            .find_map(|p| {
+                                p.fingerprint.filter(|f| f.starts_with(&sender_route_hex))
+                            })
+                            .unwrap_or_else(|| sender_route_hex.clone());
                         let _ = store.record_receipt(
                             account_id,
                             "bitchat",
                             &mid,
-                            &sender_route_hex,
+                            &peer_fp,
                             "read",
                             "noise",
                         );
                         Ok(MeshIngestOutcome::AckReceived {
                             message_id: mid,
-                            peer_fingerprint: sender_route_hex,
+                            peer_fingerprint: peer_fp,
                             kind: "read".into(),
                         })
                     }
@@ -3524,15 +3792,22 @@ fn persist_mesh_inline_attachment(
         let _ = fs::set_permissions(&cached_plain_path, fs::Permissions::from_mode(0o600));
     }
     let cache_str = cached_plain_path.to_string_lossy().into_owned();
-    let (duration_ms, waveform) = if inline.mime_type.starts_with("audio/") {
-        crate::media::extract_wav_metadata(raw_bytes)
+    let safe_mime = if crate::media::is_safe_mime_type(&inline.mime_type) {
+        inline.mime_type.trim().to_owned()
     } else {
-        (None, Vec::new())
+        "application/octet-stream".to_owned()
+    };
+    let safe_display_name = crate::media::sanitize_display_filename(&inline.file_name);
+    let (duration_ms, waveform) = if safe_mime.starts_with("audio/") {
+        let (dur, wave) = crate::media::extract_wav_metadata(raw_bytes);
+        (dur.or(inline.duration_ms), wave)
+    } else {
+        (inline.duration_ms, Vec::new())
     };
     let desc = AttachmentDescriptor {
         url: format!("mesh://inline/{}", inline.sha256_hex),
-        mime_type: inline.mime_type.clone(),
-        file_name: inline.file_name.clone(),
+        mime_type: safe_mime,
+        file_name: safe_display_name,
         algorithm: "aes-gcm".into(),
         key_hex: encrypted.key_hex.clone(),
         nonce_hex: encrypted.nonce_hex.clone(),

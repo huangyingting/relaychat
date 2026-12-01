@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -17,6 +17,46 @@ use crate::store::{ClientStore, now_ms};
 use nostr_sdk::prelude::{EventBuilder, Kind, Tag, Timestamp};
 
 const MEDIA_FRAME_V2_MAGIC: u8 = 0xF2;
+const MAX_MEDIA_FRAME_PLAIN_BYTES: usize = 512 * 1024;
+const RING_TIMEOUT_MS: u64 = 90_000;
+const ENDED_TOMBSTONE_TTL_MS: u64 = 600_000;
+const MAX_ENDED_TOMBSTONES: usize = 256;
+
+fn is_safe_call_path_id(seg: &str) -> bool {
+    let s = seg.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn sanitize_sfu_url(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.len() > 512 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut parsed = reqwest::Url::parse(s).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    parsed.set_fragment(None);
+    let host = parsed.host_str()?.to_owned();
+    let allowed = match parsed.scheme() {
+        "wss" | "https" => true,
+        "ws" | "http" => is_loopback_http_host(&host),
+        _ => false,
+    };
+    if !allowed {
+        return None;
+    }
+    let mut out = parsed.to_string();
+    if !s.ends_with('/') && parsed.path() == "/" && parsed.query().is_none() {
+        out = out.trim_end_matches('/').to_owned();
+    }
+    Some(out)
+}
 
 pub(crate) fn is_loopback_http_host(host: &str) -> bool {
     let h = host.trim_matches(|c| c == '[' || c == ']');
@@ -139,6 +179,7 @@ pub struct CallSignalPayload {
 
 struct ActiveCallState {
     account_id: Option<String>,
+    created_at_ms: u64,
     view: CallSessionViewDto,
     media_secret: [u8; 32],
     prev_media_secret: Option<(u64, [u8; 32])>,
@@ -160,6 +201,7 @@ impl Drop for ActiveCallState {
 
 pub struct CallSubsystem {
     calls: Mutex<HashMap<String, ActiveCallState>>,
+    ended_calls: Mutex<VecDeque<(String, u64)>>,
 }
 
 impl Default for CallSubsystem {
@@ -172,7 +214,40 @@ impl CallSubsystem {
     pub fn new() -> Self {
         Self {
             calls: Mutex::new(HashMap::new()),
+            ended_calls: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn sweep_stale_calls_locked(guard: &mut HashMap<String, ActiveCallState>, now: u64) {
+        guard.retain(|_, st| {
+            if matches!(st.view.state.as_str(), "ringing" | "dialing") {
+                now.saturating_sub(st.created_at_ms) <= RING_TIMEOUT_MS
+            } else {
+                true
+            }
+        });
+    }
+
+    fn record_ended_tombstone(&self, call_id: &str) {
+        if let Ok(mut ended) = self.ended_calls.lock() {
+            let now = now_ms();
+            ended.retain(|(cid, ts)| {
+                cid != call_id && now.saturating_sub(*ts) <= ENDED_TOMBSTONE_TTL_MS
+            });
+            if ended.len() >= MAX_ENDED_TOMBSTONES {
+                ended.pop_front();
+            }
+            ended.push_back((call_id.to_owned(), now));
+        }
+    }
+
+    fn is_ended_tombstone(&self, call_id: &str) -> bool {
+        let Ok(mut ended) = self.ended_calls.lock() else {
+            return false;
+        };
+        let now = now_ms();
+        ended.retain(|(_, ts)| now.saturating_sub(*ts) <= ENDED_TOMBSTONE_TTL_MS);
+        ended.iter().any(|(cid, _)| cid == call_id)
     }
 
     pub async fn start_call(
@@ -182,6 +257,16 @@ impl CallSubsystem {
         conversation_id: &str,
         video: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
+        {
+            let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+            Self::sweep_stale_calls_locked(&mut guard, now_ms());
+            if guard.values().any(|c| {
+                c.account_id.as_deref() == Some(account_id)
+                    && matches!(c.view.state.as_str(), "connected" | "dialing" | "ringing")
+            }) {
+                return Err(EngineError::IdempotencyConflict);
+            }
+        }
         let conv = store.get_conversation(account_id, conversation_id)?;
         let endpoints = store.get_endpoints(account_id)?;
         let participants = store.list_participants(account_id, conversation_id)?;
@@ -273,6 +358,7 @@ impl CallSubsystem {
             call_id = created_json
                 .get("call_id")
                 .and_then(|v| v.as_str())
+                .filter(|id| is_safe_call_path_id(id))
                 .ok_or(EngineError::RelayRejected)?
                 .to_owned();
             revision = created_json
@@ -308,10 +394,7 @@ impl CallSubsystem {
                 .json()
                 .await
                 .map_err(|_| EngineError::RelayRejected)?;
-            sfu_url = grant_json
-                .get("sfu_url")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
+            sfu_url = sanitize_sfu_url(grant_json.get("sfu_url").and_then(|v| v.as_str()));
             join_token = grant_json
                 .get("jwt")
                 .and_then(|v| v.as_str())
@@ -338,6 +421,7 @@ impl CallSubsystem {
             call_id,
             ActiveCallState {
                 account_id: Some(account_id.to_owned()),
+                created_at_ms: now_ms(),
                 view: view.clone(),
                 media_secret: *media_secret,
                 prev_media_secret: None,
@@ -359,6 +443,9 @@ impl CallSubsystem {
         conversation_id: &str,
         invitation_capability: Option<&str>,
     ) -> Result<CallSessionViewDto, EngineError> {
+        if !is_safe_call_path_id(call_id) {
+            return Err(EngineError::InvalidRequest);
+        }
         let endpoints = store.get_endpoints(account_id)?;
         let participant_id = Uuid::new_v4().to_string();
         let mut sfu_url = None;
@@ -431,10 +518,7 @@ impl CallSubsystem {
             }
             let json: serde_json::Value =
                 resp.json().await.map_err(|_| EngineError::RelayRejected)?;
-            sfu_url = json
-                .get("sfu_url")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
+            sfu_url = sanitize_sfu_url(json.get("sfu_url").and_then(|v| v.as_str()));
             join_token = json.get("jwt").and_then(|v| v.as_str()).map(str::to_owned);
             key_epoch = json.get("key_epoch").and_then(|v| v.as_u64()).unwrap_or(1);
         }
@@ -479,6 +563,7 @@ impl CallSubsystem {
             call_id.to_owned(),
             ActiveCallState {
                 account_id: Some(account_id.to_owned()),
+                created_at_ms: now_ms(),
                 view: view.clone(),
                 media_secret: *media_secret,
                 prev_media_secret: None,
@@ -533,6 +618,9 @@ impl CallSubsystem {
     /// Encrypts an encoded audio/video frame with the current E2EE media key and monotonic
     /// sequence counter so an SFU only forwards replay-protected AEAD ciphertext.
     pub fn encrypt_media_frame(&self, call_id: &str, frame: &[u8]) -> Result<String, EngineError> {
+        if frame.len() > MAX_MEDIA_FRAME_PLAIN_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
         st.tx_frame_seq = st
@@ -551,57 +639,56 @@ impl CallSubsystem {
 
     /// Decrypts an E2EE media frame encrypted under the active epoch (or immediately preceding
     /// non-revoked epoch during live key rotation) and enforces a 64-packet anti-replay window.
+    /// Rejects un-sequenced legacy frames so an untrusted SFU cannot downgrade replay protection.
     pub fn decrypt_media_frame(
         &self,
         call_id: &str,
         cipher_b64: &str,
     ) -> Result<Vec<u8>, EngineError> {
+        let trimmed = cipher_b64.trim();
+        if trimmed.len() > (MAX_MEDIA_FRAME_PLAIN_BYTES * 4 / 3) + 256 {
+            return Err(EngineError::PayloadTooLarge);
+        }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
         let raw = BASE64_STD
-            .decode(cipher_b64.trim())
+            .decode(trimmed)
             .map_err(|_| EngineError::InvalidRequest)?;
-        if raw.first() == Some(&MEDIA_FRAME_V2_MAGIC) {
-            if raw.len() < 1 + 8 + 29 {
-                return Err(EngineError::InvalidRequest);
-            }
-            let seq = u64::from_be_bytes(
-                raw[1..9]
-                    .try_into()
-                    .map_err(|_| EngineError::InvalidRequest)?,
-            );
-            let aead = &raw[9..];
-            let cur_aad = format!("{}:{seq}", st.view.key_epoch);
+        if raw.first() != Some(&MEDIA_FRAME_V2_MAGIC) || raw.len() < 1 + 8 + 29 {
+            return Err(EngineError::InvalidRequest);
+        }
+        if raw.len() > MAX_MEDIA_FRAME_PLAIN_BYTES + 128 {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let seq = u64::from_be_bytes(
+            raw[1..9]
+                .try_into()
+                .map_err(|_| EngineError::InvalidRequest)?,
+        );
+        let aead = &raw[9..];
+        let cur_aad = format!("{}:{seq}", st.view.key_epoch);
+        if let Ok(plain) =
+            decrypt_field(&st.media_secret, call_id, "media_frame_v2", &cur_aad, aead)
+        {
+            let (next_max, next_bmap) =
+                check_replay_window(st.rx_max_seq, st.rx_window_bitmap, seq)?;
+            st.rx_max_seq = next_max;
+            st.rx_window_bitmap = next_bmap;
+            return Ok(plain);
+        }
+        if let Some((prev_epoch, ref prev_secret)) = st.prev_media_secret {
+            let prev_aad = format!("{prev_epoch}:{seq}");
             if let Ok(plain) =
-                decrypt_field(&st.media_secret, call_id, "media_frame_v2", &cur_aad, aead)
+                decrypt_field(prev_secret, call_id, "media_frame_v2", &prev_aad, aead)
             {
                 let (next_max, next_bmap) =
-                    check_replay_window(st.rx_max_seq, st.rx_window_bitmap, seq)?;
-                st.rx_max_seq = next_max;
-                st.rx_window_bitmap = next_bmap;
+                    check_replay_window(st.prev_rx_max_seq, st.prev_rx_bitmap, seq)?;
+                st.prev_rx_max_seq = next_max;
+                st.prev_rx_bitmap = next_bmap;
                 return Ok(plain);
             }
-            if let Some((prev_epoch, ref prev_secret)) = st.prev_media_secret {
-                let prev_aad = format!("{prev_epoch}:{seq}");
-                if let Ok(plain) =
-                    decrypt_field(prev_secret, call_id, "media_frame_v2", &prev_aad, aead)
-                {
-                    let (next_max, next_bmap) =
-                        check_replay_window(st.prev_rx_max_seq, st.prev_rx_bitmap, seq)?;
-                    st.prev_rx_max_seq = next_max;
-                    st.prev_rx_bitmap = next_bmap;
-                    return Ok(plain);
-                }
-            }
-            return Err(EngineError::CryptoFailure);
         }
-        decrypt_field(
-            &st.media_secret,
-            call_id,
-            "media_frame",
-            &st.view.key_epoch.to_string(),
-            &raw,
-        )
+        Err(EngineError::CryptoFailure)
     }
 
     pub async fn end_or_leave_call(
@@ -611,6 +698,9 @@ impl CallSubsystem {
         call_id: &str,
         end_for_all: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
+        if !is_safe_call_path_id(call_id) {
+            return Err(EngineError::InvalidRequest);
+        }
         let maybe_pid = {
             let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
             let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
@@ -640,6 +730,9 @@ impl CallSubsystem {
                     return Err(EngineError::RelayRejected);
                 }
             } else if let Some(pid) = maybe_pid {
+                if !is_safe_call_path_id(&pid) {
+                    return Err(EngineError::InvalidRequest);
+                }
                 let url = format!("{base}/v1/calls/{call_id}/participants/{pid}/leave");
                 let auth = build_nip98_authorization_for_signer(&signer, &url, "POST", b"").await?;
                 let resp = http
@@ -655,22 +748,26 @@ impl CallSubsystem {
         }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
+        drop(guard);
+        self.record_ended_tombstone(call_id);
         let mut view = st.view.clone();
         view.state = "ended".into();
         Ok(view)
     }
 
     pub fn list_active_calls(&self) -> Vec<CallSessionViewDto> {
-        let Ok(guard) = self.calls.lock() else {
+        let Ok(mut guard) = self.calls.lock() else {
             return Vec::new();
         };
+        Self::sweep_stale_calls_locked(&mut guard, now_ms());
         guard.values().map(|s| s.view.clone()).collect()
     }
 
     pub fn list_active_calls_for_account(&self, account_id: &str) -> Vec<CallSessionViewDto> {
-        let Ok(guard) = self.calls.lock() else {
+        let Ok(mut guard) = self.calls.lock() else {
             return Vec::new();
         };
+        Self::sweep_stale_calls_locked(&mut guard, now_ms());
         guard
             .values()
             .filter(|s| s.account_id.as_deref().is_none_or(|aid| aid == account_id))
@@ -716,9 +813,10 @@ impl CallSubsystem {
     }
 
     pub fn active_call_ids_for_conversation(&self, conversation_id: &str) -> Vec<String> {
-        let Ok(guard) = self.calls.lock() else {
+        let Ok(mut guard) = self.calls.lock() else {
             return Vec::new();
         };
+        Self::sweep_stale_calls_locked(&mut guard, now_ms());
         guard
             .values()
             .filter(|s| {
@@ -774,13 +872,35 @@ impl CallSubsystem {
         signal: &CallSignalPayload,
         override_conversation_id: Option<&str>,
     ) -> Result<CallSessionViewDto, EngineError> {
-        if signal.relaychat_call_signal != 1 || signal.call_id.trim().is_empty() {
+        if signal.relaychat_call_signal != 1 || !is_safe_call_path_id(&signal.call_id) {
             return Err(EngineError::InvalidRequest);
         }
-        let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let conv_id = override_conversation_id
             .unwrap_or(&signal.conversation_id)
             .to_owned();
+        if conv_id.trim().is_empty() || conv_id.len() > 256 {
+            return Err(EngineError::InvalidRequest);
+        }
+        if signal.action == "invite" && self.is_ended_tombstone(&signal.call_id) {
+            return Ok(CallSessionViewDto {
+                call_id: signal.call_id.clone(),
+                conversation_id: conv_id,
+                state: "ended".into(),
+                media_e2ee: true,
+                muted: false,
+                camera_enabled: false,
+                revision: signal.revision.max(1),
+                key_epoch: signal.key_epoch.max(1),
+                key_fingerprint: String::new(),
+                participant_id: None,
+                invitation_capability: None,
+                sfu_url: None,
+                join_token: None,
+            });
+        }
+        let now = now_ms();
+        let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        Self::sweep_stale_calls_locked(&mut guard, now);
 
         match signal.action.as_str() {
             "invite" => {
@@ -827,8 +947,12 @@ impl CallSubsystem {
                     key_epoch: signal.key_epoch.max(1),
                     key_fingerprint: sha256_hex(media_secret.as_ref()),
                     participant_id: None,
-                    invitation_capability: signal.invitation_capability.clone(),
-                    sfu_url: signal.sfu_url.clone(),
+                    invitation_capability: signal
+                        .invitation_capability
+                        .as_deref()
+                        .filter(|s| s.len() <= 256)
+                        .map(str::to_owned),
+                    sfu_url: sanitize_sfu_url(signal.sfu_url.as_deref()),
                     join_token: None,
                 };
                 if !already_busy {
@@ -836,6 +960,7 @@ impl CallSubsystem {
                         signal.call_id.clone(),
                         ActiveCallState {
                             account_id: account_id.map(str::to_owned),
+                            created_at_ms: now,
                             view: view.clone(),
                             media_secret: *media_secret,
                             prev_media_secret: None,
@@ -878,7 +1003,10 @@ impl CallSubsystem {
                 {
                     return Err(EngineError::InvalidRequest);
                 }
-                if let Some(st) = guard.remove(&signal.call_id) {
+                let removed = guard.remove(&signal.call_id);
+                drop(guard);
+                self.record_ended_tombstone(&signal.call_id);
+                if let Some(st) = removed {
                     let mut view = st.view.clone();
                     view.state = match signal.action.as_str() {
                         "reject" => "rejected".into(),
@@ -954,6 +1082,8 @@ impl CallSubsystem {
     ) -> Result<CallSessionViewDto, EngineError> {
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
+        drop(guard);
+        self.record_ended_tombstone(call_id);
         let mut view = st.view.clone();
         view.state = if busy {
             "busy".into()
@@ -961,6 +1091,32 @@ impl CallSubsystem {
             "rejected".into()
         };
         Ok(view)
+    }
+
+    /// Dismisses a locally ringing incoming call when a sibling device of the same account
+    /// has already answered (`accept`) it elsewhere.
+    pub fn dismiss_answered_elsewhere(
+        &self,
+        account_id: &str,
+        call_id: &str,
+        conversation_id: &str,
+    ) -> Option<CallSessionViewDto> {
+        let mut guard = self.calls.lock().ok()?;
+        let should_dismiss = guard.get(call_id).is_some_and(|st| {
+            st.account_id.as_deref().is_none_or(|aid| aid == account_id)
+                && st.view.conversation_id == conversation_id
+                && st.view.state == "ringing"
+                && st.view.participant_id.is_none()
+        });
+        if !should_dismiss {
+            return None;
+        }
+        let st = guard.remove(call_id)?;
+        drop(guard);
+        self.record_ended_tombstone(call_id);
+        let mut view = st.view.clone();
+        view.state = "ended".into();
+        Some(view)
     }
 
     /// Updates call membership via `PATCH /v1/calls/{call_id}` (optimistic revision CAS)
@@ -973,6 +1129,9 @@ impl CallSubsystem {
         add_participants: &[String],
         remove_participants: &[String],
     ) -> Result<CallSessionViewDto, EngineError> {
+        if !is_safe_call_path_id(call_id) {
+            return Err(EngineError::InvalidRequest);
+        }
         let (current_rev, current_epoch) = {
             let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
             let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;

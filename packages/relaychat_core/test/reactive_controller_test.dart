@@ -589,4 +589,137 @@ void main() {
     await ctrl.dispose();
     await gateway.close();
   });
+
+  test(
+      'v7: multi-device callDismissed sync, resyncRequired stale-timeline eviction, markRead dedup, and short pubkey NIP-05 guard',
+      () async {
+    var markReadCalls = 0;
+    final countingGateway = _MarkReadCountingGateway(
+      onMarkRead: () => markReadCalls++,
+    );
+    final ctrl = RelayChatController(countingGateway);
+    await ctrl.initialize();
+    await ctrl.createNostrAccount(displayName: 'V7User');
+
+    final convA = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'ConvA',
+      invitees: ['a' * 64],
+    );
+    final convB = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'ConvB',
+      invitees: ['b' * 64],
+    );
+
+    // Self-authored message must NOT trigger gateway.markRead
+    await ctrl.selectConversation(convA!.conversationId);
+    await ctrl.sendComposerText('My own message');
+    expect(markReadCalls, 0);
+
+    // Peer message triggers markRead once; re-selecting same conversation without new peer msg deduplicates!
+    await countingGateway.simulateIncomingMessage(
+      accountId: ctrl.activeAccount!.accountId,
+      conversationId: convA.conversationId,
+      senderExternalId: 'a' * 64,
+      text: 'Peer message 1',
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(markReadCalls, 1);
+
+    await ctrl.selectConversation(convA.conversationId);
+    expect(markReadCalls, 1);
+
+    // Populate convB timeline cache, switch back to convA, then emit resyncRequired:
+    // non-selected convB cache must be evicted so stale messages aren't served after EventBus overflow.
+    await ctrl.selectConversation(convB!.conversationId);
+    await ctrl.sendComposerText('Cached in B');
+    expect(ctrl.timelineFor(convB.conversationId), isNotEmpty);
+
+    await ctrl.selectConversation(convA.conversationId);
+    countingGateway.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 500,
+      type: 'resyncRequired',
+      payload: const {'missed_events': 64},
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(ctrl.timelineFor(convB.conversationId), isEmpty);
+    expect(ctrl.timelineFor(convA.conversationId), isNotEmpty);
+
+    // Multi-device callDismissed ('answered_elsewhere') clears matching incomingCall only
+    countingGateway.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 501,
+      type: 'callInviteReceived',
+      payload: {
+        'call_id': 'call-v7-sync',
+        'conversation_id': convA.conversationId,
+        'sender_pubkey': 'a' * 64,
+        'video': false,
+      },
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.incomingCall?.callId, 'call-v7-sync');
+
+    // Non-matching callDismissed is ignored
+    countingGateway.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 502,
+      type: 'callDismissed',
+      payload: const {
+        'call_id': 'other-call-id',
+        'reason': 'answered_elsewhere',
+      },
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.incomingCall?.callId, 'call-v7-sync');
+
+    // Matching callDismissed dismisses local ringing state
+    countingGateway.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 503,
+      type: 'callDismissed',
+      payload: const {
+        'call_id': 'call-v7-sync',
+        'reason': 'answered_elsewhere',
+      },
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.incomingCall, isNull);
+    expect(ctrl.statusMessage, contains('已在您的其他设备上处理'));
+
+    ctrl.dispose();
+    await countingGateway.close();
+  });
+}
+
+class _MarkReadCountingGateway extends InMemoryMultiPlaneGateway {
+  _MarkReadCountingGateway({required this.onMarkRead});
+
+  final void Function() onMarkRead;
+
+  @override
+  Future<void> markRead({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String messageId,
+  }) {
+    onMarkRead();
+    return super.markRead(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      conversationId: conversationId,
+      messageId: messageId,
+    );
+  }
 }

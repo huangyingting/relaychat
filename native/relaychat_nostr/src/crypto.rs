@@ -1,6 +1,6 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use chacha20poly1305::{ChaCha20Poly1305, Key as ChaChaKey, Nonce as ChaChaNonce};
@@ -110,6 +110,12 @@ pub fn decrypt_field(
         .map_err(|_| EngineError::CryptoFailure)
 }
 
+fn explicit_argon2id() -> Result<Argon2<'static>, EngineError> {
+    // Explicit OWASP minimum Argon2id parameters (19 MiB, t=2, p=1, 32-byte output)
+    let params = Params::new(19_456, 2, 1, Some(32)).map_err(|_| EngineError::CryptoFailure)?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
 pub fn derive_passphrase_key(
     passphrase: &str,
     salt: &[u8; 16],
@@ -118,7 +124,7 @@ pub fn derive_passphrase_key(
         return Err(EngineError::InvalidRequest);
     }
     let mut out = Zeroizing::new([0u8; 32]);
-    Argon2::default()
+    explicit_argon2id()?
         .hash_password_into(passphrase.as_bytes(), salt, out.as_mut())
         .map_err(|_| EngineError::CryptoFailure)?;
     Ok(out)
@@ -130,7 +136,7 @@ pub fn hash_pin_argon2id(pin: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32
         return Err(EngineError::InvalidRequest);
     }
     let mut out = Zeroizing::new([0u8; 32]);
-    Argon2::default()
+    explicit_argon2id()?
         .hash_password_into(trimmed.as_bytes(), salt, out.as_mut())
         .map_err(|_| EngineError::CryptoFailure)?;
     Ok(out)
@@ -197,7 +203,7 @@ pub fn decrypt_portable_backup(
 
 /// NIP-49 encrypted secret key (`ncryptsec1...`) export/import for standard Nostr backup interop.
 pub fn export_nip49_ncryptsec(keys: &Keys, password: &str) -> Result<String, EngineError> {
-    if password.len() < 8 {
+    if password.len() < 8 || password.len() > 512 {
         return Err(EngineError::InvalidRequest);
     }
     let encrypted = EncryptedSecretKey::new(keys.secret_key(), password, 16, KeySecurity::Medium)
