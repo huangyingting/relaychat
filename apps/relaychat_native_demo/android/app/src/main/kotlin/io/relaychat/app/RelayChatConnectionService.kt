@@ -44,8 +44,18 @@ class RelayChatConnectionService : ConnectionService() {
             stale.destroy()
             activeConnection = null
         }
-        val callId = request?.extras?.getString("call_id") ?: "call"
-        val caller = request?.extras?.getString("caller_pubkey") ?: "RelayChat E2EE Peer"
+        val rawCallId = request?.extras?.getString("call_id")?.trim()
+        val callId = if (!rawCallId.isNullOrEmpty()) {
+            rawCallId.filter { !it.isISOControl() }.take(128).ifEmpty { "call" }
+        } else {
+            "call"
+        }
+        val rawCaller = request?.extras?.getString("caller_pubkey")?.trim()
+        val caller = if (!rawCaller.isNullOrEmpty()) {
+            rawCaller.filter { !it.isISOControl() }.take(128).ifEmpty { "RelayChat E2EE Peer" }
+        } else {
+            "RelayChat E2EE Peer"
+        }
         activeCallId = callId
         val conn = object : Connection() {
             override fun onAnswer() {
@@ -56,24 +66,40 @@ class RelayChatConnectionService : ConnectionService() {
             override fun onReject() {
                 setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
                 destroy()
-                activeConnection = null
-                activeCallId = null
+                if (activeConnection === this) {
+                    activeConnection = null
+                    activeCallId = null
+                }
                 eventListener?.invoke(mapOf("event" to "reject", "call_id" to callId))
             }
 
             override fun onDisconnect() {
                 setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
                 destroy()
-                activeConnection = null
-                activeCallId = null
+                if (activeConnection === this) {
+                    activeConnection = null
+                    activeCallId = null
+                }
                 eventListener?.invoke(mapOf("event" to "end", "call_id" to callId))
             }
         }
         conn.connectionProperties = Connection.PROPERTY_SELF_MANAGED
+        conn.audioModeIsVoip = true
         conn.setAddress(Uri.fromParts("sip", caller.take(16), null), TelecomManager.PRESENTATION_ALLOWED)
         conn.setCallerDisplayName("RelayChat (${caller.take(12)}…)", TelecomManager.PRESENTATION_ALLOWED)
         conn.setRinging()
         activeConnection = conn
         return conn
+    }
+
+    override fun onCreateIncomingConnectionFailed(
+        connectionManagerPhoneAccount: PhoneAccountHandle?,
+        request: ConnectionRequest?
+    ) {
+        val callId = request?.extras?.getString("call_id")
+        if (callId != null && callId == activeCallId) {
+            activeConnection = null
+            activeCallId = null
+        }
     }
 }

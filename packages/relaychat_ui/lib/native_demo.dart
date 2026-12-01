@@ -60,12 +60,20 @@ class _NativeRelayChatState extends State<NativeRelayChat> {
       const configuredLibrary = String.fromEnvironment(
         'RELAYCHAT_NATIVE_LIBRARY',
       );
+      final runtimeLibrary =
+          Platform.environment['RELAYCHAT_NATIVE_LIBRARY']?.trim() ?? '';
       final bundledLibrary =
           '${File(Platform.resolvedExecutable).parent.path}/lib/librelaychat_nostr.so';
+      const releaseLibrary =
+          'native/relaychat_nostr/target/release/librelaychat_nostr.so';
       final libraryPath = configuredLibrary.isNotEmpty
           ? configuredLibrary
+          : runtimeLibrary.isNotEmpty
+          ? runtimeLibrary
           : File(bundledLibrary).existsSync()
           ? bundledLibrary
+          : File(releaseLibrary).existsSync()
+          ? releaseLibrary
           : 'native/relaychat_nostr/target/debug/librelaychat_nostr.so';
       final gateway = await NativeNip17Gateway.open(
         libraryPath: libraryPath,

@@ -1,5 +1,10 @@
 // Immutable multi-plane domain models matching Rust `relaychat_nostr` FFI DTOs.
 
+int _nonNegativeInt(num? value, [int fallback = 0]) {
+  final v = value?.toInt() ?? fallback;
+  return v < 0 ? 0 : v;
+}
+
 String _truncateRunesMiddle(String input, {int head = 12, int tail = 6}) {
   final runes = input.runes.toList(growable: false);
   if (runes.length <= head + tail + 1) return input;
@@ -212,10 +217,10 @@ class ConversationSummary {
         encryptionEnabled: json['encryption_enabled'] as bool? ?? true,
         title: json['title'] as String? ?? '',
         archived: json['archived'] as bool? ?? false,
-        lastActivityMs: (json['last_activity_ms'] as num?)?.toInt() ?? 0,
+        lastActivityMs: _nonNegativeInt(json['last_activity_ms'] as num?),
         pinned: json['pinned'] as bool? ?? false,
         muted: json['muted'] as bool? ?? false,
-        unreadCount: (json['unread_count'] as num?)?.toInt() ?? 0,
+        unreadCount: _nonNegativeInt(json['unread_count'] as num?),
         mlsEpoch: (json['mls_epoch'] as num?)?.toInt(),
       );
 
@@ -386,12 +391,14 @@ class AttachmentSummary {
         mimeType: json['mime_type'] as String? ?? 'application/octet-stream',
         url: json['url'] as String? ?? '',
         ciphertextSha256: json['ciphertext_sha256'] as String? ?? '',
-        bytes: (json['bytes'] as num?)?.toInt() ?? 0,
+        bytes: _nonNegativeInt(json['bytes'] as num?),
         state: json['state'] as String? ?? 'remote',
         localCachePath: json['local_cache_path'] as String?,
-        durationMs: (json['duration_ms'] as num?)?.toInt(),
+        durationMs: json['duration_ms'] != null
+            ? _nonNegativeInt(json['duration_ms'] as num?)
+            : null,
         waveform: (json['waveform'] as List<dynamic>? ?? const [])
-            .map((e) => (e as num).toInt())
+            .map((e) => (e as num).toInt().clamp(0, 255))
             .toList(growable: false),
       );
 
@@ -465,8 +472,10 @@ class MessageItem {
       clientId: json['client_id'] as String?,
       senderExternalId: json['sender_external_id'] as String? ?? '',
       kind: json['kind'] as String? ?? 'text',
-      createdAtMs: (json['created_at_ms'] as num?)?.toInt() ?? 0,
-      expiresAtMs: (json['expires_at_ms'] as num?)?.toInt(),
+      createdAtMs: _nonNegativeInt(json['created_at_ms'] as num?),
+      expiresAtMs: json['expires_at_ms'] != null
+          ? _nonNegativeInt(json['expires_at_ms'] as num?)
+          : null,
       contentState: json['content_state'] as String? ?? 'decrypted',
       deliveryState: json['delivery_state'] as String? ?? 'accepted',
       decryptedBody: json['decrypted_body'] as String?,
@@ -497,6 +506,7 @@ class MessageItem {
   final List<AttachmentSummary> attachments;
 
   bool get isRedacted => contentState == 'redacted';
+  bool isExpiredAt(int nowMs) => expiresAtMs != null && expiresAtMs! <= nowMs;
 
   String get displayText {
     if (isRedacted) return '🚫 消息已撤回 / 已销毁';
@@ -581,8 +591,8 @@ class MeshStatus {
         enabled: json['enabled'] as bool? ?? false,
         mode: json['mode'] as String? ?? 'off',
         bluetoothState: json['bluetooth_state'] as String? ?? 'ready',
-        nearbyPeerCount: (json['nearby_peer_count'] as num?)?.toInt() ?? 0,
-        courierQueueLen: (json['courier_queue_len'] as num?)?.toInt() ?? 0,
+        nearbyPeerCount: _nonNegativeInt(json['nearby_peer_count'] as num?),
+        courierQueueLen: _nonNegativeInt(json['courier_queue_len'] as num?),
         courierEnabled: json['courier_enabled'] as bool? ?? false,
         localUdpAddr: json['local_udp_addr'] as String?,
       );
@@ -926,9 +936,9 @@ class OutboxFlushResult {
 
   factory OutboxFlushResult.fromJson(Map<String, dynamic> json) =>
       OutboxFlushResult(
-        flushed: (json['flushed'] as num?)?.toInt() ?? 0,
-        failed: (json['failed'] as num?)?.toInt() ?? 0,
-        remaining: (json['remaining'] as num?)?.toInt() ?? 0,
+        flushed: _nonNegativeInt(json['flushed'] as num?),
+        failed: _nonNegativeInt(json['failed'] as num?),
+        remaining: _nonNegativeInt(json['remaining'] as num?),
       );
 
   final int flushed;

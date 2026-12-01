@@ -163,9 +163,13 @@ async fn v7_pass01_discovered_relay_ssrf_mls_multi_leaf_eviction_and_lock_scrub(
         ("bob1", &engine_bob1, &bob1.account_id),
         ("bob2", &engine_bob2, &bob2.account_id),
     ] {
-        let res = eng
-            .mls
-            .process_incoming_group_frame(&eng.store, bid, &bob_pk, &routing_id, &cipher_post_b64);
+        let res = eng.mls.process_incoming_group_frame(
+            &eng.store,
+            bid,
+            &bob_pk,
+            &routing_id,
+            &cipher_post_b64,
+        );
         assert!(
             !matches!(res, Ok(ProcessedMarmotOutcome::Application { .. })),
             "{label} must NOT decrypt post-eviction MLS ciphertext!"
@@ -193,7 +197,9 @@ async fn v7_pass01_discovered_relay_ssrf_mls_multi_leaf_eviction_and_lock_scrub(
         "locking account must scrub prior timelineChanged events from EventBus ring!"
     );
     assert!(matches!(
-        engine_alice.store.list_conversations(&alice.account_id, false),
+        engine_alice
+            .store
+            .list_conversations(&alice.account_id, false),
         Err(EngineError::AccountLocked)
     ));
     for _ in 0..5 {
@@ -300,7 +306,14 @@ fn v7_pass02_crash_recovery_forged_receipt_guard_full_backup_and_locked_sweep() 
             )
             .unwrap();
         store
-            .record_outbox_attempt(&account_id, &ob.operation_id, "sending", "sending", None, None)
+            .record_outbox_attempt(
+                &account_id,
+                &ob.operation_id,
+                "sending",
+                "sending",
+                None,
+                None,
+            )
             .unwrap();
 
         // Self-forged read receipt (`peer_external_id == my_pk`) MUST be rejected!
@@ -414,7 +427,8 @@ fn v7_pass02_crash_recovery_forged_receipt_guard_full_backup_and_locked_sweep() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v7_pass03_04_filename_bidi_sanitization_and_call_tombstone_single_active_and_legacy_reject() {
+async fn v7_pass03_04_filename_bidi_sanitization_and_call_tombstone_single_active_and_legacy_reject()
+ {
     // 1. Filename sanitization strips path traversal, control bytes, and BiDi RLO spoofing (`\u{202E}`)
     let spoofed = "../../evil/\u{202E}fdp.exe\r\n";
     let clean = sanitize_display_filename(spoofed);
@@ -435,11 +449,27 @@ async fn v7_pass03_04_filename_bidi_sanitization_and_call_tombstone_single_activ
     let aid = &alice.account_id;
     let conv1 = engine
         .store
-        .upsert_conversation(aid, "nostr", &"11".repeat(32), "nip17", "direct", "private", "Peer1")
+        .upsert_conversation(
+            aid,
+            "nostr",
+            &"11".repeat(32),
+            "nip17",
+            "direct",
+            "private",
+            "Peer1",
+        )
         .unwrap();
     let conv2 = engine
         .store
-        .upsert_conversation(aid, "nostr", &"22".repeat(32), "nip17", "direct", "private", "Peer2")
+        .upsert_conversation(
+            aid,
+            "nostr",
+            &"22".repeat(32),
+            "nip17",
+            "direct",
+            "private",
+            "Peer2",
+        )
         .unwrap();
 
     let c1 = engine
@@ -581,7 +611,9 @@ fn v7_pass06_noise_xx_msg1_session_clobber_defense_and_courier_announce_delivery
         .unwrap();
     let mut b_reply: Vec<Vec<u8>> = Vec::new();
     for pkt in &out_a1 {
-        if let MeshIngestOutcome::HandshakeProgress { outbound_frames, .. } = engine_bob
+        if let MeshIngestOutcome::HandshakeProgress {
+            outbound_frames, ..
+        } = engine_bob
             .mesh
             .ingest_packet(&engine_bob.store, bid, pkt)
             .unwrap()
@@ -591,7 +623,9 @@ fn v7_pass06_noise_xx_msg1_session_clobber_defense_and_courier_announce_delivery
     }
     let mut a_msg3_and_app: Vec<Vec<u8>> = Vec::new();
     for pkt in &b_reply {
-        if let MeshIngestOutcome::HandshakeProgress { outbound_frames, .. } = engine_alice
+        if let MeshIngestOutcome::HandshakeProgress {
+            outbound_frames, ..
+        } = engine_alice
             .mesh
             .ingest_packet(&engine_alice.store, aid, pkt)
             .unwrap()
@@ -606,11 +640,17 @@ fn v7_pass06_noise_xx_msg1_session_clobber_defense_and_courier_announce_delivery
             .ingest_packet(&engine_bob.store, bid, pkt)
             .unwrap()
         {
-            assert_eq!(message.decrypted_body.as_deref(), Some("hello-over-noise-xx"));
+            assert_eq!(
+                message.decrypted_body.as_deref(),
+                Some("hello-over-noise-xx")
+            );
             delivered_first = true;
         }
     }
-    assert!(delivered_first, "initial Noise XX handshake + message must succeed");
+    assert!(
+        delivered_first,
+        "initial Noise XX handshake + message must succeed"
+    );
 
     // 1. Forged `noise_xx_1` DoS attack!
     // Attacker crafts a valid Noise XX `msg1` (32-byte ephemeral pubkey) claiming Alice's real

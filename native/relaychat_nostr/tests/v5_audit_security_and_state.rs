@@ -13,9 +13,7 @@ use relaychat_nostr::ffi::request_json;
 use relaychat_nostr::media::build_bud11_authorization_for_signer;
 use relaychat_nostr::mesh::{MeshIngestOutcome, MeshWireEnvelope, Rcm1BinaryHeader};
 use relaychat_nostr::session::EngineError;
-use relaychat_nostr::store::{
-    AttachmentDescriptor, EndpointConfig, MessageBodyEnvelope, now_ms,
-};
+use relaychat_nostr::store::{AttachmentDescriptor, EndpointConfig, MessageBodyEnvelope, now_ms};
 use serde_json::{Value, json};
 use support::Relay;
 use uuid::Uuid;
@@ -268,7 +266,13 @@ async fn v5_blossom_ssrf_file_url_confinement_and_bud11_base64url() {
     };
     let evil_att = engine
         .store
-        .insert_attachment(&alice.account_id, &msg.message_id, &evil_file_desc, None, "pending")
+        .insert_attachment(
+            &alice.account_id,
+            &msg.message_id,
+            &evil_file_desc,
+            None,
+            "pending",
+        )
         .unwrap();
     let file_err = engine
         .download_attachment(&alice.account_id, &evil_att.attachment_id)
@@ -295,7 +299,13 @@ async fn v5_blossom_ssrf_file_url_confinement_and_bud11_base64url() {
     };
     let ssrf_att = engine
         .store
-        .insert_attachment(&alice.account_id, &msg.message_id, &ssrf_desc, None, "pending")
+        .insert_attachment(
+            &alice.account_id,
+            &msg.message_id,
+            &ssrf_desc,
+            None,
+            "pending",
+        )
         .unwrap();
     let ssrf_err = engine
         .download_attachment(&alice.account_id, &ssrf_att.attachment_id)
@@ -320,11 +330,11 @@ fn v5_ffi_pin_mute_unread_identity_bindings_and_cross_plane_guard() {
         "engine_handle": handle,
         "display_name": "Carol"
     }));
-    assert_eq!(created["ok"], true, "accounts_create_nostr failed: {created}");
-    let acc_id = created["result"]["account_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    assert_eq!(
+        created["ok"], true,
+        "accounts_create_nostr failed: {created}"
+    );
+    let acc_id = created["result"]["account_id"].as_str().unwrap().to_owned();
 
     let created_peer = ffi_call(json!({
         "command": "accounts_create_nostr",
@@ -446,10 +456,7 @@ fn v5_ffi_pin_mute_unread_identity_bindings_and_cross_plane_guard() {
         "text": "Offline field report"
     }));
     assert_eq!(sent["ok"], true, "messages_send_text failed: {sent}");
-    let msg_id = sent["result"]["message_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let msg_id = sent["result"]["message_id"].as_str().unwrap().to_owned();
 
     // Without audience_confirmed = true -> MUST fail with permission_required!
     let denied = ffi_call(json!({
@@ -474,7 +481,10 @@ fn v5_ffi_pin_mute_unread_identity_bindings_and_cross_plane_guard() {
         "client_id": "share-allowed",
         "audience_confirmed": true
     }));
-    assert_eq!(allowed["ok"], true, "messages.shareCrossPlane failed: {allowed}");
+    assert_eq!(
+        allowed["ok"], true,
+        "messages.shareCrossPlane failed: {allowed}"
+    );
 
     let _ = ffi_call(json!({
         "command": "engine_close",
@@ -593,7 +603,13 @@ async fn v5_call_signal_isolation_rekey_replay_and_mls_removal_auto_kick() {
     // 2. Rekey includes fresh invitation_capability and rejects stale key_epoch replay!
     let ratcheted = alice_engine
         .calls
-        .update_call_membership(&alice_engine.store, &alice.account_id, &alice_call.call_id, &[], &[])
+        .update_call_membership(
+            &alice_engine.store,
+            &alice.account_id,
+            &alice_call.call_id,
+            &[],
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(ratcheted.key_epoch, 2);
@@ -676,15 +692,20 @@ fn v5_mesh_fragment_stream_caps_sender_isolation_and_expired_rcm1_drop() {
             is_compressed: false,
         };
         let raw = pkt.encode(false).unwrap();
-        let _ = engine.mesh.ingest_packet(&engine.store, &bob.account_id, &raw);
+        let _ = engine
+            .mesh
+            .ingest_packet(&engine.store, &bob.account_id, &raw);
     }
 
     // 2. Legitimate peer sends Announcement + fragmented PublicMessage with SAME fragment_id [0u8; 8] ->
     // sender-isolated reassembly succeeds cleanly!
     let peer_noise_sk = [0x42u8; 32];
     let peer_sign_sk = [0x24u8; 32];
-    let peer_noise_pub = *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_noise_sk)).as_bytes();
-    let ann = build_signed_bitchat_announcement("MeshAlice", &peer_noise_pub, &peer_sign_sk, now_ms(), 3).unwrap();
+    let peer_noise_pub =
+        *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_noise_sk)).as_bytes();
+    let ann =
+        build_signed_bitchat_announcement("MeshAlice", &peer_noise_pub, &peer_sign_sk, now_ms(), 3)
+            .unwrap();
     engine
         .mesh
         .ingest_packet(&engine.store, &bob.account_id, &ann.encode(false).unwrap())
@@ -718,7 +739,10 @@ fn v5_mesh_fragment_stream_caps_sender_isolation_and_expired_rcm1_drop() {
             delivered = true;
         }
     }
-    assert!(delivered, "legitimate fragmented BitChat packet must reassemble cleanly");
+    assert!(
+        delivered,
+        "legitimate fragmented BitChat packet must reassemble cleanly"
+    );
 
     // 3. Expired RCM1 binary header (`expires_at_ms` in the past) MUST be ignored immediately
     let expired_env = MeshWireEnvelope {

@@ -17,7 +17,93 @@ use crate::crypto::{
     generate_ed25519_device_keypair, hash_pin_argon2id, parse_nostr_secret, random_bytes,
     sha256_hex,
 };
-use crate::session::EngineError;
+use crate::session::{EngineError, ONLINE_MAX_TEXT_BYTES};
+
+fn sanitize_http_or_ws_endpoint_url(raw: &str, allow_ws: bool) -> Result<String, EngineError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return Err(EngineError::InvalidRequest);
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| EngineError::InvalidRequest)?;
+    let valid_scheme = match parsed.scheme() {
+        "http" | "https" => true,
+        "ws" | "wss" => allow_ws,
+        _ => false,
+    };
+    if !valid_scheme || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EngineError::InvalidRequest);
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(EngineError::InvalidRequest);
+    };
+    let clean_host = host.trim_matches(['[', ']']);
+    if clean_host.is_empty() {
+        return Err(EngineError::InvalidRequest);
+    }
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>()
+        && crate::nostr_ext::is_ssrf_blocked_ip(ip, true)
+    {
+        return Err(EngineError::InvalidRequest);
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn sanitize_endpoint_config(cfg: &EndpointConfig) -> Result<EndpointConfig, EngineError> {
+    let sanitize_relays = |items: &[String]| -> Result<Vec<String>, EngineError> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !crate::nostr_ext::is_valid_nostr_relay_url(trimmed) {
+                return Err(EngineError::InvalidRequest);
+            }
+            let dedup_key = trimmed.trim_end_matches('/').to_ascii_lowercase();
+            if seen.insert(dedup_key) {
+                out.push(trimmed.to_owned());
+                if out.len() > 32 {
+                    return Err(EngineError::InvalidRequest);
+                }
+            }
+        }
+        Ok(out)
+    };
+    let sanitize_blossom = |raw: &str| -> Result<String, EngineError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let mut mirrors = Vec::new();
+        let mut seen = HashSet::new();
+        for part in trimmed.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let clean = sanitize_http_or_ws_endpoint_url(p, false)?;
+            let key = clean.trim_end_matches('/').to_ascii_lowercase();
+            if seen.insert(key) {
+                mirrors.push(clean);
+                if mirrors.len() > 16 {
+                    return Err(EngineError::InvalidRequest);
+                }
+            }
+        }
+        Ok(mirrors.join(","))
+    };
+    Ok(EndpointConfig {
+        relays: sanitize_relays(&cfg.relays)?,
+        dm_relays: sanitize_relays(&cfg.dm_relays)?,
+        blossom_url: sanitize_blossom(&cfg.blossom_url)?,
+        service_url: sanitize_http_or_ws_endpoint_url(&cfg.service_url, false)?,
+        call_url: sanitize_http_or_ws_endpoint_url(&cfg.call_url, true)?,
+    })
+}
 
 const CLIENT_SQL: &str = include_str!("../../../schema/client.sql");
 
@@ -460,9 +546,8 @@ impl ClientStore {
         }
         let key_path = data_dir.join("vault.key");
         let master = if key_path.exists() {
-            let bytes = Zeroizing::new(
-                fs::read(&key_path).map_err(|_| EngineError::CryptoFailure)?,
-            );
+            let bytes =
+                Zeroizing::new(fs::read(&key_path).map_err(|_| EngineError::CryptoFailure)?);
             if bytes.len() != 32 {
                 return Err(EngineError::CryptoFailure);
             }
@@ -498,12 +583,18 @@ impl ClientStore {
         };
         let db_path = data_dir.join("relaychat_client.sqlite3");
         let conn = Connection::open(&db_path).map_err(|_| EngineError::InvalidRequest)?;
+        let store = Self::init_connection(conn, master, data_dir.to_path_buf())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+            for suffix in ["", "-wal", "-shm"] {
+                let p = data_dir.join(format!("relaychat_client.sqlite3{suffix}"));
+                if p.exists() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
         }
-        Self::init_connection(conn, master, data_dir.to_path_buf())
+        Ok(store)
     }
 
     pub fn open_in_memory(cache_dir: PathBuf) -> Result<Self, EngineError> {
@@ -519,7 +610,12 @@ impl ClientStore {
         data_dir: PathBuf,
     ) -> Result<Self, EngineError> {
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA trusted_schema = OFF;",
         )
         .map_err(|_| EngineError::CryptoFailure)?;
         let initialized: bool = conn
@@ -659,6 +755,7 @@ impl ClientStore {
         mesh_sign_secret: Option<[u8; 32]>,
         endpoints: EndpointConfig,
     ) -> Result<AccountView, EngineError> {
+        let clean_endpoints = sanitize_endpoint_config(&endpoints)?;
         let account_id = Uuid::new_v4().to_string();
         let projection_key = Zeroizing::new(random_bytes::<32>());
         let noise_static = Zeroizing::new(noise_secret.unwrap_or_else(random_bytes::<32>));
@@ -749,11 +846,11 @@ impl ClientStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 account_id,
-                serde_json::to_string(&endpoints.relays).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&endpoints.dm_relays).unwrap_or_else(|_| "[]".into()),
-                endpoints.blossom_url,
-                endpoints.service_url,
-                endpoints.call_url,
+                serde_json::to_string(&clean_endpoints.relays).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&clean_endpoints.dm_relays).unwrap_or_else(|_| "[]".into()),
+                clean_endpoints.blossom_url,
+                clean_endpoints.service_url,
+                clean_endpoints.call_url,
             ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
@@ -822,12 +919,15 @@ impl ClientStore {
     ) -> Result<AccountView, EngineError> {
         let pk = PublicKey::from_hex(remote_pubkey_hex.trim())
             .map_err(|_| EngineError::InvalidRequest)?;
+        let _ = crate::nostr_ext::parse_bunker_uri(bunker_uri.trim())?;
+        let csec = SecretKey::from_hex(client_secret_hex.trim())
+            .map_err(|_| EngineError::InvalidRequest)?;
         self.insert_account_internal(
             "nostr",
             None,
             Some(pk.to_hex()),
             Some(bunker_uri.trim().to_owned()),
-            Some(client_secret_hex.trim().to_owned()),
+            Some(csec.to_secret_hex()),
             display_name,
             None,
             None,
@@ -903,9 +1003,9 @@ impl ClientStore {
             if salt_vec.len() != 16 || verifier_vec.len() != 32 {
                 return Err(EngineError::CryptoFailure);
             }
-            let mut salt = [0u8; 16];
+            let mut salt = Zeroizing::new([0u8; 16]);
             salt.copy_from_slice(&salt_vec);
-            let mut expected = [0u8; 32];
+            let mut expected = Zeroizing::new([0u8; 32]);
             expected.copy_from_slice(&verifier_vec);
             let computed = hash_pin_argon2id(provided, &salt)?;
             if !constant_time_eq_32(&computed, &expected) {
@@ -1143,23 +1243,67 @@ impl ClientStore {
         self.get_account(account_id)
     }
 
+    pub fn safe_remove_cached_attachment(&self, raw_path: &str) {
+        let candidate = Path::new(raw_path);
+        if candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return;
+        }
+        if let Some(fname) = candidate.file_name().and_then(|s| s.to_str())
+            && (fname.starts_with("relaychat_client.sqlite3") || fname == "vault_master.key")
+        {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(candidate) else {
+            return;
+        };
+        if !meta.file_type().is_file() {
+            return;
+        }
+        let canon_data = self
+            .data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.data_dir.clone());
+        let temp_root = std::env::temp_dir();
+        let canon_temp = temp_root.canonicalize().unwrap_or(temp_root);
+        if let Ok(canon) = candidate.canonicalize()
+            && ((canon.starts_with(&canon_data) && canon != canon_data)
+                || (canon.starts_with(&canon_temp) && canon != canon_temp))
+        {
+            let _ = fs::remove_file(canon);
+        }
+    }
+
     pub fn delete_account(&self, account_id: &str) -> Result<(), EngineError> {
         let maybe_pk = self
             .load_account_secrets_unchecked(account_id)
             .ok()
             .and_then(|s| s.projection_key().ok());
-        let staged_hashes: Vec<String> = {
+        let (cache_paths, staged_hashes): (Vec<String>, Vec<String>) = {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let mut paths = Vec::new();
             let mut hashes = Vec::new();
             if let Some(ref pk) = maybe_pk
                 && let Ok(mut stmt) = conn.prepare(
-                    "SELECT attachment_id, descriptor_cipher FROM attachments WHERE account_id = ?1",
+                    "SELECT attachment_id, descriptor_cipher, cache_path_cipher FROM attachments WHERE account_id = ?1",
                 )
                 && let Ok(rows) = stmt.query_map(params![account_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
                 })
             {
-                for (aid, blob) in rows.flatten() {
+                for (aid, blob, path_blob) in rows.flatten() {
+                    if let Some(pb) = path_blob
+                        && let Ok(raw) = decrypt_field(pk, account_id, "attachments_path", &aid, &pb)
+                        && let Ok(p) = String::from_utf8(raw)
+                    {
+                        paths.push(p);
+                    }
                     if let Ok(raw) = decrypt_field(pk, account_id, "attachments", &aid, &blob)
                         && let Ok(desc) = serde_json::from_slice::<AttachmentDescriptor>(&raw)
                         && desc.ciphertext_sha256.len() == 64
@@ -1174,10 +1318,13 @@ impl ClientStore {
                 params![account_id],
             )
             .map_err(|_| EngineError::CryptoFailure)?;
-            hashes
+            (paths, hashes)
         };
         if let Ok(mut guard) = self.locked_accounts.lock() {
             guard.remove(account_id);
+        }
+        for p in cache_paths {
+            self.safe_remove_cached_attachment(&p);
         }
         for hash in staged_hashes {
             let _ = fs::remove_file(self.data_dir.join("blossom_staging").join(hash));
@@ -1302,6 +1449,19 @@ impl ClientStore {
             return Err(EngineError::CryptoFailure);
         }
         sign.copy_from_slice(&sign_vec);
+        let decoded_mls_raw = match bundle.mls_storage_b64 {
+            Some(ref mls_b64) => {
+                if mls_b64.len() > 16 * 1024 * 1024 {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                Some(Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(mls_b64)
+                        .map_err(|_| EngineError::CryptoFailure)?,
+                ))
+            }
+            None => None,
+        };
         let restored = self.insert_account_internal(
             &bundle.kind,
             nostr_keys,
@@ -1313,95 +1473,104 @@ impl ClientStore {
             Some(*sign),
             bundle.endpoints.clone(),
         )?;
-        if let Some(ref mls_b64) = bundle.mls_storage_b64 {
-            let mls_raw = base64::engine::general_purpose::STANDARD
-                .decode(mls_b64)
-                .map_err(|_| EngineError::CryptoFailure)?;
-            self.save_mls_storage(&restored.account_id, &mls_raw)?;
-        }
-        for g in &bundle.mls_groups {
-            let conv = self.upsert_conversation(
-                &restored.account_id,
-                "marmot",
-                &g.routing_id_hex,
-                "marmot",
-                "group",
-                "private",
-                &g.title,
-            )?;
-            self.save_mls_group_meta(
-                &restored.account_id,
-                &conv.conversation_id,
-                &g.mls_group_id_hex,
-                &g.routing_id_hex,
-                g.epoch,
-                &g.role,
-            )?;
-            for pk in &g.participants {
-                let _ = self.upsert_participant(
+        let hydrate_res = (|| -> Result<(), EngineError> {
+            if let Some(ref mls_raw) = decoded_mls_raw {
+                self.save_mls_storage(&restored.account_id, mls_raw)?;
+            }
+            for g in bundle.mls_groups.iter().take(512) {
+                let conv = self.upsert_conversation(
                     &restored.account_id,
                     "marmot",
+                    &g.routing_id_hex,
+                    "marmot",
+                    "group",
+                    "private",
+                    &g.title,
+                )?;
+                self.save_mls_group_meta(
+                    &restored.account_id,
                     &conv.conversation_id,
-                    pk,
-                    "join",
-                    if Some(pk.as_str()) == restored.nostr_public_key.as_deref() {
-                        &g.role
-                    } else {
-                        "member"
-                    },
+                    &g.mls_group_id_hex,
+                    &g.routing_id_hex,
+                    g.epoch,
+                    &g.role,
+                )?;
+                for pk in g.participants.iter().take(512) {
+                    let _ = self.upsert_participant(
+                        &restored.account_id,
+                        "marmot",
+                        &conv.conversation_id,
+                        pk,
+                        "join",
+                        if Some(pk.as_str()) == restored.nostr_public_key.as_deref() {
+                            &g.role
+                        } else {
+                            "member"
+                        },
+                    );
+                }
+            }
+            for p in bundle.peers.iter().take(4096) {
+                let _ = self.upsert_peer(
+                    &restored.account_id,
+                    &p.plane,
+                    &p.external_id,
+                    p.fingerprint.as_deref(),
+                    p.name.as_deref(),
+                    Some(&p.trust),
                 );
             }
-        }
-        for p in &bundle.peers {
-            let _ = self.upsert_peer(
-                &restored.account_id,
-                &p.plane,
-                &p.external_id,
-                p.fingerprint.as_deref(),
-                p.name.as_deref(),
-                Some(&p.trust),
-            );
-        }
-        for c in &bundle.conversations {
-            if let Ok(conv) = self.upsert_conversation(
-                &restored.account_id,
-                &c.plane,
-                &c.external_id,
-                &c.crypto_suite,
-                &c.kind,
-                &c.privacy,
-                &c.title,
-            ) {
-                if c.archived {
-                    let _ = self.set_conversation_archived(
-                        &restored.account_id,
-                        &conv.conversation_id,
-                        true,
-                    );
-                }
-                if c.pinned {
-                    let _ = self.set_conversation_pinned(
-                        &restored.account_id,
-                        &conv.conversation_id,
-                        true,
-                    );
-                }
-                if c.muted {
-                    let _ = self.set_conversation_muted(
-                        &restored.account_id,
-                        &conv.conversation_id,
-                        true,
-                    );
+            for c in bundle.conversations.iter().take(4096) {
+                if let Ok(conv) = self.upsert_conversation(
+                    &restored.account_id,
+                    &c.plane,
+                    &c.external_id,
+                    &c.crypto_suite,
+                    &c.kind,
+                    &c.privacy,
+                    &c.title,
+                ) {
+                    if c.archived {
+                        let _ = self.set_conversation_archived(
+                            &restored.account_id,
+                            &conv.conversation_id,
+                            true,
+                        );
+                    }
+                    if c.pinned {
+                        let _ = self.set_conversation_pinned(
+                            &restored.account_id,
+                            &conv.conversation_id,
+                            true,
+                        );
+                    }
+                    if c.muted {
+                        let _ = self.set_conversation_muted(
+                            &restored.account_id,
+                            &conv.conversation_id,
+                            true,
+                        );
+                    }
                 }
             }
-        }
-        for (k, v) in &bundle.settings {
-            if matches!(
-                k.as_str(),
-                "profile.nip05" | "profile.about" | "profile.picture" | "mesh.courier_enabled"
-            ) {
-                let _ = self.put_setting(&restored.account_id, k, v);
+            for (k, v) in &bundle.settings {
+                if v.len() <= 4096
+                    && matches!(
+                        k.as_str(),
+                        "profile.nip05"
+                            | "profile.about"
+                            | "profile.picture"
+                            | "mesh.courier_enabled"
+                    )
+                {
+                    let _ = self.put_setting(&restored.account_id, k, v);
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = hydrate_res {
+            let _ = self.delete_account(&restored.account_id);
+            return Err(err);
         }
         self.get_account(&restored.account_id)
     }
@@ -1436,6 +1605,7 @@ impl ClientStore {
         config: &EndpointConfig,
     ) -> Result<(), EngineError> {
         self.ensure_unlocked(account_id)?;
+        let clean = sanitize_endpoint_config(config)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         conn.execute(
             "INSERT INTO engine_endpoints(account_id, relays_json, dm_relays_json, blossom_url, service_url, call_url)
@@ -1448,11 +1618,11 @@ impl ClientStore {
                call_url = excluded.call_url",
             params![
                 account_id,
-                serde_json::to_string(&config.relays).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&config.dm_relays).unwrap_or_else(|_| "[]".into()),
-                config.blossom_url,
-                config.service_url,
-                config.call_url,
+                serde_json::to_string(&clean.relays).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&clean.dm_relays).unwrap_or_else(|_| "[]".into()),
+                clean.blossom_url,
+                clean.service_url,
+                clean.call_url,
             ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
@@ -2027,7 +2197,10 @@ impl ClientStore {
                 if let Ok(raw) = decrypt_field(&pk, account_id, "attachments", &aid, &desc_blob)
                     && let Ok(desc) = serde_json::from_slice::<AttachmentDescriptor>(&raw)
                     && desc.ciphertext_sha256.len() == 64
-                    && desc.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    && desc
+                        .ciphertext_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
                 {
                     hashes.push(desc.ciphertext_sha256);
                 }
@@ -2054,7 +2227,7 @@ impl ClientStore {
             (paths, hashes)
         };
         for p in cache_paths {
-            let _ = fs::remove_file(p);
+            self.safe_remove_cached_attachment(&p);
         }
         for h in staged_hashes {
             let _ = fs::remove_file(self.data_dir.join("blossom_staging").join(h));
@@ -2374,6 +2547,14 @@ impl ClientStore {
         sender_external_id: &str,
         emoji: &str,
     ) -> Result<Option<MessageViewDto>, EngineError> {
+        let clean_emoji = emoji.trim();
+        if clean_emoji.is_empty()
+            || clean_emoji.len() > 64
+            || clean_emoji.chars().count() > 16
+            || clean_emoji.chars().any(char::is_control)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
         let secrets = self.load_account_secrets(account_id)?;
         let pk = secrets.projection_key()?;
         let target: Option<(String, Option<Vec<u8>>)> = {
@@ -2396,8 +2577,14 @@ impl ClientStore {
         let plain = decrypt_field(&pk, account_id, "messages", &message_id, &blob)?;
         let mut env: MessageBodyEnvelope =
             serde_json::from_slice(&plain).map_err(|_| EngineError::CryptoFailure)?;
-        let senders = env.reactions.entry(emoji.to_owned()).or_default();
+        if !env.reactions.contains_key(clean_emoji) && env.reactions.len() >= 32 {
+            return Ok(None);
+        }
+        let senders = env.reactions.entry(clean_emoji.to_owned()).or_default();
         if !senders.iter().any(|s| s == sender_external_id) {
+            if senders.len() >= 256 {
+                return Ok(None);
+            }
             senders.push(sender_external_id.to_owned());
         }
         let updated_blob = encrypt_field(
@@ -2426,6 +2613,12 @@ impl ClientStore {
         sender_external_id: &str,
         replacement_text: &str,
     ) -> Result<MessageViewDto, EngineError> {
+        if replacement_text.trim().is_empty() {
+            return Err(EngineError::InvalidRequest);
+        }
+        if replacement_text.len() > ONLINE_MAX_TEXT_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
         let secrets = self.load_account_secrets(account_id)?;
         let pk = secrets.projection_key()?;
         let (message_id, blob): (String, Vec<u8>) = {
@@ -2523,7 +2716,10 @@ impl ClientStore {
                     if let Ok(raw) = decrypt_field(&pk, account_id, "attachments", &aid, &desc_blob)
                         && let Ok(desc) = serde_json::from_slice::<AttachmentDescriptor>(&raw)
                         && desc.ciphertext_sha256.len() == 64
-                        && desc.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                        && desc
+                            .ciphertext_sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit())
                     {
                         hashes.push(desc.ciphertext_sha256);
                     }
@@ -2545,7 +2741,7 @@ impl ClientStore {
             (mid, paths, hashes)
         };
         for p in cache_paths {
-            let _ = std::fs::remove_file(p);
+            self.safe_remove_cached_attachment(&p);
         }
         for h in staged_hashes {
             let _ = std::fs::remove_file(self.data_dir.join("blossom_staging").join(h));
@@ -2697,7 +2893,11 @@ impl ClientStore {
         };
         let keep_current = (cur == "expired" && rank(next_state) < 5)
             || (rank(&cur) >= 3 && rank(&cur) > rank(next_state) && next_state != "expired");
-        let effective = if keep_current { cur.as_str() } else { next_state };
+        let effective = if keep_current {
+            cur.as_str()
+        } else {
+            next_state
+        };
         conn.execute(
             "UPDATE messages
              SET delivery_state = ?1,
@@ -2958,7 +3158,13 @@ impl ClientStore {
                 "SELECT message_id FROM messages
                  WHERE account_id = ?1 AND plane = ?2 AND conversation_id = ?3
                    AND sender_external_id = ?4 AND client_id = ?5",
-                params![account_id, plane, conversation_id, sender_external_id, client_id],
+                params![
+                    account_id,
+                    plane,
+                    conversation_id,
+                    sender_external_id,
+                    client_id
+                ],
                 |r| r.get(0),
             )
             .optional()
@@ -3265,8 +3471,20 @@ impl ClientStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MessageViewDto>, EngineError> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if trimmed.len() > 512 {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let tokens: Vec<String> = trimmed
+            .split_whitespace()
+            .take(8)
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
             return Ok(Vec::new());
         }
         self.sweep_expired(account_id)?;
@@ -3310,11 +3528,10 @@ impl ClientStore {
         for item in mapped {
             let row = item.map_err(|_| EngineError::CryptoFailure)?;
             let dto = self.decode_message_row(account_id, &pk, &conn, row)?;
-            if dto
-                .decrypted_body
-                .as_ref()
-                .is_some_and(|b| b.to_lowercase().contains(&needle))
-            {
+            if dto.decrypted_body.as_ref().is_some_and(|b| {
+                let lower = b.to_lowercase();
+                tokens.iter().all(|tok| lower.contains(tok))
+            }) {
                 matches.push(dto);
                 if matches.len() >= cap {
                     break;
@@ -3352,8 +3569,8 @@ impl ClientStore {
             i64,
             Option<i64>,
         );
-        let existing: Option<ExistingOutboxRow> =
-            conn.query_row(
+        let existing: Option<ExistingOutboxRow> = conn
+            .query_row(
                 "SELECT operation_id, provider_operation_id, payload_cipher, state, created_at_ms,
                         expires_at_ms, attempts, next_attempt_at_ms
                  FROM outbox
@@ -3462,7 +3679,13 @@ impl ClientStore {
     ) -> Result<(), EngineError> {
         let secrets = self.load_account_secrets(account_id)?;
         let pk = secrets.projection_key()?;
-        let cipher = encrypt_field(&pk, account_id, "outbox", operation_id, payload_json.as_bytes())?;
+        let cipher = encrypt_field(
+            &pk,
+            account_id,
+            "outbox",
+            operation_id,
+            payload_json.as_bytes(),
+        )?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         conn.execute(
             "UPDATE outbox
@@ -3511,15 +3734,14 @@ impl ClientStore {
         let exhausted = next_attempts >= 8
             && matches!(norm_state, "queued" | "sending" | "uncertain" | "failed");
         let effective_state = if exhausted { "failed" } else { norm_state };
-        let next_attempt_at: Option<i64> = if !exhausted
-            && matches!(effective_state, "queued" | "uncertain" | "failed")
-        {
-            let shift = prev_attempts.min(6);
-            let backoff_ms = 500u64.saturating_mul(1u64 << shift);
-            Some(ts.saturating_add(backoff_ms) as i64)
-        } else {
-            None
-        };
+        let next_attempt_at: Option<i64> =
+            if !exhausted && matches!(effective_state, "queued" | "uncertain" | "failed") {
+                let shift = prev_attempts.min(6);
+                let backoff_ms = 500u64.saturating_mul(1u64 << shift);
+                Some(ts.saturating_add(backoff_ms) as i64)
+            } else {
+                None
+            };
         conn.execute(
             "UPDATE outbox
              SET state = ?1,
@@ -3537,9 +3759,7 @@ impl ClientStore {
             ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
-        if exhausted
-            && let Some((_, conv_id, cli_id)) = prev_row
-        {
+        if exhausted && let Some((_, conv_id, cli_id)) = prev_row {
             let _ = conn.execute(
                 "UPDATE messages
                  SET delivery_state = 'failed'
@@ -3835,7 +4055,13 @@ impl ClientStore {
             "DELETE FROM mesh_seen
              WHERE account_id = ?1 AND plane = ?2 AND sender_fingerprint = ?3
                AND message_id = ?4 AND expires_at_ms <= ?5",
-            params![account_id, plane, sender_fingerprint, message_id, now as i64],
+            params![
+                account_id,
+                plane,
+                sender_fingerprint,
+                message_id,
+                now as i64
+            ],
         );
         let inserted = conn
             .execute(
@@ -3896,7 +4122,8 @@ impl ClientStore {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap_or((0, 0));
-            if count <= MAX_COURIER_ITEMS_PER_ACCOUNT && total_bytes <= MAX_COURIER_BYTES_PER_ACCOUNT
+            if count <= MAX_COURIER_ITEMS_PER_ACCOUNT
+                && total_bytes <= MAX_COURIER_BYTES_PER_ACCOUNT
             {
                 break;
             }
@@ -4041,78 +4268,94 @@ impl ClientStore {
             .load_account_secrets_unchecked(account_id)
             .ok()
             .and_then(|s| s.projection_key().ok());
-        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
-        if let Some(pk) = maybe_pk {
-            type AttachmentCipherRow = (String, Vec<u8>, Option<Vec<u8>>);
-            let mut rows_vec: Vec<AttachmentCipherRow> = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT a.attachment_id, a.descriptor_cipher, a.cache_path_cipher
-                 FROM attachments a
-                 JOIN messages m ON a.message_id = m.message_id AND a.account_id = m.account_id
-                 WHERE m.account_id = ?1 AND m.expires_at_ms IS NOT NULL AND m.expires_at_ms <= ?2",
-            ) && let Ok(rows) = stmt.query_map(params![account_id, now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Option<Vec<u8>>>(2)?,
-                ))
-            }) {
-                for r in rows.flatten() {
-                    rows_vec.push(r);
+        let (purged_messages, cache_paths, staged_hashes) = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            let mut paths = Vec::new();
+            let mut hashes = Vec::new();
+            if let Some(pk) = maybe_pk {
+                type AttachmentCipherRow = (String, Vec<u8>, Option<Vec<u8>>);
+                let mut rows_vec: Vec<AttachmentCipherRow> = Vec::new();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT a.attachment_id, a.descriptor_cipher, a.cache_path_cipher
+                     FROM attachments a
+                     JOIN messages m ON a.message_id = m.message_id AND a.account_id = m.account_id
+                     WHERE m.account_id = ?1 AND m.expires_at_ms IS NOT NULL AND m.expires_at_ms <= ?2",
+                ) && let Ok(rows) = stmt.query_map(params![account_id, now], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                }) {
+                    for r in rows.flatten() {
+                        rows_vec.push(r);
+                    }
+                }
+                for (aid, desc_blob, path_blob) in rows_vec {
+                    if let Some(pb) = path_blob
+                        && let Ok(raw) =
+                            decrypt_field(&pk, account_id, "attachments_path", &aid, &pb)
+                        && let Ok(path_str) = String::from_utf8(raw)
+                    {
+                        paths.push(path_str);
+                    }
+                    if let Ok(raw) = decrypt_field(&pk, account_id, "attachments", &aid, &desc_blob)
+                        && let Ok(desc) = serde_json::from_slice::<AttachmentDescriptor>(&raw)
+                        && desc.ciphertext_sha256.len() == 64
+                        && desc
+                            .ciphertext_sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit())
+                    {
+                        hashes.push(desc.ciphertext_sha256);
+                    }
                 }
             }
-            for (aid, desc_blob, path_blob) in rows_vec {
-                if let Some(pb) = path_blob
-                    && let Ok(raw) = decrypt_field(&pk, account_id, "attachments_path", &aid, &pb)
-                    && let Ok(path_str) = String::from_utf8(raw)
-                {
-                    let _ = fs::remove_file(path_str);
-                }
-                if let Ok(raw) = decrypt_field(&pk, account_id, "attachments", &aid, &desc_blob)
-                    && let Ok(desc) = serde_json::from_slice::<AttachmentDescriptor>(&raw)
-                    && desc.ciphertext_sha256.len() == 64
-                    && desc
-                        .ciphertext_sha256
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit())
-                {
-                    let staging = self
-                        .data_dir
-                        .join("blossom_staging")
-                        .join(&desc.ciphertext_sha256);
-                    let _ = fs::remove_file(staging);
-                }
-            }
-        }
-        let purged_messages = conn
-            .execute(
-                "DELETE FROM messages
-                 WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
+            let purged = conn
+                .execute(
+                    "DELETE FROM messages
+                     WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
+                    params![account_id, now],
+                )
+                .map_err(|_| EngineError::CryptoFailure)?;
+            conn.execute(
+                "UPDATE outbox SET state = 'expired'
+                 WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2
+                   AND state IN ('queued', 'sending', 'carried', 'uncertain')",
                 params![account_id, now],
             )
             .map_err(|_| EngineError::CryptoFailure)?;
-        conn.execute(
-            "UPDATE outbox SET state = 'expired'
-             WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2
-               AND state IN ('queued', 'sending', 'carried', 'uncertain')",
-            params![account_id, now],
-        )
-        .map_err(|_| EngineError::CryptoFailure)?;
-        conn.execute(
-            "DELETE FROM identity_bindings WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
-            params![account_id, now],
-        )
-        .map_err(|_| EngineError::CryptoFailure)?;
-        conn.execute(
-            "DELETE FROM mesh_seen WHERE account_id = ?1 AND expires_at_ms <= ?2",
-            params![account_id, now],
-        )
-        .map_err(|_| EngineError::CryptoFailure)?;
-        conn.execute(
-            "DELETE FROM mesh_couriers WHERE account_id = ?1 AND expires_at_ms <= ?2",
-            params![account_id, now],
-        )
-        .map_err(|_| EngineError::CryptoFailure)?;
+            let outbox_retention_cutoff = now.saturating_sub(30 * 86_400_000);
+            let _ = conn.execute(
+                "DELETE FROM outbox
+                 WHERE account_id = ?1
+                   AND state IN ('accepted', 'delivered', 'read', 'expired')
+                   AND created_at_ms <= ?2",
+                params![account_id, outbox_retention_cutoff],
+            );
+            conn.execute(
+                "DELETE FROM identity_bindings WHERE account_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
+                params![account_id, now],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+            conn.execute(
+                "DELETE FROM mesh_seen WHERE account_id = ?1 AND expires_at_ms <= ?2",
+                params![account_id, now],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+            conn.execute(
+                "DELETE FROM mesh_couriers WHERE account_id = ?1 AND expires_at_ms <= ?2",
+                params![account_id, now],
+            )
+            .map_err(|_| EngineError::CryptoFailure)?;
+            (purged, paths, hashes)
+        };
+        for p in cache_paths {
+            self.safe_remove_cached_attachment(&p);
+        }
+        for h in staged_hashes {
+            let _ = fs::remove_file(self.data_dir.join("blossom_staging").join(h));
+        }
         Ok(purged_messages)
     }
 
@@ -4366,7 +4609,34 @@ impl ClientStore {
         public_key_b64: &str,
     ) -> Result<serde_json::Value, EngineError> {
         self.ensure_unlocked(account_id)?;
+        let clean_dev = device_id.trim();
+        let clean_pk = public_key_b64.trim();
+        let clean_ref = mdk_device_ref.trim();
+        if clean_dev.is_empty()
+            || clean_dev.len() > 64
+            || clean_dev.chars().any(char::is_control)
+            || clean_pk.is_empty()
+            || clean_pk.len() > 128
+            || clean_pk.chars().any(char::is_control)
+            || clean_ref.is_empty()
+            || clean_ref.len() > 128
+            || clean_ref.chars().any(char::is_control)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        let was_revoked: bool = conn
+            .query_row(
+                "SELECT revoked_at_ms IS NOT NULL FROM devices WHERE account_id = ?1 AND device_id = ?2",
+                params![account_id, clean_dev],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+            .unwrap_or(false);
+        if was_revoked {
+            return Err(EngineError::PermissionRequired);
+        }
         conn.execute(
             "INSERT INTO devices(account_id, device_id, mdk_device_ref, public_key, key_ref, verified)
              VALUES (?1, ?2, ?3, ?4, ?5, 1)
@@ -4376,18 +4646,18 @@ impl ClientStore {
                verified = 1",
             params![
                 account_id,
-                device_id,
-                mdk_device_ref,
-                public_key_b64.as_bytes(),
-                format!("paired:{device_id}"),
+                clean_dev,
+                clean_ref,
+                clean_pk.as_bytes(),
+                format!("paired:{clean_dev}"),
             ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
         Ok(serde_json::json!({
             "account_id": account_id,
-            "device_id": device_id,
-            "mdk_device_ref": mdk_device_ref,
-            "public_key": public_key_b64,
+            "device_id": clean_dev,
+            "mdk_device_ref": clean_ref,
+            "public_key": clean_pk,
             "verified": true,
         }))
     }

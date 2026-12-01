@@ -580,7 +580,8 @@ components:
           type: string
           enum: [invalid_request, unauthorized, forbidden, not_found,
                  idempotency_conflict, replay_detected, stale_revision,
-                 payload_too_large, rate_limited, unavailable, internal_error]
+                 capacity_exceeded, payload_too_large, rate_limited,
+                 unavailable, internal_error]
         message: {type: string, maxLength: 512}
         request_id: {type: string, format: uuid}
         retryable: {type: boolean}

@@ -22,13 +22,24 @@ pub async fn build_bud11_authorization_for_signer(
     sha256_hex_digest: &str,
     ttl_secs: u64,
 ) -> Result<String, EngineError> {
+    if !matches!(action, "upload" | "get" | "delete" | "list") {
+        return Err(EngineError::InvalidRequest);
+    }
+    let clean_sha = sha256_hex_digest.trim();
+    if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EngineError::InvalidRequest);
+    }
+    let clean_origin = server_origin.trim();
+    if clean_origin.is_empty() || clean_origin.len() > 512 || Url::parse(clean_origin).is_err() {
+        return Err(EngineError::InvalidRequest);
+    }
     let now_secs = (now_ms() / 1000).max(1);
     let exp = now_secs + ttl_secs.clamp(30, 300);
     let tags = vec![
         Tag::parse(["t", action]).map_err(|_| EngineError::InvalidRequest)?,
-        Tag::parse(["x", &sha256_hex_digest.to_ascii_lowercase()])
+        Tag::parse(["x", &clean_sha.to_ascii_lowercase()])
             .map_err(|_| EngineError::InvalidRequest)?,
-        Tag::parse(["server", server_origin]).map_err(|_| EngineError::InvalidRequest)?,
+        Tag::parse(["server", clean_origin]).map_err(|_| EngineError::InvalidRequest)?,
         Tag::parse(["expiration", &exp.to_string()]).map_err(|_| EngineError::InvalidRequest)?,
     ];
     let builder = EventBuilder::new(Kind::Custom(24242), format!("Blossom {action}"))
@@ -39,66 +50,51 @@ pub async fn build_bud11_authorization_for_signer(
 }
 
 fn is_publicly_routable_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 0b0100_0000;
-            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_documentation()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                && !is_cgnat
-                && !is_benchmark
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_publicly_routable_ip(IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_doc = seg0 == 0x2001 && v6.segments()[1] == 0x0db8;
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && !is_ula
-                && !is_link_local
-                && !is_doc
-        }
-    }
+    !crate::nostr_ext::is_ssrf_blocked_ip(ip, false)
 }
 
-fn write_private_file(path: &Path, data: &[u8]) -> Result<(), EngineError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| EngineError::CryptoFailure)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<(), EngineError> {
+    let parent = path.parent().ok_or(EngineError::InvalidRequest)?;
+    fs::create_dir_all(parent).map_err(|_| EngineError::CryptoFailure)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("blob");
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}", uuid::Uuid::new_v4()));
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|_| EngineError::CryptoFailure)?;
-        f.write_all(data).map_err(|_| EngineError::CryptoFailure)?;
-        Ok(())
+        let write_res = (|| -> Result<(), EngineError> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|_| EngineError::CryptoFailure)?;
+            f.write_all(data).map_err(|_| EngineError::CryptoFailure)?;
+            f.flush().map_err(|_| EngineError::CryptoFailure)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, data).map_err(|_| EngineError::CryptoFailure)
+        if fs::write(&tmp_path, data).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(EngineError::CryptoFailure);
+        }
     }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(EngineError::CryptoFailure);
+    }
+    Ok(())
 }
 
 async fn validate_and_build_pinned_blossom_client(
@@ -187,8 +183,8 @@ fn sanitize_uploaded_blob_url(
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return fallback;
     }
-    let valid_scheme = parsed.scheme() == "https"
-        || (parsed.scheme() == "http" && allow_loopback_http);
+    let valid_scheme =
+        parsed.scheme() == "https" || (parsed.scheme() == "http" && allow_loopback_http);
     if !valid_scheme {
         return fallback;
     }
@@ -205,11 +201,7 @@ fn validate_confined_staging_file(
     expected_sha256: &str,
     require_own_dir: Option<&Path>,
 ) -> Result<PathBuf, EngineError> {
-    if expected_sha256.len() != 64
-        || !expected_sha256
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(EngineError::InvalidRequest);
     }
     let file_url = Url::parse(file_url_str).map_err(|_| EngineError::InvalidRequest)?;
@@ -260,9 +252,8 @@ pub(crate) fn is_safe_mime_type(mime: &str) -> bool {
     let ok_part = |s: &str| {
         !s.is_empty()
             && s.len() <= 64
-            && s.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.' | b'_')
-            })
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.' | b'_'))
     };
     mime.len() <= 127 && ok_part(major) && ok_part(minor)
 }
@@ -288,10 +279,23 @@ pub fn sanitize_display_filename(raw: &str) -> String {
     }
 }
 
+fn is_dangerous_active_mime(lower: &str) -> bool {
+    matches!(
+        lower,
+        "image/svg+xml"
+            | "text/html"
+            | "application/xhtml+xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/xml"
+    )
+}
+
 pub fn infer_mime_type(path: &Path, explicit: Option<&str>) -> String {
     if let Some(m) = explicit.map(str::trim).filter(|s| is_safe_mime_type(s)) {
         let lower = m.to_ascii_lowercase();
-        if lower == "image/svg+xml" {
+        if is_dangerous_active_mime(&lower) {
             return "application/octet-stream".into();
         }
         return lower;
@@ -356,9 +360,7 @@ pub async fn encrypt_and_upload_attachment(
     if metadata.len() > MAX_ATTACHMENT_BYTES {
         return Err(EngineError::PayloadTooLarge);
     }
-    let plaintext = Zeroizing::new(
-        fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?,
-    );
+    let plaintext = Zeroizing::new(fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?);
     let mime_type = infer_mime_type(source_path, explicit_mime);
     let file_name = source_path
         .file_name()
@@ -371,6 +373,7 @@ pub async fn encrypt_and_upload_attachment(
         .split(',')
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty())
+        .take(8)
         .collect();
 
     let blob_url = if mirrors.is_empty() {
@@ -434,9 +437,10 @@ pub async fn encrypt_and_upload_attachment(
                 .header("X-Content-Length", encrypted.ciphertext.len().to_string())
                 .send()
                 .await
-                && head_resp.status().is_client_error()
-                && head_resp.status().as_u16() != 404
-                && head_resp.status().as_u16() != 405
+                && ((head_resp.status().is_client_error()
+                    && head_resp.status().as_u16() != 404
+                    && head_resp.status().as_u16() != 405)
+                    || head_resp.status().is_server_error())
             {
                 last_err = EngineError::RelayRejected;
                 continue;
@@ -480,8 +484,7 @@ pub async fn encrypt_and_upload_attachment(
                 last_err = EngineError::RelayRejected;
                 continue;
             }
-            let body_json: serde_json::Value = put_resp
-                .json()
+            let body_json: serde_json::Value = crate::calls::read_bounded_json(put_resp, 64 * 1024)
                 .await
                 .unwrap_or_else(|_| serde_json::json!({}));
             if let Some(returned_sha) = body_json.get("sha256").and_then(|v| v.as_str())
@@ -572,10 +575,20 @@ pub async fn download_and_decrypt_attachment(
                 waveform: desc.waveform,
             });
         }
-        let _ = fs::remove_file(path_str);
+        store.safe_remove_cached_attachment(path_str);
     }
 
-    if !desc.algorithm.eq_ignore_ascii_case("aes-gcm") {
+    if !desc.algorithm.eq_ignore_ascii_case("aes-gcm")
+        || desc.ciphertext_sha256.len() != 64
+        || !desc
+            .ciphertext_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+        || desc.key_hex.len() != 64
+        || !desc.key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || desc.nonce_hex.len() != 24
+        || !desc.nonce_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(EngineError::CryptoFailure);
     }
 
@@ -591,6 +604,7 @@ pub async fn download_and_decrypt_attachment(
             .split(',')
             .map(|s| s.trim().trim_end_matches('/'))
             .filter(|s| !s.is_empty())
+            .take(8)
             .collect();
         let configured_origins: Vec<String> = configured_mirrors
             .iter()
@@ -606,18 +620,16 @@ pub async fn download_and_decrypt_attachment(
         let mut fetched = None;
         let mut saw_ssrf_or_size_err: Option<EngineError> = None;
         for candidate in candidate_urls {
-            let (parsed_url, http, is_trusted_origin) = match validate_and_build_pinned_blossom_client(
-                &candidate,
-                &configured_origins,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    saw_ssrf_or_size_err.get_or_insert(e);
-                    continue;
-                }
-            };
+            let (parsed_url, http, is_trusted_origin) =
+                match validate_and_build_pinned_blossom_client(&candidate, &configured_origins)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        saw_ssrf_or_size_err.get_or_insert(e);
+                        continue;
+                    }
+                };
             let mut req = http.get(parsed_url.as_str());
             // Only send signed BUD-11 Nostr authorization to user-configured trusted Blossom origins
             if is_trusted_origin
@@ -710,10 +722,15 @@ pub async fn delete_remote_blossom_blob(
     blossom_url: &str,
     ciphertext_sha256: &str,
 ) -> Result<(), EngineError> {
+    let clean_sha = ciphertext_sha256.trim();
+    if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EngineError::InvalidRequest);
+    }
     let mirrors: Vec<&str> = blossom_url
         .split(',')
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty())
+        .take(8)
         .collect();
     let configured_origins: Vec<String> = mirrors
         .iter()
@@ -721,17 +738,12 @@ pub async fn delete_remote_blossom_blob(
         .collect();
     for base in mirrors {
         let origin = server_origin_string(base)?;
-        let delete_url = format!("{base}/{ciphertext_sha256}");
+        let delete_url = format!("{base}/{clean_sha}");
         let (parsed_url, http, _) =
             validate_and_build_pinned_blossom_client(&delete_url, &configured_origins).await?;
-        let auth = build_bud11_authorization_for_signer(
-            nostr_signer,
-            &origin,
-            "delete",
-            ciphertext_sha256,
-            120,
-        )
-        .await?;
+        let auth =
+            build_bud11_authorization_for_signer(nostr_signer, &origin, "delete", clean_sha, 120)
+                .await?;
         let resp = http
             .delete(parsed_url.as_str())
             .header("Authorization", auth)
@@ -757,7 +769,7 @@ pub async fn delete_attachment_everywhere(
     let (_msg_id, desc, _state, local_cache) =
         store.get_attachment_descriptor(account_id, attachment_id)?;
     if let Some(cache_path) = local_cache {
-        let _ = fs::remove_file(cache_path);
+        store.safe_remove_cached_attachment(&cache_path);
     }
     if desc.url.starts_with("file://") {
         let own_staging = store.data_dir().join("blossom_staging");
@@ -793,6 +805,9 @@ pub fn write_voice_note_wav(
         && &raw[0..4] == b"RIFF"
         && &raw[8..12] == b"WAVE"
     {
+        if extract_wav_metadata(raw).0.unwrap_or(0) == 0 {
+            return Err(EngineError::InvalidRequest);
+        }
         write_private_file(out_path, raw)?;
         return Ok(raw.len() as u64);
     }
@@ -887,10 +902,20 @@ pub fn build_nip17_kind15_tags(
     reply_to_event: Option<&str>,
     expires_at_secs: Option<u64>,
 ) -> Result<Vec<Tag>, EngineError> {
+    if desc.url.trim().is_empty() || desc.url.len() > 2048 {
+        return Err(EngineError::InvalidRequest);
+    }
     let mut tags = vec![Tag::public_key(peer_pubkey)];
     tags.extend(build_attachment_metadata_tags(desc)?);
     if let Some(reply) = reply_to_event {
-        tags.push(Tag::parse(["e", reply]).map_err(|_| EngineError::InvalidRequest)?);
+        let clean_reply = reply.trim();
+        if clean_reply.is_empty()
+            || clean_reply.len() > 128
+            || clean_reply.chars().any(char::is_control)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+        tags.push(Tag::parse(["e", clean_reply]).map_err(|_| EngineError::InvalidRequest)?);
     }
     if let Some(exp) = expires_at_secs {
         tags.push(
@@ -922,7 +947,7 @@ pub fn parse_attachment_descriptor_from_tags(
     let raw_mime = find_tag("file-type").unwrap_or_else(|| "application/octet-stream".into());
     let mime_type = if is_safe_mime_type(raw_mime.trim()) {
         let lower = raw_mime.trim().to_ascii_lowercase();
-        if lower == "image/svg+xml" {
+        if is_dangerous_active_mime(&lower) {
             "application/octet-stream".into()
         } else {
             lower
@@ -1005,7 +1030,9 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
     let mut pcm_slice: Option<&[u8]> = None;
 
     let mut offset = 12usize;
-    while offset + 8 <= wav_bytes.len() {
+    let mut chunk_steps = 0usize;
+    while offset + 8 <= wav_bytes.len() && chunk_steps < 256 {
+        chunk_steps += 1;
         let chunk_id = &wav_bytes[offset..offset + 4];
         let chunk_len = u32::from_le_bytes([
             wav_bytes[offset + 4],
@@ -1027,12 +1054,17 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
                 break;
             }
         }
-        offset = data_start.saturating_add(chunk_len + (chunk_len & 1));
+        let next_offset = data_start.saturating_add(chunk_len.saturating_add(chunk_len & 1));
+        if next_offset <= offset {
+            break;
+        }
+        offset = next_offset;
     }
 
     if !found_fmt {
         channels = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]).clamp(1, 8) as usize;
-        sample_rate = u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
+        sample_rate =
+            u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
         bits_per_sample = u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]).max(8) as usize;
     }
     let pcm = pcm_slice.unwrap_or(&wav_bytes[44..]);
@@ -1060,9 +1092,11 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
         let end = (((b + 1) * total_frames) / buckets)
             .max(start + 1)
             .min(total_frames);
+        let stride = ((end - start) / 4096).max(1);
         let mut sum_sq: u64 = 0;
         let mut count: u64 = 0;
-        for frame_idx in start..end {
+        let mut frame_idx = start;
+        while frame_idx < end {
             let base = frame_idx * bytes_per_frame;
             for ch in 0..channels {
                 let off = base + ch * 2;
@@ -1072,6 +1106,7 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
                     count += 1;
                 }
             }
+            frame_idx += stride;
         }
         let rms = sum_sq
             .checked_div(count)

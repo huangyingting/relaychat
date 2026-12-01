@@ -284,9 +284,13 @@ class _SettingsViewState extends State<SettingsView> {
                               : () async {
                                   final svc = _serviceCtrl.text.trim();
                                   if (svc.isEmpty) return;
+                                  final targetAccountId = acct.accountId;
                                   final found = await ctrl
                                       .discoverBootstrapRelays(svc);
-                                  if (found.isNotEmpty) {
+                                  if (mounted &&
+                                      found.isNotEmpty &&
+                                      ctrl.activeAccount?.accountId ==
+                                          targetAccountId) {
                                     _relaysCtrl.text = found.join(', ');
                                     _dmRelaysCtrl.text = found.join(', ');
                                   }
@@ -378,13 +382,17 @@ class _SettingsViewState extends State<SettingsView> {
                               : () async {
                                   final v = _pinCtrl.text.trim();
                                   if (v.isEmpty) return;
+                                  final targetAccountId = acct.accountId;
                                   _pinCtrl.clear();
                                   await ctrl.setPinCode(v);
-                                  if (ctrl.errorMessage == null &&
+                                  if (mounted &&
+                                      ctrl.errorMessage == null &&
+                                      ctrl.activeAccount?.accountId ==
+                                          targetAccountId &&
                                       (ctrl.activeAccount?.hasPin ?? false)) {
                                     unawaited(
                                       widget.store.mediaBridge.saveBiometricPin(
-                                        accountId: acct.accountId,
+                                        accountId: targetAccountId,
                                         pin: v,
                                       ),
                                     );
@@ -400,14 +408,18 @@ class _SettingsViewState extends State<SettingsView> {
                                 : () async {
                                     final v = _pinCtrl.text.trim();
                                     if (v.isEmpty) return;
+                                    final targetAccountId = acct.accountId;
                                     _pinCtrl.clear();
                                     await ctrl.clearPinCode(v);
-                                    if (ctrl.errorMessage == null &&
+                                    if (mounted &&
+                                        ctrl.errorMessage == null &&
+                                        ctrl.activeAccount?.accountId ==
+                                            targetAccountId &&
                                         !(ctrl.activeAccount?.hasPin ?? true)) {
                                       unawaited(
                                         widget.store.mediaBridge
                                             .clearBiometricPin(
-                                              accountId: acct.accountId,
+                                              accountId: targetAccountId,
                                             ),
                                       );
                                     }
@@ -733,9 +745,10 @@ class _SettingsViewState extends State<SettingsView> {
                             key: const Key('settings-register-push-btn'),
                             onPressed: ctrl.busy
                                 ? null
-                                : () {
+                                : () async {
                                     final tok = _pushTokenCtrl.text.trim();
                                     if (tok.isEmpty) return;
+                                    _pushTokenCtrl.clear();
                                     final currentDev = ctrl.serviceDevices
                                             .where((d) => d.current)
                                             .firstOrNull ??
@@ -752,7 +765,7 @@ class _SettingsViewState extends State<SettingsView> {
                                         : Platform.isIOS
                                         ? 'apns'
                                         : 'fcm';
-                                    ctrl.registerPushToken(
+                                    await ctrl.registerPushToken(
                                       deviceId:
                                           currentDev?.deviceId ??
                                           'primary-device',
@@ -897,6 +910,7 @@ class _SettingsViewState extends State<SettingsView> {
                           onPressed: ctrl.busy
                               ? null
                               : () async {
+                                  final targetAccountId = acct.accountId;
                                   final confirmed = await showDialog<bool>(
                                     context: context,
                                     builder: (ctx) => AlertDialog(
@@ -933,10 +947,15 @@ class _SettingsViewState extends State<SettingsView> {
                                       ],
                                     ),
                                   );
-                                  if (confirmed != true || !mounted) return;
+                                  if (confirmed != true ||
+                                      !mounted ||
+                                      ctrl.activeAccount?.accountId !=
+                                          targetAccountId) {
+                                    return;
+                                  }
                                   unawaited(
                                     widget.store.mediaBridge.clearBiometricPin(
-                                      accountId: acct.accountId,
+                                      accountId: targetAccountId,
                                     ),
                                   );
                                   await ctrl.logoutCurrentAccount(

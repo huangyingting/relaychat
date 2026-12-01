@@ -10,7 +10,9 @@ use sha2::Sha256;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::{decrypt_field, encrypt_field, random_bytes, sha256_hex, sign_device_proof_jws};
+use crate::crypto::{
+    decrypt_field, encrypt_field, random_bytes, sha256_hex, sign_device_proof_jws,
+};
 use crate::nostr_ext::AccountNostrSigner;
 use crate::session::EngineError;
 use crate::store::{ClientStore, now_ms};
@@ -18,9 +20,38 @@ use nostr_sdk::prelude::{EventBuilder, Kind, Tag, Timestamp};
 
 const MEDIA_FRAME_V2_MAGIC: u8 = 0xF2;
 const MAX_MEDIA_FRAME_PLAIN_BYTES: usize = 512 * 1024;
+const MAX_ACTIVE_CALLS: usize = 64;
+const MAX_HTTP_JSON_BYTES: usize = 256 * 1024;
 const RING_TIMEOUT_MS: u64 = 90_000;
 const ENDED_TOMBSTONE_TTL_MS: u64 = 600_000;
 const MAX_ENDED_TOMBSTONES: usize = 256;
+
+fn sanitize_join_token(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.len() > 8192 || s.chars().any(char::is_control) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+pub(crate) async fn read_bounded_json(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<serde_json::Value, EngineError> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| EngineError::RelayRejected)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|_| EngineError::RelayRejected)
+}
 
 fn is_safe_call_path_id(seg: &str) -> bool {
     let s = seg.trim();
@@ -43,6 +74,12 @@ fn sanitize_sfu_url(raw: Option<&str>) -> Option<String> {
     }
     parsed.set_fragment(None);
     let host = parsed.host_str()?.to_owned();
+    let ip_host = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = ip_host.parse::<std::net::IpAddr>()
+        && crate::nostr_ext::is_ssrf_blocked_ip(ip, true)
+    {
+        return None;
+    }
     let allowed = match parsed.scheme() {
         "wss" | "https" => true,
         "ws" | "http" => is_loopback_http_host(&host),
@@ -69,6 +106,12 @@ pub(crate) fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError
         return Err(EngineError::InvalidRelay);
     }
     let host = parsed.host_str().ok_or(EngineError::InvalidRelay)?;
+    let ip_host = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = ip_host.parse::<std::net::IpAddr>()
+        && crate::nostr_ext::is_ssrf_blocked_ip(ip, true)
+    {
+        return Err(EngineError::InvalidRelay);
+    }
     let is_loopback = is_loopback_http_host(host);
     match parsed.scheme() {
         "https" => {}
@@ -260,6 +303,9 @@ impl CallSubsystem {
         {
             let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
             Self::sweep_stale_calls_locked(&mut guard, now_ms());
+            if guard.len() >= MAX_ACTIVE_CALLS {
+                return Err(EngineError::ResourceLimit);
+            }
             if guard.values().any(|c| {
                 c.account_id.as_deref() == Some(account_id)
                     && matches!(c.view.state.as_str(), "connected" | "dialing" | "ringing")
@@ -351,10 +397,8 @@ impl CallSubsystem {
             if !create_resp.status().is_success() {
                 return Err(EngineError::RelayRejected);
             }
-            let created_json: serde_json::Value = create_resp
-                .json()
-                .await
-                .map_err(|_| EngineError::RelayRejected)?;
+            let created_json: serde_json::Value =
+                read_bounded_json(create_resp, MAX_HTTP_JSON_BYTES).await?;
             call_id = created_json
                 .get("call_id")
                 .and_then(|v| v.as_str())
@@ -390,15 +434,10 @@ impl CallSubsystem {
             if !join_resp.status().is_success() {
                 return Err(EngineError::RelayRejected);
             }
-            let grant_json: serde_json::Value = join_resp
-                .json()
-                .await
-                .map_err(|_| EngineError::RelayRejected)?;
+            let grant_json: serde_json::Value =
+                read_bounded_json(join_resp, MAX_HTTP_JSON_BYTES).await?;
             sfu_url = sanitize_sfu_url(grant_json.get("sfu_url").and_then(|v| v.as_str()));
-            join_token = grant_json
-                .get("jwt")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
+            join_token = sanitize_join_token(grant_json.get("jwt").and_then(|v| v.as_str()));
         }
 
         let view = CallSessionViewDto {
@@ -485,10 +524,8 @@ impl CallSubsystem {
             if !get_resp.status().is_success() {
                 return Err(EngineError::RelayRejected);
             }
-            let call_json: serde_json::Value = get_resp
-                .json()
-                .await
-                .map_err(|_| EngineError::RelayRejected)?;
+            let call_json: serde_json::Value =
+                read_bounded_json(get_resp, MAX_HTTP_JSON_BYTES).await?;
             revision = call_json
                 .get("revision")
                 .and_then(|v| v.as_u64())
@@ -516,14 +553,14 @@ impl CallSubsystem {
             if !resp.status().is_success() {
                 return Err(EngineError::RelayRejected);
             }
-            let json: serde_json::Value =
-                resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+            let json: serde_json::Value = read_bounded_json(resp, MAX_HTTP_JSON_BYTES).await?;
             sfu_url = sanitize_sfu_url(json.get("sfu_url").and_then(|v| v.as_str()));
-            join_token = json.get("jwt").and_then(|v| v.as_str()).map(str::to_owned);
+            join_token = sanitize_join_token(json.get("jwt").and_then(|v| v.as_str()));
             key_epoch = json.get("key_epoch").and_then(|v| v.as_u64()).unwrap_or(1);
         }
 
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        Self::sweep_stale_calls_locked(&mut guard, now_ms());
         if let Some(existing) = guard.get_mut(call_id) {
             if let Some(ref existing_aid) = existing.account_id
                 && existing_aid != account_id
@@ -542,6 +579,9 @@ impl CallSubsystem {
                 existing.view.join_token = join_token;
             }
             return Ok(existing.view.clone());
+        }
+        if guard.len() >= MAX_ACTIVE_CALLS {
+            return Err(EngineError::ResourceLimit);
         }
         let media_secret = Zeroizing::new(random_bytes::<32>());
         let view = CallSessionViewDto {
@@ -623,13 +663,25 @@ impl CallSubsystem {
         }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
+        if matches!(st.view.state.as_str(), "ended" | "rejected" | "busy") {
+            return Err(EngineError::SessionClosed);
+        }
+        if st.tx_frame_seq >= u64::from(u32::MAX) {
+            return Err(EngineError::CryptoFailure);
+        }
         st.tx_frame_seq = st
             .tx_frame_seq
             .checked_add(1)
             .ok_or(EngineError::CryptoFailure)?;
         let seq = st.tx_frame_seq;
         let aad_field = format!("{}:{seq}", st.view.key_epoch);
-        let cipher = encrypt_field(&st.media_secret, call_id, "media_frame_v2", &aad_field, frame)?;
+        let cipher = encrypt_field(
+            &st.media_secret,
+            call_id,
+            "media_frame_v2",
+            &aad_field,
+            frame,
+        )?;
         let mut framed = Vec::with_capacity(1 + 8 + cipher.len());
         framed.push(MEDIA_FRAME_V2_MAGIC);
         framed.extend_from_slice(&seq.to_be_bytes());
@@ -651,6 +703,9 @@ impl CallSubsystem {
         }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
+        if matches!(st.view.state.as_str(), "ended" | "rejected" | "busy") {
+            return Err(EngineError::SessionClosed);
+        }
         let raw = BASE64_STD
             .decode(trimmed)
             .map_err(|_| EngineError::InvalidRequest)?;
@@ -704,7 +759,11 @@ impl CallSubsystem {
         let maybe_pid = {
             let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
             let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
-            if st.account_id.as_deref().is_some_and(|aid| aid != account_id) {
+            if st
+                .account_id
+                .as_deref()
+                .is_some_and(|aid| aid != account_id)
+            {
                 return Err(EngineError::InvalidRequest);
             }
             st.view.participant_id.clone()
@@ -906,10 +965,18 @@ impl CallSubsystem {
             "invite" => {
                 // Idempotent duplicate invite delivery: never clobber an active ringing/connected session.
                 if let Some(existing) = guard.get(&signal.call_id) {
+                    if let (Some(aid), Some(ex_aid)) = (account_id, existing.account_id.as_deref())
+                        && aid != ex_aid
+                    {
+                        return Err(EngineError::InvalidRequest);
+                    }
                     if existing.view.conversation_id != conv_id {
                         return Err(EngineError::InvalidRequest);
                     }
                     return Ok(existing.view.clone());
+                }
+                if guard.len() >= MAX_ACTIVE_CALLS {
+                    return Err(EngineError::ResourceLimit);
                 }
                 let sec_b64 = signal
                     .media_secret_b64
@@ -950,7 +1017,10 @@ impl CallSubsystem {
                     invitation_capability: signal
                         .invitation_capability
                         .as_deref()
-                        .filter(|s| s.len() <= 256)
+                        .map(str::trim)
+                        .filter(|s| {
+                            !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+                        })
                         .map(str::to_owned),
                     sfu_url: sanitize_sfu_url(signal.sfu_url.as_deref()),
                     join_token: None,
@@ -978,6 +1048,11 @@ impl CallSubsystem {
                 let st = guard
                     .get_mut(&signal.call_id)
                     .ok_or(EngineError::InvalidRequest)?;
+                if let (Some(aid), Some(ex_aid)) = (account_id, st.account_id.as_deref())
+                    && aid != ex_aid
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
                 if st.view.conversation_id != conv_id {
                     return Err(EngineError::InvalidRequest);
                 }
@@ -990,6 +1065,11 @@ impl CallSubsystem {
                 let st = guard
                     .get_mut(&signal.call_id)
                     .ok_or(EngineError::InvalidRequest)?;
+                if let (Some(aid), Some(ex_aid)) = (account_id, st.account_id.as_deref())
+                    && aid != ex_aid
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
                 if st.view.conversation_id != conv_id {
                     return Err(EngineError::InvalidRequest);
                 }
@@ -998,10 +1078,15 @@ impl CallSubsystem {
                 Ok(st.view.clone())
             }
             "reject" | "busy" | "hangup" => {
-                if let Some(existing) = guard.get(&signal.call_id)
-                    && existing.view.conversation_id != conv_id
-                {
-                    return Err(EngineError::InvalidRequest);
+                if let Some(existing) = guard.get(&signal.call_id) {
+                    if let (Some(aid), Some(ex_aid)) = (account_id, existing.account_id.as_deref())
+                        && aid != ex_aid
+                    {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    if existing.view.conversation_id != conv_id {
+                        return Err(EngineError::InvalidRequest);
+                    }
                 }
                 let removed = guard.remove(&signal.call_id);
                 drop(guard);
@@ -1036,6 +1121,11 @@ impl CallSubsystem {
                 let st = guard
                     .get_mut(&signal.call_id)
                     .ok_or(EngineError::InvalidRequest)?;
+                if let (Some(aid), Some(ex_aid)) = (account_id, st.account_id.as_deref())
+                    && aid != ex_aid
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
                 if st.view.conversation_id != conv_id {
                     return Err(EngineError::InvalidRequest);
                 }
@@ -1066,8 +1156,13 @@ impl CallSubsystem {
                 st.view.key_epoch = signal.key_epoch;
                 st.view.revision = signal.revision.max(st.view.revision);
                 st.view.key_fingerprint = sha256_hex(&st.media_secret);
-                if let Some(ref cap) = signal.invitation_capability {
-                    st.view.invitation_capability = Some(cap.clone());
+                if let Some(cap) = signal
+                    .invitation_capability
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                {
+                    st.view.invitation_capability = Some(cap.to_owned());
                 }
                 Ok(st.view.clone())
             }
@@ -1135,7 +1230,11 @@ impl CallSubsystem {
         let (current_rev, current_epoch) = {
             let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
             let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
-            if st.account_id.as_deref().is_some_and(|aid| aid != account_id) {
+            if st
+                .account_id
+                .as_deref()
+                .is_some_and(|aid| aid != account_id)
+            {
                 return Err(EngineError::InvalidRequest);
             }
             (st.view.revision, st.view.key_epoch)
@@ -1166,10 +1265,8 @@ impl CallSubsystem {
             if !get_resp.status().is_success() {
                 return Err(EngineError::RelayRejected);
             }
-            let call_json: serde_json::Value = get_resp
-                .json()
-                .await
-                .map_err(|_| EngineError::RelayRejected)?;
+            let call_json: serde_json::Value =
+                read_bounded_json(get_resp, MAX_HTTP_JSON_BYTES).await?;
             let server_rev = call_json
                 .get("revision")
                 .and_then(|v| v.as_u64())
@@ -1228,13 +1325,17 @@ impl CallSubsystem {
             if !resp.status().is_success() {
                 return Err(EngineError::RelayRejected);
             }
-            let json: serde_json::Value =
-                resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+            let json: serde_json::Value = read_bounded_json(resp, MAX_HTTP_JSON_BYTES).await?;
             new_rev = json
                 .get("revision")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(server_rev + 1);
-            if let Some(cap) = json.get("invitation_capability").and_then(|v| v.as_str()) {
+            if let Some(cap) = json
+                .get("invitation_capability")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            {
                 new_cap = Some(cap.to_owned());
             }
         }
@@ -1308,10 +1409,7 @@ pub async fn register_device_with_auxiliary(
     if !c_resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    let c_json: serde_json::Value = c_resp
-        .json()
-        .await
-        .map_err(|_| EngineError::RelayRejected)?;
+    let c_json: serde_json::Value = read_bounded_json(c_resp, MAX_HTTP_JSON_BYTES).await?;
     let challenge_id = c_json
         .get("challenge_id")
         .and_then(|v| v.as_str())
@@ -1359,10 +1457,14 @@ pub async fn register_device_with_auxiliary(
     if !s_resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    let tokens: serde_json::Value = s_resp
-        .json()
-        .await
-        .map_err(|_| EngineError::RelayRejected)?;
+    let tokens: serde_json::Value = read_bounded_json(s_resp, MAX_HTTP_JSON_BYTES).await?;
+    let valid_access = tokens
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.is_empty() && t.len() <= 4096 && !t.chars().any(char::is_control));
+    if !valid_access {
+        return Err(EngineError::RelayRejected);
+    }
     let _ = store.put_setting(account_id, "aux.session", &tokens.to_string());
     Ok(tokens)
 }
@@ -1381,7 +1483,7 @@ pub async fn fetch_bootstrap_relays(service_url: &str) -> Result<serde_json::Val
         .await
         .map_err(|_| EngineError::RelayRejected)?;
     if primary.status().is_success() {
-        return primary.json().await.map_err(|_| EngineError::RelayRejected);
+        return read_bounded_json(primary, MAX_HTTP_JSON_BYTES).await;
     }
     let fallback = http
         .get(format!("{base}/v1/bootstrap/relays"))
@@ -1391,8 +1493,5 @@ pub async fn fetch_bootstrap_relays(service_url: &str) -> Result<serde_json::Val
     if !fallback.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    fallback
-        .json()
-        .await
-        .map_err(|_| EngineError::RelayRejected)
+    read_bounded_json(fallback, MAX_HTTP_JSON_BYTES).await
 }

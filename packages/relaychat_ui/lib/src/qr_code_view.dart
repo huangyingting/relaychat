@@ -20,6 +20,8 @@ class QrCodeView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final effectiveSize = size < 48 ? 48.0 : size;
+    final effectiveQuietZone = quietZoneModules.clamp(1, 8);
     QrCodeMatrix? matrix;
     try {
       if (data.isNotEmpty) {
@@ -31,8 +33,8 @@ class QrCodeView extends StatelessWidget {
 
     if (matrix == null) {
       return Container(
-        width: size,
-        height: size,
+        width: effectiveSize,
+        height: effectiveSize,
         alignment: Alignment.center,
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
@@ -47,8 +49,8 @@ class QrCodeView extends StatelessWidget {
       label: semanticLabel ?? '安全核验二维码 (${matrix.size}x${matrix.size})',
       image: true,
       child: Container(
-        width: size,
-        height: size,
+        width: effectiveSize,
+        height: effectiveSize,
         padding: const EdgeInsets.all(8),
         decoration: BoxDecoration(
           color: const Color(0xFFFFFFFF),
@@ -59,8 +61,11 @@ class QrCodeView extends StatelessWidget {
         ),
         child: CustomPaint(
           key: const Key('rendered-qr-custom-paint'),
-          size: Size.square(size - 16),
-          painter: _QrMatrixPainter(matrix: matrix, quietZone: quietZoneModules),
+          size: Size.square(effectiveSize - 16),
+          painter: _QrMatrixPainter(
+            matrix: matrix,
+            quietZone: effectiveQuietZone,
+          ),
         ),
       ),
     );

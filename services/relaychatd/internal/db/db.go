@@ -24,6 +24,9 @@ const sqliteSchema = `
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
+PRAGMA secure_delete = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA trusted_schema = OFF;
 
 CREATE TABLE IF NOT EXISTS service_schema_migrations (
     version INTEGER PRIMARY KEY CHECK (version > 0),
@@ -442,7 +445,7 @@ func IsPostgresDSN(dsn string) bool {
 }
 
 // RebindForDialect rewrites SQLite '?' bind placeholders outside single-quoted string literals
-// into PostgreSQL '$1, $2, ...' positional bind parameters when DialectPostgres is active.
+// and SQL line/block comments into PostgreSQL '$1, $2, ...' positional bind parameters.
 func RebindForDialect(dialect Dialect, query string) string {
 	if dialect != DialectPostgres {
 		return query
@@ -453,6 +456,32 @@ func RebindForDialect(dialect Dialect, query string) string {
 	paramIdx := 1
 	for i := 0; i < len(query); i++ {
 		ch := query[i]
+		if !inQuote && ch == '-' && i+1 < len(query) && query[i+1] == '-' {
+			for i < len(query) && query[i] != '\n' {
+				b.WriteByte(query[i])
+				i++
+			}
+			if i < len(query) {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if !inQuote && ch == '/' && i+1 < len(query) && query[i+1] == '*' {
+			b.WriteByte('/')
+			b.WriteByte('*')
+			i += 2
+			for i < len(query) {
+				if query[i] == '*' && i+1 < len(query) && query[i+1] == '/' {
+					b.WriteByte('*')
+					b.WriteByte('/')
+					i++
+					break
+				}
+				b.WriteByte(query[i])
+				i++
+			}
+			continue
+		}
 		if ch == '\'' {
 			b.WriteByte(ch)
 			if inQuote && i+1 < len(query) && query[i+1] == '\'' {

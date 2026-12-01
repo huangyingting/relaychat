@@ -14,19 +14,33 @@ typedef _RequestDart = Pointer<Utf8> Function(Pointer<Uint8>, int);
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
-String _callNative(String libraryPath, String encoded) {
-  final DynamicLibrary library;
-  final _RequestDart request;
-  final _FreeDart free;
-  try {
-    library = DynamicLibrary.open(libraryPath);
-    request = library.lookupFunction<_RequestNative, _RequestDart>(
-        'relaychat_nostr_request');
-    free =
-        library.lookupFunction<_FreeNative, _FreeDart>('relaychat_nostr_free');
-  } on ArgumentError {
+final Map<String, (_RequestDart, _FreeDart)> _isolateBindingCache = {};
+
+(_RequestDart, _FreeDart) _resolveIsolateBindings(String libraryPath) {
+  final cached = _isolateBindingCache[libraryPath];
+  if (cached != null) return cached;
+  if (libraryPath.trim().isEmpty ||
+      RegExp(r'[\x00-\x1f\x7f]').hasMatch(libraryPath)) {
     throw const MessagingException(MessagingFailure.nativeUnavailable);
   }
+  try {
+    final library = libraryPath == ':process:'
+        ? DynamicLibrary.process()
+        : DynamicLibrary.open(libraryPath);
+    final request = library.lookupFunction<_RequestNative, _RequestDart>(
+        'relaychat_nostr_request');
+    final free =
+        library.lookupFunction<_FreeNative, _FreeDart>('relaychat_nostr_free');
+    final pair = (request, free);
+    _isolateBindingCache[libraryPath] = pair;
+    return pair;
+  } on Object {
+    throw const MessagingException(MessagingFailure.nativeUnavailable);
+  }
+}
+
+String _callNative(String libraryPath, String encoded) {
+  final (request, free) = _resolveIsolateBindings(libraryPath);
   final bytes = utf8.encode(encoded);
   final input = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
   if (bytes.isNotEmpty) {
@@ -47,7 +61,7 @@ String _callNative(String libraryPath, String encoded) {
 
 Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
   final encoded = jsonEncode(request);
-  if (utf8.encode(encoded).length > 65536) {
+  if (encoded.length * 3 > 65536 && utf8.encode(encoded).length > 65536) {
     throw const MessagingException(MessagingFailure.payloadTooLarge);
   }
   // Only strings cross the isolate boundary, never native pointers or `this`.
@@ -63,7 +77,8 @@ Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
   }
   if (decoded['ok'] != true) {
     throw MessagingException(switch (decoded['error']) {
-      'invalid_request' => MessagingFailure.invalidRequest,
+      'invalid_request' || 'invalid_pin' || 'expired' =>
+        MessagingFailure.invalidRequest,
       'invalid_recipient' => MessagingFailure.invalidRecipient,
       'empty_message' => MessagingFailure.emptyMessage,
       'payload_too_large' => MessagingFailure.payloadTooLarge,
@@ -78,8 +93,8 @@ Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
       'crypto_failure' => MessagingFailure.cryptoFailure,
       'unsupported_capability' => MessagingFailure.unsupportedCapability,
       'session_closed' => MessagingFailure.sessionChanged,
-      'resource_limit' => MessagingFailure.resourceLimit,
-      _ => MessagingFailure.protocolFailure,
+      'resource_limit' || 'rate_limited' => MessagingFailure.resourceLimit,
+      'internal_error' || _ => MessagingFailure.protocolFailure,
     });
   }
   return decoded['result'];
@@ -239,7 +254,14 @@ class NativeNip17Gateway implements MessagingGateway {
     _publicKey = null;
     _retryIds.clear();
     if (handle != null) {
-      await _rpc(libraryPath, {'command': 'close', 'handle': handle});
+      try {
+        await _rpc(libraryPath, {'command': 'close', 'handle': handle});
+      } on MessagingException catch (e) {
+        if (e.failure != MessagingFailure.sessionChanged &&
+            e.failure != MessagingFailure.nativeUnavailable) {
+          rethrow;
+        }
+      }
     }
   }
 }

@@ -15,9 +15,7 @@ use relaychat_nostr::mesh::{MeshIngestOutcome, MeshWireEnvelope, QrIdentityProof
 use relaychat_nostr::mls::{MarmotApplicationPayload, ProcessedMarmotOutcome};
 use relaychat_nostr::nostr_ext::{AccountNostrSigner, verify_nip05_identifier};
 use relaychat_nostr::session::EngineError;
-use relaychat_nostr::store::{
-    AttachmentDescriptor, EndpointConfig, MessageBodyEnvelope, now_ms,
-};
+use relaychat_nostr::store::{AttachmentDescriptor, EndpointConfig, MessageBodyEnvelope, now_ms};
 use serde_json::json;
 
 fn empty_endpoints() -> EndpointConfig {
@@ -63,7 +61,12 @@ async fn v6_nip59_invariants_nip05_ssrf_and_mls_multi_device_replay_guards() {
         .wrap_nip59_gift(charlie.public_key(), rumor.clone())
         .await
         .unwrap();
-    assert!(bob_signer.unwrap_nip59_gift(&wrong_target_wrap).await.is_err());
+    assert!(
+        bob_signer
+            .unwrap_nip59_gift(&wrong_target_wrap)
+            .await
+            .is_err()
+    );
 
     // GiftWrap carrying an expired NIP-40 `expiration` tag -> rejected!
     let ephem = Keys::generate();
@@ -191,9 +194,9 @@ async fn v6_nip59_invariants_nip05_ssrf_and_mls_multi_device_replay_guards() {
             assert_eq!(sender_nostr_pubkey, pk_hex);
             assert_eq!(payload.text, "sync-across-sibling-devices");
         }
-        other => panic!(
-            "sibling device leaf must receive message from same Nostr pubkey, got {other:?}"
-        ),
+        other => {
+            panic!("sibling device leaf must receive message from same Nostr pubkey, got {other:?}")
+        }
     }
 }
 
@@ -209,7 +212,15 @@ fn v6_store_outbox_backoff_disappearing_visibility_and_watermark_read() {
     // 1. Outbox semantic JSON idempotency + conflict detection + 8-retry exhaustion
     let conv = engine
         .store
-        .upsert_conversation(aid, "nostr", &"ab".repeat(32), "nip17", "direct", "private", "Bob")
+        .upsert_conversation(
+            aid,
+            "nostr",
+            &"ab".repeat(32),
+            "nip17",
+            "direct",
+            "private",
+            "Bob",
+        )
         .unwrap();
     let rec1 = engine
         .store
@@ -413,7 +424,15 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
     // 2. Tampered local cache file fails `ox` SHA-256 verification and is NOT returned!
     let conv = engine
         .store
-        .upsert_conversation(aid, "nostr", &"cd".repeat(32), "nip17", "direct", "private", "Bob")
+        .upsert_conversation(
+            aid,
+            "nostr",
+            &"cd".repeat(32),
+            "nip17",
+            "direct",
+            "private",
+            "Bob",
+        )
         .unwrap();
     let msg = engine
         .store
@@ -464,10 +483,16 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
         )
         .unwrap();
     assert!(
-        engine.download_attachment(aid, &att.attachment_id).await.is_err(),
+        engine
+            .download_attachment(aid, &att.attachment_id)
+            .await
+            .is_err(),
         "tampered local cache file with mismatched plaintext_sha256 must not be returned"
     );
-    assert!(!cache_file.exists(), "corrupted cache file must be unlinked");
+    assert!(
+        !cache_file.exists(),
+        "corrupted cache file must be unlinked"
+    );
 
     // 3. Call E2EE: anti-replay window + duplicate invite idempotency + post-eviction PCS!
     let missing_secret_invite = CallSignalPayload {
@@ -513,7 +538,13 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
 
     let accepted = engine
         .calls
-        .join_call(&engine.store, aid, "call-live-1", &conv.conversation_id, None)
+        .join_call(
+            &engine.store,
+            aid,
+            "call-live-1",
+            &conv.conversation_id,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(accepted.state, "connected");
@@ -535,15 +566,24 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
         .encrypt_media_frame("call-live-1", b"opus-2")
         .unwrap();
     assert_eq!(
-        engine.calls.decrypt_media_frame("call-live-1", &f2).unwrap(),
+        engine
+            .calls
+            .decrypt_media_frame("call-live-1", &f2)
+            .unwrap(),
         b"opus-2"
     );
     assert_eq!(
-        engine.calls.decrypt_media_frame("call-live-1", &f1).unwrap(),
+        engine
+            .calls
+            .decrypt_media_frame("call-live-1", &f1)
+            .unwrap(),
         b"opus-1"
     );
     assert!(
-        engine.calls.decrypt_media_frame("call-live-1", &f2).is_err(),
+        engine
+            .calls
+            .decrypt_media_frame("call-live-1", &f2)
+            .is_err(),
         "replayed call media frame must be rejected"
     );
 
@@ -569,7 +609,13 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
     let peer_evict = "ef".repeat(32);
     let _ = engine
         .calls
-        .update_call_membership(&engine.store, aid, "call-live-1", std::slice::from_ref(&peer_evict), &[])
+        .update_call_membership(
+            &engine.store,
+            aid,
+            "call-live-1",
+            std::slice::from_ref(&peer_evict),
+            &[],
+        )
         .await
         .unwrap();
     let _ = engine
@@ -602,13 +648,18 @@ fn v6_mesh_preauth_dos_bitchat_mitm_qr_expiry_and_courier_quota() {
     let bid = &bob.account_id;
 
     // 1. Legitimate Alice announces to Bob
-    let (alice_ann_pkt, _) = engine_a.mesh.build_announce_beacon(&engine_a.store, aid).unwrap();
+    let (alice_ann_pkt, _) = engine_a
+        .mesh
+        .build_announce_beacon(&engine_a.store, aid)
+        .unwrap();
     match engine_b
         .mesh
         .ingest_packet(&engine_b.store, bid, &alice_ann_pkt)
         .unwrap()
     {
-        MeshIngestOutcome::PeerDiscovered { identity_changed, .. } => {
+        MeshIngestOutcome::PeerDiscovered {
+            identity_changed, ..
+        } => {
             assert!(!identity_changed);
         }
         other => panic!("expected PeerDiscovered, got {other:?}"),
@@ -716,7 +767,9 @@ fn v6_mesh_preauth_dos_bitchat_mitm_qr_expiry_and_courier_quota() {
                 Some("Authentic BitChat broadcast")
             );
         }
-        other => panic!("authentic BitChat packet after bad-sig DoS attempt must succeed, got {other:?}"),
+        other => {
+            panic!("authentic BitChat packet after bad-sig DoS attempt must succeed, got {other:?}")
+        }
     }
 
     // 4. BitChat v1 Noise XX MITM spoofing `sender_id` with attacker's static key MUST be rejected!
@@ -867,7 +920,10 @@ fn v6_ffi_large_payload_command_header_and_cross_account_call_isolation() {
         .as_bytes(),
     ))
     .unwrap();
-    let cid = conv_a["result"]["conversation_id"].as_str().unwrap().to_owned();
+    let cid = conv_a["result"]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let call_a: serde_json::Value = serde_json::from_str(&request_json(
         json!({
@@ -948,4 +1004,3 @@ fn v6_ffi_large_payload_command_header_and_cross_account_call_isolation() {
             .as_bytes(),
     );
 }
-

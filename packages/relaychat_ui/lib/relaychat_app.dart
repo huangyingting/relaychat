@@ -17,14 +17,34 @@ export 'src/lock_screen.dart';
 export 'src/qr_code_view.dart';
 export 'src/store.dart';
 
-Future<String> _resolveVaultDirectory(RelayChatMediaHostBridge mediaBridge) async {
-  const envDir = String.fromEnvironment('RELAYCHAT_DATA_DIR');
-  if (envDir.isNotEmpty) return envDir;
-  final rtEnv = Platform.environment['RELAYCHAT_DATA_DIR'];
-  if (rtEnv != null && rtEnv.trim().isNotEmpty) return rtEnv.trim();
+String _joinPath(String base, String leaf) {
+  final sep = Platform.pathSeparator;
+  final trimmed = base.replaceAll(RegExp(r'[/\\]+$'), '');
+  return '$trimmed$sep$leaf';
+}
 
-  final hostDir = await mediaBridge.getVaultDirectory();
-  if (hostDir != null && hostDir.isNotEmpty) {
+String? _sanitizePathCandidate(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  for (var i = 0; i < trimmed.length; i++) {
+    if (trimmed.codeUnitAt(i) < 0x20) return null;
+  }
+  return trimmed;
+}
+
+Future<String> _resolveVaultDirectory(RelayChatMediaHostBridge mediaBridge) async {
+  final envDir = _sanitizePathCandidate(
+    const String.fromEnvironment('RELAYCHAT_DATA_DIR'),
+  );
+  if (envDir != null) return envDir;
+  final rtEnv = _sanitizePathCandidate(
+    Platform.environment['RELAYCHAT_DATA_DIR'],
+  );
+  if (rtEnv != null) return rtEnv;
+
+  final hostDir = _sanitizePathCandidate(await mediaBridge.getVaultDirectory());
+  if (hostDir != null) {
     return hostDir;
   }
 
@@ -39,21 +59,21 @@ Future<String> _resolveVaultDirectory(RelayChatMediaHostBridge mediaBridge) asyn
   }
   if (Platform.isIOS) {
     final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
-    return '$home/Library/Application Support/RelayChat';
+    return _joinPath(home, 'Library/Application Support/RelayChat');
   }
   if (Platform.isWindows) {
     final appData =
         Platform.environment['APPDATA'] ?? Directory.systemTemp.path;
-    return '$appData/RelayChat';
+    return _joinPath(appData, 'RelayChat');
   }
   if (Platform.isMacOS) {
     final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
-    return '$home/Library/Application Support/RelayChat';
+    return _joinPath(home, 'Library/Application Support/RelayChat');
   }
-  final xdg = Platform.environment['XDG_DATA_HOME'];
-  if (xdg != null && xdg.isNotEmpty) return '$xdg/relaychat';
+  final xdg = _sanitizePathCandidate(Platform.environment['XDG_DATA_HOME']);
+  if (xdg != null) return _joinPath(xdg, 'relaychat');
   final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
-  return '$home/.local/share/relaychat';
+  return _joinPath(home, '.local/share/relaychat');
 }
 
 /// Launches the full multi-plane RelayChat application backed by the persistent
@@ -82,6 +102,7 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
   RelayChatStore? _store;
   String? _bootError;
   bool _ownsGateway = false;
+  bool _booting = false;
 
   @override
   void initState() {
@@ -90,35 +111,51 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
   }
 
   Future<void> _boot() async {
+    if (_booting) return;
+    _booting = true;
     if (mounted && _bootError != null) {
       setState(() => _bootError = null);
     }
+    RelayChatEngineGateway? gw;
+    RelayChatController? ctrl;
+    RelayChatStore? store;
+    var ownsGateway = false;
     try {
       final mediaBridge = RelayChatMediaHostBridge();
-      final gw =
+      gw =
           widget.gatewayOverride ??
           await WorkerIsolateEngineGateway.open(
             dataDir: widget.dataDir ?? await _resolveVaultDirectory(mediaBridge),
           );
-      _ownsGateway = widget.gatewayOverride == null;
-      final ctrl = RelayChatController(gw);
-      final store = RelayChatStore(ctrl, mediaBridge: mediaBridge);
+      ownsGateway = widget.gatewayOverride == null;
+      ctrl = RelayChatController(gw);
+      store = RelayChatStore(ctrl, mediaBridge: mediaBridge);
       await ctrl.initialize();
       if (!mounted) {
         store.dispose();
         await ctrl.dispose();
-        if (_ownsGateway) await gw.close();
+        if (ownsGateway) await gw.close();
         return;
       }
       setState(() {
+        _ownsGateway = ownsGateway;
         _gateway = gw;
         _controller = ctrl;
         _store = store;
       });
     } catch (e) {
+      store?.dispose();
+      if (ctrl != null) {
+        await ctrl.dispose().catchError((Object _) {});
+      }
+      if (ownsGateway && gw != null) {
+        await gw.close().catchError((Object _) {});
+      }
       if (mounted) {
         setState(() => _bootError = e.toString());
       }
+    } finally {
+      _booting = false;
     }
   }
 
@@ -212,6 +249,10 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      final acct = widget.store.controller.activeAccount;
+      if (_addingAccount && acct != null && acct.hasPin && mounted) {
+        setState(() => _addingAccount = false);
+      }
       unawaited(widget.store.mediaBridge.stopAudioPlayback());
       unawaited(widget.store.controller.handleAppBackgroundedAutoLock());
     }

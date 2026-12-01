@@ -114,7 +114,7 @@ class _RelayChatHomeState extends State<RelayChatHome> {
     // Let the dialog's reverse transition finish before disposing its field.
     await Future<void>.delayed(const Duration(milliseconds: 300));
     controller.dispose();
-    if (mounted && peer != null) _open(peer);
+    if (mounted && peer != null && peer.trim().isNotEmpty) _open(peer.trim());
   }
 
   @override
@@ -379,6 +379,7 @@ class _ConversationPageState extends State<_ConversationPage> {
                         enabled: !_sessionChanged,
                         minLines: 1,
                         maxLines: 4,
+                        onSubmitted: (_) => _send(),
                         decoration: const InputDecoration(labelText: 'Message'),
                       ),
                     ),

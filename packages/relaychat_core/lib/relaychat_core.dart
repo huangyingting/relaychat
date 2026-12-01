@@ -119,8 +119,8 @@ abstract interface class MessagingGateway {
 
 class ConversationService {
   ConversationService(this.gateway, String recipient)
-      : identity = gateway.currentPublicKey,
-        peer = gateway.resolvePublicKey(recipient) {
+      : identity = gateway.currentPublicKey?.trim().toLowerCase(),
+        peer = gateway.resolvePublicKey(recipient).trim().toLowerCase() {
     _checkSession();
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(peer)) {
       throw const MessagingException(MessagingFailure.invalidRecipient);
@@ -138,8 +138,10 @@ class ConversationService {
     _checkSession();
     final byId = <String, DirectMessage>{};
     for (final message in messages) {
-      if ((message.sender == identity && message.recipient == peer) ||
-          (message.sender == peer && message.recipient == identity)) {
+      final sender = message.sender.trim().toLowerCase();
+      final recipientKey = message.recipient.trim().toLowerCase();
+      if ((sender == identity && recipientKey == peer) ||
+          (sender == peer && recipientKey == identity)) {
         byId[message.id] = message;
       }
     }
@@ -167,7 +169,7 @@ class ConversationService {
     if (identity == null || identity!.isEmpty) {
       throw const MessagingException(MessagingFailure.sessionRequired);
     }
-    if (gateway.currentPublicKey != identity) {
+    if (gateway.currentPublicKey?.trim().toLowerCase() != identity) {
       throw const MessagingException(MessagingFailure.sessionChanged);
     }
   }

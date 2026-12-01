@@ -56,6 +56,7 @@ final class RelayChatHostPlugin: NSObject,
     private let callController = CXCallController()
     private var activeCallUUID: UUID?
     private var activeCallId: String?
+    private var callIdByUUID: [UUID: String] = [:]
 
     init(rootController: UIViewController?) {
         self.rootController = rootController
@@ -132,14 +133,33 @@ final class RelayChatHostPlugin: NSObject,
             captureVoicePcm(durationMs: durationMs, sampleRate: sampleRate, result: result)
 
         case "playAudio":
-            guard let path = args?["path"] as? String else {
-                result(FlutterError(code: "invalid_argument", message: "path required", details: nil))
+            guard let path = (args?["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !path.isEmpty,
+                  !path.contains("..")
+            else {
+                result(FlutterError(code: "invalid_argument", message: "valid path required", details: nil))
+                return
+            }
+            let fileUrl = URL(fileURLWithPath: path)
+            let values = try? fileUrl.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values?.isSymbolicLink != true, values?.isRegularFile == true else {
+                result(FlutterError(code: "not_found", message: "Audio file missing or invalid", details: nil))
+                return
+            }
+            let resolvedPath = fileUrl.resolvingSymlinksInPath().path
+            let allowedRoots = [
+                FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path,
+                (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false).resolvingSymlinksInPath().path),
+                (try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false).resolvingSymlinksInPath().path),
+            ].compactMap { $0 }
+            guard allowedRoots.contains(where: { resolvedPath.hasPrefix($0 + "/") }) else {
+                result(FlutterError(code: "forbidden", message: "Audio path outside app sandbox", details: nil))
                 return
             }
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
-                audioPlayer = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path))
+                audioPlayer = try AVAudioPlayer(contentsOf: fileUrl)
                 audioPlayer?.play()
                 result(true)
             } catch {
@@ -209,32 +229,36 @@ final class RelayChatHostPlugin: NSObject,
               String(data: wav.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
               String(data: wav.subdata(in: 8..<12), encoding: .ascii) == "WAVE"
         else {
-            return wav.count > 44 ? wav.subdata(in: 44..<wav.count) : wav
+            return wav
         }
         var offset = 12
-        while offset + 8 <= wav.count {
+        while offset <= wav.count - 8 {
             let chunkId = String(data: wav.subdata(in: offset..<(offset + 4)), encoding: .ascii) ?? ""
             let lenBytes = wav.subdata(in: (offset + 4)..<(offset + 8))
-            let chunkLen = lenBytes.withUnsafeBytes { ptr -> Int in
+            let chunkLenU32 = lenBytes.withUnsafeBytes { ptr -> UInt32 in
                 guard let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
-                let b0 = Int(base[0])
-                let b1 = Int(base[1]) << 8
-                let b2 = Int(base[2]) << 16
-                let b3 = Int(base[3]) << 24
-                return b0 | b1 | b2 | b3
+                return UInt32(base[0])
+                    | (UInt32(base[1]) << 8)
+                    | (UInt32(base[2]) << 16)
+                    | (UInt32(base[3]) << 24)
             }
             let dataStart = offset + 8
-            if chunkLen < 0 || dataStart > wav.count {
+            let remaining = wav.count - dataStart
+            let clampedLen = min(Int(chunkLenU32), remaining)
+            if chunkId == "data" {
+                return wav.subdata(in: dataStart..<(dataStart + clampedLen))
+            }
+            if Int(chunkLenU32) > remaining {
                 break
             }
-            let clampedEnd = min(dataStart + chunkLen, wav.count)
-            if chunkId == "data" {
-                return wav.subdata(in: dataStart..<clampedEnd)
-            }
+            let chunkLen = Int(chunkLenU32)
             let padded = chunkLen + (chunkLen % 2)
+            if padded > remaining {
+                break
+            }
             offset = dataStart + padded
         }
-        return wav.count > 44 ? wav.subdata(in: 44..<wav.count) : wav
+        return Data()
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -337,7 +361,9 @@ final class RelayChatHostPlugin: NSObject,
         from connection: AVCaptureConnection
     ) {
         guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let str = readable.stringValue
+              let str = readable.stringValue,
+              !str.isEmpty,
+              str.count <= 4096
         else { return }
         finishScan(with: str)
     }
@@ -361,13 +387,24 @@ final class RelayChatHostPlugin: NSObject,
             result(true)
             return
         }
-        guard let accountId = args?["account_id"] as? String else {
+        guard let rawAccountId = args?["account_id"] as? String else {
             result(nil)
+            return
+        }
+        let accountId = rawAccountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !accountId.isEmpty, accountId.count <= 128,
+              accountId.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F })
+        else {
+            result(call.method == "unlockPin" ? nil : false)
             return
         }
         switch call.method {
         case "savePin":
-            guard let pin = args?["pin"] as? String, let data = pin.data(using: .utf8) else {
+            guard let pin = args?["pin"] as? String,
+                  !pin.isEmpty,
+                  pin.count <= 256,
+                  let data = pin.data(using: .utf8)
+            else {
                 result(false)
                 return
             }
@@ -435,8 +472,12 @@ final class RelayChatHostPlugin: NSObject,
         let args = call.arguments as? [String: Any]
         switch call.method {
         case "reportIncomingCall":
-            let callId = (args?["call_id"] as? String) ?? "call"
-            let caller = (args?["caller_pubkey"] as? String) ?? "RelayChat Peer"
+            let rawCallId = ((args?["call_id"] as? String) ?? "call").trimmingCharacters(in: .whitespacesAndNewlines)
+            let callId = String(rawCallId.filter { !$0.isNewline }.prefix(128))
+            let safeCallId = callId.isEmpty ? "call" : callId
+            let rawCaller = ((args?["caller_pubkey"] as? String) ?? "RelayChat Peer").trimmingCharacters(in: .whitespacesAndNewlines)
+            let caller = String(rawCaller.filter { !$0.isNewline }.prefix(128))
+            let safeCaller = caller.isEmpty ? "RelayChat Peer" : caller
             let hasVideo = (args?["video"] as? Bool) ?? false
             if let staleUUID = activeCallUUID {
                 let endStale = CXEndCallAction(call: staleUUID)
@@ -444,12 +485,18 @@ final class RelayChatHostPlugin: NSObject,
             }
             let uuid = UUID()
             activeCallUUID = uuid
-            activeCallId = callId
+            activeCallId = safeCallId
+            callIdByUUID[uuid] = safeCallId
             let update = CXCallUpdate()
-            update.remoteHandle = CXHandle(type: .generic, value: String(caller.prefix(16)))
-            update.localizedCallerName = "RelayChat (\(caller.prefix(12))…)"
+            update.remoteHandle = CXHandle(type: .generic, value: String(safeCaller.prefix(16)))
+            update.localizedCallerName = "RelayChat (\(safeCaller.prefix(12))…)"
             update.hasVideo = hasVideo
-            callProvider.reportNewIncomingCall(with: uuid, update: update) { err in
+            callProvider.reportNewIncomingCall(with: uuid, update: update) { [weak self] err in
+                if err != nil, self?.activeCallUUID == uuid {
+                    self?.activeCallUUID = nil
+                    self?.activeCallId = nil
+                    self?.callIdByUUID.removeValue(forKey: uuid)
+                }
                 result(err == nil)
             }
 
@@ -460,6 +507,7 @@ final class RelayChatHostPlugin: NSObject,
                 callController.request(CXTransaction(action: end)) { _ in }
                 activeCallUUID = nil
                 activeCallId = nil
+                callIdByUUID.removeValue(forKey: uuid)
             }
             result(true)
 
@@ -471,22 +519,26 @@ final class RelayChatHostPlugin: NSObject,
     func providerDidReset(_ provider: CXProvider) {
         activeCallUUID = nil
         activeCallId = nil
+        callIdByUUID.removeAll()
     }
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
         try? AVAudioSession.sharedInstance().setActive(true)
+        let answeredId = callIdByUUID[action.callUUID] ?? activeCallId ?? "call"
         callEventSink?([
             "event": "answer",
-            "call_id": activeCallId ?? "call",
+            "call_id": answeredId,
         ])
         action.fulfill()
     }
 
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
-        let endedId = activeCallId ?? "call"
-        activeCallUUID = nil
-        activeCallId = nil
+        let endedId = callIdByUUID.removeValue(forKey: action.callUUID) ?? activeCallId ?? "call"
+        if activeCallUUID == action.callUUID {
+            activeCallUUID = nil
+            activeCallId = nil
+        }
         callEventSink?([
             "event": "end",
             "call_id": endedId,
@@ -495,9 +547,10 @@ final class RelayChatHostPlugin: NSObject,
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        let targetId = callIdByUUID[action.callUUID] ?? activeCallId ?? "call"
         callEventSink?([
             "event": "mute",
-            "call_id": activeCallId ?? "call",
+            "call_id": targetId,
             "muted": action.isMuted,
         ])
         action.fulfill()

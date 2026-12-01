@@ -109,6 +109,7 @@ void _eventPumpEntry(List<Object?> args) {
   }
 
   var afterSequence = 0;
+  var retryBackoffMs = 50;
   Future<void>(() async {
     while (running) {
       final req = jsonEncode({
@@ -123,6 +124,7 @@ void _eventPumpEntry(List<Object?> args) {
         final decoded = jsonDecode(raw);
         if (decoded is Map<String, dynamic>) {
           if (decoded['ok'] == true) {
+            retryBackoffMs = 50;
             final list = decoded['result'];
             if (list is List<dynamic> && list.isNotEmpty) {
               for (final item in list) {
@@ -136,11 +138,15 @@ void _eventPumpEntry(List<Object?> args) {
           } else if (decoded['error'] == 'session_closed') {
             break;
           } else {
-            await Future<void>.delayed(const Duration(milliseconds: 50));
+            await Future<void>.delayed(Duration(milliseconds: retryBackoffMs));
+            retryBackoffMs =
+                retryBackoffMs < 500 ? (retryBackoffMs * 2).clamp(50, 500) : 500;
           }
         }
       } catch (_) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await Future<void>.delayed(Duration(milliseconds: retryBackoffMs));
+        retryBackoffMs =
+            retryBackoffMs < 500 ? (retryBackoffMs * 2).clamp(50, 500) : 500;
       }
       // Yield briefly to allow 'stop' control messages on the isolate event loop.
       await Future<void>.delayed(Duration.zero);
@@ -149,17 +155,28 @@ void _eventPumpEntry(List<Object?> args) {
   });
 }
 
+String _sanitizeLibraryCandidate(String candidate) {
+  final trimmed = candidate.trim();
+  if (trimmed.isEmpty || RegExp(r'[\x00-\x1f\x7f]').hasMatch(trimmed)) {
+    throw const MessagingException(
+      MessagingFailure.nativeUnavailable,
+      'Invalid native library path',
+    );
+  }
+  return trimmed;
+}
+
 /// Resolves the best available `relaychat_nostr` shared library path across
 /// Linux, macOS, Windows, Android, and iOS.
 String resolveNativeLibraryPath({String? overridePath}) {
   if (overridePath != null && overridePath.trim().isNotEmpty) {
-    return overridePath.trim();
+    return _sanitizeLibraryCandidate(overridePath);
   }
   const envPath = String.fromEnvironment('RELAYCHAT_NATIVE_LIBRARY');
-  if (envPath.isNotEmpty) return envPath;
+  if (envPath.isNotEmpty) return _sanitizeLibraryCandidate(envPath);
   final runtimeEnv = Platform.environment['RELAYCHAT_NATIVE_LIBRARY'];
   if (runtimeEnv != null && runtimeEnv.trim().isNotEmpty) {
-    return runtimeEnv.trim();
+    return _sanitizeLibraryCandidate(runtimeEnv);
   }
 
   if (Platform.isIOS) return ':process:';
@@ -218,6 +235,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required Isolate eventIsolate,
     required SendPort eventStopPort,
     required ReceivePort eventReceivePort,
+    required ReceivePort eventExitPort,
   })  : _engineHandle = engineHandle,
         _commandIsolate = commandIsolate,
         _commandSendPort = commandSendPort,
@@ -228,11 +246,13 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         _realtimeExitPort = realtimeExitPort,
         _eventIsolate = eventIsolate,
         _eventStopPort = eventStopPort,
-        _eventReceivePort = eventReceivePort {
+        _eventReceivePort = eventReceivePort,
+        _eventExitPort = eventExitPort {
     _commandReplyPort.listen(_onWorkerReply);
     _commandExitPort.listen(_onWorkerExit);
     _realtimeExitPort.listen(_onWorkerExit);
     _eventReceivePort.listen(_onPumpEvent);
+    _eventExitPort.listen(_onEventPumpExit);
   }
 
   static const int _maxControlRequestBytes = 65536;
@@ -274,11 +294,18 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   final Isolate _eventIsolate;
   final SendPort _eventStopPort;
   final ReceivePort _eventReceivePort;
+  final ReceivePort _eventExitPort;
 
   final _eventsController = StreamController<BridgeEvent>.broadcast();
   final _pending = <int, Completer<String>>{};
   int _nextReqId = 1;
   Future<void>? _closing;
+
+  int _allocateReqId() {
+    final id = _nextReqId;
+    _nextReqId = _nextReqId >= 0x7ffffffe ? 1 : _nextReqId + 1;
+    return id;
+  }
 
   @override
   Stream<BridgeEvent> get events => _eventsController.stream;
@@ -299,6 +326,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     ReceivePort? cmdExitPort;
     ReceivePort? rtExitPort;
     ReceivePort? eventRecvPort;
+    ReceivePort? eventExitPort;
     ReceivePort? eventCtrlInit;
     StreamSubscription<Object?>? bootstrapSub;
     int? openedHandle;
@@ -398,6 +426,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
           await eventCtrlInit.first.timeout(commandTimeout) as SendPort;
       eventCtrlInit.close();
       eventCtrlInit = null;
+      eventExitPort = ReceivePort();
+      eventIsolate.addOnExitListener(eventExitPort.sendPort);
 
       return WorkerIsolateEngineGateway._(
         libraryPath: resolvedLib,
@@ -413,6 +443,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         eventIsolate: eventIsolate,
         eventStopPort: eventStopPort,
         eventReceivePort: eventRecvPort,
+        eventExitPort: eventExitPort,
       );
     } catch (_) {
       await bootstrapSub?.cancel();
@@ -427,6 +458,10 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       if (rtExitPort != null) {
         rtIsolate?.removeOnExitListener(rtExitPort.sendPort);
         rtExitPort.close();
+      }
+      if (eventExitPort != null) {
+        eventIsolate?.removeOnExitListener(eventExitPort.sendPort);
+        eventExitPort.close();
       }
       eventRecvPort?.close();
       eventCtrlInit?.close();
@@ -491,6 +526,21 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     } catch (_) {}
   }
 
+  void _onEventPumpExit(Object? _) {
+    if (_closing != null || _engineHandle == null || _eventsController.isClosed) {
+      return;
+    }
+    _eventsController.add(
+      const BridgeEvent(
+        accountId: '',
+        sessionGeneration: 0,
+        sequence: 0,
+        type: 'resyncRequired',
+        payload: {'reason': 'event_pump_exited'},
+      ),
+    );
+  }
+
   static Object? _unwrapEnvelope(String rawResponse) {
     final Object? decoded;
     try {
@@ -504,7 +554,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     if (decoded['ok'] != true) {
       final code = decoded['error']?.toString() ?? 'protocol_failure';
       final failure = switch (code) {
-        'invalid_request' => MessagingFailure.invalidRequest,
+        'invalid_request' || 'invalid_pin' || 'expired' =>
+          MessagingFailure.invalidRequest,
         'invalid_recipient' => MessagingFailure.invalidRecipient,
         'empty_message' => MessagingFailure.emptyMessage,
         'payload_too_large' => MessagingFailure.payloadTooLarge,
@@ -519,8 +570,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         'identity_changed' => MessagingFailure.identityChanged,
         'crypto_failure' => MessagingFailure.cryptoFailure,
         'unsupported_capability' => MessagingFailure.unsupportedCapability,
-        'resource_limit' => MessagingFailure.resourceLimit,
-        _ => MessagingFailure.protocolFailure,
+        'resource_limit' || 'rate_limited' => MessagingFailure.resourceLimit,
+        'internal_error' || _ => MessagingFailure.protocolFailure,
       };
       throw MessagingException(failure, 'Engine error: $code');
     }
@@ -557,10 +608,10 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     final maxBytes = _largePayloadCommands.contains(command)
         ? _maxMediaEngineRequestBytes
         : _maxControlRequestBytes;
-    if (utf8.encode(encoded).length > maxBytes) {
+    if (encoded.length * 3 > maxBytes && utf8.encode(encoded).length > maxBytes) {
       throw const MessagingException(MessagingFailure.payloadTooLarge);
     }
-    final reqId = _nextReqId++;
+    final reqId = _allocateReqId();
     final completer = Completer<String>();
     _pending[reqId] = completer;
     final targetPort = _realtimeCommands.contains(command)
@@ -1901,7 +1952,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     _engineHandle = null;
     if (handle != null) {
       try {
-        final reqId = _nextReqId++;
+        final reqId = _allocateReqId();
         final completer = Completer<String>();
         _pending[reqId] = completer;
         _commandSendPort.send([
@@ -1923,9 +1974,11 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     _pending.clear();
     _commandIsolate.removeOnExitListener(_commandExitPort.sendPort);
     _realtimeIsolate.removeOnExitListener(_realtimeExitPort.sendPort);
+    _eventIsolate.removeOnExitListener(_eventExitPort.sendPort);
     _commandReplyPort.close();
     _commandExitPort.close();
     _realtimeExitPort.close();
+    _eventExitPort.close();
     _eventReceivePort.close();
     await _eventsController.close();
     _eventIsolate.kill(priority: Isolate.immediate);

@@ -376,12 +376,18 @@ class _NearbyViewState extends State<NearbyView> {
                           onPressed: ctrl.busy
                               ? null
                               : () async {
+                                  final targetAccountId =
+                                      ctrl.activeAccount?.accountId;
                                   final raw = await showQrScannerOrPasteDialog(
                                     context: context,
                                     store: widget.store,
                                     title: '扫描对端近场二维码',
                                   );
-                                  if (raw != null && raw.isNotEmpty) {
+                                  if (mounted &&
+                                      raw != null &&
+                                      raw.isNotEmpty &&
+                                      ctrl.activeAccount?.accountId ==
+                                          targetAccountId) {
                                     await ctrl.verifyPeerMeshQr(raw);
                                   }
                                 },
@@ -396,7 +402,9 @@ class _NearbyViewState extends State<NearbyView> {
                                   final raw = _verifyQrInputCtrl.text.trim();
                                   if (raw.isEmpty) return;
                                   final peer = await ctrl.verifyPeerMeshQr(raw);
-                                  if (peer != null) _verifyQrInputCtrl.clear();
+                                  if (mounted && peer != null) {
+                                    _verifyQrInputCtrl.clear();
+                                  }
                                 },
                           child: const Text('校验并固定密钥'),
                         ),

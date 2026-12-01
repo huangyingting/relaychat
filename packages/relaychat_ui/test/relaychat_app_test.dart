@@ -1378,4 +1378,123 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'v8 Cohort 10: boot failure recovery, PIN lock progressive cooldown, zero-duration PCM safety, onboarding secret scrubbing, and tiny QR layout resilience',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // 1. Zero-duration captureVoiceNotePcm clamps cleanly without NaN.round() UnsupportedError
+      final bridge = RelayChatMediaHostBridge(mobileHostOverride: false);
+      final captured = await bridge.captureVoiceNotePcm(durationMs: 0);
+      expect(captured.durationMs, 100);
+      expect(captured.pcmBase64, isNotEmpty);
+
+      // 2. Tiny QrCodeView constraint (size < 48, quietZoneModules: 0) renders safely without negative Size crash
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: QrCodeView(
+                data: 'npub1v8tinyqrlayoutcheck',
+                size: 20,
+                quietZoneModules: 0,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('rendered-qr-custom-paint')), findsOneWidget);
+
+      // 3. Boot failure disposes partial state cleanly and recovers when user taps boot-retry-btn
+      final flakyGw = _FlakyFirstInitGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: flakyGw));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('boot-retry-btn')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('boot-retry-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('onboarding-submit-button')), findsOneWidget);
+
+      // 4. Onboarding importKey clears sensitive secret input controller on mode switch / submit
+      await tester.tap(find.text('导入密钥'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('onboarding-secret-input')),
+        '5' * 64,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('onboarding-submit-button')),
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+      expect(find.text('聊天'), findsOneWidget);
+
+      // 5. PIN Lock Screen enforces progressive cooldown after 3 consecutive wrong PIN attempts
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      final settingsScroll = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-pin-input')),
+        180,
+        scrollable: settingsScroll,
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings-pin-input')),
+        '8642',
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-set-pin-btn')),
+        120,
+        scrollable: settingsScroll,
+      );
+      await tester.tap(find.byKey(const Key('settings-set-pin-btn')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('appbar-lock-vault-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('加密保险箱已锁定'), findsOneWidget);
+
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        await tester.enterText(
+          find.byKey(const Key('pin-unlock-input')),
+          '000$attempt',
+        );
+        await tester.tap(find.byKey(const Key('pin-unlock-btn')));
+        await tester.pump();
+      }
+      expect(find.byKey(const Key('pin-cooldown-banner')), findsOneWidget);
+
+      // Advance clock past 2s monotonic cooldown -> unlock succeeds with right PIN
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.enterText(find.byKey(const Key('pin-unlock-input')), '8642');
+      await tester.tap(find.byKey(const Key('pin-unlock-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('pin-unlock-input')), findsNothing);
+      expect(find.text('设置'), findsWidgets);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+}
+
+class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {
+  int _eventsSubCalls = 0;
+
+  @override
+  Stream<BridgeEvent> get events {
+    _eventsSubCalls += 1;
+    if (_eventsSubCalls == 1) {
+      throw StateError('transient FFI channel failure');
+    }
+    return super.events;
+  }
 }

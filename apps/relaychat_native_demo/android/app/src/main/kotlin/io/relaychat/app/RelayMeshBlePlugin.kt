@@ -12,6 +12,8 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -60,13 +62,18 @@ class RelayMeshBlePlugin(private val context: Context) :
     private val clientGatts = ConcurrentHashMap<String, BluetoothGatt>()
     private val pendingCccdWrites = ConcurrentHashMap<String, ArrayDeque<BluetoothGattDescriptor>>()
     private val deviceRssiMap = ConcurrentHashMap<String, Int>()
+    private val sessionSalt = ByteArray(16).also { SecureRandom().nextBytes(it) }
     private var scanning = false
     private var advertising = false
 
     private fun peerSourceTag(address: String?): String {
         if (address.isNullOrEmpty()) return "ble-peer"
-        val masked = address.hashCode().toUInt().toString(16).padStart(8, '0')
-        return "ble-$masked"
+        val digest = MessageDigest.getInstance("SHA-256").apply {
+            update(sessionSalt)
+            update(address.toByteArray(Charsets.UTF_8))
+        }.digest()
+        val hex = digest.take(6).joinToString("") { "%02x".format(it) }
+        return "ble-$hex"
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
@@ -294,21 +301,34 @@ class RelayMeshBlePlugin(private val context: Context) :
 
     fun stopAll() {
         if (scanning) {
-            adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+            try {
+                adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+            } catch (_: Exception) {
+            }
             scanning = false
         }
         if (advertising) {
-            adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
+            try {
+                adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
+            } catch (_: Exception) {
+            }
             advertising = false
         }
         for (g in clientGatts.values) {
-            g.close()
+            try {
+                g.disconnect()
+                g.close()
+            } catch (_: Exception) {
+            }
         }
         clientGatts.clear()
         pendingCccdWrites.clear()
         deviceRssiMap.clear()
         connectedCentrals.clear()
-        gattServer?.close()
+        try {
+            gattServer?.close()
+        } catch (_: Exception) {
+        }
         gattServer = null
         txCharacteristic = null
         bitchatCharacteristic = null
@@ -363,11 +383,23 @@ class RelayMeshBlePlugin(private val context: Context) :
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                clientGatts.remove(gatt.device.address)
+                pendingCccdWrites.remove(gatt.device.address)
+                gatt.disconnect()
+                gatt.close()
+                return
+            }
             val notifyChars = listOfNotNull(
                 gatt.getService(SERVICE_UUID)?.getCharacteristic(TX_CHAR_UUID),
                 gatt.getService(BITCHAT_SERVICE_UUID)?.getCharacteristic(BITCHAT_CHAR_UUID)
             )
+            if (notifyChars.isEmpty()) {
+                clientGatts.remove(gatt.device.address)
+                gatt.disconnect()
+                gatt.close()
+                return
+            }
             val descriptors = ArrayDeque<BluetoothGattDescriptor>()
             for (ch in notifyChars) {
                 gatt.setCharacteristicNotification(ch, true)
@@ -422,9 +454,26 @@ class RelayMeshBlePlugin(private val context: Context) :
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                connectedCentrals.add(device)
+                if (connectedCentrals.size < 16) {
+                    connectedCentrals.add(device)
+                } else {
+                    gattServer?.cancelConnection(device)
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedCentrals.remove(device)
+            }
+        }
+
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            offset: Int,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            if (characteristic.uuid == BITCHAT_CHAR_UUID || characteristic.uuid == TX_CHAR_UUID) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, ByteArray(0))
+            } else {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_READ_NOT_PERMITTED, offset, null)
             }
         }
 
@@ -466,6 +515,18 @@ class RelayMeshBlePlugin(private val context: Context) :
             offset: Int,
             value: ByteArray?
         ) {
+            if (characteristic.uuid != RX_CHAR_UUID && characteristic.uuid != BITCHAT_CHAR_UUID) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(
+                        device,
+                        requestId,
+                        BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED,
+                        offset,
+                        null
+                    )
+                }
+                return
+            }
             if (offset != 0 || preparedWrite) {
                 if (responseNeeded) {
                     gattServer?.sendResponse(

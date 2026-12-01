@@ -23,4 +23,9 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 
+# ELF & stack hardening flags for Linux release desktop binary
+target_compile_options(${BINARY_NAME} PRIVATE -fstack-protector-strong)
+target_compile_definitions(${BINARY_NAME} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:_FORTIFY_SOURCE=2>")
+target_link_options(${BINARY_NAME} PRIVATE -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")

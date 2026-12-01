@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 pub const MAX_TEXT_BYTES: usize = 4096;
+pub const ONLINE_MAX_TEXT_BYTES: usize = 16_384;
 pub const MAX_EVENT_BYTES: usize = 262_144;
 const MAX_MESSAGES: usize = 1000;
 const MAX_SENDS: usize = 100;

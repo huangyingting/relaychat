@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'store.dart';
@@ -19,33 +21,92 @@ class RelayChatLockScreen extends StatefulWidget {
 
 class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
   final _pinCtrl = TextEditingController();
+  int _failedAttempts = 0;
+  int _cooldownRemainingSec = 0;
+  Timer? _cooldownTimer;
+  String? _trackedAccountId;
 
   @override
   void dispose() {
+    _cooldownTimer?.cancel();
     _pinCtrl.dispose();
     super.dispose();
   }
 
+  int _remainingCooldownSeconds() => _cooldownRemainingSec;
+
+  void _startCooldown(Duration duration) {
+    _cooldownTimer?.cancel();
+    _cooldownRemainingSec = duration.inSeconds.clamp(1, 30);
+    _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_cooldownRemainingSec > 0) {
+        _cooldownRemainingSec -= 1;
+      }
+      if (_cooldownRemainingSec <= 0) {
+        _cooldownRemainingSec = 0;
+        timer.cancel();
+      }
+      setState(() {});
+    });
+  }
+
   Future<void> _unlockWithPin() async {
+    if (_remainingCooldownSeconds() > 0) return;
+    final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
     final pin = _pinCtrl.text.trim();
-    if (pin.isEmpty) return;
+    if (targetAccountId == null || pin.isEmpty) return;
     _pinCtrl.clear();
-    await widget.store.controller.unlockCurrentAccount(pin);
+    await ctrl.unlockCurrentAccount(pin);
+    if (!mounted || ctrl.activeAccount?.accountId != targetAccountId) return;
+    if (ctrl.isAccountLocked) {
+      _failedAttempts += 1;
+      if (_failedAttempts >= 3) {
+        final shift = (_failedAttempts - 3).clamp(0, 4);
+        final seconds = (2 << shift).clamp(2, 30);
+        _startCooldown(Duration(seconds: seconds));
+      }
+      setState(() {});
+    } else {
+      _failedAttempts = 0;
+      _cooldownTimer?.cancel();
+      _cooldownRemainingSec = 0;
+    }
   }
 
   Future<void> _tryBiometricUnlock() async {
+    if (_remainingCooldownSeconds() > 0) return;
+    final targetAccountId =
+        widget.store.controller.activeAccount?.accountId ?? '';
+    if (targetAccountId.isEmpty) return;
     final pin = await widget.store.mediaBridge.authenticateBiometricPin(
-      accountId: widget.store.controller.activeAccount?.accountId ?? '',
+      accountId: targetAccountId,
     );
-    if (pin != null && pin.isNotEmpty) {
-      await widget.store.controller.unlockCurrentAccount(pin);
+    if (!mounted ||
+        pin == null ||
+        pin.isEmpty ||
+        widget.store.controller.activeAccount?.accountId != targetAccountId) {
+      return;
     }
+    await widget.store.controller.unlockCurrentAccount(pin);
   }
 
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
+    if (_trackedAccountId != acct?.accountId) {
+      _trackedAccountId = acct?.accountId;
+      _failedAttempts = 0;
+      _cooldownTimer?.cancel();
+      _cooldownRemainingSec = 0;
+      _pinCtrl.clear();
+    }
+    final cooldownSec = _remainingCooldownSeconds();
     final theme = Theme.of(context);
 
     return Scaffold(
@@ -110,7 +171,16 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     ),
                     const SizedBox(height: 16),
                   ],
-                  if (ctrl.errorMessage != null)
+                  if (cooldownSec > 0)
+                    Padding(
+                      key: const Key('pin-cooldown-banner'),
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Text(
+                        '多次输入错误，请等待 ${cooldownSec}s 后再试',
+                        style: TextStyle(color: theme.colorScheme.error),
+                      ),
+                    )
+                  else if (ctrl.errorMessage != null)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 12),
                       child: Text(
@@ -121,6 +191,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                   TextField(
                     key: const Key('pin-unlock-input'),
                     controller: _pinCtrl,
+                    enabled: cooldownSec == 0 && !ctrl.busy,
                     obscureText: true,
                     onSubmitted: (_) => _unlockWithPin(),
                     decoration: const InputDecoration(
@@ -135,15 +206,22 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                       Expanded(
                         child: FilledButton.icon(
                           key: const Key('pin-unlock-btn'),
-                          onPressed: ctrl.busy ? null : _unlockWithPin,
+                          onPressed:
+                              ctrl.busy || cooldownSec > 0 ? null : _unlockWithPin,
                           icon: const Icon(Icons.lock_open),
-                          label: const Text('解锁加密库'),
+                          label: Text(
+                            cooldownSec > 0
+                                ? '冷却中 (${cooldownSec}s)'
+                                : '解锁加密库',
+                          ),
                         ),
                       ),
                       const SizedBox(width: 8),
                       IconButton.outlined(
                         tooltip: '生物识别解锁 (FaceID / 指纹)',
-                        onPressed: ctrl.busy ? null : _tryBiometricUnlock,
+                        onPressed: ctrl.busy || cooldownSec > 0
+                            ? null
+                            : _tryBiometricUnlock,
                         icon: const Icon(Icons.fingerprint),
                       ),
                     ],

@@ -56,30 +56,33 @@ class RelayMeshBleHostBridge {
       await _control.invokeMethod<void>('startMesh', {'mode': mode});
       if (!_active) {
         _active = true;
-        _frameSub = _incomingFrames.receiveBroadcastStream().listen((event) {
-          final acct = controller.activeAccount;
-          if (acct == null || event is! Map) return;
-          final sourceTag = (event['source_tag'] ?? 'ble-peer').toString();
-          final rssi = event['rssi'];
-          if (rssi is num) {
-            if (_peerRssi.length >= 512 && !_peerRssi.containsKey(sourceTag)) {
-              _peerRssi.remove(_peerRssi.keys.first);
+        _frameSub = _incomingFrames.receiveBroadcastStream().listen(
+          (event) {
+            final acct = controller.activeAccount;
+            if (acct == null || event is! Map) return;
+            final sourceTag = (event['source_tag'] ?? 'ble-peer').toString();
+            final rssi = event['rssi'];
+            if (rssi is num) {
+              if (_peerRssi.length >= 512 && !_peerRssi.containsKey(sourceTag)) {
+                _peerRssi.remove(_peerRssi.keys.first);
+              }
+              _peerRssi[sourceTag] = rssi.toInt();
             }
-            _peerRssi[sourceTag] = rssi.toInt();
-          }
-          final frameB64 = (event['frame_b64'] ?? '').toString();
-          if (frameB64.isNotEmpty) {
-            unawaited(
-              controller.gateway
-                  .ingestGattFrame(
-                    accountId: acct.accountId,
-                    sourceTag: sourceTag,
-                    frameBase64: frameB64,
-                  )
-                  .catchError((Object _) {}),
-            );
-          }
-        });
+            final frameB64 = (event['frame_b64'] ?? '').toString();
+            if (frameB64.isNotEmpty) {
+              unawaited(
+                controller.gateway
+                    .ingestGattFrame(
+                      accountId: acct.accountId,
+                      sourceTag: sourceTag,
+                      frameBase64: frameB64,
+                    )
+                    .catchError((Object _) {}),
+              );
+            }
+          },
+          onError: (Object _) {},
+        );
         _outboundPump = Timer.periodic(const Duration(milliseconds: 120), (
           _,
         ) async {
@@ -102,6 +105,8 @@ class RelayMeshBleHostBridge {
       }
     } on MissingPluginException {
       // Running in widget tests or desktop targets without mobile BLE plugin.
+    } on PlatformException {
+      // Ignore transient BLE permission / adapter errors from mobile radio.
     }
   }
 
@@ -118,6 +123,8 @@ class RelayMeshBleHostBridge {
         await _control.invokeMethod<void>('stopMesh');
       } on MissingPluginException {
         // Ignore when host plugin is absent.
+      } on PlatformException {
+        // Ignore transient adapter errors while stopping radio.
       }
     } else {
       _active = false;
@@ -250,17 +257,20 @@ class RelayChatMediaHostBridge {
   Future<({String pcmBase64, int durationMs})> captureVoiceNotePcm({
     int durationMs = 1800,
   }) async {
+    final safeDurationMs = durationMs.clamp(100, 300000);
     if (_hasMobileHostPlugin) {
       try {
         final res = await _media.invokeMapMethod<String, dynamic>(
           'recordVoicePcm',
-          {'duration_ms': durationMs, 'sample_rate_hz': 16000},
+          {'duration_ms': safeDurationMs, 'sample_rate_hz': 16000},
         );
         final b64 = res?['pcm_base64'] as String?;
         if (b64 != null && b64.isNotEmpty) {
           return (
             pcmBase64: b64,
-            durationMs: (res?['duration_ms'] as num?)?.toInt() ?? durationMs,
+            durationMs:
+                ((res?['duration_ms'] as num?)?.toInt() ?? safeDurationMs)
+                    .clamp(100, 300000),
           );
         }
       } on MissingPluginException {
@@ -274,7 +284,7 @@ class RelayChatMediaHostBridge {
     // desktop/CI environments without physical microphones can still record
     // and test real encrypted WAV voice notes end-to-end.
     const sampleRate = 16000;
-    final sampleCount = (sampleRate * durationMs) ~/ 1000;
+    final sampleCount = max(1, (sampleRate * safeDurationMs) ~/ 1000);
     final bytes = ByteData(sampleCount * 2);
     for (var i = 0; i < sampleCount; i++) {
       final t = i / sampleRate;
@@ -286,14 +296,16 @@ class RelayChatMediaHostBridge {
     }
     return (
       pcmBase64: base64Encode(bytes.buffer.asUint8List()),
-      durationMs: durationMs,
+      durationMs: safeDurationMs,
     );
   }
 
   Future<void> playAudioFile(String filePath) async {
+    final trimmed = filePath.trim();
+    if (trimmed.isEmpty) return;
     if (_hasMobileHostPlugin) {
       try {
-        await _media.invokeMethod<void>('playAudio', {'path': filePath});
+        await _media.invokeMethod<void>('playAudio', {'path': trimmed});
         return;
       } on MissingPluginException {
         // Desktop fallback below.
@@ -304,12 +316,12 @@ class RelayChatMediaHostBridge {
     if (!kIsWeb &&
         !Platform.environment.containsKey('FLUTTER_TEST') &&
         Platform.isLinux &&
-        File(filePath).existsSync()) {
+        FileSystemEntity.typeSync(trimmed) == FileSystemEntityType.file) {
       _linuxAudioProcess?.kill();
       _linuxAudioProcess = null;
       for (final player in const ['paplay', 'aplay']) {
         try {
-          final proc = await Process.start(player, ['--', filePath]);
+          final proc = await Process.start(player, ['--', trimmed]);
           _linuxAudioProcess = proc;
           unawaited(
             proc.exitCode.then((_) {
@@ -526,8 +538,14 @@ class RelayChatStore extends ChangeNotifier {
     List<String> peerUdpAddrs = const [],
   }) async {
     await controller.configureMesh(mode: mode, peerUdpAddrs: peerUdpAddrs);
-    _lastSyncedBleMode = mode;
-    await bleBridge.syncWithMode(mode);
+    final effectiveMode =
+        (controller.activeAccount != null &&
+            !controller.isAccountLocked &&
+            controller.mesh.enabled)
+        ? controller.mesh.mode
+        : 'off';
+    _lastSyncedBleMode = effectiveMode;
+    await bleBridge.syncWithMode(effectiveMode);
   }
 
   @override

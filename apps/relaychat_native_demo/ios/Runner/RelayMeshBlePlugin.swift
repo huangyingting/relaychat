@@ -159,6 +159,11 @@ final class RelayMeshBlePlugin: NSObject,
         }
     }
 
+    func stopAll() {
+        desiredMode = "off"
+        stopRadio()
+    }
+
     private func stopRadio() {
         centralManager?.stopScan()
         for p in discoveredPeripherals.values {
@@ -218,9 +223,12 @@ final class RelayMeshBlePlugin: NSObject,
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
-            for p in peripherals {
+            for p in peripherals.prefix(8) {
                 p.delegate = self
                 discoveredPeripherals[p.identifier] = p
+                if p.state == .connected {
+                    p.discoverServices([Self.serviceUUID, Self.bitchatServiceUUID])
+                }
             }
         }
     }
@@ -245,6 +253,12 @@ final class RelayMeshBlePlugin: NSObject,
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         peripheral.discoverServices([Self.serviceUUID, Self.bitchatServiceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        rxCharacteristics.removeValue(forKey: peripheral.identifier)
+        lastRssi.removeValue(forKey: peripheral.identifier)
+        discoveredPeripherals.removeValue(forKey: peripheral.identifier)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
@@ -296,10 +310,37 @@ final class RelayMeshBlePlugin: NSObject,
         }
     }
 
-    func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {}
+    func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {
+        if let services = dict[CBPeripheralManagerRestoredStateServicesKey] as? [CBMutableService] {
+            for svc in services {
+                for ch in svc.characteristics ?? [] {
+                    if let mutableChar = ch as? CBMutableCharacteristic {
+                        if mutableChar.uuid == Self.txCharUUID {
+                            txCharacteristic = mutableChar
+                        } else if mutableChar.uuid == Self.bitchatCharUUID {
+                            bitchatCharacteristic = mutableChar
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        if request.characteristic.uuid == Self.bitchatCharUUID || request.characteristic.uuid == Self.txCharUUID {
+            request.value = Data()
+            peripheral.respond(to: request, withResult: .success)
+        } else {
+            peripheral.respond(to: request, withResult: .readNotPermitted)
+        }
+    }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         for req in requests {
+            guard req.characteristic.uuid == Self.rxCharUUID || req.characteristic.uuid == Self.bitchatCharUUID else {
+                peripheral.respond(to: req, withResult: .requestNotSupported)
+                continue
+            }
             guard req.offset == 0 else {
                 peripheral.respond(to: req, withResult: .invalidOffset)
                 continue

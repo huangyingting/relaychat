@@ -12,7 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,6 +88,9 @@ func ParseAndVerifyNostrEvent(authHeader string) (*NostrEvent, error) {
 	}
 	var ev NostrEvent
 	if err := json.Unmarshal(rawJSON, &ev); err != nil {
+		return nil, ErrUnauthorized
+	}
+	if ev.Kind < 0 || ev.Kind > 65535 || ev.CreatedAt <= 0 || len(ev.Content) > 4096 {
 		return nil, ErrUnauthorized
 	}
 	if len(ev.Tags) > MaxEventTags {
@@ -230,8 +233,8 @@ func VerifyBUD11(authHeader, expectedAction, expectedOrigin, expectedSHA256 stri
 	if dup || !ok {
 		return nil, ErrUnauthorized
 	}
-	var expUnix int64
-	if _, err := fmt.Sscanf(expStr, "%d", &expUnix); err != nil || expUnix <= now.Unix() || expUnix > now.Unix()+86400 {
+	expUnix, err := strconv.ParseInt(strings.TrimSpace(expStr), 10, 64)
+	if err != nil || expUnix <= now.Unix() || expUnix > now.Unix()+86400 {
 		return nil, ErrUnauthorized
 	}
 	srv, srvPresent, srvDup := uniqueTagValue(ev.Tags, "server")
@@ -296,11 +299,15 @@ func VerifyDeviceProofJWS(
 	expectedNostrPubHex string,
 	now time.Time,
 ) error {
+	trimmedJWS := strings.TrimSpace(jwsCompact)
+	if len(trimmedJWS) == 0 || len(trimmedJWS) > 4096 {
+		return ErrInvalidProof
+	}
 	pubKey, err := DecodeEd25519PublicKey(expectedPubB64)
 	if err != nil {
 		return err
 	}
-	parts := strings.Split(strings.TrimSpace(jwsCompact), ".")
+	parts := strings.Split(trimmedJWS, ".")
 	if len(parts) != 3 {
 		return ErrInvalidProof
 	}
@@ -330,7 +337,7 @@ func VerifyDeviceProofJWS(
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return ErrInvalidProof
 	}
-	if claims.ChallengeID != expectedChallengeID {
+	if claims.ChallengeID != expectedChallengeID || len(claims.Nonce) < 16 || len(claims.Nonce) > 256 {
 		return ErrInvalidProof
 	}
 	nonceSum := sha256.Sum256([]byte(claims.Nonce))
@@ -397,8 +404,15 @@ func OpenGCM(key [32]byte, aad, blob []byte) ([]byte, error) {
 // MintLiveKitJWT issues a short-lived (<=60s) scoped LiveKit HS256 JWT.
 // Media encryption keys NEVER enter this token or service.
 func MintLiveKitJWT(apiKey, apiSecret, roomID, participantID string, ttlSeconds int, now time.Time) (string, error) {
+	if strings.TrimSpace(apiKey) == "" || len(apiSecret) < 16 || strings.TrimSpace(roomID) == "" || strings.TrimSpace(participantID) == "" {
+		return "", errors.New("invalid LiveKit JWT parameters")
+	}
 	if ttlSeconds < 1 || ttlSeconds > 60 {
 		ttlSeconds = 60
+	}
+	jti, _, err := RandomTokenBase64URL(16)
+	if err != nil {
+		return "", err
 	}
 	hdrJSON, err := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
 	if err != nil {
@@ -407,6 +421,7 @@ func MintLiveKitJWT(apiKey, apiSecret, roomID, participantID string, ttlSeconds 
 	claims := map[string]any{
 		"iss": apiKey,
 		"sub": participantID,
+		"jti": jti,
 		"iat": now.Unix(),
 		"nbf": now.Unix(),
 		"exp": now.Add(time.Duration(ttlSeconds) * time.Second).Unix(),
@@ -431,8 +446,15 @@ func MintLiveKitJWT(apiKey, apiSecret, roomID, participantID string, ttlSeconds 
 // MintLiveKitAdminJWT issues a short-lived (<=60s) server-side LiveKit RoomService HS256 JWT
 // scoped exclusively to room administration (RemoveParticipant / DeleteRoom) for a single room.
 func MintLiveKitAdminJWT(apiKey, apiSecret, roomID string, ttlSeconds int, now time.Time) (string, error) {
+	if strings.TrimSpace(apiKey) == "" || len(apiSecret) < 16 || strings.TrimSpace(roomID) == "" {
+		return "", errors.New("invalid LiveKit admin JWT parameters")
+	}
 	if ttlSeconds < 1 || ttlSeconds > 60 {
 		ttlSeconds = 30
+	}
+	jti, _, err := RandomTokenBase64URL(16)
+	if err != nil {
+		return "", err
 	}
 	hdrJSON, err := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
 	if err != nil {
@@ -440,6 +462,7 @@ func MintLiveKitAdminJWT(apiKey, apiSecret, roomID string, ttlSeconds int, now t
 	}
 	claims := map[string]any{
 		"iss": apiKey,
+		"jti": jti,
 		"iat": now.Unix(),
 		"nbf": now.Unix(),
 		"exp": now.Add(time.Duration(ttlSeconds) * time.Second).Unix(),

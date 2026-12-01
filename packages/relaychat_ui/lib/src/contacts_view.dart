@@ -28,6 +28,8 @@ class _ContactsViewState extends State<ContactsView> {
   }
 
   Future<void> _openAddContactDialog() async {
+    final targetAccountId = widget.store.controller.activeAccount?.accountId;
+    if (targetAccountId == null) return;
     var plane = (widget.store.controller.activeAccount?.isNostr ?? false)
         ? 'nostr'
         : 'relaymesh';
@@ -105,7 +107,10 @@ class _ContactsViewState extends State<ContactsView> {
     idCtrl.dispose();
     nameCtrl.dispose();
 
-    if (ok == true && extId.isNotEmpty) {
+    if (ok == true &&
+        extId.isNotEmpty &&
+        mounted &&
+        widget.store.controller.activeAccount?.accountId == targetAccountId) {
       await widget.store.controller.addOrUpdateContact(
         plane: plane,
         externalId: extId,

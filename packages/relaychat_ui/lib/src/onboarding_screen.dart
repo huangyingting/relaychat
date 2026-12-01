@@ -89,8 +89,18 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     }
   }
 
+  void _clearSensitiveFields() {
+    _secretInputCtrl.clear();
+    _nip49PassCtrl.clear();
+    _bunkerUriCtrl.clear();
+    _pairTokenCtrl.clear();
+    _backupBundleCtrl.clear();
+    _backupPassCtrl.clear();
+  }
+
   Future<void> _submit() async {
     final ctrl = widget.store.controller;
+    final prevAccountId = ctrl.activeAccount?.accountId;
     switch (_mode) {
       case _OnboardingMode.createNostr:
         await ctrl.createNostrAccount(
@@ -98,32 +108,48 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           endpoints: _buildEndpoints(),
         );
       case _OnboardingMode.importKey:
+        final secret = _secretInputCtrl.text.trim();
+        if (secret.isEmpty) return;
         await ctrl.importNostrAccount(
-          secretInput: _secretInputCtrl.text,
+          secretInput: secret,
           password: _nip49PassCtrl.text.isEmpty ? null : _nip49PassCtrl.text,
           displayName: _nameCtrl.text,
           endpoints: _buildEndpoints(),
         );
       case _OnboardingMode.nip46Bunker:
+        final bunkerUri = _bunkerUriCtrl.text.trim();
+        if (bunkerUri.isEmpty) return;
         await ctrl.connectNip46Bunker(
-          bunkerUri: _bunkerUriCtrl.text.trim(),
+          bunkerUri: bunkerUri,
           displayName: _nameCtrl.text,
           endpoints: _buildEndpoints(),
         );
       case _OnboardingMode.localMesh:
         await ctrl.createLocalMeshAccount(displayName: _nameCtrl.text);
       case _OnboardingMode.pairDevice:
-        await ctrl.acceptMlsDevicePairing(_pairTokenCtrl.text.trim());
+        final pairToken = _pairTokenCtrl.text.trim();
+        if (pairToken.isEmpty) return;
+        await ctrl.acceptMlsDevicePairing(pairToken);
       case _OnboardingMode.restoreBackup:
+        final bundle = _backupBundleCtrl.text.trim();
+        if (bundle.isEmpty || _backupPassCtrl.text.isEmpty) return;
         await ctrl.restoreBackup(
           passphrase: _backupPassCtrl.text,
-          encryptedBundle: _backupBundleCtrl.text,
+          encryptedBundle: bundle,
         );
     }
-    if (mounted &&
+    if (!mounted) return;
+    final succeeded =
+        ctrl.errorMessage == null &&
         ctrl.activeAccount != null &&
-        widget.onCancelAddAccount != null) {
-      widget.onCancelAddAccount!();
+        (prevAccountId == null ||
+            ctrl.activeAccount?.accountId != prevAccountId ||
+            _mode == _OnboardingMode.pairDevice);
+    if (succeeded) {
+      _clearSensitiveFields();
+      if (widget.onCancelAddAccount != null) {
+        widget.onCancelAddAccount!();
+      }
     }
   }
 
@@ -216,7 +242,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     ),
                   ],
                   selected: {_mode},
-                  onSelectionChanged: (s) => setState(() => _mode = s.first),
+                  onSelectionChanged: (s) {
+                    if (s.first != _mode) {
+                      _clearSensitiveFields();
+                      setState(() => _mode = s.first);
+                    }
+                  },
                 ),
               ),
               const SizedBox(height: 24),

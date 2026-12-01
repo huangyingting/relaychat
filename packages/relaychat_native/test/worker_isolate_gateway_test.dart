@@ -445,5 +445,27 @@ void main() {
         ),
       ),
     );
+
+    // 9. v8 Cohort 09 FFI: control-char libraryPath rejection + oversized accountId invalidArgument mapping
+    expect(
+      () => resolveNativeLibraryPath(overridePath: '/tmp/bad\u0000lib.so'),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'nul path failure',
+          MessagingFailure.nativeUnavailable,
+        ),
+      ),
+    );
+    await expectLater(
+      gw1.lockAccount('z' * 129),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'oversized account_id failure',
+          MessagingFailure.invalidRequest,
+        ),
+      ),
+    );
   });
 }

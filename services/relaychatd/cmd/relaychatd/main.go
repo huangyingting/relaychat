@@ -91,25 +91,28 @@ func main() {
 
 	var masterKey [32]byte
 	if trimmedSeed := strings.TrimSpace(*masterSeed); trimmedSeed != "" {
+		if len(trimmedSeed) < 32 {
+			log.Printf("WARN: RELAYCHATD_MASTER_KEY seed is shorter than 32 bytes (%d bytes); use at least 32 high-entropy bytes in production", len(trimmedSeed))
+		}
 		masterKey = sha256.Sum256([]byte(trimmedSeed))
 	} else {
 		log.Printf("WARN: RELAYCHATD_MASTER_KEY not set; server will generate a fresh ephemeral CSPRNG master key")
 	}
 
 	srv, err := server.New(store, server.Config{
-		PublicBaseURL:         *publicURL,
-		SFUURL:                *sfuURL,
-		LiveKitAPIURL:         *lkAPIURL,
-		LiveKitAPIKey:         *lkKey,
-		LiveKitSecret:         *lkSecret,
-		FCMEndpoint:           *fcmURL,
-		FCMBearerToken:        *fcmToken,
-		APNsEndpoint:          *apnsURL,
-		APNsAuthToken:         *apnsToken,
-		APNsTopic:             *apnsTopic,
-		AtRestMasterKey:       masterKey,
-		BlobDir:               *blobDir,
-		BootstrapRelays:       rels,
+		PublicBaseURL:             *publicURL,
+		SFUURL:                    *sfuURL,
+		LiveKitAPIURL:             *lkAPIURL,
+		LiveKitAPIKey:             *lkKey,
+		LiveKitSecret:             *lkSecret,
+		FCMEndpoint:               *fcmURL,
+		FCMBearerToken:            *fcmToken,
+		APNsEndpoint:              *apnsURL,
+		APNsAuthToken:             *apnsToken,
+		APNsTopic:                 *apnsTopic,
+		AtRestMasterKey:           masterKey,
+		BlobDir:                   *blobDir,
+		BootstrapRelays:           rels,
 		RateLimitRPS:              *rlRPS,
 		RateLimitBurst:            *rlBurst,
 		TrustForwardedHeaders:     *trustProxy,
@@ -125,6 +128,7 @@ func main() {
 	}
 	httpServer := &http.Server{
 		Handler:           srv,
+		MaxHeaderBytes:    64 << 10,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -163,5 +167,7 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = httpServer.Shutdown(ctx)
+	if err := httpServer.Shutdown(ctx); err != nil {
+		log.Printf("graceful shutdown error: %v", err)
+	}
 }

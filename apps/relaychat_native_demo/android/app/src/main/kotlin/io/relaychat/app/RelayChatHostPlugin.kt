@@ -29,6 +29,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.security.KeyStore
 import java.util.concurrent.Executors
 import javax.crypto.Cipher
@@ -98,6 +99,12 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     result.error("io_error", "Unable to create no-backup vault directory", null)
                     return
                 }
+                dir.setReadable(false, false)
+                dir.setReadable(true, true)
+                dir.setWritable(false, false)
+                dir.setWritable(true, true)
+                dir.setExecutable(false, false)
+                dir.setExecutable(true, true)
                 result.success(dir.absolutePath)
             }
             "pickFile" -> {
@@ -118,15 +125,39 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 captureAudioRecordPcm(durationMs, sampleRate, result)
             }
             "playAudio" -> {
-                val path = call.argument<String>("path")
-                if (path.isNullOrEmpty() || !File(path).exists()) {
+                val path = call.argument<String>("path")?.trim()
+                if (path.isNullOrEmpty() || path.contains("..")) {
+                    result.error("invalid_argument", "Invalid audio file path", null)
+                    return
+                }
+                val targetFile = File(path)
+                if (!targetFile.exists() || !targetFile.isFile || Files.isSymbolicLink(targetFile.toPath())) {
                     result.error("not_found", "Audio file missing", null)
+                    return
+                }
+                val allowedRoots = listOf(
+                    activity.applicationContext.noBackupFilesDir.canonicalFile,
+                    activity.applicationContext.filesDir.canonicalFile,
+                    activity.applicationContext.cacheDir.canonicalFile
+                )
+                val canonTarget = targetFile.canonicalFile
+                if (allowedRoots.none { root -> canonTarget.path.startsWith(root.path + File.separator) }) {
+                    result.error("forbidden", "Audio path outside app sandbox", null)
                     return
                 }
                 try {
                     mediaPlayer?.release()
                     mediaPlayer = MediaPlayer().apply {
-                        setDataSource(path)
+                        setOnCompletionListener { mp ->
+                            mp.release()
+                            if (mediaPlayer === mp) mediaPlayer = null
+                        }
+                        setOnErrorListener { mp, _, _ ->
+                            mp.release()
+                            if (mediaPlayer === mp) mediaPlayer = null
+                            true
+                        }
+                        setDataSource(canonTarget.absolutePath)
                         prepare()
                         start()
                     }
@@ -219,15 +250,29 @@ class RelayChatHostPlugin(private val activity: Activity) {
         activity.startActivityForResult(intent, REQ_SCAN_QR)
     }
 
+    private fun isValidAccountKey(accountId: String?): Boolean {
+        return !accountId.isNullOrBlank() &&
+            accountId.length <= 128 &&
+            accountId.none { it.isISOControl() }
+    }
+
     private fun onBiometricCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "savePin" -> {
-                val accountId = call.argument<String>("account_id") ?: return result.success(false)
-                val pin = call.argument<String>("pin") ?: return result.success(false)
-                result.success(encryptPinToPrefs(accountId, pin))
+                val accountId = call.argument<String>("account_id")?.trim()
+                val pin = call.argument<String>("pin")
+                if (!isValidAccountKey(accountId) || pin.isNullOrEmpty() || pin.length > 256) {
+                    result.success(false)
+                    return
+                }
+                result.success(encryptPinToPrefs(accountId!!, pin))
             }
             "clearPin" -> {
-                val accountId = call.argument<String>("account_id") ?: return result.success(false)
+                val accountId = call.argument<String>("account_id")?.trim()
+                if (!isValidAccountKey(accountId)) {
+                    result.success(false)
+                    return
+                }
                 activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                     .edit()
                     .remove("pin_$accountId")
@@ -248,7 +293,11 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     result.error("busy", "Biometric prompt already active", null)
                     return
                 }
-                val accountId = call.argument<String>("account_id") ?: return result.success(null)
+                val accountId = call.argument<String>("account_id")?.trim()
+                if (!isValidAccountKey(accountId)) {
+                    result.success(null)
+                    return
+                }
                 val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                 if (km == null || !km.isDeviceSecure) {
                     // Never release stored vault PIN without active OS lockscreen/biometric verification.
@@ -327,10 +376,14 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 CALL_NOTIF_CHANNEL,
                 "RelayChat 端到端加密通话",
                 NotificationManager.IMPORTANCE_HIGH
-            )
+            ).apply {
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
+            }
             nm.createNotificationChannel(ch)
             val notif = android.app.Notification.Builder(activity, CALL_NOTIF_CHANNEL)
                 .setSmallIcon(android.R.drawable.sym_action_call)
+                .setCategory(android.app.Notification.CATEGORY_CALL)
+                .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
                 .setContentTitle(if (video) "RelayChat 加密视频来电" else "RelayChat 加密语音来电")
                 .setContentText("来自 ${caller.take(16)}…")
                 .setOngoing(true)
@@ -355,7 +408,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val cb = pendingScanResult ?: return false
                 pendingScanResult = null
                 val contents = if (resultCode == Activity.RESULT_OK) {
-                    data?.getStringExtra("SCAN_RESULT")
+                    data?.getStringExtra("SCAN_RESULT")?.take(4096)
                 } else null
                 cb.success(contents)
                 return true
@@ -453,9 +506,11 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
     private fun encryptPinToPrefs(accountId: String, pin: String): Boolean {
         val plainBytes = pin.toByteArray(Charsets.UTF_8)
+        val aadBytes = ("relaychat-pin-v1:" + accountId).toByteArray(Charsets.UTF_8)
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateVaultSecretKey())
+            cipher.updateAAD(aadBytes)
             val ct = cipher.doFinal(plainBytes)
             val combined = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
                 Base64.encodeToString(ct, Base64.NO_WRAP)
@@ -473,6 +528,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
     private fun decryptPinFromPrefs(accountId: String): String? {
         var plainBytes: ByteArray? = null
+        val aadBytes = ("relaychat-pin-v1:" + accountId).toByteArray(Charsets.UTF_8)
         return try {
             val raw = activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                 .getString("pin_$accountId", null) ?: return null
@@ -480,8 +536,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
             if (parts.size != 2) return null
             val iv = Base64.decode(parts[0], Base64.NO_WRAP)
             val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+            if (iv.size != 12 || ct.size < 17 || ct.size > 1024) return null
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateVaultSecretKey(), GCMParameterSpec(128, iv))
+            cipher.updateAAD(aadBytes)
             plainBytes = cipher.doFinal(ct)
             String(plainBytes, Charsets.UTF_8)
         } catch (_: Exception) {

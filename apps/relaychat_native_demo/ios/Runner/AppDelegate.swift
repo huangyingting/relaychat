@@ -25,9 +25,13 @@ import UIKit
 
     override func applicationWillResignActive(_ application: UIApplication) {
         if (hostPlugin?.screenPrivacyEnabled ?? true), privacyBlurView == nil, let win = window {
-            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
             blur.frame = win.bounds
             blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            let opaqueBacking = UIView(frame: blur.bounds)
+            opaqueBacking.backgroundColor = .systemBackground
+            opaqueBacking.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            blur.contentView.addSubview(opaqueBacking)
             win.addSubview(blur)
             privacyBlurView = blur
         }
@@ -38,5 +42,10 @@ import UIKit
         privacyBlurView?.removeFromSuperview()
         privacyBlurView = nil
         super.applicationDidBecomeActive(application)
+    }
+
+    override func applicationWillTerminate(_ application: UIApplication) {
+        blePlugin?.stopAll()
+        super.applicationWillTerminate(application)
     }
 }

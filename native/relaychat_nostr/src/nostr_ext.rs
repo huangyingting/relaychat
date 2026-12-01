@@ -281,8 +281,21 @@ impl AccountNostrSigner {
             return Err(EngineError::InvalidRequest);
         }
         let mut seen_exp = false;
+        let mut has_p_tag = false;
+        let mut addressed_to_me = false;
         for t in rumor.tags.iter() {
             let s = t.as_slice();
+            if s.iter().any(|part| part.len() > 4096) {
+                return Err(EngineError::PayloadTooLarge);
+            }
+            if s.first().map(String::as_str) == Some("p")
+                && let Some(pk_str) = s.get(1)
+            {
+                has_p_tag = true;
+                if PublicKey::from_hex(pk_str.trim()).is_ok_and(|pk| pk.to_hex() == my_pk_hex) {
+                    addressed_to_me = true;
+                }
+            }
             if s.first().map(String::as_str) == Some("expiration") {
                 if seen_exp || s.len() != 2 || !s[1].parse::<u64>().is_ok_and(|exp| exp > now_secs)
                 {
@@ -290,6 +303,9 @@ impl AccountNostrSigner {
                 }
                 seen_exp = true;
             }
+        }
+        if rumor.pubkey != self.public_key() && has_p_tag && !addressed_to_me {
+            return Err(EngineError::InvalidRecipient);
         }
         let _ = rumor.id();
         rumor.verify_id().map_err(|_| EngineError::CryptoFailure)?;
@@ -313,12 +329,53 @@ struct Nip46RpcResponse {
     error: Option<String>,
 }
 
+fn sanitize_profile_field(input: &Option<String>, max_chars: usize) -> Option<String> {
+    let raw = input.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub fn sanitize_profile_metadata(
+    meta: &ProfileMetadataDto,
+) -> Result<ProfileMetadataDto, EngineError> {
+    let picture = match sanitize_profile_field(&meta.picture, 1024) {
+        Some(u) => {
+            let parsed = Url::parse(&u).map_err(|_| EngineError::InvalidRequest)?;
+            if !matches!(parsed.scheme(), "https" | "http")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(EngineError::InvalidRequest);
+            }
+            Some(u)
+        }
+        None => None,
+    };
+    Ok(ProfileMetadataDto {
+        name: sanitize_profile_field(&meta.name, 128),
+        display_name: sanitize_profile_field(&meta.display_name, 128),
+        about: sanitize_profile_field(&meta.about, 2048),
+        picture,
+        nip05: sanitize_profile_field(&meta.nip05, 256),
+        lud16: sanitize_profile_field(&meta.lud16, 256),
+    })
+}
+
 /// Builds a signed NIP-00 `kind 0` metadata event.
 pub fn build_kind0_metadata_event(
     keys: &Keys,
     meta: &ProfileMetadataDto,
 ) -> Result<Event, EngineError> {
-    let json_content = serde_json::to_string(meta).map_err(|_| EngineError::InvalidRequest)?;
+    let clean = sanitize_profile_metadata(meta)?;
+    let json_content = serde_json::to_string(&clean).map_err(|_| EngineError::InvalidRequest)?;
     EventBuilder::new(Kind::Metadata, json_content)
         .finalize(keys)
         .map_err(|_| EngineError::CryptoFailure)
@@ -326,11 +383,23 @@ pub fn build_kind0_metadata_event(
 
 /// Parses a `kind 0` metadata event into `ProfileMetadataDto`.
 pub fn parse_kind0_metadata_event(event: &Event) -> Result<ProfileMetadataDto, EngineError> {
-    if event.kind != Kind::Metadata {
+    if event.kind != Kind::Metadata || event.content.len() > 32_768 {
         return Err(EngineError::InvalidRequest);
     }
     event.verify().map_err(|_| EngineError::CryptoFailure)?;
-    serde_json::from_str(&event.content).map_err(|_| EngineError::InvalidRequest)
+    let raw: ProfileMetadataDto =
+        serde_json::from_str(&event.content).map_err(|_| EngineError::InvalidRequest)?;
+    Ok(ProfileMetadataDto {
+        name: sanitize_profile_field(&raw.name, 128),
+        display_name: sanitize_profile_field(&raw.display_name, 128),
+        about: sanitize_profile_field(&raw.about, 2048),
+        picture: sanitize_profile_field(&raw.picture, 1024).filter(|u| {
+            Url::parse(u)
+                .is_ok_and(|p| matches!(p.scheme(), "https" | "http") && p.username().is_empty())
+        }),
+        nip05: sanitize_profile_field(&raw.nip05, 256),
+        lud16: sanitize_profile_field(&raw.lud16, 256),
+    })
 }
 
 /// Builds a signed NIP-02 `kind 3` contact list event.
@@ -338,17 +407,47 @@ pub fn build_kind3_contacts_event(
     keys: &Keys,
     contacts: &[ContactEntryDto],
 ) -> Result<Event, EngineError> {
+    if contacts.len() > 4096 {
+        return Err(EngineError::ResourceLimit);
+    }
+    let mut seen_pks = std::collections::HashSet::with_capacity(contacts.len());
     let mut tags = Vec::with_capacity(contacts.len());
     for c in contacts {
         let pk = PublicKey::from_hex(c.pubkey.trim())
             .or_else(|_| PublicKey::from_bech32(c.pubkey.trim()))
             .map_err(|_| EngineError::InvalidRecipient)?;
-        let mut raw = vec!["p".to_owned(), pk.to_hex()];
-        if c.relay_url.is_some() || c.petname.is_some() {
-            raw.push(c.relay_url.clone().unwrap_or_default());
+        let pk_hex = pk.to_hex();
+        if !seen_pks.insert(pk_hex.clone()) {
+            continue;
         }
-        if let Some(ref pet) = c.petname {
-            raw.push(pet.clone());
+        let clean_relay = c
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                if is_valid_nostr_relay_url(r) {
+                    Ok(r.to_owned())
+                } else {
+                    Err(EngineError::InvalidRelay)
+                }
+            })
+            .transpose()?;
+        let clean_petname = c.petname.as_deref().and_then(|p| {
+            let s: String = p
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(128)
+                .collect();
+            (!s.is_empty()).then_some(s)
+        });
+        let mut raw = vec!["p".to_owned(), pk_hex];
+        if clean_relay.is_some() || clean_petname.is_some() {
+            raw.push(clean_relay.unwrap_or_default());
+        }
+        if let Some(pet) = clean_petname {
+            raw.push(pet);
         }
         tags.push(Tag::parse(raw).map_err(|_| EngineError::InvalidRequest)?);
     }
@@ -363,17 +462,34 @@ pub fn parse_kind3_contacts_event(event: &Event) -> Vec<ContactEntryDto> {
     if event.kind != Kind::ContactList || event.verify().is_err() {
         return Vec::new();
     }
+    let mut seen_pks = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for tag in event.tags.iter() {
+    for tag in event.tags.iter().take(4096) {
         let slice = tag.as_slice();
         if slice.first().map(String::as_str) == Some("p")
-            && let Some(pk) = slice.get(1)
-            && PublicKey::from_hex(pk).is_ok()
+            && let Some(pk_raw) = slice.get(1)
+            && let Ok(pk) = PublicKey::from_hex(pk_raw.trim())
         {
-            let relay_url = slice.get(2).filter(|s| !s.is_empty()).cloned();
-            let petname = slice.get(3).filter(|s| !s.is_empty()).cloned();
+            let pk_hex = pk.to_hex();
+            if !seen_pks.insert(pk_hex.clone()) {
+                continue;
+            }
+            let relay_url = slice
+                .get(2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && is_valid_nostr_relay_url(s))
+                .map(str::to_owned);
+            let petname = slice.get(3).and_then(|s| {
+                let clean: String = s
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect();
+                (!clean.is_empty()).then_some(clean)
+            });
             out.push(ContactEntryDto {
-                pubkey: pk.clone(),
+                pubkey: pk_hex,
                 relay_url,
                 petname,
             });
@@ -382,8 +498,28 @@ pub fn parse_kind3_contacts_event(event: &Event) -> Vec<ContactEntryDto> {
     out
 }
 
+pub fn normalize_nostr_relay_url(input: &str) -> Option<String> {
+    if !is_valid_nostr_relay_url(input) {
+        return None;
+    }
+    let trimmed = input.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    let mut out = parsed.to_string();
+    if !trimmed.ends_with('/')
+        && parsed.path() == "/"
+        && parsed.query().is_none()
+        && out.ends_with('/')
+    {
+        out.pop();
+    }
+    Some(out)
+}
+
 pub fn is_valid_nostr_relay_url(input: &str) -> bool {
     let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return false;
+    }
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
@@ -395,12 +531,48 @@ pub fn is_valid_nostr_relay_url(input: &str) -> bool {
         return false;
     }
     let loopback = match parsed.host() {
-        Some(::url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(::url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(::url::Host::Ipv4(ip)) => {
+            if !ip.is_loopback() && is_ssrf_blocked_ip(std::net::IpAddr::V4(ip), false) {
+                return false;
+            }
+            ip.is_loopback()
+        }
+        Some(::url::Host::Ipv6(ip)) => {
+            if !ip.is_loopback() && is_ssrf_blocked_ip(std::net::IpAddr::V6(ip), false) {
+                return false;
+            }
+            ip.is_loopback()
+        }
         Some(::url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
         None => false,
     };
     parsed.scheme() == "wss" || (parsed.scheme() == "ws" && loopback)
+}
+
+pub fn normalize_and_dedup_nip65_entries(
+    entries: &[RelayPolicyEntryDto],
+) -> Result<Vec<RelayPolicyEntryDto>, EngineError> {
+    if entries.len() > 64 {
+        return Err(EngineError::ResourceLimit);
+    }
+    let mut merged: Vec<RelayPolicyEntryDto> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let norm = normalize_nostr_relay_url(&entry.url).ok_or(EngineError::InvalidRelay)?;
+        if !entry.read && !entry.write {
+            continue;
+        }
+        if let Some(existing) = merged.iter_mut().find(|e| e.url == norm) {
+            existing.read |= entry.read;
+            existing.write |= entry.write;
+        } else {
+            merged.push(RelayPolicyEntryDto {
+                url: norm,
+                read: entry.read,
+                write: entry.write,
+            });
+        }
+    }
+    Ok(merged)
 }
 
 /// Builds a signed NIP-65 `kind 10002` relay list metadata event (`["r", url, "read"|"write"]`).
@@ -408,19 +580,13 @@ pub fn build_kind10002_relay_list_event(
     keys: &Keys,
     entries: &[RelayPolicyEntryDto],
 ) -> Result<Event, EngineError> {
-    let mut tags = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let u = entry.url.trim();
-        if !is_valid_nostr_relay_url(u) {
-            return Err(EngineError::InvalidRelay);
-        }
-        if !entry.read && !entry.write {
-            continue;
-        }
+    let deduped = normalize_and_dedup_nip65_entries(entries)?;
+    let mut tags = Vec::with_capacity(deduped.len());
+    for entry in deduped {
         let raw = match (entry.read, entry.write) {
-            (true, true) => vec!["r".to_owned(), u.to_owned()],
-            (true, false) => vec!["r".to_owned(), u.to_owned(), "read".to_owned()],
-            (false, true) => vec!["r".to_owned(), u.to_owned(), "write".to_owned()],
+            (true, true) => vec!["r".to_owned(), entry.url],
+            (true, false) => vec!["r".to_owned(), entry.url, "read".to_owned()],
+            (false, true) => vec!["r".to_owned(), entry.url, "write".to_owned()],
             (false, false) => continue,
         };
         tags.push(Tag::parse(raw).map_err(|_| EngineError::InvalidRelay)?);
@@ -436,27 +602,31 @@ pub fn parse_kind10002_relay_list_event(event: &Event) -> Vec<RelayPolicyEntryDt
     if event.kind.as_u16() != 10002 || event.verify().is_err() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for tag in event.tags.iter() {
+    let mut out: Vec<RelayPolicyEntryDto> = Vec::new();
+    for tag in event.tags.iter().take(64) {
         let slice = tag.as_slice();
         if slice.first().map(String::as_str) == Some("r")
             && let Some(url) = slice.get(1)
         {
-            let trimmed = url.trim();
-            if !is_valid_nostr_relay_url(trimmed) {
+            let Some(norm) = normalize_nostr_relay_url(url) else {
                 continue;
-            }
+            };
             let (read, write) = match slice.get(2).map(String::as_str) {
                 Some("read") => (true, false),
                 Some("write") => (false, true),
                 None => (true, true),
                 _ => continue,
             };
-            out.push(RelayPolicyEntryDto {
-                url: trimmed.to_owned(),
-                read,
-                write,
-            });
+            if let Some(existing) = out.iter_mut().find(|e| e.url == norm) {
+                existing.read |= read;
+                existing.write |= write;
+            } else {
+                out.push(RelayPolicyEntryDto {
+                    url: norm,
+                    read,
+                    write,
+                });
+            }
         }
     }
     out
@@ -501,27 +671,58 @@ pub async fn is_safe_discovered_relay_url(input: &str, allow_loopback: bool) -> 
             .all(|sa| !is_ssrf_blocked_ip(sa.ip(), allow_loopback))
 }
 
-fn is_ssrf_blocked_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+pub fn is_ssrf_blocked_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             if v4.is_loopback() {
                 return !allow_loopback;
             }
+            let octets = v4.octets();
             v4.is_private()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_unspecified()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                || octets[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_ssrf_blocked_ip(std::net::IpAddr::V4(mapped_v4), allow_loopback);
+            }
             if v6.is_loopback() {
                 return !allow_loopback;
             }
+            let segs = v6.segments();
+            // IPv4-compatible ::a.b.c.d (deprecated RFC 4291)
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                let compat_v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_ssrf_blocked_ip(std::net::IpAddr::V4(compat_v4), allow_loopback);
+            }
+            // NAT64 Well-Known (64:ff9b::/96, RFC 6052) & Local-Use (64:ff9b:1::/48, RFC 8215),
+            // 6to4 (2002::/16, RFC 3056), Teredo (2001:0000::/32, RFC 4380), Discard (0100::/64, RFC 6666)
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001);
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_discard = segs[0..4] == [0x0100, 0, 0, 0];
             v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || is_nat64
+                || is_6to4
+                || is_teredo
+                || is_discard
         }
     }
 }
@@ -640,18 +841,25 @@ pub async fn verify_nip05_identifier(
         .ok_or(EngineError::InvalidRecipient)?;
     let pk = PublicKey::from_hex(resolved_pk).map_err(|_| EngineError::InvalidRecipient)?;
     let pk_hex = pk.to_hex();
-    let relays = body
+    let raw_relays: Vec<String> = body
         .get("relays")
         .and_then(|r| r.get(&pk_hex).or_else(|| r.get(resolved_pk)))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|x| x.as_str().map(str::trim))
-                .filter(|u| is_valid_nostr_relay_url(u))
-                .map(str::to_owned)
+                .filter_map(|x| x.as_str().and_then(normalize_nostr_relay_url))
+                .take(16)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let mut relays = Vec::with_capacity(raw_relays.len());
+    for candidate in raw_relays {
+        if !relays.contains(&candidate)
+            && is_safe_discovered_relay_url(&candidate, allow_loopback_http).await
+        {
+            relays.push(candidate);
+        }
+    }
     let verified = match expected_pubkey_hex {
         Some(exp) => PublicKey::from_hex(exp.trim())
             .or_else(|_| PublicKey::from_bech32(exp.trim()))
@@ -730,80 +938,102 @@ pub async fn nip46_rpc_call(
     }
     client.connect().and_wait(Duration::from_secs(2)).await;
 
-    let mut notifications = client.notifications();
-    let sub_filter = Filter::new()
-        .kind(Kind::Custom(24133))
-        .pubkey(client_keys.public_key());
-    let _ = client.subscribe(sub_filter).await;
+    let rpc_outcome: Result<String, EngineError> = async {
+        let mut notifications = client.notifications();
+        let client_pk_hex = client_keys.public_key().to_hex();
+        let sub_filter = Filter::new()
+            .kind(Kind::Custom(24133))
+            .pubkey(client_keys.public_key());
+        let _ = client.subscribe(sub_filter).await;
 
-    let req_id = Uuid::new_v4().to_string();
-    let req_json = serde_json::to_string(&Nip46RpcRequest {
-        id: req_id.clone(),
-        method: method.to_owned(),
-        params,
-    })
-    .map_err(|_| EngineError::InvalidRequest)?;
-    let encrypted = nip44::encrypt(
-        client_keys.secret_key(),
-        &bunker.remote_signer_pubkey,
-        &req_json,
-        nip44::Version::V2,
-    )
-    .map_err(|_| EngineError::CryptoFailure)?;
-    let req_event = EventBuilder::new(Kind::Custom(24133), encrypted)
-        .tag(Tag::public_key(bunker.remote_signer_pubkey))
-        .finalize(client_keys)
+        let req_id = Uuid::new_v4().to_string();
+        let req_json = serde_json::to_string(&Nip46RpcRequest {
+            id: req_id.clone(),
+            method: method.to_owned(),
+            params,
+        })
+        .map_err(|_| EngineError::InvalidRequest)?;
+        let encrypted = nip44::encrypt(
+            client_keys.secret_key(),
+            &bunker.remote_signer_pubkey,
+            &req_json,
+            nip44::Version::V2,
+        )
         .map_err(|_| EngineError::CryptoFailure)?;
-    client
-        .send_event(&req_event)
-        .await
-        .map_err(|_| EngineError::RelayRejected)?;
+        let req_event = EventBuilder::new(Kind::Custom(24133), encrypted)
+            .tag(Tag::public_key(bunker.remote_signer_pubkey))
+            .finalize(client_keys)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        client
+            .send_event(&req_event)
+            .await
+            .map_err(|_| EngineError::RelayRejected)?;
 
-    let res = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1000)), async {
-        while let Some(notif) = notifications.next().await {
-            let maybe_ev = match notif {
-                ClientNotification::Event { event, .. } => Some(*event),
-                ClientNotification::Message { message, .. } => match *message {
-                    RelayMessage::Event { event, .. } => Some(event.into_owned()),
+        let mut seen = std::collections::HashSet::with_capacity(64);
+        let mut seen_order = std::collections::VecDeque::with_capacity(64);
+        tokio::time::timeout(Duration::from_millis(timeout_ms.max(1000)), async {
+            while let Some(notif) = notifications.next().await {
+                let maybe_ev = match notif {
+                    ClientNotification::Event { event, .. } => Some(*event),
+                    ClientNotification::Message { message, .. } => match *message {
+                        RelayMessage::Event { event, .. } => Some(event.into_owned()),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            };
-            if let Some(event) = maybe_ev {
-                if event.kind.as_u16() != 24133 || event.pubkey != bunker.remote_signer_pubkey {
-                    continue;
-                }
-                if event.verify().is_err() {
-                    continue;
-                }
-                let Ok(plain) = nip44::decrypt(
-                    client_keys.secret_key(),
-                    &bunker.remote_signer_pubkey,
-                    &event.content,
-                ) else {
-                    continue;
                 };
-                let Ok(rpc_res) = serde_json::from_str::<Nip46RpcResponse>(&plain) else {
-                    continue;
-                };
-                if rpc_res.id != req_id {
-                    continue;
-                }
-                if rpc_res.error.as_ref().is_some_and(|e| !e.is_empty()) {
-                    return Err(EngineError::RelayRejected);
-                }
-                if let Some(val) = rpc_res.result {
-                    return Ok(val);
+                if let Some(event) = maybe_ev {
+                    if !seen.insert(event.id) {
+                        continue;
+                    }
+                    seen_order.push_back(event.id);
+                    if seen_order.len() > 2048
+                        && let Some(old) = seen_order.pop_front()
+                    {
+                        seen.remove(&old);
+                    }
+                    if event.kind.as_u16() != 24133
+                        || event.pubkey != bunker.remote_signer_pubkey
+                        || event.as_json().len() > crate::session::MAX_EVENT_BYTES
+                    {
+                        continue;
+                    }
+                    let addressed = event.tags.iter().any(|t| {
+                        let s = t.as_slice();
+                        s.len() >= 2 && s[0] == "p" && s[1] == client_pk_hex
+                    });
+                    if !addressed || event.verify().is_err() {
+                        continue;
+                    }
+                    let Ok(plain) = nip44::decrypt(
+                        client_keys.secret_key(),
+                        &bunker.remote_signer_pubkey,
+                        &event.content,
+                    ) else {
+                        continue;
+                    };
+                    let Ok(rpc_res) = serde_json::from_str::<Nip46RpcResponse>(&plain) else {
+                        continue;
+                    };
+                    if rpc_res.id != req_id {
+                        continue;
+                    }
+                    if rpc_res.error.as_ref().is_some_and(|e| !e.is_empty()) {
+                        return Err(EngineError::RelayRejected);
+                    }
+                    if let Some(val) = rpc_res.result {
+                        return Ok(val);
+                    }
                 }
             }
-        }
-        Err(EngineError::RelayRejected)
-    })
-    .await
-    .map_err(|_| EngineError::RelayRejected)?;
+            Err(EngineError::RelayRejected)
+        })
+        .await
+        .map_err(|_| EngineError::RelayRejected)?
+    }
+    .await;
 
     client.disconnect().await;
-    res
+    rpc_outcome
 }
 
 /// Connects to a NIP-46 `bunker://` remote signer, performs `connect` + `get_public_key`,

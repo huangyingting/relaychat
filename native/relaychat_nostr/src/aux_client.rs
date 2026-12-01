@@ -13,11 +13,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::calls::{
-    build_nip98_authorization_for_signer, http_client_for, register_device_with_auxiliary,
+    build_nip98_authorization_for_signer, http_client_for, read_bounded_json,
+    register_device_with_auxiliary,
 };
 use crate::crypto::{decrypt_field, derive_subkey, encrypt_field};
 use crate::session::EngineError;
 use crate::store::{ClientStore, now_ms};
+
+const MAX_AUX_JSON_BYTES: usize = 256 * 1024;
+const MAX_PREFERENCES_JSON_BYTES: usize = 64 * 1024;
 
 fn rfc3339_now() -> String {
     let secs = (now_ms() / 1000) as i64;
@@ -140,10 +144,21 @@ pub async fn aux_refresh_session(
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
+    if matches!(resp.status().as_u16(), 401 | 403) {
+        let _ = store.put_setting(account_id, "aux.session", "");
+        return Err(EngineError::SessionClosed);
+    }
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    let mut tokens: Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let mut tokens: Value = read_bounded_json(resp, MAX_AUX_JSON_BYTES).await?;
+    let valid_access = tokens
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.is_empty() && t.len() <= 4096 && !t.chars().any(char::is_control));
+    if !valid_access {
+        return Err(EngineError::RelayRejected);
+    }
     if tokens
         .get("device_id")
         .and_then(|v| v.as_str())
@@ -171,7 +186,11 @@ pub async fn aux_revoke_current_session(
     }
     let Some(token) = serde_json::from_str::<Value>(&saved)
         .ok()
-        .and_then(|v| v.get("access_token").and_then(|s| s.as_str()).map(str::to_owned))
+        .and_then(|v| {
+            v.get("access_token")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        })
         .filter(|s| !s.is_empty())
     else {
         let _ = store.put_setting(account_id, "aux.session", "");
@@ -212,7 +231,7 @@ pub async fn aux_list_devices(store: &ClientStore, account_id: &str) -> Result<V
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    resp.json().await.map_err(|_| EngineError::RelayRejected)
+    read_bounded_json(resp, MAX_AUX_JSON_BYTES).await
 }
 
 pub async fn aux_rename_device(
@@ -222,7 +241,11 @@ pub async fn aux_rename_device(
     label: &str,
     expected_revision: u64,
 ) -> Result<Value, EngineError> {
-    if !is_safe_path_segment(device_id) || label.trim().is_empty() || label.trim().len() > 128 {
+    if !is_safe_path_segment(device_id)
+        || label.trim().is_empty()
+        || label.trim().len() > 128
+        || label.trim().chars().any(char::is_control)
+    {
         return Err(EngineError::InvalidRequest);
     }
     let base = service_base(store, account_id)?;
@@ -255,7 +278,7 @@ pub async fn aux_rename_device(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    resp.json().await.map_err(|_| EngineError::RelayRejected)
+    read_bounded_json(resp, MAX_AUX_JSON_BYTES).await
 }
 
 pub async fn aux_revoke_device(
@@ -300,9 +323,22 @@ pub async fn aux_upsert_push_registration(
     wake_only: bool,
     _relay_hints: &[String],
 ) -> Result<Value, EngineError> {
-    if !wake_only || push_token.trim().is_empty() || push_token.trim().len() > 4096 {
+    let clean_push_token = push_token.trim();
+    if !wake_only
+        || clean_push_token.is_empty()
+        || clean_push_token.len() > 4096
+        || clean_push_token
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(EngineError::InvalidRequest);
     }
+    let raw_prov = provider.trim().to_ascii_lowercase();
+    let norm_provider = match raw_prov.as_str() {
+        "apns" | "ios" => "apns",
+        "fcm" | "android" | "desktop" | "linux" => "fcm",
+        _ => return Err(EngineError::InvalidRequest),
+    };
     let base = service_base(store, account_id)?;
     let client = http_client_for(&base)?;
     let (mut bearer, mut current_dev_id) = bearer_access_token(store, account_id).await?;
@@ -314,16 +350,10 @@ pub async fn aux_upsert_push_registration(
     if !is_safe_path_segment(&target_dev) {
         return Err(EngineError::InvalidRequest);
     }
-    let raw_prov = provider.trim().to_ascii_lowercase();
-    let norm_provider = match raw_prov.as_str() {
-        "apns" | "ios" => "apns",
-        "fcm" | "android" | "desktop" | "linux" => "fcm",
-        other => other,
-    };
     let idem = Uuid::new_v4().to_string();
     let body = json!({
         "provider": norm_provider,
-        "token": push_token.trim(),
+        "token": clean_push_token,
         "consent": true,
         "consented_at": rfc3339_now(),
     });
@@ -352,7 +382,7 @@ pub async fn aux_upsert_push_registration(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    resp.json().await.map_err(|_| EngineError::RelayRejected)
+    read_bounded_json(resp, MAX_AUX_JSON_BYTES).await
 }
 
 pub async fn aux_delete_push_registration(
@@ -422,7 +452,7 @@ pub async fn aux_get_preferences(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    let env: Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let env: Value = read_bounded_json(resp, MAX_AUX_JSON_BYTES).await?;
     let revision = env.get("revision").and_then(|v| v.as_u64()).unwrap_or(1);
     let server_val = env.get("value").cloned().unwrap_or_else(|| json!({}));
 
@@ -457,6 +487,11 @@ pub async fn aux_put_preferences(
     expected_revision: u64,
     preferences: &Value,
 ) -> Result<Value, EngineError> {
+    let plain =
+        Zeroizing::new(serde_json::to_vec(preferences).map_err(|_| EngineError::InvalidRequest)?);
+    if plain.len() > MAX_PREFERENCES_JSON_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
     let base = service_base(store, account_id)?;
     let client = http_client_for(&base)?;
     let (mut bearer, _) = bearer_access_token(store, account_id).await?;
@@ -464,9 +499,6 @@ pub async fn aux_put_preferences(
     let secrets = store.load_account_secrets(account_id)?;
     let pk = secrets.projection_key()?;
     let pref_key = derive_subkey(&pk, b"aux-prefs-v1")?;
-    let plain = Zeroizing::new(
-        serde_json::to_vec(preferences).map_err(|_| EngineError::InvalidRequest)?,
-    );
     let cipher = encrypt_field(&pref_key, account_id, "aux_preferences", "v1", &plain)?;
 
     let raw_locale = preferences
@@ -528,7 +560,7 @@ pub async fn aux_put_preferences(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    let env: Value = resp.json().await.map_err(|_| EngineError::RelayRejected)?;
+    let env: Value = read_bounded_json(resp, MAX_AUX_JSON_BYTES).await?;
     let _ = store.put_setting(
         account_id,
         "aux.preferences.cipher",
@@ -559,6 +591,13 @@ pub async fn aux_submit_diagnostics(
     summary: &str,
     metrics: &Value,
 ) -> Result<Value, EngineError> {
+    let clean_ver = client_version.trim();
+    if clean_ver.is_empty() || clean_ver.len() > 64 || clean_ver.chars().any(char::is_control) {
+        return Err(EngineError::InvalidRequest);
+    }
+    if summary.len() > 1024 {
+        return Err(EngineError::PayloadTooLarge);
+    }
     let contains_secret = |s: &str| {
         let lower = s.to_ascii_lowercase();
         lower.contains("nsec1")
@@ -567,11 +606,17 @@ pub async fn aux_submit_diagnostics(
             || lower.contains("nostrconnect://")
             || lower.contains("nostr+walletconnect://")
             || lower.contains("bearer ")
+            || lower.contains("nostr_secret_hex")
+            || lower.contains("refresh_token")
+            || lower.contains("access_token")
     };
     if contains_secret(summary) {
         return Err(EngineError::InvalidRequest);
     }
     let metrics_str = metrics.to_string();
+    if metrics_str.len() > 16 * 1024 {
+        return Err(EngineError::PayloadTooLarge);
+    }
     if contains_secret(&metrics_str) {
         return Err(EngineError::InvalidRequest);
     }
@@ -621,7 +666,7 @@ pub async fn aux_submit_diagnostics(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    resp.json().await.map_err(|_| EngineError::RelayRejected)
+    read_bounded_json(resp, MAX_AUX_JSON_BYTES).await
 }
 
 /// Triggers a wake-only push notification (`POST /v1/push/wake`) authenticated via NIP-98
@@ -669,5 +714,5 @@ pub async fn aux_trigger_wake_push(
     if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    resp.json().await.map_err(|_| EngineError::RelayRejected)
+    read_bounded_json(resp, MAX_AUX_JSON_BYTES).await
 }

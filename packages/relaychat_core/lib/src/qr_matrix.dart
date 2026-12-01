@@ -64,7 +64,10 @@ class QrCodeMatrix {
   final int size;
   final List<List<bool>> modules;
 
-  bool isDark(int row, int col) => modules[row][col];
+  bool isDark(int row, int col) {
+    if (row < 0 || row >= size || col < 0 || col >= size) return false;
+    return modules[row][col];
+  }
 }
 
 class _VersionSpec {
@@ -435,7 +438,7 @@ int _computePenalty(List<Uint8List> grid, int size) {
       }
     }
   }
-  // 2x2 blocks.
+  // Rule 2: 2x2 same-color blocks.
   for (var r = 0; r < size - 1; r++) {
     for (var c = 0; c < size - 1; c++) {
       final v = grid[r][c];
@@ -446,5 +449,34 @@ int _computePenalty(List<Uint8List> grid, int size) {
       }
     }
   }
+  // Rule 3: ISO/IEC 18004 finder-like 1:1:3:1:1 patterns preceded or followed
+  // by 4 light modules in rows and columns (+40 each).
+  for (var r = 0; r < size; r++) {
+    var bits = 0;
+    for (var c = 0; c < size; c++) {
+      bits = ((bits << 1) & 0x7FF) | grid[r][c];
+      if (c >= 10 && (bits == 0x5D0 || bits == 0x05D)) {
+        penalty += 40;
+      }
+    }
+  }
+  for (var c = 0; c < size; c++) {
+    var bits = 0;
+    for (var r = 0; r < size; r++) {
+      bits = ((bits << 1) & 0x7FF) | grid[r][c];
+      if (r >= 10 && (bits == 0x5D0 || bits == 0x05D)) {
+        penalty += 40;
+      }
+    }
+  }
+  // Rule 4: Dark/light module balance deviation from 50% in 5% increments.
+  var darkCount = 0;
+  for (var r = 0; r < size; r++) {
+    for (var c = 0; c < size; c++) {
+      darkCount += grid[r][c];
+    }
+  }
+  final total = size * size;
+  penalty += ((darkCount * 20 - total * 10).abs() ~/ total) * 10;
   return penalty;
 }

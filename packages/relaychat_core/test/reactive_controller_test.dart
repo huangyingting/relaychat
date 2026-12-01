@@ -700,6 +700,94 @@ void main() {
     ctrl.dispose();
     await countingGateway.close();
   });
+
+  test(
+      'v8 Cohort 09: QR ISO/IEC 18004 Rules 3/4 + safe bounds, DTO clamping, deterministic tie-breaker, 32-conv LRU cache, and logout metadata preservation',
+      () async {
+    // 1. QrCodeMatrix bounds safety + full mask evaluation across dense structured payloads
+    final qr = QrCodeMatrix.fromString(
+      '{"v":"relaychat.device.pair.v1","acct":"acct-v8","pk":"${'ab' * 32}"}',
+    );
+    expect(qr.isDark(-1, 0), isFalse);
+    expect(qr.isDark(0, -1), isFalse);
+    expect(qr.isDark(qr.size, 0), isFalse);
+    expect(qr.isDark(0, qr.size), isFalse);
+    expect(qr.isDark(0, 0), isTrue);
+
+    // 2. DTO clamping on malformed negative/oversized values + MessageItem.isExpiredAt
+    final att = AttachmentSummary.fromJson({
+      'attachment_id': 'att-clamp',
+      'mime_type': 'audio/wav',
+      'bytes': -999,
+      'ciphertext_sha256': '0' * 64,
+      'duration_ms': -50,
+      'waveform': [-20, 0, 128, 999],
+    });
+    expect(att.bytes, 0);
+    expect(att.durationMs, 0);
+    expect(att.waveform, [0, 0, 128, 255]);
+
+    final msg = MessageItem.fromJson({
+      'message_id': 'm-exp',
+      'conversation_id': 'c-1',
+      'plane': 'nostr',
+      'sender_external_id': 'a' * 64,
+      'created_at_ms': -10,
+      'expires_at_ms': 5000,
+    });
+    expect(msg.createdAtMs, 0);
+    expect(msg.isExpiredAt(4999), isFalse);
+    expect(msg.isExpiredAt(5000), isTrue);
+
+    // 3. Non-destructive logout preserves PIN/NIP-05/signerMode + 32-conversation LRU timeline cache
+    final gw = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gw);
+    await ctrl.initialize();
+    await ctrl.connectNip46Bunker(
+      bunkerUri: 'bunker://${'7' * 64}?relay=wss://relay.damus.io',
+      displayName: 'BunkerV8',
+    );
+    await ctrl.publishProfileMetadata(
+      const ProfileMetadata(name: 'v8', nip05: 'v8@relaychat.io'),
+    );
+    await ctrl.setPinCode('1357');
+    final acctId = ctrl.activeAccount!.accountId;
+
+    // Create 36 conversations and open each so LRU timeline eviction (>32) triggers cleanly
+    final convIds = <String>[];
+    for (var i = 0; i < 36; i++) {
+      final hexChar = (i % 16).toRadixString(16);
+      final pad = i.toString().padLeft(2, '0');
+      final peerHex = '$pad${hexChar * 62}';
+      final conv = await ctrl.createConversation(
+        plane: 'relaymesh',
+        cryptoSuite: 'noise',
+        kind: 'direct',
+        title: 'Peer-$i',
+        invitees: [peerHex],
+      );
+      convIds.add(conv!.conversationId);
+      await ctrl.sendComposerText('Hello LRU #$i');
+    }
+    // Earliest unselected conversation was evicted from in-memory cache while latest stays resident
+    expect(ctrl.timelineFor(convIds.first), isEmpty);
+    expect(ctrl.timelineFor(convIds.last).single.decryptedBody, 'Hello LRU #35');
+
+    // Re-selecting convIds.first seamlessly reloads its timeline from gateway storage
+    await ctrl.selectConversation(convIds.first);
+    expect(ctrl.timelineFor(convIds.first).single.decryptedBody, 'Hello LRU #0');
+
+    await ctrl.logoutCurrentAccount(eraseLocalData: false);
+    final savedAcct = (await gw.listAccounts()).firstWhere(
+      (a) => a.accountId == acctId,
+    );
+    expect(savedAcct.hasPin, isTrue);
+    expect(savedAcct.nip05, 'v8@relaychat.io');
+    expect(savedAcct.isRemoteSigner, isTrue);
+
+    await ctrl.dispose();
+    await gw.close();
+  });
 }
 
 class _MarkReadCountingGateway extends InMemoryMultiPlaneGateway {

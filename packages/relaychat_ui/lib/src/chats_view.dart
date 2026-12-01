@@ -267,13 +267,27 @@ class _ChatsViewState extends State<ChatsView> {
                           .pickAttachmentFile();
                       if (picked != null) {
                         pathCtrl.text = picked;
-                        if (picked.endsWith('.png')) {
+                        final lower = picked.toLowerCase();
+                        if (lower.endsWith('.png')) {
                           mimeCtrl.text = 'image/png';
-                        } else if (picked.endsWith('.jpg') ||
-                            picked.endsWith('.jpeg')) {
+                        } else if (lower.endsWith('.jpg') ||
+                            lower.endsWith('.jpeg')) {
                           mimeCtrl.text = 'image/jpeg';
-                        } else if (picked.endsWith('.wav')) {
+                        } else if (lower.endsWith('.webp')) {
+                          mimeCtrl.text = 'image/webp';
+                        } else if (lower.endsWith('.gif')) {
+                          mimeCtrl.text = 'image/gif';
+                        } else if (lower.endsWith('.wav')) {
                           mimeCtrl.text = 'audio/wav';
+                        } else if (lower.endsWith('.ogg') ||
+                            lower.endsWith('.opus')) {
+                          mimeCtrl.text = 'audio/ogg';
+                        } else if (lower.endsWith('.m4a')) {
+                          mimeCtrl.text = 'audio/mp4';
+                        } else if (lower.endsWith('.mp4')) {
+                          mimeCtrl.text = 'video/mp4';
+                        } else if (lower.endsWith('.pdf')) {
+                          mimeCtrl.text = 'application/pdf';
                         }
                       }
                     },
@@ -511,6 +525,8 @@ class _ChatsViewState extends State<ChatsView> {
 
   Future<void> _openShareCrossPlaneDialog(MessageItem msg) async {
     final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
+    if (targetAccountId == null) return;
     final candidates = ctrl.allConversations
         .where((c) => !c.archived)
         .toList(growable: false);
@@ -528,6 +544,7 @@ class _ChatsViewState extends State<ChatsView> {
         builder: (ctx, setModalState) {
           final targetConv = candidates.firstWhere(
             (c) => c.conversationId == targetId,
+            orElse: () => candidates.first,
           );
           final isCrossPlane = targetConv.plane != msg.plane;
           final isPublicTarget = targetConv.isPublicBroadcast;
@@ -619,7 +636,11 @@ class _ChatsViewState extends State<ChatsView> {
       ),
     );
 
-    if (ok == true && confirmedAudience && mounted) {
+    if (ok == true &&
+        confirmedAudience &&
+        mounted &&
+        ctrl.activeAccount?.accountId == targetAccountId &&
+        !ctrl.isAccountLocked) {
       await ctrl.shareMessageCrossPlane(
         sourceMessageId: msg.messageId,
         targetConversationId: targetId,
@@ -636,7 +657,11 @@ class _ChatsViewState extends State<ChatsView> {
       builder: (ctx) => ListenableBuilder(
         listenable: widget.store,
         builder: (ctx, _) {
-          final latestConv = ctrl.selectedConversation ?? conv;
+          final latestConv =
+              ctrl.allConversations
+                  .where((c) => c.conversationId == conv.conversationId)
+                  .firstOrNull ??
+              conv;
           final members = ctrl.membersFor(conv.conversationId);
           return AlertDialog(
             title: Text(
@@ -783,16 +808,23 @@ class _ChatsViewState extends State<ChatsView> {
     if (text.trim().isEmpty) return;
     final ctrl = widget.store.controller;
     final conv = ctrl.selectedConversation;
+    final targetConvId = conv?.conversationId;
     if (conv != null) {
       if (conv.isBitchatPublic && utf8.encode(text).length > 138) {
         return;
       }
       final ok = await _ensurePublicBroadcastConsent(conv);
       if (!ok) return;
+      if (!mounted || ctrl.selectedConversationId != targetConvId) {
+        return;
+      }
     }
     _composerCtrl.clear();
     await ctrl.sendComposerText(text);
-    if (mounted && ctrl.errorMessage != null && _composerCtrl.text.isEmpty) {
+    if (mounted &&
+        ctrl.errorMessage != null &&
+        ctrl.selectedConversationId == targetConvId &&
+        _composerCtrl.text.isEmpty) {
       _composerCtrl.text = text;
     }
   }

@@ -462,7 +462,15 @@ impl BitchatWirePacket {
         ts_bytes.copy_from_slice(&data[3..11]);
         let timestamp_ms = u64::from_be_bytes(ts_bytes);
         let flags = data[11];
+        let known_flags =
+            BITCHAT_FLAG_HAS_RECIPIENT | BITCHAT_FLAG_HAS_SIGNATURE | BITCHAT_FLAG_IS_COMPRESSED;
+        if (flags & !known_flags) != 0 {
+            return Err(EngineError::InvalidRequest);
+        }
         let payload_len = usize::from(u16::from_be_bytes([data[12], data[13]]));
+        if payload_len > 8192 {
+            return Err(EngineError::PayloadTooLarge);
+        }
 
         let has_recipient = (flags & BITCHAT_FLAG_HAS_RECIPIENT) != 0;
         let has_signature = (flags & BITCHAT_FLAG_HAS_SIGNATURE) != 0;
@@ -575,6 +583,7 @@ impl BitchatAnnouncement {
         let mut nickname: Option<String> = None;
         let mut noise_pk: Option<[u8; 32]> = None;
         let mut sign_pk: Option<[u8; 32]> = None;
+        let mut seen_neighbors = false;
         let mut neighbors = Vec::new();
 
         while offset + 2 <= data.len() {
@@ -588,6 +597,9 @@ impl BitchatAnnouncement {
             offset += len;
             match tag {
                 0x01 => {
+                    if nickname.is_some() {
+                        return Err(EngineError::InvalidRequest);
+                    }
                     let s = std::str::from_utf8(val).map_err(|_| EngineError::InvalidRequest)?;
                     if s.chars().any(char::is_control) {
                         return Err(EngineError::InvalidRequest);
@@ -595,11 +607,17 @@ impl BitchatAnnouncement {
                     nickname = Some(s.to_owned());
                 }
                 0x02 if len == 32 => {
+                    if noise_pk.is_some() {
+                        return Err(EngineError::InvalidRequest);
+                    }
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(val);
                     noise_pk = Some(arr);
                 }
                 0x03 if len == 32 => {
+                    if sign_pk.is_some() {
+                        return Err(EngineError::InvalidRequest);
+                    }
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(val);
                     let _ =
@@ -607,6 +625,10 @@ impl BitchatAnnouncement {
                     sign_pk = Some(arr);
                 }
                 0x04 if len % 8 == 0 => {
+                    if seen_neighbors {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    seen_neighbors = true;
                     for &id in val.as_chunks::<8>().0 {
                         neighbors.push(id);
                     }
@@ -672,17 +694,17 @@ impl BitchatPrivateMessage {
             offset += len;
             match tag {
                 0x00 => {
-                    if len == 0 {
+                    if len == 0 || msg_id.is_some() {
                         return Err(EngineError::InvalidRequest);
                     }
-                    msg_id = Some(
-                        std::str::from_utf8(val)
-                            .map_err(|_| EngineError::InvalidRequest)?
-                            .to_owned(),
-                    );
+                    let s = std::str::from_utf8(val).map_err(|_| EngineError::InvalidRequest)?;
+                    if s.chars().any(char::is_control) {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    msg_id = Some(s.to_owned());
                 }
                 0x01 => {
-                    if len == 0 {
+                    if len == 0 || content.is_some() {
                         return Err(EngineError::InvalidRequest);
                     }
                     if len > BITCHAT_MAX_CONTENT_UTF8_BYTES {
@@ -756,21 +778,21 @@ impl BitchatNoisePayload {
                 if rest.is_empty() || rest.len() > 255 {
                     return Err(EngineError::InvalidRequest);
                 }
-                Ok(Self::ReadReceipt(
-                    std::str::from_utf8(rest)
-                        .map_err(|_| EngineError::InvalidRequest)?
-                        .to_owned(),
-                ))
+                let s = std::str::from_utf8(rest).map_err(|_| EngineError::InvalidRequest)?;
+                if s.chars().any(char::is_control) {
+                    return Err(EngineError::InvalidRequest);
+                }
+                Ok(Self::ReadReceipt(s.to_owned()))
             }
             BITCHAT_NOISE_PAYLOAD_DELIVERED => {
                 if rest.is_empty() || rest.len() > 255 {
                     return Err(EngineError::InvalidRequest);
                 }
-                Ok(Self::Delivered(
-                    std::str::from_utf8(rest)
-                        .map_err(|_| EngineError::InvalidRequest)?
-                        .to_owned(),
-                ))
+                let s = std::str::from_utf8(rest).map_err(|_| EngineError::InvalidRequest)?;
+                if s.chars().any(char::is_control) {
+                    return Err(EngineError::InvalidRequest);
+                }
+                Ok(Self::Delivered(s.to_owned()))
             }
             _ => Err(EngineError::InvalidRequest),
         }

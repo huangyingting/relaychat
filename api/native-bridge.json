@@ -8,7 +8,7 @@
     "session_generation": "positive integer checked before and after asynchronous work",
     "bootstrap_commands": ["accounts.list", "accounts.createNostr", "accounts.createLocal", "accounts.importSecurely"],
     "bootstrap_rule": "bootstrap requests use request_id without an account; all resulting handles are account-scoped",
-    "errors": ["session_required","session_changed","account_locked","invalid_pin","invalid_request","unsupported_capability","permission_required","invalid_peer","identity_changed","crypto_failure","payload_too_large","delivery_uncertain","idempotency_conflict","rate_limited","cancelled","expired"]
+    "errors": ["session_required","session_changed","account_locked","invalid_pin","invalid_request","unsupported_capability","permission_required","invalid_peer","identity_changed","crypto_failure","payload_too_large","delivery_uncertain","idempotency_conflict","rate_limited","resource_limit","cancelled","expired","internal_error"]
   },
   "types": {
     "AccountRef": {"required":["account_id","kind","session_generation"],"kind":["nostr","local"]},
@@ -81,7 +81,7 @@
     {"id":"state.snapshot","plane":"all","request":[],"response":"account-scoped-snapshot"},
     {"id":"requests.cancel","plane":"all","request":["request_id"],"response":"void"}
   ],
-  "events": ["accountState","timelineChanged","operationChanged","peerChanged","peersChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callInviteReceived","callDismissed","callMediaFrame","attachmentProgress","resyncRequired"],
+  "events": ["accountState","timelineChanged","operationChanged","peerChanged","peersChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callUpdated","incomingCall","callInviteReceived","callDismissed","callMediaFrame","attachmentProgress","resyncRequired"],
   "prohibited_exports": ["identity_private_key","mesh_private_key","mls_crypto_store","recovery_secret"],
   "routing_rules": {
     "automatic_cross_plane_fallback": false,

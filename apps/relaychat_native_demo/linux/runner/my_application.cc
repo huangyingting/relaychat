@@ -2,7 +2,9 @@
 
 #include <flutter_linux/flutter_linux.h>
 #include <glib/gstdio.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
@@ -11,6 +13,16 @@
 
 namespace {
 constexpr gint64 kMaxPickedFileBytes = 20LL * 1024LL * 1024LL;
+constexpr size_t kMaxFilePathLen = 4096;
+
+static bool has_no_control_chars(const gchar* s) {
+  if (s == nullptr) return false;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+       *p != '\0'; ++p) {
+    if (*p < 0x20 || *p == 0x7F) return false;
+  }
+  return true;
+}
 
 static void media_host_method_call_cb(FlMethodChannel* channel,
                                       FlMethodCall* method_call,
@@ -19,7 +31,25 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
   const gchar* method = fl_method_call_get_name(method_call);
   g_autoptr(FlMethodResponse) response = nullptr;
 
-  if (g_strcmp0(method, "pickFile") == 0) {
+  if (g_strcmp0(method, "getVaultDir") == 0) {
+    const gchar* data_root = g_get_user_data_dir();
+    if (data_root != nullptr && strlen(data_root) > 0) {
+      g_autofree gchar* vault_dir =
+          g_build_filename(data_root, "relaychat", nullptr);
+      if (g_mkdir_with_parents(vault_dir, 0700) == 0 &&
+          g_chmod(vault_dir, 0700) == 0) {
+        g_autoptr(FlValue) val = fl_value_new_string(vault_dir);
+        response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+      } else {
+        response = FL_METHOD_RESPONSE(fl_method_error_response_new(
+            "io_error", "Failed to initialize 0700 Linux vault directory",
+            nullptr));
+      }
+    } else {
+      response = FL_METHOD_RESPONSE(fl_method_error_response_new(
+          "io_error", "XDG user data directory unavailable", nullptr));
+    }
+  } else if (g_strcmp0(method, "pickFile") == 0) {
     GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
         "选择要加密发送的附件 (≤ 20 MiB)", parent_window,
         GTK_FILE_CHOOSER_ACTION_OPEN, "选择", "取消");
@@ -28,9 +58,10 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
       g_autofree gchar* filename =
           gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
       GStatBuf st{};
-      if (filename != nullptr && g_lstat(filename, &st) == 0 &&
-          S_ISREG(st.st_mode) && st.st_size > 0 &&
-          st.st_size <= kMaxPickedFileBytes) {
+      if (filename != nullptr && strlen(filename) <= kMaxFilePathLen &&
+          has_no_control_chars(filename) && g_lstat(filename, &st) == 0 &&
+          S_ISREG(st.st_mode) && g_access(filename, R_OK) == 0 &&
+          st.st_size > 0 && st.st_size <= kMaxPickedFileBytes) {
         g_autoptr(FlValue) val = fl_value_new_string(filename);
         response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
       } else {

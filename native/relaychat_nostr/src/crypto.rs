@@ -132,7 +132,7 @@ pub fn derive_passphrase_key(
 
 pub fn hash_pin_argon2id(pin: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>, EngineError> {
     let trimmed = pin.trim();
-    if trimmed.len() < 4 || trimmed.len() > 64 {
+    if trimmed.len() < 4 || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
         return Err(EngineError::InvalidRequest);
     }
     let mut out = Zeroizing::new([0u8; 32]);
@@ -179,13 +179,17 @@ pub fn decrypt_portable_backup(
     passphrase: &str,
     encoded: &str,
 ) -> Result<Zeroizing<Vec<u8>>, EngineError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() || trimmed.len() > 33_554_432 {
+        return Err(EngineError::PayloadTooLarge);
+    }
     let raw = BASE64_URL
-        .decode(encoded.trim())
+        .decode(trimmed)
         .map_err(|_| EngineError::InvalidRequest)?;
     if raw.len() < 1 + 16 + 12 + 16 || raw[0] != BACKUP_ENVELOPE_V1 {
         return Err(EngineError::CryptoFailure);
     }
-    let mut salt = [0u8; 16];
+    let mut salt = Zeroizing::new([0u8; 16]);
     salt.copy_from_slice(&raw[1..17]);
     let key = derive_passphrase_key(passphrase, &salt)?;
     let cipher = ChaCha20Poly1305::new(ChaChaKey::from_slice(key.as_ref()));
@@ -215,8 +219,13 @@ pub fn export_nip49_ncryptsec(keys: &Keys, password: &str) -> Result<String, Eng
 
 pub fn parse_nostr_secret(input: &str, password: Option<&str>) -> Result<Keys, EngineError> {
     let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(EngineError::InvalidRequest);
+    }
     if trimmed.starts_with("ncryptsec1") {
-        let pass = password.ok_or(EngineError::InvalidRequest)?;
+        let pass = password
+            .filter(|p| !p.is_empty() && p.len() <= 512)
+            .ok_or(EngineError::InvalidRequest)?;
         let encrypted =
             EncryptedSecretKey::from_bech32(trimmed).map_err(|_| EngineError::InvalidRequest)?;
         let secret = encrypted

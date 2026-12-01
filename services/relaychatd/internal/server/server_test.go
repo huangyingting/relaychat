@@ -1854,3 +1854,127 @@ func TestV7AuditHardening(t *testing.T) {
 		t.Fatalf("expected 429 rate_limited when exceeding 32 pending challenges per identity")
 	}
 }
+
+func TestV8AuditCohort07Hardening(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbFile := filepath.Join(tmpDir, "v8_hardening.sqlite3")
+	store, err := db.Open(dbFile)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	// 1. Outbound config validation rejects control chars, credentials, fragments, and bad schemes
+	for _, badCfg := range []server.Config{
+		{BlobDir: filepath.Join(tmpDir, "b1"), PublicBaseURL: "https://user:pass@relaychat.example"},
+		{BlobDir: filepath.Join(tmpDir, "b2"), FCMEndpoint: "ftp://fcm.googleapis.com/v1"},
+		{BlobDir: filepath.Join(tmpDir, "b3"), APNsEndpoint: "https://api.push.apple.com/#frag"},
+		{BlobDir: filepath.Join(tmpDir, "b4"), SFUURL: "https://sfu.example/\x00bad"},
+	} {
+		if _, cfgErr := server.New(store, badCfg); cfgErr == nil {
+			t.Fatalf("expected server.New to reject unsafe outbound config: %+v", badCfg)
+		}
+	}
+
+	now := time.Date(2026, 4, 15, 9, 30, 0, 0, time.UTC)
+	srv, err := server.New(store, server.Config{
+		BlobDir:        filepath.Join(tmpDir, "blobs"),
+		RateLimitRPS:   -1,
+		RateLimitBurst: -1,
+		NowFunc:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	client := ts.Client()
+
+	alice := newIdentity(t)
+
+	// 2. NIP-98 payload SHA-256 mismatch on POST /v1/sessions MUST return 401 Unauthorized
+	chBody, _ := json.Marshal(map[string]string{
+		"nostr_public_key":  alice.pubHex,
+		"device_public_key": alice.devPubB64,
+	})
+	chResp, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(chBody))
+	var ch struct {
+		ChallengeID string `json:"challenge_id"`
+		Nonce       string `json:"nonce"`
+		Audience    string `json:"audience"`
+	}
+	_ = json.NewDecoder(chResp.Body).Decode(&ch)
+	_ = chResp.Body.Close()
+
+	sessURL := ts.URL + "/v1/sessions"
+	legitBody, _ := json.Marshal(map[string]string{
+		"challenge_id":      ch.ChallengeID,
+		"nostr_public_key":  alice.pubHex,
+		"device_public_key": alice.devPubB64,
+		"device_label":      "Legit Label",
+		"device_proof_jws":  alice.deviceProofJWS(t, ch.ChallengeID, ch.Nonce, ch.Audience, now.Add(2*time.Minute).Unix()),
+	})
+	tamperedBody, _ := json.Marshal(map[string]string{
+		"challenge_id":      ch.ChallengeID,
+		"nostr_public_key":  alice.pubHex,
+		"device_public_key": alice.devPubB64,
+		"device_label":      "Tampered Label",
+		"device_proof_jws":  alice.deviceProofJWS(t, ch.ChallengeID, ch.Nonce, ch.Audience, now.Add(2*time.Minute).Unix()),
+	})
+	tamperReq, _ := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(tamperedBody))
+	tamperReq.Header.Set("Authorization", alice.nip98HeaderAt(t, sessURL, http.MethodPost, legitBody, now))
+	tamperReq.Header.Set("Idempotency-Key", uuid.NewString())
+	tamperResp, _ := client.Do(tamperReq)
+	_ = tamperResp.Body.Close()
+	if tamperResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on NIP-98 body-hash mismatch, got %d", tamperResp.StatusCode)
+	}
+
+	// 3. Per-user active device cap (maxDevicesPerUser = 32) returns 409 capacity_exceeded
+	owner := newIdentity(t)
+	establishDevice := func(idx int) (*http.Response, map[string]any) {
+		dev := newIdentity(t)
+		dev.priv = owner.priv
+		dev.pubHex = owner.pubHex
+		cb, _ := json.Marshal(map[string]string{
+			"nostr_public_key":  dev.pubHex,
+			"device_public_key": dev.devPubB64,
+		})
+		cr, _ := client.Post(ts.URL+"/v1/sessions/challenges", "application/json", bytes.NewReader(cb))
+		var cOut struct {
+			ChallengeID string `json:"challenge_id"`
+			Nonce       string `json:"nonce"`
+			Audience    string `json:"audience"`
+		}
+		_ = json.NewDecoder(cr.Body).Decode(&cOut)
+		_ = cr.Body.Close()
+		sb, _ := json.Marshal(map[string]string{
+			"challenge_id":      cOut.ChallengeID,
+			"nostr_public_key":  dev.pubHex,
+			"device_public_key": dev.devPubB64,
+			"device_label":      fmt.Sprintf("Device-%02d", idx),
+			"device_proof_jws":  dev.deviceProofJWS(t, cOut.ChallengeID, cOut.Nonce, cOut.Audience, now.Add(2*time.Minute).Unix()),
+		})
+		sr, _ := http.NewRequest(http.MethodPost, sessURL, bytes.NewReader(sb))
+		sr.Header.Set("Authorization", dev.nip98HeaderAt(t, sessURL, http.MethodPost, sb, now))
+		sr.Header.Set("Idempotency-Key", uuid.NewString())
+		resp, err := client.Do(sr)
+		if err != nil {
+			t.Fatalf("establish device %d: %v", idx, err)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		_ = resp.Body.Close()
+		return resp, body
+	}
+	for i := 1; i <= 32; i++ {
+		resp, _ := establishDevice(i)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("expected 201 for device %d/32, got %d", i, resp.StatusCode)
+		}
+	}
+	resp33, errBody := establishDevice(33)
+	if resp33.StatusCode != http.StatusConflict || errBody["code"] != "capacity_exceeded" {
+		t.Fatalf("expected 409 capacity_exceeded on 33rd device, got status=%d body=%+v", resp33.StatusCode, errBody)
+	}
+}

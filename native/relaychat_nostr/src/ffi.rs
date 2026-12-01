@@ -967,9 +967,14 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::AccountsActivate {
             engine_handle,
             account_id,
-        } => Ok(json!(
-            engine(engine_handle)?.activate_account(&account_id).await?
-        )),
+        } => {
+            if account_id.trim().is_empty() || account_id.len() > 128 {
+                return Err(EngineError::InvalidRequest);
+            }
+            Ok(json!(
+                engine(engine_handle)?.activate_account(&account_id).await?
+            ))
+        }
         Request::AccountsLogout {
             engine_handle,
             account_id,
@@ -1036,9 +1041,15 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             after_sequence,
             timeout_ms,
         } => {
+            if let Some(ref aid) = account_id
+                && (aid.trim().is_empty() || aid.len() > 128)
+            {
+                return Err(EngineError::InvalidRequest);
+            }
             let inst = engine(engine_handle)?;
+            let clamped_timeout_ms = timeout_ms.min(30_000);
             let events = inst
-                .wait_events(account_id.as_deref(), after_sequence, timeout_ms)
+                .wait_events(account_id.as_deref(), after_sequence, clamped_timeout_ms)
                 .await;
             Ok(json!(events))
         }
@@ -1084,15 +1095,8 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            inst.store
-                .delete_conversation(&account_id, &conversation_id)?;
-            let acct = inst.store.get_account(&account_id)?;
-            inst.emit_bridge_event(
-                &account_id,
-                acct.session_generation,
-                "timelineChanged",
-                json!({"conversation_id": conversation_id, "deleted": true}),
-            );
+            inst.delete_conversation(&account_id, &conversation_id)
+                .await?;
             Ok(json!({"deleted": true, "conversation_id": conversation_id}))
         }
         Request::ConversationsCreate {
@@ -1269,7 +1273,11 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.search_messages(&account_id, &query, limit.clamp(1, 100))?))
+            Ok(json!(inst.search_messages(
+                &account_id,
+                &query,
+                limit.clamp(1, 100)
+            )?))
         }
         Request::AttachmentsSend {
             engine_handle,
@@ -1381,11 +1389,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             source_tag,
             frame_b64,
         } => {
+            if account_id.trim().is_empty() || account_id.len() > 128 {
+                return Err(EngineError::InvalidRequest);
+            }
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, None)?;
             let raw = BASE64_STD
                 .decode(frame_b64.trim())
                 .map_err(|_| EngineError::InvalidRequest)?;
+            if raw.is_empty() || raw.len() > 65_536 {
+                return Err(EngineError::PayloadTooLarge);
+            }
             inst.ingest_mesh_frame(&account_id, source_tag, &raw)
                 .await?;
             Ok(json!({}))
@@ -1556,6 +1570,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             let raw = BASE64_STD
                 .decode(frame_b64.trim())
                 .map_err(|_| EngineError::InvalidRequest)?;
+            if raw.is_empty() || raw.len() > 262_144 {
+                return Err(EngineError::PayloadTooLarge);
+            }
             let cipher_b64 = inst.calls.encrypt_media_frame(&call_id, &raw)?;
             Ok(json!({"ciphertext_b64": cipher_b64}))
         }
@@ -1631,6 +1648,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             engine_handle,
             account_id,
         } => {
+            if account_id.trim().is_empty() || account_id.len() > 128 {
+                return Err(EngineError::InvalidRequest);
+            }
             let inst = engine(engine_handle)?;
             Ok(json!(inst.lock_account(&account_id).await?))
         }
@@ -1639,6 +1659,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             pin,
         } => {
+            if account_id.trim().is_empty() || account_id.len() > 128 {
+                return Err(EngineError::InvalidRequest);
+            }
             let inst = engine(engine_handle)?;
             Ok(json!(inst.unlock_account(&account_id, &pin).await?))
         }
@@ -1741,6 +1764,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             if let Some(ref aid) = account_id {
+                if aid.trim().is_empty() || aid.len() > 128 {
+                    return Err(EngineError::InvalidRequest);
+                }
                 inst.verify_generation(aid, None)?;
             }
             inst.accept_device_pairing(account_id.as_deref(), &pairing_token)
@@ -1773,8 +1799,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.verify_generation(&account_id, session_generation)?;
             let pcm_or_wav = if let Some(path) = pcm_path.filter(|s| !s.trim().is_empty()) {
                 let p = std::path::Path::new(path.trim());
-                let meta =
-                    std::fs::symlink_metadata(p).map_err(|_| EngineError::InvalidRequest)?;
+                let meta = std::fs::symlink_metadata(p).map_err(|_| EngineError::InvalidRequest)?;
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(EngineError::InvalidRequest);
                 }
@@ -1880,6 +1905,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             let raw = BASE64_STD
                 .decode(frame_b64.trim())
                 .map_err(|_| EngineError::InvalidRequest)?;
+            if raw.is_empty() || raw.len() > 262_144 {
+                return Err(EngineError::PayloadTooLarge);
+            }
             let sent_frames = inst
                 .send_call_mesh_frame(&account_id, &call_id, &raw)
                 .await?;
