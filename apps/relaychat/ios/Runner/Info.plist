@@ -41,6 +41,10 @@
     <false/>
     <key>UIApplicationSupportsIndirectInputEvents</key>
     <true/>
+    <key>UILaunchStoryboardName</key>
+    <string>LaunchScreen</string>
+    <key>UIMainStoryboardFile</key>
+    <string>Main</string>
     <key>UIBackgroundModes</key>
     <array>
         <string>audio</string>
