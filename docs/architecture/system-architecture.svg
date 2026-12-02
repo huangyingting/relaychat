@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 880" width="1240" height="880" role="img" aria-label="RelayChat Full-Stack Multi-Plane Architecture">
+  <defs>
+    <linearGradient id="hdrGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0B4F41"/>
+      <stop offset="100%" stop-color="#147A65"/>
+    </linearGradient>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F6B58"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="1240" height="880" rx="16" fill="#F8FAFC"/>
+  <rect x="20" y="18" width="1200" height="64" rx="12" fill="url(#hdrGrad)"/>
+  <text x="44" y="47" font-family="Inter, Roboto, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF">RelayChat Full-Stack Sovereign Architecture (v9)</text>
+  <text x="44" y="69" font-family="Inter, Roboto, sans-serif" font-size="13" fill="#D1FAE5">Unified Nostr (NIP-17/28/44/46/59) · Marmot OpenMLS (RFC 9420) · Offline RelayMesh (Noise XX) &amp; BitChat · Blossom &amp; LiveKit E2EE</text>
+
+  <!-- LAYER 1: Flutter UI & Domain Isolate -->
+  <rect x="20" y="98" width="770" height="128" rx="12" fill="#ECFDF5" stroke="#0F6B58" stroke-width="1.6"/>
+  <text x="38" y="122" font-family="Inter, Roboto, sans-serif" font-size="15" font-weight="700" fill="#064E3B">1. Flutter Main UI Isolate (packages/relaychat_ui + packages/relaychat_core)</text>
+
+  <rect x="38" y="134" width="232" height="78" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <text x="50" y="155" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#065F46">Adaptive Material 3 Shell</text>
+  <text x="50" y="174" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Onboarding · Chats · Nearby · Contacts</text>
+  <text x="50" y="191" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Settings · Vault PIN Lock · ISO QR Matrix</text>
+  <text x="50" y="206" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#64748B">Desktop Split-Pane (&gt;=860px) &amp; Mobile (&lt;760px)</text>
+
+  <rect x="284" y="134" width="242" height="78" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <text x="296" y="155" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#065F46">RelayChatController State Machine</text>
+  <text x="296" y="174" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Session-Generation Stale Event Fence</text>
+  <text x="296" y="191" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Cross-Plane Guardrails &amp; Quarantine Gate</text>
+  <text x="296" y="206" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#64748B">Deterministic Outbox &amp; Call State Sync</text>
+
+  <rect x="540" y="134" width="234" height="78" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <text x="552" y="155" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#065F46">RelayChatStore Host Coordinator</text>
+  <text x="552" y="174" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Biometric Keystore Unlock &amp; Auto-Lock</text>
+  <text x="552" y="191" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• BLE GATT Frame Pump &amp; 16kHz PCM Audio</text>
+  <text x="552" y="206" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#64748B">MethodChannel + EventChannel Bridges</text>
+
+  <!-- LAYER 3 (Right Top): Native Platform Host Bridges -->
+  <rect x="810" y="98" width="410" height="232" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="828" y="122" font-family="Inter, Roboto, sans-serif" font-size="15" font-weight="700" fill="#1E3A8A">3. Native OS Host Bridges (Android / iOS / Linux)</text>
+
+  <rect x="828" y="134" width="374" height="56" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="840" y="154" font-family="Inter, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8">Android (Kotlin) · MainActivity &amp; BLE/Audio Engine</text>
+  <text x="840" y="172" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#334155">Keystore AES-GCM + BiometricPrompt · BLE GATT Central/Server · AudioRecord/Track · FLAG_SECURE</text>
+
+  <rect x="828" y="198" width="374" height="56" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="840" y="218" font-family="Inter, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8">iOS (Swift) · AppDelegate &amp; CoreBluetooth/AVAudio</text>
+  <text x="840" y="236" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#334155">Keychain kSecAttrAccessibleWhenUnlockedThisDeviceOnly · LocalAuth · CoreBluetooth · Blur Shield</text>
+
+  <rect x="828" y="262" width="374" height="54" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="840" y="282" font-family="Inter, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8">Linux Desktop (C++ GTK) · relaychat_host_plugin.cc</text>
+  <text x="840" y="300" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#334155">libsecret Hardware Keyring · BlueZ / Local UDP Multicast · ALSA/PipeWire 16kHz PCM</text>
+
+  <!-- LAYER 2: Persistent Background Worker Isolate & C-ABI FFI -->
+  <rect x="20" y="246" width="770" height="84" rx="12" fill="#FEF3C7" stroke="#D97706" stroke-width="1.6"/>
+  <text x="38" y="270" font-family="Inter, Roboto, sans-serif" font-size="15" font-weight="700" fill="#92400E">2. 3-Isolate FFI Bridge &amp; C-ABI Boundary (packages/relaychat_native)</text>
+  <text x="38" y="292" font-family="Inter, Roboto, sans-serif" font-size="12" fill="#451A03">• Command Isolate (relaychat-ffi-worker) + Realtime Isolate (relaychat-ffi-realtime) + Event-Pump Isolate (relaychat-event-pump).</text>
+  <text x="38" y="311" font-family="Inter, Roboto, sans-serif" font-size="12" fill="#451A03">• Narrow JSON C-ABI (relaychat_engine_new / relaychat_engine_invoke / relaychat_engine_poll_events / relaychat_string_free).</text>
+
+  <!-- Arrows between UI, Host, Worker, and Rust -->
+  <line x1="395" y1="226" x2="395" y2="244" stroke="#0F6B58" stroke-width="2" marker-end="url(#arrowTeal)" marker-start="url(#arrowTeal)"/>
+  <line x1="774" y1="173" x2="808" y2="173" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)" marker-start="url(#arrowSlate)"/>
+  <line x1="395" y1="330" x2="395" y2="352" stroke="#0F6B58" stroke-width="2.2" marker-end="url(#arrowTeal)" marker-start="url(#arrowTeal)"/>
+
+  <!-- LAYER 4: Rust Sovereign Core Engine -->
+  <rect x="20" y="354" width="1200" height="284" rx="12" fill="#F1F5F9" stroke="#0F172A" stroke-width="1.8"/>
+  <text x="38" y="380" font-family="Inter, Roboto, sans-serif" font-size="16" font-weight="700" fill="#0F172A">4. Rust Sovereign Cryptographic Engine (native/relaychat_nostr — librelaychat_nostr cdylib/staticlib)</text>
+
+  <!-- 5 Submodules inside Rust Core -->
+  <rect x="38" y="396" width="224" height="154" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+  <text x="50" y="418" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#0F6B58">Nostr Protocol Plane</text>
+  <text x="50" y="438" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-17 DM + NIP-44 v2 AEAD</text>
+  <text x="50" y="456" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-59 Metadata Gift-Wrap</text>
+  <text x="50" y="474" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-28 Public Channels (40-44)</text>
+  <text x="50" y="492" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-46 Remote Signer Bunker</text>
+  <text x="50" y="510" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-42 Auth · NIP-49 ncryptsec</text>
+  <text x="50" y="528" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-00 / 02 / 05 / 65 / 98</text>
+
+  <rect x="274" y="396" width="224" height="154" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+  <text x="286" y="418" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#0F6B58">Marmot OpenMLS Engine</text>
+  <text x="286" y="438" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• IETF RFC 9420 TreeKEM</text>
+  <text x="286" y="456" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• X25519 + ChaCha20-Poly1305</text>
+  <text x="286" y="474" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Forward Secrecy &amp; PCS Healing</text>
+  <text x="286" y="492" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Hidden Relay Routing IDs</text>
+  <text x="286" y="510" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Multi-Device Leaf Pairing</text>
+  <text x="286" y="528" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Welcome / Commit Validation</text>
+
+  <rect x="510" y="396" width="234" height="154" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+  <text x="522" y="418" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#0F6B58">Offline RelayMesh &amp; BitChat</text>
+  <text x="522" y="438" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• RelayMesh v1 (100B Hdr + CBOR)</text>
+  <text x="522" y="456" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Noise_XX_25519_ChaChaPoly</text>
+  <text x="522" y="474" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Store &amp; Forward Courier (8 MiB)</text>
+  <text x="522" y="492" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Dual-Signed QR Identity Binding</text>
+  <text x="522" y="510" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Static-Key Quarantine MITM Stop</text>
+  <text x="522" y="528" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• BitChat v1 (&lt;=255B BLE + LZ4)</text>
+
+  <rect x="756" y="396" width="220" height="154" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+  <text x="768" y="418" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#0F6B58">Media &amp; E2EE Call Engine</text>
+  <text x="768" y="438" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Blossom AES-256-GCM Blobs</text>
+  <text x="768" y="456" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Ciphertext SHA-256 Integrity</text>
+  <text x="768" y="474" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• 16kHz PCM Voice Note Codec</text>
+  <text x="768" y="492" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Call SFrame AES-256-GCM Ratchet</text>
+  <text x="768" y="510" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Owner-Bound Epoch Rekey</text>
+  <text x="768" y="528" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Scoped Join Capability Tokens</text>
+
+  <rect x="988" y="396" width="214" height="154" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+  <text x="1000" y="418" font-family="Inter, Roboto, sans-serif" font-size="13" font-weight="700" fill="#0F6B58">Encrypted Local Vault</text>
+  <text x="1000" y="438" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• SQLite WAL (schema/client.sql)</text>
+  <text x="1000" y="456" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Argon2id + XChaCha20 Master</text>
+  <text x="1000" y="474" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Zeroize-on-Drop Secret Guard</text>
+  <text x="1000" y="492" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Idempotent Outbox &amp; Replay DB</text>
+  <text x="1000" y="510" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Burn-After-Reading TTL Sweep</text>
+  <text x="1000" y="528" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Portable RCHATBK1 Backups</text>
+
+  <!-- Security Invariant Strip inside Rust Engine -->
+  <rect x="38" y="564" width="1164" height="58" rx="8" fill="#0F172A"/>
+  <text x="56" y="587" font-family="Inter, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#34D399">Hardened Zero-Trust Invariants (v1–v9, 250+ Security &amp; Reliability Passes)</text>
+  <text x="56" y="607" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#E2E8F0">SSRF Private-IP Guard · 8 MiB FFI Payload Cap · Constant-Time Token Auth · Replay Window Dedup · Strict Account Ownership &amp; Session-Generation Isolation</text>
+
+  <!-- Arrows from Rust Core to External Transports & Services -->
+  <line x1="150" y1="638" x2="150" y2="672" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)" marker-start="url(#arrowSlate)"/>
+  <line x1="455" y1="638" x2="455" y2="672" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)" marker-start="url(#arrowSlate)"/>
+  <line x1="755" y1="638" x2="755" y2="672" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)" marker-start="url(#arrowSlate)"/>
+  <line x1="1055" y1="638" x2="1055" y2="672" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)" marker-start="url(#arrowSlate)"/>
+
+  <!-- LAYER 5: External Decentralized Networks, Offline Radios & Zero-Plaintext Go Auxiliary Services -->
+  <rect x="20" y="674" width="275" height="184" rx="12" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="36" y="699" font-family="Inter, Roboto, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Nostr Relay Mesh (wss://)</text>
+  <text x="36" y="722" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Community &amp; Self-Hosted Relays</text>
+  <text x="36" y="741" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-65 Inbox/Outbox Routing</text>
+  <text x="36" y="760" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Sees ONLY Gift-Wrapped NIP-59</text>
+  <text x="36" y="779" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">  or Opaque OpenMLS Ciphertexts</text>
+  <text x="36" y="802" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#0F6B58" font-weight="700">Zero Plaintext · Zero Central Lock-In</text>
+
+  <rect x="312" y="674" width="285" height="184" rx="12" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="328" y="699" font-family="Inter, Roboto, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Offline Radio Mesh (0-Internet)</text>
+  <text x="328" y="722" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• BLE GATT Advertising &amp; L2CAP/GATT</text>
+  <text x="328" y="741" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Wi-Fi Direct / Multipeer / LAN UDP</text>
+  <text x="328" y="760" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Multi-Hop TTL Flood &amp; Data-Mule</text>
+  <text x="328" y="779" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Interoperable with BitChat v1</text>
+  <text x="328" y="802" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#0F6B58" font-weight="700">Works in Airplane Mode &amp; Disasters</text>
+
+  <rect x="614" y="674" width="275" height="184" rx="12" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="630" y="699" font-family="Inter, Roboto, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Blossom &amp; LiveKit SFU</text>
+  <text x="630" y="722" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Blossom Content-Addressed Blobs</text>
+  <text x="630" y="741" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">  (Stores AES-256-GCM Ciphertext)</text>
+  <text x="630" y="760" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• LiveKit / WebRTC Media SFU</text>
+  <text x="630" y="779" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">  (Forwards SFrame Encrypted RTP)</text>
+  <text x="630" y="802" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#0F6B58" font-weight="700">Untrusted Media Relays by Design</text>
+
+  <rect x="906" y="674" width="314" height="184" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5"/>
+  <text x="922" y="699" font-family="Inter, Roboto, sans-serif" font-size="14" font-weight="700" fill="#92400E">Go Auxiliary Service (services/relaychatd)</text>
+  <text x="922" y="722" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• NIP-98 Schnorr HTTP Auth + Replay Cache</text>
+  <text x="922" y="741" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Blind APNs / FCM / UnifiedPush Wakeup</text>
+  <text x="922" y="760" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Encrypted Preference Blob &amp; Device Sync</text>
+  <text x="922" y="779" font-family="Inter, Roboto, sans-serif" font-size="11.5" fill="#334155">• Call Room Capability Broker &amp; Redacted Diag</text>
+  <text x="922" y="802" font-family="Inter, Roboto, sans-serif" font-size="11" fill="#92400E" font-weight="700">Optional · Self-Hostable · Zero Message Keys</text>
+</svg>

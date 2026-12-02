@@ -88,19 +88,23 @@ def parse_safe_xml(path):
 
 def validate_links(root):
     paths = list((root / "docs/design").glob("*.md"))
-    impl_dir = root / "docs/implementation"
-    if impl_dir.is_dir():
-        paths += list(impl_dir.glob("*.md"))
+    for extra_dir in ("docs/implementation", "docs/user-guide", "docs/architecture"):
+        candidate = root / extra_dir
+        if candidate.is_dir():
+            paths += list(candidate.glob("*.md"))
     paths += [root / "README.md", root / "docs/architecture.zh-CN.md"]
     for path in paths:
-        for target in re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", path.read_text()):
+        text = path.read_text(encoding="utf-8")
+        targets = re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", text)
+        targets += re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', text)
+        for target in targets:
             parsed = urlsplit(target)
             if parsed.scheme or parsed.netloc or not parsed.path:
                 continue
             resolved = (path.parent / unquote(parsed.path)).resolve()
             if not resolved.is_relative_to(root.resolve()) or not resolved.exists():
                 raise ValueError(f"Broken local link in {path.relative_to(root)}: {target}")
-        for target in re.findall(r"`((?:api|schema|research|tools)/[^`\s]+\.(?:json|yaml|sql|py|txt))`", path.read_text()):
+        for target in re.findall(r"`((?:api|schema|research|tools)/[^`\s]+\.(?:json|yaml|sql|py|txt))`", text):
             if not (root / target).is_file():
                 raise ValueError(f"Missing contract in {path.relative_to(root)}: {target}")
 
@@ -209,7 +213,10 @@ def validate_design(root=ROOT):
 
     check("Go/OpenAPI route parity", lambda: validate_go_openapi_parity(root))
     check("native DTO/command contracts", native_contract)
-    check("SVG syntax", lambda: parse_safe_xml(root / "docs/design/ui-wireframes.svg"))
+    check("SVG syntax (ui-wireframes)", lambda: parse_safe_xml(root / "docs/design/ui-wireframes.svg"))
+    arch_svg = root / "docs/architecture/system-architecture.svg"
+    if arch_svg.is_file():
+        check("SVG syntax (system-architecture)", lambda: parse_safe_xml(arch_svg))
     return failures
 
 

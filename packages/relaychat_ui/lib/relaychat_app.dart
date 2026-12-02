@@ -177,6 +177,14 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
   @override
   Widget build(BuildContext context) {
     final seed = const Color(0xFF0F6B58);
+    const cjkEmojiFallback = <String>[
+      'Noto Sans CJK SC',
+      'PingFang SC',
+      'Microsoft YaHei',
+      'Droid Sans Fallback',
+      'DejaVu Sans',
+      'Noto Color Emoji',
+    ];
     return MaterialApp(
       title: 'RelayChat',
       debugShowCheckedModeBanner: false,
@@ -185,6 +193,7 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
           seedColor: seed,
           brightness: Brightness.light,
         ),
+        fontFamilyFallback: cjkEmojiFallback,
         useMaterial3: true,
       ),
       darkTheme: ThemeData(
@@ -192,6 +201,7 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
           seedColor: seed,
           brightness: Brightness.dark,
         ),
+        fontFamilyFallback: cjkEmojiFallback,
         useMaterial3: true,
       ),
       home: _bootError != null

@@ -1,8 +1,10 @@
 # 自有即时通信软件：研究结论与架构设计
 
-> 这是初版 Nostr 优先方案。2026-11-29 根据完整聊天和 bitchat 离线需求，
-> 已形成[自有产品设计包](design/README.zh-CN.md)，最终协议选择以新设计包为准。
-> 本文中的逆向事实不因此改变。
+> **最新全栈生产文档导航（v9）**：
+> - **终端用户图文手册（含 9 张高分界面实拍图）**：[简体中文](user-guide/README.zh-CN.md) | [English](user-guide/README.md)
+> - **系统架构与详细设计说明书**：[简体中文](architecture/system-architecture.zh-CN.md) | [English](architecture/system-architecture.md) | [全栈架构矢量图 (SVG)](architecture/system-architecture.svg)
+>
+> 下文保留项目早期的逆向调研与协议对比历史记录。根据完整聊天和 BitChat 离线需求，已落地[自有产品设计包](design/README.zh-CN.md)及上述 `v9` 全栈实现，本文中的早期静态逆向事实不因此改变。
 
 ## 1. 本文用途和阅读顺序
 
