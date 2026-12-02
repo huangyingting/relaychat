@@ -205,11 +205,14 @@ class _ContactsViewState extends State<ContactsView> {
       );
     }
 
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 448),
-        child: Container(
-          key: Key('contact-profile-card-${peer.peerId}'),
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 32),
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 500),
+          child: Container(
+            key: Key('contact-profile-card-${peer.peerId}'),
           decoration: BoxDecoration(
             color: Colors.white,
             borderRadius: BorderRadius.circular(20),
@@ -435,6 +438,7 @@ class _ContactsViewState extends State<ContactsView> {
           ),
         ),
       ),
+      ),
     );
   }
 
@@ -518,7 +522,8 @@ class _ContactsViewState extends State<ContactsView> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 780;
+        final wide =
+            constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
         final showAzGutter = _planeFilter != 'blocked' && sortedPeers.isNotEmpty;
         final directoryPane = Stack(
           children: [
@@ -900,16 +905,18 @@ class _ContactsViewState extends State<ContactsView> {
                                         child: const Text('移出黑名单'),
                                       )
                                     else ...[
-                                      IconButton(
-                                        tooltip: '发消息',
-                                        visualDensity: VisualDensity.compact,
-                                        icon: const Icon(
-                                          Icons.chat_bubble_outline_rounded,
-                                          color: WeChatColors.linkBlue,
-                                          size: 19,
+                                      if (!wide)
+                                        IconButton(
+                                          tooltip: '发消息',
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(
+                                            Icons.chat_bubble_outline_rounded,
+                                            color: WeChatColors.linkBlue,
+                                            size: 19,
+                                          ),
+                                          onPressed: () =>
+                                              _startChatWithPeer(p),
                                         ),
-                                        onPressed: () => _startChatWithPeer(p),
-                                      ),
                                       PopupMenuButton<String>(
                                         key: Key('peer-more-menu-${p.peerId}'),
                                         tooltip: '好友设置',
@@ -1006,7 +1013,7 @@ class _ContactsViewState extends State<ContactsView> {
         );
 
         final searchHeader = Container(
-          height: 58,
+          height: WeChatLayout.desktopHeaderHeight,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: const BoxDecoration(
             color: Colors.white,
@@ -1090,7 +1097,7 @@ class _ContactsViewState extends State<ContactsView> {
             child: Row(
               children: [
                 Container(
-                  width: 348,
+                  width: WeChatLayout.desktopMasterWidth,
                   decoration: const BoxDecoration(
                     color: Colors.white,
                     border: Border(
@@ -1111,7 +1118,7 @@ class _ContactsViewState extends State<ContactsView> {
                   child: Column(
                     children: [
                       Container(
-                        height: 58,
+                        height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
                         decoration: const BoxDecoration(
                           color: Colors.white,

@@ -56,6 +56,9 @@ class _NearbyViewState extends State<NearbyView> {
     final meshPeers = ctrl.peers
         .where((p) => p.plane == 'relaymesh' || p.plane == 'bitchat')
         .toList(growable: false);
+    final nearbyTotal = mesh.nearbyPeerCount > meshPeers.length
+        ? mesh.nearbyPeerCount
+        : meshPeers.length;
     final quarantined = ctrl.quarantinedPeers;
     final showQrDetail =
         _showQrPanel ||
@@ -135,13 +138,11 @@ class _NearbyViewState extends State<NearbyView> {
           iconColor: WeChatColors.brandGreen,
           title: '附近无网畅聊',
           subtitle: mesh.enabled
-              ? '已开启 · 身边发现 ${mesh.nearbyPeerCount} 人'
-              : '没网或没信号时，和身边的人直接发消息',
+              ? '已开启 · 附近共有 $nearbyTotal 人'
+              : '没网或没信号时，和身边的人直连',
           showChevron: false,
           trailing: Switch(
             key: const Key('mesh-quick-toggle-switch'),
-            activeThumbColor: Colors.white,
-            activeTrackColor: WeChatColors.brandGreen,
             value: mesh.enabled,
             onChanged: ctrl.busy
                 ? null
@@ -211,7 +212,7 @@ class _NearbyViewState extends State<NearbyView> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    '附近无网雷达扫描中 · 身边发现 ${mesh.nearbyPeerCount} 位微联好友',
+                    '附近无网雷达扫描中 · 附近共有 $nearbyTotal 位微联好友',
                     style: const TextStyle(
                       fontSize: 13,
                       color: WeChatColors.brandGreenDark,
@@ -246,7 +247,7 @@ class _NearbyViewState extends State<NearbyView> {
           icon: Icons.qr_code_scanner_rounded,
           iconColor: WeChatColors.brandGreen,
           title: '扫一扫加身边好友',
-          subtitle: '扫描朋友的面对面二维码或输入名片口令',
+          subtitle: '扫码或输入口令添加身边好友',
           onTap: () => setState(() => _showQrPanel = !_showQrPanel),
         ),
       ],
@@ -671,14 +672,15 @@ class _NearbyViewState extends State<NearbyView> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 820;
+        final wide =
+            constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
         if (wide) {
           return ColoredBox(
             color: WeChatColors.canvasBg,
             child: Row(
               children: [
                 Container(
-                  width: 348,
+                  width: WeChatLayout.desktopMasterWidth,
                   decoration: const BoxDecoration(
                     color: Colors.white,
                     border: Border(
@@ -691,7 +693,7 @@ class _NearbyViewState extends State<NearbyView> {
                   child: Column(
                     children: [
                       Container(
-                        height: 58,
+                        height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         decoration: const BoxDecoration(
                           color: Colors.white,
@@ -760,7 +762,6 @@ class _NearbyViewState extends State<NearbyView> {
                           children: [
                             ?quarantineBanner,
                             primaryCells,
-                            ?radarBanner,
                             qrActionCells,
                             advancedToggleCell,
                           ],
@@ -773,7 +774,7 @@ class _NearbyViewState extends State<NearbyView> {
                   child: Column(
                     children: [
                       Container(
-                        height: 58,
+                        height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
                         decoration: const BoxDecoration(
                           color: Colors.white,

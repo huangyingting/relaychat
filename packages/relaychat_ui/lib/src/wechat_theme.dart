@@ -110,6 +110,16 @@ abstract final class WeChatColors {
   }
 }
 
+/// Shared desktop & responsive layout geometry so switching across all four
+/// primary tabs keeps both horizontal and vertical seams pixel-locked.
+abstract final class WeChatLayout {
+  static const double desktopSplitBreakpoint = 780;
+  static const double desktopMasterWidth = 324;
+  static const double desktopHeaderHeight = 58;
+  static const double desktopGroupDrawerWidth = 320;
+  static const double chatReadingMaxWidth = 860;
+}
+
 /// Builds the WeChat-inspired Material theme with CJK/Emoji font fallback.
 ThemeData buildWeChatTheme({required List<String> fontFallback}) {
   final scheme = ColorScheme.fromSeed(
@@ -226,6 +236,18 @@ ThemeData buildWeChatTheme({required List<String> fontFallback}) {
           width: 1.5,
         ),
       ),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: const WidgetStatePropertyAll<Color>(Colors.white),
+      trackColor: WidgetStateProperty.resolveWith<Color>(
+        (states) => states.contains(WidgetState.selected)
+            ? WeChatColors.brandGreen
+            : const Color(0xFFD5DCE4),
+      ),
+      trackOutlineColor: const WidgetStatePropertyAll<Color>(
+        Colors.transparent,
+      ),
+      trackOutlineWidth: const WidgetStatePropertyAll<double>(0),
     ),
     dialogTheme: DialogThemeData(
       backgroundColor: WeChatColors.cellBg,

@@ -21,10 +21,14 @@ class ChatsView extends StatefulWidget {
 class _ChatsViewState extends State<ChatsView> {
   final _searchCtrl = TextEditingController();
   final _composerCtrl = TextEditingController();
+  final _groupAddPeerCtrl = TextEditingController();
+  final _groupAddPeerFocus = FocusNode();
   String? _lastSelectedConversationId;
   String? _composerEditingMessageBody;
   bool _showEmojiPanel = false;
   bool _showPlusPanel = false;
+  bool _showGroupDrawer = false;
+  bool _showGroupAdvancedSecurity = false;
 
   static const List<String> _commonWeChatEmojis = <String>[
     '😀', '😄', '😂', '🥹', '🥰', '😎', '🤔', '😅',
@@ -60,6 +64,8 @@ class _ChatsViewState extends State<ChatsView> {
       _lastSelectedConversationId = selectedId;
       _showEmojiPanel = false;
       _showPlusPanel = false;
+      _showGroupDrawer = false;
+      _showGroupAdvancedSecurity = false;
       if (shouldClearEdit) {
         _composerCtrl.clear();
       }
@@ -76,6 +82,8 @@ class _ChatsViewState extends State<ChatsView> {
     _composerCtrl.removeListener(_onComposerChanged);
     _searchCtrl.dispose();
     _composerCtrl.dispose();
+    _groupAddPeerCtrl.dispose();
+    _groupAddPeerFocus.dispose();
     super.dispose();
   }
 
@@ -727,7 +735,383 @@ class _ChatsViewState extends State<ChatsView> {
     }
   }
 
-  Future<void> _openMlsInspector(ConversationSummary conv) async {
+  Widget _buildGroupInfoContent({
+    required BuildContext context,
+    required ConversationSummary conv,
+    required TextEditingController addPeerCtrl,
+    required FocusNode addPeerFocus,
+    required bool showAdvancedSecurity,
+    required VoidCallback onToggleAdvancedSecurity,
+    required VoidCallback onAfterLeave,
+  }) {
+    final ctrl = widget.store.controller;
+    final latestConv =
+        ctrl.allConversations
+            .where((c) => c.conversationId == conv.conversationId)
+            .firstOrNull ??
+        conv;
+    final members = ctrl.membersFor(conv.conversationId);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            for (final m in members)
+              SizedBox(
+                width: 60,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        WeChatAvatar(
+                          label: WeChatFormatters.peerDisplayName(
+                            m.externalId,
+                            ctrl.peers,
+                            myExternalId: ctrl.activeAccount?.primaryExternalId,
+                          ),
+                          seed: m.externalId,
+                          size: 44,
+                        ),
+                        if (m.externalId !=
+                            ctrl.activeAccount?.primaryExternalId)
+                          Positioned(
+                            right: -6,
+                            top: -6,
+                            child: InkWell(
+                              onTap: ctrl.busy
+                                  ? null
+                                  : () => ctrl.modifyGroupMembership(
+                                      conversationId: conv.conversationId,
+                                      action: 'remove',
+                                      peer: m.externalId,
+                                    ),
+                              child: Container(
+                                padding: const EdgeInsets.all(2),
+                                decoration: const BoxDecoration(
+                                  color: WeChatColors.unreadRed,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.remove,
+                                  size: 12,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      WeChatFormatters.peerDisplayName(
+                        m.externalId,
+                        ctrl.peers,
+                        myExternalId: ctrl.activeAccount?.primaryExternalId,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: WeChatColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            SizedBox(
+              width: 60,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  InkWell(
+                    key: const Key('group-grid-invite-tile'),
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: addPeerFocus.requestFocus,
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF6F8FA),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: const Color(0xFFD5DCE4),
+                          width: 1,
+                        ),
+                      ),
+                      child: const Icon(
+                        Icons.add,
+                        size: 22,
+                        color: WeChatColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    '邀请',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: WeChatColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const Divider(height: 24, color: WeChatColors.divider),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('group-add-member-input'),
+                controller: addPeerCtrl,
+                focusNode: addPeerFocus,
+                decoration: const InputDecoration(
+                  labelText: '邀请好友入群（输入好友微联号）',
+                  isDense: true,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              key: const Key('group-add-member-btn'),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                minimumSize: const Size(52, 40),
+              ),
+              onPressed: ctrl.busy
+                  ? null
+                  : () async {
+                      final v = addPeerCtrl.text.trim();
+                      if (v.isEmpty) return;
+                      addPeerCtrl.clear();
+                      await ctrl.modifyGroupMembership(
+                        conversationId: conv.conversationId,
+                        action: 'add',
+                        peer: v,
+                      );
+                    },
+              child: const Text('邀请'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          value: latestConv.pinned,
+          title: const Text('置顶聊天', style: TextStyle(fontSize: 14.5)),
+          onChanged: ctrl.busy
+              ? null
+              : (v) => ctrl.pinConversation(conv.conversationId, pinned: v),
+        ),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          value: latestConv.muted,
+          title: const Text('消息免打扰', style: TextStyle(fontSize: 14.5)),
+          onChanged: ctrl.busy
+              ? null
+              : (v) => ctrl.muteConversation(conv.conversationId, muted: v),
+        ),
+        const Divider(height: 16, color: WeChatColors.divider),
+        InkWell(
+          key: const Key('group-advanced-security-toggle'),
+          borderRadius: BorderRadius.circular(8),
+          onTap: onToggleAdvancedSecurity,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.verified_user_outlined,
+                  size: 17,
+                  color: WeChatColors.brandGreen,
+                ),
+                const SizedBox(width: 6),
+                const Expanded(
+                  child: Text(
+                    '群聊隐私保护已开启',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: WeChatColors.textSecondary,
+                    ),
+                  ),
+                ),
+                Text(
+                  showAdvancedSecurity ? '收起详情' : '安全详情',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: WeChatColors.linkBlue,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (showAdvancedSecurity) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF6F8FA),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: WeChatColors.cardBorder, width: 0.7),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '密钥保护轮次：Epoch #${latestConv.mlsEpoch ?? 0}',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: WeChatColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton(
+                      key: const Key('mls-self-update-btn'),
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => ctrl.modifyGroupMembership(
+                              conversationId: conv.conversationId,
+                              action: 'self_update',
+                            ),
+                      child: const Text('刷新本机安全密钥'),
+                    ),
+                    OutlinedButton(
+                      onPressed: ctrl.busy ? null : ctrl.publishMlsKeyPackage,
+                      child: const Text('更新入群名片'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 18),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton(
+            key: const Key('mls-leave-group-btn'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: WeChatColors.unreadRed,
+              side: const BorderSide(color: Color(0x33FA5151)),
+              padding: const EdgeInsets.symmetric(vertical: 11),
+            ),
+            onPressed: ctrl.busy
+                ? null
+                : () async {
+                    onAfterLeave();
+                    await ctrl.modifyGroupMembership(
+                      conversationId: conv.conversationId,
+                      action: 'leave',
+                    );
+                  },
+            child: const Text('退出群聊'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDesktopGroupDrawer(
+    BuildContext context,
+    ConversationSummary conv,
+  ) {
+    final ctrl = widget.store.controller;
+    final members = ctrl.membersFor(conv.conversationId);
+    return Container(
+      key: const Key('desktop-group-info-drawer'),
+      width: WeChatLayout.desktopGroupDrawerWidth,
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(
+          left: BorderSide(color: WeChatColors.divider, width: 0.8),
+        ),
+      ),
+      child: Column(
+        children: [
+          Container(
+            height: WeChatLayout.desktopHeaderHeight,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              border: Border(
+                bottom: BorderSide(color: WeChatColors.divider, width: 0.8),
+              ),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '群聊信息 (${members.length})',
+                    style: const TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w600,
+                      color: WeChatColors.textPrimary,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: WeChatColors.textSecondary,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    minimumSize: const Size(44, 32),
+                  ),
+                  onPressed: () => setState(() => _showGroupDrawer = false),
+                  child: const Text('关闭'),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Material(
+              color: Colors.white,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
+                child: _buildGroupInfoContent(
+                  context: context,
+                  conv: conv,
+                  addPeerCtrl: _groupAddPeerCtrl,
+                  addPeerFocus: _groupAddPeerFocus,
+                  showAdvancedSecurity: _showGroupAdvancedSecurity,
+                  onToggleAdvancedSecurity: () => setState(
+                    () => _showGroupAdvancedSecurity =
+                        !_showGroupAdvancedSecurity,
+                  ),
+                  onAfterLeave: () => setState(() => _showGroupDrawer = false),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openMlsInspector(
+    ConversationSummary conv, {
+    required bool wide,
+  }) async {
+    if (wide) {
+      setState(() {
+        _showGroupDrawer = !_showGroupDrawer;
+        if (!_showGroupDrawer) _showGroupAdvancedSecurity = false;
+      });
+      return;
+    }
     final ctrl = widget.store.controller;
     final addPeerCtrl = TextEditingController();
     final addPeerFocus = FocusNode();
@@ -738,307 +1122,25 @@ class _ChatsViewState extends State<ChatsView> {
         builder: (ctx, setModalState) => ListenableBuilder(
           listenable: widget.store,
           builder: (ctx, _) {
-            final latestConv =
-                ctrl.allConversations
-                    .where((c) => c.conversationId == conv.conversationId)
-                    .firstOrNull ??
-                conv;
             final members = ctrl.membersFor(conv.conversationId);
             return AlertDialog(
               title: Text('群聊信息 (${members.length})'),
               content: SizedBox(
-                width: 460,
+                width: 440,
                 child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Wrap(
-                        spacing: 14,
-                        runSpacing: 12,
-                        children: [
-                          for (final m in members)
-                            SizedBox(
-                              width: 64,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Stack(
-                                    clipBehavior: Clip.none,
-                                    children: [
-                                      WeChatAvatar(
-                                        label: WeChatFormatters.peerDisplayName(
-                                          m.externalId,
-                                          ctrl.peers,
-                                          myExternalId: ctrl
-                                              .activeAccount
-                                              ?.primaryExternalId,
-                                        ),
-                                        seed: m.externalId,
-                                        size: 46,
-                                      ),
-                                      if (m.externalId !=
-                                          ctrl.activeAccount?.primaryExternalId)
-                                        Positioned(
-                                          right: -6,
-                                          top: -6,
-                                          child: InkWell(
-                                            onTap: ctrl.busy
-                                                ? null
-                                                : () =>
-                                                      ctrl.modifyGroupMembership(
-                                                        conversationId:
-                                                            conv.conversationId,
-                                                        action: 'remove',
-                                                        peer: m.externalId,
-                                                      ),
-                                            child: Container(
-                                              padding: const EdgeInsets.all(2),
-                                              decoration: const BoxDecoration(
-                                                color: WeChatColors.unreadRed,
-                                                shape: BoxShape.circle,
-                                              ),
-                                              child: const Icon(
-                                                Icons.remove,
-                                                size: 12,
-                                                color: Colors.white,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    WeChatFormatters.peerDisplayName(
-                                      m.externalId,
-                                      ctrl.peers,
-                                      myExternalId:
-                                          ctrl.activeAccount?.primaryExternalId,
-                                    ),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      color: WeChatColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          SizedBox(
-                            width: 64,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                InkWell(
-                                  key: const Key('group-grid-invite-tile'),
-                                  borderRadius: BorderRadius.circular(6),
-                                  onTap: addPeerFocus.requestFocus,
-                                  child: Container(
-                                    width: 46,
-                                    height: 46,
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(6),
-                                      border: Border.all(
-                                        color: const Color(0xFFC8C8C8),
-                                        width: 1.1,
-                                      ),
-                                    ),
-                                    child: const Icon(
-                                      Icons.add,
-                                      size: 24,
-                                      color: WeChatColors.textSecondary,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                const Text(
-                                  '邀请',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: WeChatColors.textSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                      const Divider(height: 22),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              key: const Key('group-add-member-input'),
-                              controller: addPeerCtrl,
-                              focusNode: addPeerFocus,
-                              decoration: const InputDecoration(
-                                labelText: '邀请好友入群（输入好友微联号）',
-                                isDense: true,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          FilledButton(
-                            key: const Key('group-add-member-btn'),
-                            onPressed: ctrl.busy
-                                ? null
-                                : () async {
-                                    final v = addPeerCtrl.text.trim();
-                                    if (v.isEmpty) return;
-                                    addPeerCtrl.clear();
-                                    await ctrl.modifyGroupMembership(
-                                      conversationId: conv.conversationId,
-                                      action: 'add',
-                                      peer: v,
-                                    );
-                                  },
-                            child: const Text('邀请'),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      SwitchListTile.adaptive(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        activeTrackColor: WeChatColors.brandGreen,
-                        value: latestConv.pinned,
-                        title: const Text(
-                          '置顶聊天',
-                          style: TextStyle(fontSize: 14.5),
-                        ),
-                        onChanged: ctrl.busy
-                            ? null
-                            : (v) => ctrl.pinConversation(
-                                conv.conversationId,
-                                pinned: v,
-                              ),
-                      ),
-                      SwitchListTile.adaptive(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        activeTrackColor: WeChatColors.brandGreen,
-                        value: latestConv.muted,
-                        title: const Text(
-                          '消息免打扰',
-                          style: TextStyle(fontSize: 14.5),
-                        ),
-                        onChanged: ctrl.busy
-                            ? null
-                            : (v) => ctrl.muteConversation(
-                                conv.conversationId,
-                                muted: v,
-                              ),
-                      ),
-                      const Divider(height: 14),
-                      InkWell(
-                        key: const Key('group-advanced-security-toggle'),
-                        onTap: () => setModalState(
-                          () => showAdvancedSecurity = !showAdvancedSecurity,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 6),
-                          child: Row(
-                            children: [
-                              const Icon(
-                                Icons.verified_user_outlined,
-                                size: 17,
-                                color: WeChatColors.brandGreen,
-                              ),
-                              const SizedBox(width: 6),
-                              const Expanded(
-                                child: Text(
-                                  '群聊隐私保护已开启',
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: WeChatColors.textSecondary,
-                                  ),
-                                ),
-                              ),
-                              Text(
-                                showAdvancedSecurity ? '收起详情' : '安全详情',
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  color: WeChatColors.linkBlue,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      if (showAdvancedSecurity) ...[
-                        const SizedBox(height: 8),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: WeChatColors.chromeBg,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '密钥保护轮次：Epoch #${latestConv.mlsEpoch ?? 0}',
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  color: WeChatColors.textSecondary,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: [
-                                  OutlinedButton(
-                                    key: const Key('mls-self-update-btn'),
-                                    onPressed: ctrl.busy
-                                        ? null
-                                        : () => ctrl.modifyGroupMembership(
-                                            conversationId: conv.conversationId,
-                                            action: 'self_update',
-                                          ),
-                                    child: const Text('刷新本机安全密钥'),
-                                  ),
-                                  OutlinedButton(
-                                    onPressed: ctrl.busy
-                                        ? null
-                                        : ctrl.publishMlsKeyPackage,
-                                    child: const Text('更新入群名片'),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                      const Divider(height: 24),
-                      SizedBox(
-                        width: double.infinity,
-                        child: OutlinedButton(
-                          key: const Key('mls-leave-group-btn'),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: WeChatColors.unreadRed,
-                          ),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () async {
-                                  final isNarrow =
-                                      MediaQuery.sizeOf(context).width < 760;
-                                  Navigator.pop(ctx);
-                                  await ctrl.modifyGroupMembership(
-                                    conversationId: conv.conversationId,
-                                    action: 'leave',
-                                  );
-                                  if (isNarrow) {
-                                    await ctrl.selectConversation(null);
-                                  }
-                                },
-                          child: const Text('退出群聊'),
-                        ),
-                      ),
-                    ],
+                  child: _buildGroupInfoContent(
+                    context: ctx,
+                    conv: conv,
+                    addPeerCtrl: addPeerCtrl,
+                    addPeerFocus: addPeerFocus,
+                    showAdvancedSecurity: showAdvancedSecurity,
+                    onToggleAdvancedSecurity: () => setModalState(
+                      () => showAdvancedSecurity = !showAdvancedSecurity,
+                    ),
+                    onAfterLeave: () {
+                      Navigator.pop(ctx);
+                      ctrl.selectConversation(null);
+                    },
                   ),
                 ),
               ),
@@ -1089,13 +1191,19 @@ class _ChatsViewState extends State<ChatsView> {
     final ctrl = widget.store.controller;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 760;
+        final wide =
+            constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
         final selected = ctrl.selectedConversation;
+        final showDrawer =
+            wide &&
+            selected != null &&
+            selected.isMarmotGroup &&
+            _showGroupDrawer;
         if (wide) {
           return Row(
             children: [
               Container(
-                width: 316,
+                width: WeChatLayout.desktopMasterWidth,
                 decoration: const BoxDecoration(
                   color: Colors.white,
                   border: Border(
@@ -1116,6 +1224,7 @@ class _ChatsViewState extends State<ChatsView> {
                         ),
                 ),
               ),
+              if (showDrawer) _buildDesktopGroupDrawer(context, selected),
             ],
           );
         }
@@ -1601,7 +1710,7 @@ class _ChatsViewState extends State<ChatsView> {
       child: Column(
         children: [
           Container(
-            height: 58,
+            height: WeChatLayout.desktopHeaderHeight,
             padding: const EdgeInsets.symmetric(horizontal: 12),
             decoration: const BoxDecoration(
               color: Colors.white,
@@ -1713,8 +1822,14 @@ class _ChatsViewState extends State<ChatsView> {
                     key: const Key('mls-inspector-btn'),
                     visualDensity: VisualDensity.compact,
                     tooltip: '群聊信息',
-                    icon: const Icon(Icons.people_outline_rounded, size: 21),
-                    onPressed: () => _openMlsInspector(conv),
+                    icon: Icon(
+                      Icons.people_outline_rounded,
+                      size: 21,
+                      color: !showBack && _showGroupDrawer
+                          ? WeChatColors.brandGreen
+                          : WeChatColors.textPrimary,
+                    ),
+                    onPressed: () => _openMlsInspector(conv, wide: !showBack),
                   ),
                 PopupMenuButton<String>(
                   key: const Key('conv-more-menu-btn'),
@@ -1882,7 +1997,9 @@ class _ChatsViewState extends State<ChatsView> {
                           final outgoing = msg.senderExternalId == myId;
                           return Center(
                             child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 860),
+                              constraints: const BoxConstraints(
+                                maxWidth: WeChatLayout.chatReadingMaxWidth,
+                              ),
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -1992,12 +2109,17 @@ class _ChatsViewState extends State<ChatsView> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 9,
-                      ),
-                      child: Builder(
+                    Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxWidth: WeChatLayout.chatReadingMaxWidth,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 9,
+                          ),
+                          child: Builder(
                         builder: (context) {
                           final utf8Len = utf8.encode(_composerCtrl.text).length;
                           final overBitchatLimit =
@@ -2204,6 +2326,8 @@ class _ChatsViewState extends State<ChatsView> {
                         },
                       ),
                     ),
+                      ),
+                    ),
                     if (_showEmojiPanel)
                       Container(
                         key: const Key('composer-emoji-panel'),
@@ -2378,7 +2502,7 @@ class _ChatsViewState extends State<ChatsView> {
                                     accentColor: const Color(0xFF4F46E5),
                                     onTap: () {
                                       setState(() => _showPlusPanel = false);
-                                      _openMlsInspector(conv);
+                                      _openMlsInspector(conv, wide: !showBack);
                                     },
                                   )
                                 else if (conv.supportsCalls)
@@ -2460,9 +2584,14 @@ class _ChatsViewState extends State<ChatsView> {
 
   Widget _buildActiveCallBar(BuildContext context, CallSessionView call) {
     final ctrl = widget.store.controller;
-    return Container(
-      margin: const EdgeInsets.fromLTRB(14, 10, 14, 6),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: WeChatLayout.chatReadingMaxWidth,
+        ),
+        child: Container(
+          margin: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         gradient: const LinearGradient(
           begin: Alignment.topLeft,
@@ -2603,6 +2732,8 @@ class _ChatsViewState extends State<ChatsView> {
             ],
           ),
         ],
+      ),
+        ),
       ),
     );
   }

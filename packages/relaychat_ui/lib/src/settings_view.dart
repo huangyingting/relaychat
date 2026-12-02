@@ -451,7 +451,7 @@ class _SettingsViewState extends State<SettingsView> {
           icon: Icons.devices_rounded,
           iconColor: WeChatColors.blueAccent,
           title: '登录设备管理',
-          subtitle: '扫码在另一台手机或电脑上同步登录',
+          subtitle: '扫码同步手机或电脑登录',
           selected: wide && _desktopSection == 'devices',
           onTap: () => setState(() {
             if (wide) {
@@ -1340,6 +1340,164 @@ class _SettingsViewState extends State<SettingsView> {
       ),
     );
 
+    Widget buildOverviewStatCard({
+      required IconData icon,
+      required Color accent,
+      required String label,
+      required String value,
+      required String hint,
+      required VoidCallback onTap,
+    }) {
+      return Container(
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: WeChatColors.cardBorder, width: 0.9),
+          boxShadow: WeChatColors.cardShadow,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(icon, size: 20, color: accent),
+                      ),
+                      const Spacer(),
+                      const Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: WeChatColors.textHint,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: WeChatColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: WeChatColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    hint,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: WeChatColors.textHint,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final totalDevices =
+        (ctrl.localDevices.length + ctrl.serviceDevices.length) == 0
+        ? 1
+        : ctrl.localDevices.length + ctrl.serviceDevices.length;
+    final relayCount = ctrl.endpoints.relays.length;
+
+    final desktopOverviewGrid = Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: buildOverviewStatCard(
+                  icon: Icons.verified_user_rounded,
+                  accent: WeChatColors.brandGreen,
+                  label: '锁屏与隐私保护',
+                  value: acct.hasPin ? '锁屏密码已开启' : '未设置锁屏密码',
+                  hint: _screenPrivacyEnabled ? '防偷窥与端到端加密已生效' : '可随时设置应用锁',
+                  onTap: () => setState(() {
+                    _desktopSection = 'security';
+                    _showSecuritySection = true;
+                  }),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: buildOverviewStatCard(
+                  icon: Icons.devices_rounded,
+                  accent: WeChatColors.blueAccent,
+                  label: '多设备同步',
+                  value: '已连接 $totalDevices 台设备',
+                  hint: '支持面对面扫码同步手机与电脑',
+                  onTap: () => setState(() {
+                    _desktopSection = 'devices';
+                    _showDevicesSection = true;
+                  }),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: buildOverviewStatCard(
+                  icon: Icons.cloud_done_rounded,
+                  accent: WeChatColors.orangeAccent,
+                  label: '换机与账号备份',
+                  value: ctrl.lastBackup != null ? '已生成最新备份' : '随时一键加密导出',
+                  hint: '换手机时输入保护密码即可完整找回',
+                  onTap: () => setState(() {
+                    _desktopSection = 'backup';
+                    _showBackupSection = true;
+                  }),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: buildOverviewStatCard(
+                  icon: Icons.hub_rounded,
+                  accent: WeChatColors.indigoAccent,
+                  label: '消息与网络节点',
+                  value: relayCount > 0 ? '已配置 $relayCount 个节点' : '自动优化连接',
+                  hint: '联网自动中继 · 断网自动无网直连',
+                  onTap: () => setState(() {
+                    _desktopSection = 'network';
+                    _showAdvancedNetwork = true;
+                  }),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
     final desktopTitle = switch (_desktopSection) {
       'profile' => '编辑个人资料',
       'security' => '账号与锁屏安全',
@@ -1351,14 +1509,15 @@ class _SettingsViewState extends State<SettingsView> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 820;
+        final wide =
+            constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
         if (wide) {
           return ColoredBox(
             color: WeChatColors.canvasBg,
             child: Row(
               children: [
                 Container(
-                  width: 348,
+                  width: WeChatLayout.desktopMasterWidth,
                   decoration: const BoxDecoration(
                     color: Colors.white,
                     border: Border(
@@ -1371,7 +1530,7 @@ class _SettingsViewState extends State<SettingsView> {
                   child: Column(
                     children: [
                       Container(
-                        height: 58,
+                        height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         decoration: const BoxDecoration(
                           color: Colors.white,
@@ -1415,7 +1574,7 @@ class _SettingsViewState extends State<SettingsView> {
                   child: Column(
                     children: [
                       Container(
-                        height: 58,
+                        height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
                         decoration: const BoxDecoration(
                           color: Colors.white,
@@ -1471,6 +1630,7 @@ class _SettingsViewState extends State<SettingsView> {
                                   advancedNetworkPanel
                                 else ...[
                                   desktopOverviewCard,
+                                  desktopOverviewGrid,
                                   if (ctrl.lastBackup != null) backupPanel,
                                 ],
                               ],
