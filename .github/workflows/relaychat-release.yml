@@ -207,7 +207,7 @@ jobs:
     name: macOS ARM64 (zip)
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'macos'
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -246,7 +246,7 @@ jobs:
     name: iOS ARM64 (unsigned IPA)
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'ios'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -279,7 +279,7 @@ jobs:
   publish:
     name: Checksums & GitHub Release
     needs: [meta, android, linux, windows, macos, ios]
-    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' }}
+    if: ${{ always() && needs.meta.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
