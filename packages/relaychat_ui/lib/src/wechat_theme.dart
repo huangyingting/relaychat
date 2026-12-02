@@ -482,7 +482,7 @@ class WeChatPanel extends StatelessWidget {
     required this.child,
     this.margin = const EdgeInsets.fromLTRB(12, 0, 12, 10),
     this.padding = const EdgeInsets.all(18),
-    this.borderRadius = 14,
+    this.borderRadius = 16,
   });
 
   final Widget child;
@@ -526,6 +526,7 @@ class WeChatCell extends StatelessWidget {
     this.valueText,
     this.trailing,
     this.showChevron = true,
+    this.selected = false,
     this.onTap,
   });
 
@@ -537,14 +538,17 @@ class WeChatCell extends StatelessWidget {
   final String? valueText;
   final Widget? trailing;
   final bool showChevron;
+  final bool selected;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13.5),
+    return Ink(
+      color: selected ? WeChatColors.listSelectedBg : Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13.5),
         child: Row(
           children: [
             if (leading != null) ...[
@@ -628,6 +632,7 @@ class WeChatCell extends StatelessWidget {
             ],
           ],
         ),
+      ),
       ),
     );
   }

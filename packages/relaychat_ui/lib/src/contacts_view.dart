@@ -26,10 +26,12 @@ class _ContactsViewState extends State<ContactsView> {
   String? _selectedPeerId;
   String? _letterFilter;
   final _nip05Ctrl = TextEditingController();
+  final _searchCtrl = TextEditingController();
 
   @override
   void dispose() {
     _nip05Ctrl.dispose();
+    _searchCtrl.dispose();
     super.dispose();
   }
 
@@ -448,7 +450,18 @@ class _ContactsViewState extends State<ContactsView> {
             .toList(growable: false),
     };
 
-    final sortedPeers = [...basePeers]
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final filteredBase = query.isEmpty
+        ? basePeers
+        : basePeers
+              .where(
+                (p) =>
+                    p.displayName.toLowerCase().contains(query) ||
+                    p.externalId.toLowerCase().contains(query),
+              )
+              .toList(growable: false);
+
+    final sortedPeers = [...filteredBase]
       ..sort((a, b) {
         final la = WeChatFormatters.contactIndexLetter(a.displayName);
         final lb = WeChatFormatters.contactIndexLetter(b.displayName);
@@ -992,15 +1005,94 @@ class _ContactsViewState extends State<ContactsView> {
           ],
         );
 
+        final searchHeader = Container(
+          height: 58,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            border: Border(
+              bottom: BorderSide(color: WeChatColors.divider, width: 0.8),
+            ),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 36,
+                  child: TextField(
+                    key: const Key('contacts-search-input'),
+                    controller: _searchCtrl,
+                    onChanged: (_) => setState(() {}),
+                    style: const TextStyle(fontSize: 13.5),
+                    decoration: InputDecoration(
+                      hintText: '搜索好友或微联号',
+                      hintStyle: const TextStyle(
+                        fontSize: 13,
+                        color: WeChatColors.textHint,
+                      ),
+                      prefixIcon: const Icon(
+                        Icons.search_rounded,
+                        size: 18,
+                        color: WeChatColors.textHint,
+                      ),
+                      suffixIcon: _searchCtrl.text.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.close, size: 15),
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() {});
+                              },
+                            ),
+                      filled: true,
+                      fillColor: const Color(0xFFF2F4F7),
+                      contentPadding: const EdgeInsets.symmetric(vertical: 0),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              SizedBox(
+                width: 36,
+                height: 36,
+                child: Material(
+                  color: const Color(0xFFF2F4F7),
+                  borderRadius: BorderRadius.circular(10),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: _openAddContactDialog,
+                    child: const Tooltip(
+                      message: '添加朋友',
+                      child: Icon(
+                        Icons.person_add_alt_1_rounded,
+                        size: 18,
+                        color: WeChatColors.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+
         if (wide) {
           return ColoredBox(
             color: WeChatColors.canvasBg,
             child: Row(
               children: [
                 Container(
-                  width: 368,
+                  width: 348,
                   decoration: const BoxDecoration(
-                    color: WeChatColors.chromeBg,
+                    color: Colors.white,
                     border: Border(
                       right: BorderSide(
                         color: WeChatColors.divider,
@@ -1008,15 +1100,70 @@ class _ContactsViewState extends State<ContactsView> {
                       ),
                     ),
                   ),
-                  child: directoryPane,
+                  child: Column(
+                    children: [
+                      searchHeader,
+                      Expanded(child: directoryPane),
+                    ],
+                  ),
                 ),
-                Expanded(child: _buildPeerBusinessCard(context, selectedPeer)),
+                Expanded(
+                  child: Column(
+                    children: [
+                      Container(
+                        height: 58,
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        decoration: const BoxDecoration(
+                          color: Colors.white,
+                          border: Border(
+                            bottom: BorderSide(
+                              color: WeChatColors.divider,
+                              width: 0.8,
+                            ),
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Color(0x060F172A),
+                              blurRadius: 8,
+                              offset: Offset(0, 2),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          children: [
+                            Text(
+                              selectedPeer != null
+                                  ? '好友资料 · ${selectedPeer.displayName}'
+                                  : '通讯录',
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: WeChatColors.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: _buildPeerBusinessCard(context, selectedPeer),
+                      ),
+                    ],
+                  ),
+                ),
               ],
             ),
           );
         }
 
-        return ColoredBox(color: WeChatColors.canvasBg, child: directoryPane);
+        return ColoredBox(
+          color: WeChatColors.canvasBg,
+          child: Column(
+            children: [
+              searchHeader,
+              Expanded(child: directoryPane),
+            ],
+          ),
+        );
       },
     );
   }

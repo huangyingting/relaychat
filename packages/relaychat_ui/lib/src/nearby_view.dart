@@ -57,658 +57,867 @@ class _NearbyViewState extends State<NearbyView> {
         .where((p) => p.plane == 'relaymesh' || p.plane == 'bitchat')
         .toList(growable: false);
     final quarantined = ctrl.quarantinedPeers;
+    final showQrDetail =
+        _showQrPanel ||
+        ctrl.lastMeshQr != null ||
+        ctrl.identityBindings.isNotEmpty;
 
-    return ColoredBox(
-      color: WeChatColors.canvasBg,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
-          child: ListView(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            children: [
-              if (quarantined.isNotEmpty)
+    final quarantineBanner = quarantined.isEmpty
+        ? null
+        : Container(
+            key: const Key('quarantine-alert-card'),
+            margin: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFF8E6),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFFFFD591)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(
+                      Icons.shield_outlined,
+                      color: WeChatColors.orangeAccent,
+                      size: 20,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '安全提醒：以下身边好友更换了登录设备，请当面确认是本人',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                for (final qp in quarantined)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        WeChatAvatar(label: qp.displayName, size: 36),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text(qp.displayName)),
+                        OutlinedButton(
+                          key: Key('quarantine-block-${qp.peerId}'),
+                          onPressed: () => ctrl.resolveQuarantinedPeer(
+                            peerId: qp.peerId,
+                            reverifyAndTrust: false,
+                          ),
+                          child: const Text('拉黑'),
+                        ),
+                        const SizedBox(width: 6),
+                        FilledButton(
+                          key: Key('quarantine-trust-${qp.peerId}'),
+                          onPressed: () => ctrl.resolveQuarantinedPeer(
+                            peerId: qp.peerId,
+                            reverifyAndTrust: true,
+                          ),
+                          child: const Text('确认是本人'),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          );
+
+    final primaryCells = WeChatCellGroup(
+      children: [
+        WeChatCell(
+          icon: Icons.wifi_tethering_rounded,
+          iconColor: WeChatColors.brandGreen,
+          title: '附近无网畅聊',
+          subtitle: mesh.enabled
+              ? '已开启 · 身边发现 ${mesh.nearbyPeerCount} 人'
+              : '没网或没信号时，和身边的人直接发消息',
+          showChevron: false,
+          trailing: Switch(
+            key: const Key('mesh-quick-toggle-switch'),
+            activeThumbColor: Colors.white,
+            activeTrackColor: WeChatColors.brandGreen,
+            value: mesh.enabled,
+            onChanged: ctrl.busy
+                ? null
+                : (on) => widget.store.setMeshMode(
+                    on ? 'foreground' : 'off',
+                    peerUdpAddrs: _parsePeers(),
+                  ),
+          ),
+        ),
+        WeChatCell(
+          key: const Key('open-nearby-public-channel'),
+          icon: Icons.groups_rounded,
+          iconColor: WeChatColors.orangeAccent,
+          title: '附近大家聊',
+          subtitle: '进入身边的公开群聊广场',
+          onTap: () async {
+            final conv = await ctrl.createConversation(
+              plane: 'relaymesh',
+              cryptoSuite: 'public',
+              kind: 'channel',
+              title: '附近大家聊',
+            );
+            if (mounted && conv != null) {
+              widget.onJumpToChats();
+            }
+          },
+        ),
+      ],
+    );
+
+    final radarBanner = !mesh.enabled
+        ? null
+        : Container(
+            margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFFE5F9EE), Color(0xFFF1FCF6)],
+              ),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0x5507C160), width: 0.9),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x1407C160),
+                  blurRadius: 10,
+                  offset: Offset(0, 3),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
                 Container(
-                  key: const Key('quarantine-alert-card'),
-                  margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                  padding: const EdgeInsets.all(14),
+                  width: 10,
+                  height: 10,
+                  decoration: const BoxDecoration(
+                    color: WeChatColors.brandGreen,
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Color(0x6607C160),
+                        blurRadius: 6,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '附近无网雷达扫描中 · 身边发现 ${mesh.nearbyPeerCount} 位微联好友',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: WeChatColors.brandGreenDark,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+
+    final qrActionCells = WeChatCellGroup(
+      children: [
+        WeChatCell(
+          key: const Key('generate-mesh-qr-btn'),
+          icon: Icons.qr_code_2_rounded,
+          iconColor: WeChatColors.blueAccent,
+          title: '我的面对面二维码',
+          subtitle: '让身边的朋友扫一扫添加我',
+          selected: showQrDetail && !_showAdvancedMesh,
+          onTap: ctrl.busy
+              ? null
+              : () async {
+                  setState(() => _showQrPanel = true);
+                  await ctrl.generateMeshIdentityQr(
+                    includeNostrBinding: _bindNostrInQr,
+                  );
+                },
+        ),
+        WeChatCell(
+          key: const Key('discover-scan-friend-cell'),
+          icon: Icons.qr_code_scanner_rounded,
+          iconColor: WeChatColors.brandGreen,
+          title: '扫一扫加身边好友',
+          subtitle: '扫描朋友的面对面二维码或输入名片口令',
+          onTap: () => setState(() => _showQrPanel = !_showQrPanel),
+        ),
+      ],
+    );
+
+    final qrDetailPanel = WeChatPanel(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      padding: const EdgeInsets.all(20),
+      child: LayoutBuilder(
+        builder: (context, panelConstraints) {
+          final twoCol =
+              panelConstraints.maxWidth >= 540 && ctrl.lastMeshQr != null;
+          final qrCard = ctrl.lastMeshQr == null
+              ? const SizedBox.shrink()
+              : Container(
+                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFFFF8E6),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: const Color(0xFFFFD591)),
+                    gradient: const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xFFF2FBF6), Colors.white],
+                    ),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: WeChatColors.cardBorder,
+                      width: 0.9,
+                    ),
+                    boxShadow: WeChatColors.cardShadow,
                   ),
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Row(
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            Icons.shield_outlined,
-                            color: WeChatColors.orangeAccent,
-                            size: 20,
+                          WeChatAvatar(
+                            label: acct?.title ?? '我',
+                            seed: acctId,
+                            size: 38,
                           ),
-                          SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              '安全提醒：以下身边好友更换了登录设备，请当面确认是本人',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 14,
-                              ),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  acct?.title ?? '我的名片',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: WeChatColors.textPrimary,
+                                  ),
+                                ),
+                                const Text(
+                                  '面对面安全二维码名片',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: WeChatColors.textSecondary,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 8),
-                      for (final qp in quarantined)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          child: Row(
-                            children: [
-                              WeChatAvatar(label: qp.displayName, size: 36),
-                              const SizedBox(width: 10),
-                              Expanded(child: Text(qp.displayName)),
-                              OutlinedButton(
-                                key: Key('quarantine-block-${qp.peerId}'),
-                                onPressed: () => ctrl.resolveQuarantinedPeer(
-                                  peerId: qp.peerId,
-                                  reverifyAndTrust: false,
-                                ),
-                                child: const Text('拉黑'),
-                              ),
-                              const SizedBox(width: 6),
-                              FilledButton(
-                                key: Key('quarantine-trust-${qp.peerId}'),
-                                onPressed: () => ctrl.resolveQuarantinedPeer(
-                                  peerId: qp.peerId,
-                                  reverifyAndTrust: true,
-                                ),
-                                child: const Text('确认是本人'),
-                              ),
-                            ],
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: WeChatColors.cardBorder,
+                            width: 0.7,
                           ),
                         ),
+                        child: QrCodeView(
+                          key: const Key('mesh-identity-qr-matrix'),
+                          data: ctrl.lastMeshQr!,
+                          size: 162,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      OutlinedButton.icon(
+                        onPressed: () => widget.store.mediaBridge
+                            .copySensitiveToClipboard(ctrl.lastMeshQr!),
+                        icon: const Icon(Icons.copy, size: 15),
+                        label: const Text('复制名片口令'),
+                      ),
                     ],
                   ),
+                );
+
+          final scanAndBindings = Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                '扫码或输入名片口令添加好友',
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                  color: WeChatColors.textPrimary,
                 ),
-              WeChatCellGroup(
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '当面互扫二维码后，无论有网还是无网都能自动安全互通。',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: WeChatColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
                 children: [
-                  WeChatCell(
-                    icon: Icons.wifi_tethering_rounded,
-                    iconColor: WeChatColors.brandGreen,
-                    title: '附近无网畅聊',
-                    subtitle: mesh.enabled
-                        ? '已开启 · 身边发现 ${mesh.nearbyPeerCount} 人'
-                        : '没网或没信号时，和身边的人直接发消息',
-                    showChevron: false,
-                    trailing: Switch(
-                      key: const Key('mesh-quick-toggle-switch'),
-                      activeThumbColor: Colors.white,
-                      activeTrackColor: WeChatColors.brandGreen,
-                      value: mesh.enabled,
-                      onChanged: ctrl.busy
-                          ? null
-                          : (on) => widget.store.setMeshMode(
-                              on ? 'foreground' : 'off',
-                              peerUdpAddrs: _parsePeers(),
-                            ),
+                  Expanded(
+                    child: TextField(
+                      key: const Key('verify-mesh-qr-input'),
+                      controller: _verifyQrInputCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '粘贴朋友的名片口令',
+                        isDense: true,
+                      ),
                     ),
                   ),
-                  WeChatCell(
-                    key: const Key('open-nearby-public-channel'),
-                    icon: Icons.groups_rounded,
-                    iconColor: WeChatColors.orangeAccent,
-                    title: '附近大家聊',
-                    subtitle: '进入身边的公开群聊广场',
-                    onTap: () async {
+                  const SizedBox(width: 8),
+                  IconButton.outlined(
+                    tooltip: '扫一扫二维码',
+                    onPressed: ctrl.busy
+                        ? null
+                        : () async {
+                            final targetAccountId =
+                                ctrl.activeAccount?.accountId;
+                            final raw = await showQrScannerOrPasteDialog(
+                              context: context,
+                              store: widget.store,
+                              title: '扫一扫朋友二维码',
+                            );
+                            if (mounted &&
+                                raw != null &&
+                                raw.isNotEmpty &&
+                                ctrl.activeAccount?.accountId ==
+                                    targetAccountId) {
+                              await ctrl.verifyPeerMeshQr(raw);
+                            }
+                          },
+                    icon: const Icon(Icons.qr_code_scanner),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: const Key('verify-mesh-qr-btn'),
+                    onPressed: ctrl.busy
+                        ? null
+                        : () async {
+                            final raw = _verifyQrInputCtrl.text.trim();
+                            if (raw.isEmpty) return;
+                            final peer = await ctrl.verifyPeerMeshQr(raw);
+                            if (mounted && peer != null) {
+                              _verifyQrInputCtrl.clear();
+                            }
+                          },
+                    child: const Text('确认添加'),
+                  ),
+                ],
+              ),
+              if (ctrl.identityBindings.isNotEmpty) ...[
+                const Divider(height: 22),
+                Text(
+                  '已当面互认的好友 (${ctrl.identityBindings.length})',
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: WeChatColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                for (final b in ctrl.identityBindings)
+                  ListTile(
+                    key: Key('identity-binding-tile-${b.bindingId}'),
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.verified_rounded,
+                      color: WeChatColors.brandGreen,
+                      size: 18,
+                    ),
+                    title: Text(
+                      '好友账号 ${WeChatFormatters.shortId(b.nostrPubkey)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: const Text('已完成当面扫码互认，有网无网自动互通'),
+                    trailing: OutlinedButton(
+                      key: Key('revoke-binding-${b.bindingId}'),
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => ctrl.revokeIdentityBinding(b.bindingId),
+                      child: const Text('解除互认'),
+                    ),
+                  ),
+              ],
+            ],
+          );
+
+          if (twoCol) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                qrCard,
+                const SizedBox(width: 22),
+                Expanded(child: scanAndBindings),
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (ctrl.lastMeshQr != null) ...[
+                Center(child: qrCard),
+                const Divider(height: 22),
+              ],
+              scanAndBindings,
+            ],
+          );
+        },
+      ),
+    );
+
+    final nearbyPeopleGroup = WeChatCellGroup(
+      header: '身边的人 (${meshPeers.length})',
+      children: [
+        if (meshPeers.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 22),
+            child: Center(
+              child: Text(
+                '开启「附近无网畅聊」后，身边打开微联的朋友会显示在这里',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  color: WeChatColors.textSecondary,
+                ),
+              ),
+            ),
+          )
+        else
+          for (final peer in meshPeers)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  WeChatAvatar(
+                    label: peer.displayName,
+                    seed: peer.externalId,
+                    size: 42,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                peer.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            if (peer.trust == 'verified') ...[
+                              const SizedBox(width: 4),
+                              const Icon(
+                                Icons.verified_rounded,
+                                size: 15,
+                                color: WeChatColors.brandGreen,
+                              ),
+                            ],
+                          ],
+                        ),
+                        Text(
+                          peer.trust == 'verified' ? '已当面核实' : '在附近',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: WeChatColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton(
+                    onPressed: () async {
                       final conv = await ctrl.createConversation(
                         plane: 'relaymesh',
-                        cryptoSuite: 'public',
-                        kind: 'channel',
-                        title: '附近大家聊',
+                        cryptoSuite: 'noise',
+                        kind: 'direct',
+                        title: peer.displayName,
+                        invitees: [peer.externalId],
                       );
                       if (mounted && conv != null) {
                         widget.onJumpToChats();
                       }
                     },
+                    child: const Text('发消息'),
                   ),
                 ],
               ),
-              if (mesh.enabled)
-                Container(
-                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 11,
-                  ),
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFFE5F9EE), Color(0xFFF1FCF6)],
-                    ),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: const Color(0x5507C160),
-                      width: 0.9,
-                    ),
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Color(0x1407C160),
-                        blurRadius: 10,
-                        offset: Offset(0, 3),
-                      ),
-                    ],
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 10,
-                        height: 10,
-                        decoration: BoxDecoration(
-                          color: WeChatColors.brandGreen,
-                          shape: BoxShape.circle,
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Color(0x6607C160),
-                              blurRadius: 6,
-                              spreadRadius: 1,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          '附近无网雷达扫描中 · 身边发现 ${mesh.nearbyPeerCount} 位微联好友',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            color: WeChatColors.brandGreenDark,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              WeChatCellGroup(
-                children: [
-                  WeChatCell(
-                    key: const Key('generate-mesh-qr-btn'),
-                    icon: Icons.qr_code_2_rounded,
-                    iconColor: WeChatColors.blueAccent,
-                    title: '我的面对面二维码',
-                    subtitle: '让身边的朋友扫一扫添加我',
-                    onTap: ctrl.busy
-                        ? null
-                        : () async {
-                            setState(() => _showQrPanel = true);
-                            await ctrl.generateMeshIdentityQr(
-                              includeNostrBinding: _bindNostrInQr,
-                            );
-                          },
-                  ),
-                  WeChatCell(
-                    key: const Key('discover-scan-friend-cell'),
-                    icon: Icons.qr_code_scanner_rounded,
-                    iconColor: WeChatColors.brandGreen,
-                    title: '扫一扫加身边好友',
-                    subtitle: '扫描朋友的面对面二维码或输入名片口令',
-                    onTap: () => setState(() => _showQrPanel = !_showQrPanel),
-                  ),
-                ],
-              ),
-              if (_showQrPanel ||
-                  ctrl.lastMeshQr != null ||
-                  ctrl.identityBindings.isNotEmpty)
-                WeChatPanel(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.all(16),
-                  child: LayoutBuilder(
-                    builder: (context, panelConstraints) {
-                      final twoCol =
-                          panelConstraints.maxWidth >= 560 &&
-                          ctrl.lastMeshQr != null;
-                      final qrCard = ctrl.lastMeshQr == null
-                          ? const SizedBox.shrink()
-                          : Container(
-                              padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
-                              decoration: BoxDecoration(
-                                gradient: const LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: [Color(0xFFF2FBF6), Colors.white],
-                                ),
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(
-                                  color: WeChatColors.cardBorder,
-                                  width: 0.9,
-                                ),
-                                boxShadow: WeChatColors.cardShadow,
-                              ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      WeChatAvatar(
-                                        label: acct?.title ?? '我',
-                                        seed: acctId,
-                                        size: 38,
-                                      ),
-                                      const SizedBox(width: 10),
-                                      Flexible(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              acct?.title ?? '我的名片',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 15,
-                                                fontWeight: FontWeight.w600,
-                                                color: WeChatColors.textPrimary,
-                                              ),
-                                            ),
-                                            const Text(
-                                              '面对面安全二维码名片',
-                                              style: TextStyle(
-                                                fontSize: 11.5,
-                                                color:
-                                                    WeChatColors.textSecondary,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 12),
-                                  Container(
-                                    padding: const EdgeInsets.all(8),
-                                    decoration: BoxDecoration(
-                                      color: Colors.white,
-                                      borderRadius: BorderRadius.circular(12),
-                                      border: Border.all(
-                                        color: WeChatColors.cardBorder,
-                                        width: 0.7,
-                                      ),
-                                    ),
-                                    child: QrCodeView(
-                                      key: const Key('mesh-identity-qr-matrix'),
-                                      data: ctrl.lastMeshQr!,
-                                      size: 162,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 10),
-                                  OutlinedButton.icon(
-                                    onPressed: () => widget.store.mediaBridge
-                                        .copySensitiveToClipboard(
-                                          ctrl.lastMeshQr!,
-                                        ),
-                                    icon: const Icon(Icons.copy, size: 15),
-                                    label: const Text('复制名片口令'),
-                                  ),
-                                ],
-                              ),
-                            );
+            ),
+      ],
+    );
 
-                      final scanAndBindings = Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          const Text(
-                            '扫码或输入名片口令添加好友',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                              color: WeChatColors.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          const Text(
-                            '当面互扫二维码后，无论有网还是无网都能自动安全互通。',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: WeChatColors.textSecondary,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  key: const Key('verify-mesh-qr-input'),
-                                  controller: _verifyQrInputCtrl,
-                                  decoration: const InputDecoration(
-                                    labelText: '粘贴朋友的名片口令',
-                                    isDense: true,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              IconButton.outlined(
-                                tooltip: '扫一扫二维码',
-                                onPressed: ctrl.busy
-                                    ? null
-                                    : () async {
-                                        final targetAccountId =
-                                            ctrl.activeAccount?.accountId;
-                                        final raw =
-                                            await showQrScannerOrPasteDialog(
-                                              context: context,
-                                              store: widget.store,
-                                              title: '扫一扫朋友二维码',
-                                            );
-                                        if (mounted &&
-                                            raw != null &&
-                                            raw.isNotEmpty &&
-                                            ctrl.activeAccount?.accountId ==
-                                                targetAccountId) {
-                                          await ctrl.verifyPeerMeshQr(raw);
-                                        }
-                                      },
-                                icon: const Icon(Icons.qr_code_scanner),
-                              ),
-                              const SizedBox(width: 8),
-                              FilledButton(
-                                key: const Key('verify-mesh-qr-btn'),
-                                onPressed: ctrl.busy
-                                    ? null
-                                    : () async {
-                                        final raw = _verifyQrInputCtrl.text
-                                            .trim();
-                                        if (raw.isEmpty) return;
-                                        final peer = await ctrl
-                                            .verifyPeerMeshQr(raw);
-                                        if (mounted && peer != null) {
-                                          _verifyQrInputCtrl.clear();
-                                        }
-                                      },
-                                child: const Text('确认添加'),
-                              ),
-                            ],
-                          ),
-                          if (ctrl.identityBindings.isNotEmpty) ...[
-                            const Divider(height: 22),
-                            Text(
-                              '已当面互认的好友 (${ctrl.identityBindings.length})',
-                              style: const TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: WeChatColors.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            for (final b in ctrl.identityBindings)
-                              ListTile(
-                                key: Key(
-                                  'identity-binding-tile-${b.bindingId}',
-                                ),
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: const Icon(
-                                  Icons.verified_rounded,
-                                  color: WeChatColors.brandGreen,
-                                  size: 18,
-                                ),
-                                title: Text(
-                                  '好友账号 ${WeChatFormatters.shortId(b.nostrPubkey)}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                subtitle: const Text('已完成当面扫码互认，有网无网自动互通'),
-                                trailing: OutlinedButton(
-                                  key: Key('revoke-binding-${b.bindingId}'),
-                                  onPressed: ctrl.busy
-                                      ? null
-                                      : () => ctrl.revokeIdentityBinding(
-                                          b.bindingId,
-                                        ),
-                                  child: const Text('解除互认'),
-                                ),
-                              ),
-                          ],
-                        ],
-                      );
+    final advancedToggleCell = WeChatCellGroup(
+      children: [
+        WeChatCell(
+          key: const Key('discover-advanced-toggle'),
+          icon: Icons.tune_rounded,
+          iconColor: WeChatColors.indigoAccent,
+          title: '更多无网连接选项',
+          valueText: _showAdvancedMesh ? '已展开' : '',
+          selected: _showAdvancedMesh,
+          onTap: () => setState(() => _showAdvancedMesh = !_showAdvancedMesh),
+        ),
+      ],
+    );
 
-                      if (twoCol) {
-                        return Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            qrCard,
-                            const SizedBox(width: 20),
-                            Expanded(child: scanAndBindings),
-                          ],
-                        );
-                      }
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (ctrl.lastMeshQr != null) ...[
-                            Center(child: qrCard),
-                            const Divider(height: 22),
-                          ],
-                          scanAndBindings,
-                        ],
-                      );
-                    },
-                  ),
-                ),
-              WeChatCellGroup(
-                header: '身边的人 (${meshPeers.length})',
-                children: [
-                  if (meshPeers.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 22,
-                      ),
-                      child: Center(
-                        child: Text(
-                          '开启上方「附近无网畅聊」后，身边打开微联的朋友会显示在这里',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            color: WeChatColors.textSecondary,
-                          ),
-                        ),
-                      ),
-                    )
-                  else
-                    for (final peer in meshPeers)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
-                        ),
-                        child: Row(
-                          children: [
-                            WeChatAvatar(
-                              label: peer.displayName,
-                              seed: peer.externalId,
-                              size: 42,
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Flexible(
-                                        child: Text(
-                                          peer.displayName,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 15.5,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ),
-                                      if (peer.trust == 'verified') ...[
-                                        const SizedBox(width: 4),
-                                        const Icon(
-                                          Icons.verified_rounded,
-                                          size: 15,
-                                          color: WeChatColors.brandGreen,
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                  Text(
-                                    peer.trust == 'verified'
-                                        ? '已当面核实'
-                                        : '在附近',
-                                    style: const TextStyle(
-                                      fontSize: 12.5,
-                                      color: WeChatColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            FilledButton(
-                              onPressed: () async {
-                                final conv = await ctrl.createConversation(
-                                  plane: 'relaymesh',
-                                  cryptoSuite: 'noise',
-                                  kind: 'direct',
-                                  title: peer.displayName,
-                                  invitees: [peer.externalId],
-                                );
-                                if (mounted && conv != null) {
-                                  widget.onJumpToChats();
-                                }
-                              },
-                              child: const Text('发消息'),
-                            ),
-                          ],
-                        ),
-                      ),
-                ],
+    final advancedPanel = WeChatPanel(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '无网功耗模式',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SegmentedButton<String>(
+              key: const Key('mesh-mode-selector'),
+              segments: const [
+                ButtonSegment(value: 'off', label: Text('关闭')),
+                ButtonSegment(value: 'foreground', label: Text('极速直连')),
+                ButtonSegment(value: 'balanced', label: Text('日常省电')),
+                ButtonSegment(value: 'emergency', label: Text('户外应急')),
+              ],
+              selected: {mesh.enabled ? mesh.mode : 'off'},
+              onSelectionChanged: ctrl.busy
+                  ? null
+                  : (sel) => widget.store.setMeshMode(
+                      sel.first,
+                      peerUdpAddrs: _parsePeers(),
+                    ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          SwitchListTile(
+            key: const Key('mesh-courier-switch'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('顺路帮忙捎带离线消息'),
+            subtitle: Text(
+              '路过时自动帮断网好友转交加密消息（待转交 ${mesh.courierQueueLen} 条）',
+            ),
+            value: mesh.courierEnabled,
+            onChanged: ctrl.busy ? null : ctrl.setMeshCourierOptIn,
+          ),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('二维码名片同时关联我的互联网微联号'),
+            value: _bindNostrInQr,
+            onChanged: (v) => setState(() => _bindNostrInQr = v ?? true),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('mesh-udp-peers-input'),
+            controller: _peerUdpCtrl,
+            decoration: const InputDecoration(
+              labelText: '局域网直连地址（同一 Wi-Fi 测试选填，如 127.0.0.1:49200）',
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                key: const Key('open-bitchat-compat-channel'),
+                onPressed: () async {
+                  final conv = await ctrl.createConversation(
+                    plane: 'bitchat',
+                    cryptoSuite: 'public',
+                    kind: 'channel',
+                    title: '极简蓝牙广播',
+                  );
+                  if (mounted && conv != null) {
+                    widget.onJumpToChats();
+                  }
+                },
+                icon: const Icon(Icons.bluetooth_audio, size: 17),
+                label: const Text('打开极简蓝牙兼容频道'),
               ),
-              WeChatCellGroup(
-                children: [
-                  WeChatCell(
-                    key: const Key('discover-advanced-toggle'),
-                    icon: Icons.tune_rounded,
-                    iconColor: WeChatColors.indigoAccent,
-                    title: '更多无网连接选项',
-                    valueText: _showAdvancedMesh ? '收起' : '',
-                    onTap: () =>
-                        setState(() => _showAdvancedMesh = !_showAdvancedMesh),
-                  ),
-                ],
-              ),
-              if (_showAdvancedMesh)
-                WeChatPanel(
-                  margin: const EdgeInsets.only(bottom: 16),
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        '无网功耗模式',
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: SegmentedButton<String>(
-                          key: const Key('mesh-mode-selector'),
-                          segments: const [
-                            ButtonSegment(value: 'off', label: Text('关闭')),
-                            ButtonSegment(
-                              value: 'foreground',
-                              label: Text('极速直连'),
-                            ),
-                            ButtonSegment(
-                              value: 'balanced',
-                              label: Text('日常省电'),
-                            ),
-                            ButtonSegment(
-                              value: 'emergency',
-                              label: Text('户外应急'),
-                            ),
-                          ],
-                          selected: {mesh.enabled ? mesh.mode : 'off'},
-                          onSelectionChanged: ctrl.busy
-                              ? null
-                              : (sel) => widget.store.setMeshMode(
-                                  sel.first,
-                                  peerUdpAddrs: _parsePeers(),
-                                ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      SwitchListTile(
-                        key: const Key('mesh-courier-switch'),
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('顺路帮忙捎带离线消息'),
-                        subtitle: Text(
-                          '路过时自动帮断网好友转交加密消息（待转交 ${mesh.courierQueueLen} 条）',
-                        ),
-                        value: mesh.courierEnabled,
-                        onChanged: ctrl.busy ? null : ctrl.setMeshCourierOptIn,
-                      ),
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('二维码名片同时关联我的互联网微联号'),
-                        value: _bindNostrInQr,
-                        onChanged: (v) =>
-                            setState(() => _bindNostrInQr = v ?? true),
-                      ),
-                      const SizedBox(height: 8),
-                      TextField(
-                        key: const Key('mesh-udp-peers-input'),
-                        controller: _peerUdpCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '局域网直连地址（同一 Wi-Fi 测试选填，如 127.0.0.1:49200）',
-                          isDense: true,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          OutlinedButton.icon(
-                            key: const Key('open-bitchat-compat-channel'),
-                            onPressed: () async {
-                              final conv = await ctrl.createConversation(
-                                plane: 'bitchat',
-                                cryptoSuite: 'public',
-                                kind: 'channel',
-                                title: '极简蓝牙广播',
-                              );
-                              if (mounted && conv != null) {
-                                widget.onJumpToChats();
-                              }
-                            },
-                            icon: const Icon(Icons.bluetooth_audio, size: 17),
-                            label: const Text('打开极简蓝牙兼容频道'),
-                          ),
-                          if (mesh.localUdpAddr != null)
-                            ActionChip(
-                              avatar: const Icon(Icons.copy, size: 15),
-                              label: Text('本机局域网端口：${mesh.localUdpAddr}'),
-                              onPressed: () => Clipboard.setData(
-                                ClipboardData(text: mesh.localUdpAddr!),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ],
+              if (mesh.localUdpAddr != null)
+                ActionChip(
+                  avatar: const Icon(Icons.copy, size: 15),
+                  label: Text('本机局域网端口：${mesh.localUdpAddr}'),
+                  onPressed: () => Clipboard.setData(
+                    ClipboardData(text: mesh.localUdpAddr!),
                   ),
                 ),
             ],
           ),
-        ),
+        ],
       ),
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 820;
+        if (wide) {
+          return ColoredBox(
+            color: WeChatColors.canvasBg,
+            child: Row(
+              children: [
+                Container(
+                  width: 348,
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    border: Border(
+                      right: BorderSide(
+                        color: WeChatColors.divider,
+                        width: 0.8,
+                      ),
+                    ),
+                  ),
+                  child: Column(
+                    children: [
+                      Container(
+                        height: 58,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        decoration: const BoxDecoration(
+                          color: Colors.white,
+                          border: Border(
+                            bottom: BorderSide(
+                              color: WeChatColors.divider,
+                              width: 0.8,
+                            ),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            const Text(
+                              '发现',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: WeChatColors.textPrimary,
+                              ),
+                            ),
+                            const Spacer(),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: mesh.enabled
+                                    ? const Color(0xFFE7F9EF)
+                                    : const Color(0xFFF2F4F7),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: mesh.enabled
+                                          ? WeChatColors.brandGreen
+                                          : WeChatColors.textHint,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    mesh.enabled ? '雷达扫描中' : '雷达未启动',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: mesh.enabled
+                                          ? WeChatColors.brandGreenDark
+                                          : WeChatColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: ListView(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          children: [
+                            ?quarantineBanner,
+                            primaryCells,
+                            ?radarBanner,
+                            qrActionCells,
+                            advancedToggleCell,
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    children: [
+                      Container(
+                        height: 58,
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        decoration: const BoxDecoration(
+                          color: Colors.white,
+                          border: Border(
+                            bottom: BorderSide(
+                              color: WeChatColors.divider,
+                              width: 0.8,
+                            ),
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Color(0x060F172A),
+                              blurRadius: 8,
+                              offset: Offset(0, 2),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          children: [
+                            Text(
+                              _showAdvancedMesh
+                                  ? '更多无网连接选项'
+                                  : showQrDetail
+                                  ? '面对面二维码名片 · 身边的人'
+                                  : '身边的人与无网直连',
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: WeChatColors.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 740),
+                            child: ListView(
+                              padding: const EdgeInsets.fromLTRB(
+                                12,
+                                16,
+                                12,
+                                24,
+                              ),
+                              children: [
+                                if (showQrDetail)
+                                  qrDetailPanel
+                                else if (!_showAdvancedMesh)
+                                  WeChatPanel(
+                                    margin: const EdgeInsets.fromLTRB(
+                                      12,
+                                      0,
+                                      12,
+                                      12,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 24,
+                                      vertical: 28,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Container(
+                                          width: 52,
+                                          height: 52,
+                                          decoration: BoxDecoration(
+                                            gradient: const LinearGradient(
+                                              colors: [
+                                                Color(0xFF14D26E),
+                                                WeChatColors.brandGreen,
+                                              ],
+                                            ),
+                                            borderRadius: BorderRadius.circular(
+                                              15,
+                                            ),
+                                          ),
+                                          child: const Icon(
+                                            Icons.wifi_tethering_rounded,
+                                            color: Colors.white,
+                                            size: 28,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 16),
+                                        const Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                '没网没信号，也能和身边朋友安全畅聊',
+                                                style: TextStyle(
+                                                  fontSize: 16,
+                                                  fontWeight: FontWeight.w700,
+                                                  color:
+                                                      WeChatColors.textPrimary,
+                                                ),
+                                              ),
+                                              SizedBox(height: 4),
+                                              Text(
+                                                '在左侧打开「附近无网畅聊」或点击「我的面对面二维码」，当面互扫即可直接添加好友。',
+                                                style: TextStyle(
+                                                  fontSize: 13,
+                                                  color: WeChatColors
+                                                      .textSecondary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                nearbyPeopleGroup,
+                                if (_showAdvancedMesh) advancedPanel,
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return ColoredBox(
+          color: WeChatColors.canvasBg,
+          child: ListView(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            children: [
+              ?quarantineBanner,
+              primaryCells,
+              ?radarBanner,
+              qrActionCells,
+              if (showQrDetail) qrDetailPanel,
+              nearbyPeopleGroup,
+              advancedToggleCell,
+              if (_showAdvancedMesh) advancedPanel,
+            ],
+          ),
+        );
+      },
     );
   }
 }

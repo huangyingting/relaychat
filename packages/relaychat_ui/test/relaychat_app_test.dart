@@ -383,11 +383,14 @@ void main() {
       await tester.tap(find.byKey(const Key('new-conv-confirm')));
       await tester.pumpAndSettle();
 
-      // Send text + voice note at 360x800
+      // Send text + voice note at 360x800 (WeChat mobile hides Send until text is entered)
+      expect(find.byKey(const Key('toggle-plus-panel-btn')), findsOneWidget);
+      expect(find.byKey(const Key('composer-send-btn')), findsNothing);
       await tester.enterText(
         find.byKey(const Key('composer-input')),
         'Quantum needle in haystack',
       );
+      await tester.pump();
       await tester.tap(find.byKey(const Key('composer-send-btn')));
       await tester.pumpAndSettle();
 
@@ -1740,6 +1743,7 @@ void main() {
         find.byKey(const Key('composer-input')),
         '今晚一起吃饭吗？',
       );
+      await tester.pump();
       await tester.tap(find.byKey(const Key('composer-send-btn')));
       await tester.pumpAndSettle();
       assertZeroJargon();
