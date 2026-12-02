@@ -334,9 +334,17 @@ class RelayMeshBlePlugin(private val context: Context) :
         bitchatCharacteristic = null
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {}
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartFailure(errorCode: Int) {
+            advertising = false
+        }
+    }
 
     private val scanCallback = object : ScanCallback() {
+        override fun onScanFailed(errorCode: Int) {
+            scanning = false
+        }
+
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device ?: return
             val addr = device.address ?: return
@@ -353,7 +361,9 @@ class RelayMeshBlePlugin(private val context: Context) :
     private val clientGattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                gatt.requestMtu(512)
+                if (!gatt.requestMtu(512)) {
+                    gatt.discoverServices()
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 clientGatts.remove(gatt.device.address)
                 pendingCccdWrites.remove(gatt.device.address)
@@ -363,7 +373,12 @@ class RelayMeshBlePlugin(private val context: Context) :
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            gatt.discoverServices()
+            if (!gatt.discoverServices()) {
+                clientGatts.remove(gatt.device.address)
+                pendingCccdWrites.remove(gatt.device.address)
+                gatt.disconnect()
+                gatt.close()
+            }
         }
 
         @Suppress("DEPRECATION")
@@ -501,6 +516,18 @@ class RelayMeshBlePlugin(private val context: Context) :
             offset: Int,
             value: ByteArray?
         ) {
+            if (descriptor.uuid != CCCD_UUID) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
+                }
+                return
+            }
+            if (offset != 0 || preparedWrite || value == null || value.size != 2) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                }
+                return
+            }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
             }

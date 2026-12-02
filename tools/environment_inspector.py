@@ -10,9 +10,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
-    from .apk_inspector import endpoint_origin
+    from .apk_inspector import MAX_META_ENTRY_BYTES, endpoint_origin, read_bounded_zip_entry
 except ImportError:
-    from apk_inspector import endpoint_origin
+    from apk_inspector import MAX_META_ENTRY_BYTES, endpoint_origin, read_bounded_zip_entry
 
 
 def provider_parameters(source):
@@ -83,7 +83,10 @@ def sanitized_environment(config):
         "redacted_fields_present": {
             name: bool(value)
             for name, value in config.items()
-            if any(marker in name.upper() for marker in ("KEY", "SECRET", "SALT"))
+            if any(
+                marker in name.upper()
+                for marker in ("KEY", "SECRET", "SALT", "TOKEN", "PASSWORD", "PRIV", "SEED")
+            )
         },
         "limitations": [
             "Runtime configuration can supersede this packaged snapshot.",
@@ -104,13 +107,14 @@ def main():
     args = parser.parse_args()
     key, iv = provider_parameters(args.provider_source.read_text(encoding="utf-8"))
     with zipfile.ZipFile(args.apk) as archive:
-        envelope = json.loads(archive.read("assets/env_data.json"))
+        envelope = json.loads(read_bounded_zip_entry(archive, "assets/env_data.json", MAX_META_ENTRY_BYTES))
     payload = json.loads(envelope["messages"][0]["text"])["hex"]
     decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
     padded = decryptor.update(base64.b64decode(payload)) + decryptor.finalize()
     unpadder = padding.PKCS7(128).unpadder()
     config = json.loads(unpadder.update(padded) + unpadder.finalize())
     result = sanitized_environment(config)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

@@ -77,6 +77,8 @@ class _ChatsViewState extends State<ChatsView> {
 
   Future<void> _openCreateDialog() async {
     final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
+    if (targetAccountId == null) return;
     final hasNostr = ctrl.activeAccount?.isNostr ?? false;
     var preset = hasNostr ? 'nip17_dm' : 'mesh_dm';
     final titleCtrl = TextEditingController();
@@ -204,7 +206,12 @@ class _ChatsViewState extends State<ChatsView> {
     titleCtrl.dispose();
     targetCtrl.dispose();
 
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true ||
+        !mounted ||
+        ctrl.activeAccount?.accountId != targetAccountId ||
+        ctrl.isAccountLocked) {
+      return;
+    }
     final (plane, suite, kind) = switch (preset) {
       'nip17_dm' => ('nostr', 'nip17', 'direct'),
       'marmot_group' => ('marmot', 'marmot', 'group'),
@@ -224,10 +231,20 @@ class _ChatsViewState extends State<ChatsView> {
   }
 
   Future<void> _openSendAttachmentDialog() async {
+    final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
+    final conv = ctrl.selectedConversation;
+    if (targetAccountId == null || conv == null) return;
+    final consented = await _ensurePublicBroadcastConsent(conv);
+    if (!consented ||
+        !mounted ||
+        ctrl.activeAccount?.accountId != targetAccountId ||
+        ctrl.selectedConversationId != conv.conversationId) {
+      return;
+    }
     final pathCtrl = TextEditingController();
     final mimeCtrl = TextEditingController(text: 'application/octet-stream');
-    final isOfflineMesh =
-        widget.store.controller.selectedConversation?.plane == 'relaymesh';
+    final isOfflineMesh = conv.plane == 'relaymesh';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -324,8 +341,13 @@ class _ChatsViewState extends State<ChatsView> {
     await Future<void>.delayed(const Duration(milliseconds: 200));
     pathCtrl.dispose();
     mimeCtrl.dispose();
-    if (ok == true && filePath.isNotEmpty) {
-      await widget.store.controller.sendEncryptedAttachment(
+    if (ok == true &&
+        filePath.isNotEmpty &&
+        mounted &&
+        ctrl.activeAccount?.accountId == targetAccountId &&
+        !ctrl.isAccountLocked &&
+        ctrl.selectedConversationId == conv.conversationId) {
+      await ctrl.sendEncryptedAttachment(
         filePath: filePath,
         mimeType: mime.isEmpty ? null : mime,
       );
@@ -333,10 +355,27 @@ class _ChatsViewState extends State<ChatsView> {
   }
 
   Future<void> _recordAndSendVoiceNote() async {
+    final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
+    final conv = ctrl.selectedConversation;
+    if (targetAccountId == null || conv == null) return;
+    final consented = await _ensurePublicBroadcastConsent(conv);
+    if (!consented ||
+        !mounted ||
+        ctrl.activeAccount?.accountId != targetAccountId ||
+        ctrl.selectedConversationId != conv.conversationId) {
+      return;
+    }
     final captured = await widget.store.mediaBridge.captureVoiceNotePcm(
       durationMs: 1800,
     );
-    await widget.store.controller.sendVoiceNoteMessage(
+    if (!mounted ||
+        ctrl.activeAccount?.accountId != targetAccountId ||
+        ctrl.isAccountLocked ||
+        ctrl.selectedConversationId != conv.conversationId) {
+      return;
+    }
+    await ctrl.sendVoiceNoteMessage(
       pcmBase64: captured.pcmBase64,
       sampleRateHz: 16000,
       durationMs: captured.durationMs,
@@ -378,6 +417,9 @@ class _ChatsViewState extends State<ChatsView> {
   }
 
   Future<void> _openJoinCallDialog(String conversationId) async {
+    final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
+    if (targetAccountId == null) return;
     final callIdCtrl = TextEditingController();
     final capCtrl = TextEditingController();
     final ok = await showDialog<bool>(
@@ -399,6 +441,8 @@ class _ChatsViewState extends State<ChatsView> {
               const SizedBox(height: 12),
               TextField(
                 controller: capCtrl,
+                enableSuggestions: false,
+                autocorrect: false,
                 decoration: const InputDecoration(
                   labelText: '邀请能力令牌 (Invitation Capability)',
                   border: OutlineInputBorder(),
@@ -421,11 +465,17 @@ class _ChatsViewState extends State<ChatsView> {
     );
     final callId = callIdCtrl.text.trim();
     final cap = capCtrl.text.trim();
+    callIdCtrl.clear();
+    capCtrl.clear();
     await Future<void>.delayed(const Duration(milliseconds: 200));
     callIdCtrl.dispose();
     capCtrl.dispose();
-    if (ok == true && callId.isNotEmpty) {
-      await widget.store.controller.joinCall(
+    if (ok == true &&
+        callId.isNotEmpty &&
+        mounted &&
+        ctrl.activeAccount?.accountId == targetAccountId &&
+        !ctrl.isAccountLocked) {
+      await ctrl.joinCall(
         callId: callId,
         conversationId: conversationId,
         invitationCapability: cap.isEmpty ? null : cap,
@@ -524,6 +574,7 @@ class _ChatsViewState extends State<ChatsView> {
   }
 
   Future<void> _openShareCrossPlaneDialog(MessageItem msg) async {
+    if (msg.isRedacted) return;
     final ctrl = widget.store.controller;
     final targetAccountId = ctrl.activeAccount?.accountId;
     if (targetAccountId == null) return;
@@ -1742,7 +1793,9 @@ class _ChatsViewState extends State<ChatsView> {
     final ctrl = widget.store.controller;
     final theme = Theme.of(context);
     final hasLocalFile =
-        att.isDownloaded && File(att.localCachePath!).existsSync();
+        att.isDownloaded &&
+        FileSystemEntity.typeSync(att.localCachePath!, followLinks: false) ==
+            FileSystemEntityType.file;
     final bars = att.waveform.isNotEmpty
         ? att.waveform
         : const [24, 52, 81, 64, 38, 90, 72, 45, 60, 33];

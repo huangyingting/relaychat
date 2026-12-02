@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
+export LC_ALL=C
 
 # Cross-builds the Rust sovereign multi-plane engine (`native/relaychat_nostr`)
 # for Linux desktop, Android (`jniLibs/{arm64-v8a,armeabi-v7a,x86_64}`), and
@@ -68,21 +70,21 @@ done
 
 if [[ "$BUILD_LINUX" -eq 1 ]]; then
   echo "[RelayChat] Building Linux release engine (librelaychat_nostr.so)..."
-  (cd "$CRATE_DIR" && cargo build --release --lib)
+  (cd "$CRATE_DIR" && cargo build --release --lib --locked)
   test -s "$CRATE_DIR/target/release/librelaychat_nostr.so"
   echo "[RelayChat] Linux artifact ready: $CRATE_DIR/target/release/librelaychat_nostr.so"
 fi
 
 if [[ "$BUILD_MACOS" -eq 1 ]]; then
   echo "[RelayChat] Building macOS release engine (librelaychat_nostr.dylib)..."
-  (cd "$CRATE_DIR" && cargo build --release --lib)
+  (cd "$CRATE_DIR" && cargo build --release --lib --locked)
   test -s "$CRATE_DIR/target/release/librelaychat_nostr.dylib"
   echo "[RelayChat] macOS artifact ready: $CRATE_DIR/target/release/librelaychat_nostr.dylib"
 fi
 
 if [[ "$BUILD_WINDOWS" -eq 1 ]]; then
   echo "[RelayChat] Building Windows release engine (relaychat_nostr.dll)..."
-  (cd "$CRATE_DIR" && cargo build --release --lib)
+  (cd "$CRATE_DIR" && cargo build --release --lib --locked)
   test -s "$CRATE_DIR/target/release/relaychat_nostr.dll"
   echo "[RelayChat] Windows artifact ready: $CRATE_DIR/target/release/relaychat_nostr.dll"
 fi
@@ -97,14 +99,16 @@ if [[ "$BUILD_ANDROID" -eq 1 ]]; then
   echo "[RelayChat] Building Android JNI libraries (arm64-v8a, armeabi-v7a, x86_64)..."
   (
     cd "$CRATE_DIR"
-    rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+    if command -v rustup >/dev/null 2>&1; then
+      rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+    fi
     cargo ndk \
       -P 26 \
       -t arm64-v8a \
       -t armeabi-v7a \
       -t x86_64 \
       -o "$JNI_OUT" \
-      build --release --lib
+      build --release --lib --locked
   )
   for abi in arm64-v8a armeabi-v7a x86_64; do
     test -s "$JNI_OUT/$abi/librelaychat_nostr.so"
@@ -117,16 +121,24 @@ if [[ "$BUILD_IOS" -eq 1 ]]; then
     echo "Error: --ios requires macOS with Xcode command-line tools" >&2
     exit 1
   fi
+  for tool in lipo xcodebuild; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "Error: $tool is required for --ios" >&2
+      exit 1
+    fi
+  done
   IOS_OUT="$APP_DIR/ios/Frameworks"
   SIM_LIB_DIR="$CRATE_DIR/target/ios-sim-universal/release"
   mkdir -p "$IOS_OUT" "$SIM_LIB_DIR"
   echo "[RelayChat] Building iOS static libraries (aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios)..."
   (
     cd "$CRATE_DIR"
-    rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-    cargo build --release --lib --target aarch64-apple-ios
-    cargo build --release --lib --target aarch64-apple-ios-sim
-    cargo build --release --lib --target x86_64-apple-ios
+    if command -v rustup >/dev/null 2>&1; then
+      rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+    fi
+    cargo build --release --lib --locked --target aarch64-apple-ios
+    cargo build --release --lib --locked --target aarch64-apple-ios-sim
+    cargo build --release --lib --locked --target x86_64-apple-ios
     lipo -create \
       "target/aarch64-apple-ios-sim/release/librelaychat_nostr.a" \
       "target/x86_64-apple-ios/release/librelaychat_nostr.a" \

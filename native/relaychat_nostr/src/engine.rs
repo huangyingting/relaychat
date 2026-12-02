@@ -753,6 +753,20 @@ impl RelayChatEngine {
         });
 
         let mut map = self.nostr_runtimes.write().await;
+        if self.store.is_account_locked(account_id) {
+            listener_task.abort();
+            sweeper_task.abort();
+            client.disconnect().await;
+            return Err(EngineError::AccountLocked);
+        }
+        if let Some(existing) = map.get(account_id) {
+            let ret = (existing.client.clone(), existing.signer.clone());
+            drop(map);
+            listener_task.abort();
+            sweeper_task.abort();
+            client.disconnect().await;
+            return Ok(ret);
+        }
         map.insert(
             account_id.to_owned(),
             ActiveNostrRuntime {
@@ -946,6 +960,9 @@ impl RelayChatEngine {
                     return Ok(());
                 }
                 if let Some(edit_target) = find_tag_val(&rumor.tags, "edit") {
+                    if rumor.content.len() > ONLINE_MAX_TEXT_BYTES {
+                        return Ok(());
+                    }
                     let edited = self.store.edit_message(
                         account_id,
                         &conv.conversation_id,
@@ -1046,6 +1063,9 @@ impl RelayChatEngine {
                     return Ok(());
                 }
 
+                if rumor.content.len() > ONLINE_MAX_TEXT_BYTES {
+                    return Ok(());
+                }
                 let msg = self.store.insert_or_get_message(
                     account_id,
                     "nostr",
@@ -3916,12 +3936,21 @@ impl RelayChatEngine {
         let acct = self.store.get_account(account_id)?;
         self.mesh.set_mode(true, Some(mode))?;
 
+        const MAX_UDP_MESH_PEERS: usize = 64;
+        let is_valid_udp_peer = |addr: &SocketAddr| {
+            addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+        };
+
         let local_addr = {
             let mut map = self.mesh_udp_runtimes.write().await;
             if let Some(existing) = map.get(account_id) {
                 let mut peers_w = existing.peers.write().await;
                 for s in peer_udp_addrs {
+                    if peers_w.len() >= MAX_UDP_MESH_PEERS {
+                        break;
+                    }
                     if let Ok(addr) = s.parse::<SocketAddr>()
+                        && is_valid_udp_peer(&addr)
                         && !peers_w.contains(&addr)
                     {
                         peers_w.push(addr);
@@ -3937,7 +3966,13 @@ impl RelayChatEngine {
                 let local_addr = socket.local_addr().map_err(|_| EngineError::InvalidRelay)?;
                 let mut parsed_peers = Vec::new();
                 for s in peer_udp_addrs {
-                    if let Ok(addr) = s.parse::<SocketAddr>() {
+                    if parsed_peers.len() >= MAX_UDP_MESH_PEERS {
+                        break;
+                    }
+                    if let Ok(addr) = s.parse::<SocketAddr>()
+                        && is_valid_udp_peer(&addr)
+                        && !parsed_peers.contains(&addr)
+                    {
                         parsed_peers.push(addr);
                     }
                 }
@@ -3946,8 +3981,7 @@ impl RelayChatEngine {
                 let peers_rx = peers.clone();
                 let weak_engine = Arc::downgrade(self);
                 let aid = account_id.to_owned();
-                let (frame_tx, mut frame_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<(u16, Vec<u8>)>();
+                let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u16, Vec<u8>)>(512);
                 let ingest_worker = tokio::spawn(async move {
                     while let Some((src_port, frame_bytes)) = frame_rx.recv().await {
                         let Some(engine) = weak_engine.upgrade() else {
@@ -3962,13 +3996,19 @@ impl RelayChatEngine {
                         let Ok((n, src_addr)) = sock_rx.recv_from(&mut buf).await else {
                             break;
                         };
+                        if !is_valid_udp_peer(&src_addr) {
+                            continue;
+                        }
                         {
                             let mut pw = peers_rx.write().await;
-                            if !pw.contains(&src_addr) {
+                            if pw.len() < MAX_UDP_MESH_PEERS && !pw.contains(&src_addr) {
                                 pw.push(src_addr);
                             }
                         }
-                        if frame_tx.send((src_addr.port(), buf[..n].to_vec())).is_err() {
+                        if matches!(
+                            frame_tx.try_send((src_addr.port(), buf[..n].to_vec())),
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                        ) {
                             break;
                         }
                     }
@@ -4237,6 +4277,7 @@ impl RelayChatEngine {
                 }
                 drop(tx_guard);
                 if let Ok(plain) = self.calls.decrypt_media_frame(&call_id, &cipher_b64) {
+                    let plain_z = zeroize::Zeroizing::new(plain);
                     self.events.emit(
                         account_id,
                         acct.session_generation,
@@ -4244,7 +4285,7 @@ impl RelayChatEngine {
                         json!({
                             "call_id": call_id,
                             "sender_fingerprint": sender_fingerprint,
-                            "frame_b64": BASE64_STD.encode(plain),
+                            "frame_b64": BASE64_STD.encode(plain_z.as_slice()),
                         }),
                     );
                 }
@@ -4276,6 +4317,9 @@ impl RelayChatEngine {
         call_id: &str,
         pcm_or_opus_frame: &[u8],
     ) -> Result<usize, EngineError> {
+        if !self.calls.call_belongs_to_account(call_id, account_id) {
+            return Err(EngineError::InvalidRequest);
+        }
         let call = self.calls.get_call(call_id)?;
         let conv = self
             .store
@@ -5278,7 +5322,9 @@ impl RelayChatEngine {
             return Err(EngineError::PermissionRequired);
         }
         let src_msg = self.store.get_message(account_id, source_message_id)?;
-        if src_msg.content_state != "available" {
+        if src_msg.content_state != "available"
+            || src_msg.expires_at_ms.is_some_and(|exp| exp <= now_ms())
+        {
             return Err(EngineError::InvalidRequest);
         }
         let body = src_msg
@@ -5653,7 +5699,12 @@ impl RelayChatEngine {
                             continue;
                         }
                         Ok(None) => {}
-                        _ => {
+                        Err(_) => {
+                            failed += 1;
+                            remaining += 1;
+                            continue;
+                        }
+                        Ok(Some(_)) => {
                             remaining += 1;
                             continue;
                         }

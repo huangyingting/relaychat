@@ -107,6 +107,13 @@ def model_contract(text, source):
     }
 
 
+def parse_safe_xml(path):
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if re.search(r"<!(?:DOCTYPE|ENTITY)\b", raw, re.IGNORECASE):
+        raise ValueError(f"XML DTD/entity declarations are prohibited: {path}")
+    return ElementTree.fromstring(raw)
+
+
 def inventory(sources, resources, log):
     apis = []
     models = []
@@ -138,7 +145,7 @@ def inventory(sources, resources, log):
     android = "{http://schemas.android.com/apk/res/android}"
     manifest_path = resources / "AndroidManifest.xml"
     if manifest_path.exists():
-        root = ElementTree.parse(manifest_path).getroot()
+        root = parse_safe_xml(manifest_path)
         for kind in ("activity", "receiver", "service", "provider"):
             for node in root.findall(f"application/{kind}"):
                 activities.append(
@@ -171,7 +178,7 @@ def inventory(sources, resources, log):
     if strings_path.exists():
         resource_names["string_identifiers"] = sorted(
             node.get("name")
-            for node in ElementTree.parse(strings_path).getroot()
+            for node in parse_safe_xml(strings_path)
             if node.get("name")
         )
     resource_names["value_qualifiers"] = sorted(

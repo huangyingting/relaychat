@@ -133,8 +133,8 @@ CREATE TABLE IF NOT EXISTS engine_mls_groups (
     conversation_id TEXT NOT NULL,
     mls_group_id_hex TEXT NOT NULL,
     routing_id_hex TEXT NOT NULL,
-    epoch INTEGER NOT NULL DEFAULT 0,
-    role TEXT NOT NULL DEFAULT 'member',
+    epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'moderator', 'owner')),
     PRIMARY KEY (account_id, conversation_id),
     UNIQUE (account_id, mls_group_id_hex),
     UNIQUE (account_id, routing_id_hex)
@@ -142,11 +142,15 @@ CREATE TABLE IF NOT EXISTS engine_mls_groups (
 
 CREATE TABLE IF NOT EXISTS engine_account_locks (
     account_id TEXT PRIMARY KEY REFERENCES accounts(account_id) ON DELETE CASCADE,
-    salt BLOB NOT NULL,
-    verifier BLOB NOT NULL,
-    failed_attempts INTEGER NOT NULL DEFAULT 0,
-    locked_until_ms INTEGER NOT NULL DEFAULT 0
+    salt BLOB NOT NULL CHECK (length(salt) = 16),
+    verifier BLOB NOT NULL CHECK (length(verifier) = 32),
+    failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+    locked_until_ms INTEGER NOT NULL DEFAULT 0 CHECK (locked_until_ms >= 0)
 );
+
+CREATE INDEX IF NOT EXISTS messages_expiry
+    ON messages(account_id, expires_at_ms)
+    WHERE expires_at_ms IS NOT NULL;
 "#;
 
 pub fn now_ms() -> u64 {
@@ -359,6 +363,13 @@ pub struct AttachmentDescriptor {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waveform: Vec<u8>,
+}
+
+impl Drop for AttachmentDescriptor {
+    fn drop(&mut self) {
+        self.key_hex.zeroize();
+        self.nonce_hex.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -797,10 +808,15 @@ impl ClientStore {
             &account_id,
             &secrets_json,
         )?;
-        let clean_name = display_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let clean_name: Option<String> = display_name
+            .map(|raw| {
+                raw.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
         let display_cipher = match &clean_name {
             Some(name) => Some(encrypt_field(
                 &projection_key,
@@ -1112,7 +1128,12 @@ impl ClientStore {
     ) -> Result<AccountView, EngineError> {
         let secrets = self.load_account_secrets(account_id)?;
         let pk = secrets.projection_key()?;
-        let clean = display_name.trim();
+        let clean: String = display_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
         let cipher = if clean.is_empty() {
             None
         } else {
@@ -1252,7 +1273,9 @@ impl ClientStore {
             return;
         }
         if let Some(fname) = candidate.file_name().and_then(|s| s.to_str())
-            && (fname.starts_with("relaychat_client.sqlite3") || fname == "vault_master.key")
+            && (fname.starts_with("relaychat_client.sqlite3")
+                || fname == "vault.key"
+                || fname == "vault_master.key")
         {
             return;
         }
@@ -1262,14 +1285,12 @@ impl ClientStore {
         if !meta.file_type().is_file() {
             return;
         }
-        let canon_data = self
-            .data_dir
-            .canonicalize()
-            .unwrap_or_else(|_| self.data_dir.clone());
+        let attachments_root = self.data_dir.join("attachments");
+        let canon_attachments = attachments_root.canonicalize().unwrap_or(attachments_root);
         let temp_root = std::env::temp_dir();
         let canon_temp = temp_root.canonicalize().unwrap_or(temp_root);
         if let Ok(canon) = candidate.canonicalize()
-            && ((canon.starts_with(&canon_data) && canon != canon_data)
+            && ((canon.starts_with(&canon_attachments) && canon != canon_attachments)
                 || (canon.starts_with(&canon_temp) && canon != canon_temp))
         {
             let _ = fs::remove_file(canon);
@@ -1309,7 +1330,7 @@ impl ClientStore {
                         && desc.ciphertext_sha256.len() == 64
                         && desc.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit())
                     {
-                        hashes.push(desc.ciphertext_sha256);
+                        hashes.push(desc.ciphertext_sha256.clone());
                     }
                 }
             }
@@ -1426,13 +1447,29 @@ impl ClientStore {
         let plain = decrypt_portable_backup(passphrase, encrypted_bundle)?;
         let bundle: PortableAccountBackup =
             serde_json::from_slice(&plain).map_err(|_| EngineError::InvalidRequest)?;
-        if bundle.format != "relaychat-backup-v1" {
+        if bundle.format != "relaychat-backup-v1"
+            || !matches!(bundle.kind.as_str(), "nostr" | "local")
+        {
             return Err(EngineError::InvalidRequest);
         }
         let nostr_keys = match &bundle.ncryptsec {
             Some(nc) => Some(parse_nostr_secret(nc, Some(passphrase))?),
             None => None,
         };
+        let norm_remote_pk = match &bundle.remote_nostr_pubkey {
+            Some(rpk) => Some(
+                PublicKey::from_hex(rpk.trim())
+                    .map_err(|_| EngineError::InvalidRequest)?
+                    .to_hex(),
+            ),
+            None => None,
+        };
+        if bundle.kind == "nostr" && nostr_keys.is_none() && norm_remote_pk.is_none() {
+            return Err(EngineError::InvalidRequest);
+        }
+        if let Some(ref buri) = bundle.bunker_uri {
+            let _ = crate::nostr_ext::parse_bunker_uri(buri)?;
+        }
         let mut noise = Zeroizing::new([0u8; 32]);
         let noise_vec = Zeroizing::new(
             hex::decode(&bundle.noise_static_secret_hex).map_err(|_| EngineError::CryptoFailure)?,
@@ -1465,7 +1502,7 @@ impl ClientStore {
         let restored = self.insert_account_internal(
             &bundle.kind,
             nostr_keys,
-            bundle.remote_nostr_pubkey.clone(),
+            norm_remote_pk,
             bundle.bunker_uri.clone(),
             bundle.nip46_client_secret_hex.clone(),
             bundle.display_name.as_deref(),
@@ -1478,10 +1515,22 @@ impl ClientStore {
                 self.save_mls_storage(&restored.account_id, mls_raw)?;
             }
             for g in bundle.mls_groups.iter().take(512) {
+                if !(32..=64).contains(&g.routing_id_hex.len())
+                    || !g.routing_id_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    || g.mls_group_id_hex.is_empty()
+                    || g.mls_group_id_hex.len() > 128
+                    || !g.mls_group_id_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+                let clean_role = match g.role.as_str() {
+                    "owner" | "moderator" | "member" => g.role.as_str(),
+                    _ => "member",
+                };
                 let conv = self.upsert_conversation(
                     &restored.account_id,
                     "marmot",
-                    &g.routing_id_hex,
+                    &g.routing_id_hex.to_ascii_lowercase(),
                     "marmot",
                     "group",
                     "private",
@@ -1490,10 +1539,10 @@ impl ClientStore {
                 self.save_mls_group_meta(
                     &restored.account_id,
                     &conv.conversation_id,
-                    &g.mls_group_id_hex,
-                    &g.routing_id_hex,
+                    &g.mls_group_id_hex.to_ascii_lowercase(),
+                    &g.routing_id_hex.to_ascii_lowercase(),
                     g.epoch,
-                    &g.role,
+                    clean_role,
                 )?;
                 for pk in g.participants.iter().take(512) {
                     let _ = self.upsert_participant(
@@ -1503,7 +1552,7 @@ impl ClientStore {
                         pk,
                         "join",
                         if Some(pk.as_str()) == restored.nostr_public_key.as_deref() {
-                            &g.role
+                            clean_role
                         } else {
                             "member"
                         },
@@ -1931,15 +1980,21 @@ impl ClientStore {
             )
             .optional()
             .map_err(|_| EngineError::CryptoFailure)?;
+        let sanitized_title: String = title
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect();
         let (conversation_id, title_cipher, archived, last_activity_ms) = match existing {
             Some((cid, old_tc, arch, last_ms)) => {
-                let tc = if !title.trim().is_empty() {
+                let tc = if !sanitized_title.is_empty() {
                     Some(encrypt_field(
                         &pk,
                         account_id,
                         "conversations",
                         &cid,
-                        title.trim().as_bytes(),
+                        sanitized_title.as_bytes(),
                     )?)
                 } else {
                     old_tc
@@ -1953,10 +2008,10 @@ impl ClientStore {
             }
             None => {
                 let cid = Uuid::new_v4().to_string();
-                let clean_title = if title.trim().is_empty() {
+                let clean_title = if sanitized_title.is_empty() {
                     external_id.chars().take(16).collect::<String>()
                 } else {
-                    title.trim().to_owned()
+                    sanitized_title
                 };
                 let tc = Some(encrypt_field(
                     &pk,
@@ -2202,7 +2257,7 @@ impl ClientStore {
                         .bytes()
                         .all(|b| b.is_ascii_hexdigit())
                 {
-                    hashes.push(desc.ciphertext_sha256);
+                    hashes.push(desc.ciphertext_sha256.clone());
                 }
             }
             drop(stmt);
@@ -2721,7 +2776,7 @@ impl ClientStore {
                             .bytes()
                             .all(|b| b.is_ascii_hexdigit())
                     {
-                        hashes.push(desc.ciphertext_sha256);
+                        hashes.push(desc.ciphertext_sha256.clone());
                     }
                 }
             }
@@ -2823,7 +2878,12 @@ impl ClientStore {
         external_id: &str,
         new_title: &str,
     ) -> Result<Option<ConversationView>, EngineError> {
-        let trimmed = new_title.trim();
+        let trimmed: String = new_title
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect();
         if trimmed.is_empty() {
             return Ok(None);
         }
@@ -2870,6 +2930,20 @@ impl ClientStore {
         next_state: &str,
         provider_event_id: Option<&str>,
     ) -> Result<(), EngineError> {
+        if !matches!(
+            next_state,
+            "queued"
+                | "sending"
+                | "accepted"
+                | "carried"
+                | "delivered"
+                | "read"
+                | "uncertain"
+                | "failed"
+                | "expired"
+        ) {
+            return Err(EngineError::InvalidRequest);
+        }
         let rank = |s: &str| match s {
             "read" => 6,
             "delivered" => 5,
@@ -3121,15 +3195,15 @@ impl ClientStore {
             out.push(AttachmentView {
                 attachment_id: aid,
                 message_id: message_id.to_owned(),
-                file_name: desc.file_name,
-                mime_type: desc.mime_type,
-                url: desc.url,
-                ciphertext_sha256: desc.ciphertext_sha256,
+                file_name: desc.file_name.clone(),
+                mime_type: desc.mime_type.clone(),
+                url: desc.url.clone(),
+                ciphertext_sha256: desc.ciphertext_sha256.clone(),
                 bytes: desc.bytes,
                 state,
                 local_cache_path: cache_path,
                 duration_ms: desc.duration_ms,
-                waveform: desc.waveform,
+                waveform: desc.waveform.clone(),
             });
         }
         Ok(out)
@@ -3890,6 +3964,14 @@ impl ClientStore {
         proof_bytes: Option<&[u8]>,
         explicit_consent: bool,
     ) -> Result<String, EngineError> {
+        let clean_linked = linked_identity.trim();
+        if clean_linked.is_empty()
+            || clean_linked.len() > 512
+            || clean_linked.chars().any(char::is_control)
+            || proof_bytes.is_some_and(|b| b.is_empty() || b.len() > 16_384)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
         if proof_kind != "self_claimed" && (!explicit_consent || proof_bytes.is_none()) {
             return Err(EngineError::InvalidRequest);
         }
@@ -3901,7 +3983,7 @@ impl ClientStore {
             account_id,
             "identity_bindings",
             &binding_id,
-            linked_identity.as_bytes(),
+            clean_linked.as_bytes(),
         )?;
         let proof_cipher = match proof_bytes {
             Some(p) => Some(encrypt_field(
@@ -4307,7 +4389,7 @@ impl ClientStore {
                             .bytes()
                             .all(|b| b.is_ascii_hexdigit())
                     {
-                        hashes.push(desc.ciphertext_sha256);
+                        hashes.push(desc.ciphertext_sha256.clone());
                     }
                 }
             }

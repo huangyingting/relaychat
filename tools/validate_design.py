@@ -79,8 +79,18 @@ def validate_openapi(path):
     return operation_ids
 
 
+def parse_safe_xml(path):
+    raw = path.read_text(encoding="utf-8")
+    if re.search(r"<!(?:DOCTYPE|ENTITY)\b", raw, re.IGNORECASE):
+        raise ValueError(f"XML DTD/entity declarations are prohibited: {path}")
+    return ET.fromstring(raw)
+
+
 def validate_links(root):
     paths = list((root / "docs/design").glob("*.md"))
+    impl_dir = root / "docs/implementation"
+    if impl_dir.is_dir():
+        paths += list(impl_dir.glob("*.md"))
     paths += [root / "README.md", root / "docs/architecture.zh-CN.md"]
     for path in paths:
         for target in re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", path.read_text()):
@@ -93,6 +103,50 @@ def validate_links(root):
         for target in re.findall(r"`((?:api|schema|research|tools)/[^`\s]+\.(?:json|yaml|sql|py|txt))`", path.read_text()):
             if not (root / target).is_file():
                 raise ValueError(f"Missing contract in {path.relative_to(root)}: {target}")
+
+
+def validate_go_openapi_parity(root):
+    server_go = root / "services/relaychatd/internal/server/server.go"
+    if not server_go.is_file():
+        return
+    go_routes = set()
+    for method, route in re.findall(
+        r's\.mux\.HandleFunc\("([A-Z]+)\s+([^"]+)"',
+        server_go.read_text(encoding="utf-8"),
+    ):
+        go_routes.add((method.lower(), route))
+        if method == "GET" and route == "/{sha256}":
+            go_routes.add(("head", route))
+
+    spec_routes = set()
+    for path in sorted((root / "api").glob("*.openapi.yaml")):
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for route, path_item in document["paths"].items():
+            for method in path_item:
+                if method in METHODS:
+                    spec_routes.add((method, route))
+
+    missing_in_spec = sorted(go_routes - spec_routes)
+    missing_in_go = sorted(spec_routes - go_routes)
+    if missing_in_spec or missing_in_go:
+        raise ValueError(
+            f"Go/OpenAPI route drift: missing_in_spec={missing_in_spec}, missing_in_go={missing_in_go}"
+        )
+
+
+def validate_rust_bridge_events(root, declared_events):
+    engine_rs = root / "native/relaychat_nostr/src/engine.rs"
+    if not engine_rs.is_file():
+        return
+    emitted = set(
+        re.findall(
+            r'\.emit\(\s*[^\n,]+,\s*[^\n,]+,\s*"([A-Za-z0-9_]+)"',
+            engine_rs.read_text(encoding="utf-8"),
+        )
+    )
+    undeclared = sorted(emitted - set(declared_events))
+    if undeclared:
+        raise ValueError(f"Rust engine emits undeclared BridgeEvent types: {undeclared}")
 
 
 def validate_design(root=ROOT):
@@ -133,15 +187,29 @@ def validate_design(root=ROOT):
         ids = [command["id"] for command in bridge["commands"]]
         if len(ids) != len(set(ids)):
             raise ValueError("Duplicate native command")
+        id_set = set(ids)
+        for boot_cmd in bridge["envelope"]["bootstrap_commands"]:
+            if boot_cmd not in id_set:
+                raise ValueError(f"Undeclared bootstrap command: {boot_cmd}")
         for command in bridge["commands"]:
             if command["plane"] not in [*bridge["planes"], "all", "online"]:
                 raise ValueError(f"Unknown plane: {command['id']}")
+        if set(bridge["types"].keys()) != set(schema["$defs"].keys()):
+            raise ValueError("DTO type keys diverged between native-bridge.json and native-types.schema.json")
         for name, definition in bridge["types"].items():
             if definition["required"] != schema["$defs"][name]["required"]:
                 raise ValueError(f"DTO required fields diverged: {name}")
+        bridge_events = bridge["events"]
+        if len(bridge_events) != len(set(bridge_events)):
+            raise ValueError("Duplicate event name in native-bridge.json")
+        schema_events = schema["$defs"]["BridgeEvent"]["properties"]["type"]["enum"]
+        if bridge_events != schema_events:
+            raise ValueError("BridgeEvent enum diverged between native-bridge.json and native-types.schema.json")
+        validate_rust_bridge_events(root, bridge_events)
 
+    check("Go/OpenAPI route parity", lambda: validate_go_openapi_parity(root))
     check("native DTO/command contracts", native_contract)
-    check("SVG syntax", lambda: ET.parse(root / "docs/design/ui-wireframes.svg"))
+    check("SVG syntax", lambda: parse_safe_xml(root / "docs/design/ui-wireframes.svg"))
     return failures
 
 

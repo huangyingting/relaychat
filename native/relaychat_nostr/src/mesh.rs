@@ -315,11 +315,17 @@ impl Rcm1BinaryHeader {
         let frame_type = packet[5];
         let flags = packet[6];
         let hops_remaining = packet[7];
-        if hops_remaining > MAX_MESH_HOPS {
+        if !matches!(frame_type, 0x01..=0x0a)
+            || (flags & !0x07) != 0
+            || hops_remaining > MAX_MESH_HOPS
+        {
             return Err(EngineError::InvalidRequest);
         }
         let mut network_id = [0u8; 16];
         network_id.copy_from_slice(&packet[8..24]);
+        if network_id != sha256_bytes(b"relaymesh-v1-mainnet")[..16] {
+            return Err(EngineError::InvalidRequest);
+        }
         let mut sender_route_id = [0u8; 8];
         sender_route_id.copy_from_slice(&packet[24..32]);
         let mut recipient_route_id = [0u8; 8];
@@ -849,6 +855,10 @@ impl MeshSubsystem {
             guard
                 .bitchat_fragments
                 .retain(|(acc, _, _), _| acc != account_id);
+            guard.outbound_gatt_queue.clear();
+            if guard.sessions.is_empty() && guard.bitchat_sessions.is_empty() {
+                guard.reassembly.clear();
+            }
         }
     }
 
@@ -1585,8 +1595,10 @@ impl MeshSubsystem {
                     tp: transport,
                     msg_count,
                 }) => {
-                    let plain = serde_json::to_vec(&(mut_id.clone(), cleartext.clone()))
-                        .map_err(|_| EngineError::CryptoFailure)?;
+                    let plain = Zeroizing::new(
+                        serde_json::to_vec(&(mut_id.clone(), cleartext.clone()))
+                            .map_err(|_| EngineError::CryptoFailure)?,
+                    );
                     let mut out_buf = vec![0u8; plain.len() + 64];
                     let len = transport
                         .write_message(&plain, &mut out_buf)
@@ -2024,8 +2036,10 @@ impl MeshSubsystem {
                     tp: transport,
                     msg_count,
                 }) => {
-                    let plain = serde_json::to_vec(&(msg.message_id.clone(), cleartext.clone()))
-                        .map_err(|_| EngineError::CryptoFailure)?;
+                    let plain = Zeroizing::new(
+                        serde_json::to_vec(&(msg.message_id.clone(), cleartext.clone()))
+                            .map_err(|_| EngineError::CryptoFailure)?,
+                    );
                     let mut out_buf = vec![0u8; plain.len() + 64];
                     let len = transport
                         .write_message(&plain, &mut out_buf)
@@ -2141,13 +2155,12 @@ impl MeshSubsystem {
                 && let Some(ref peer) = peer_record
                 && let Some(peer_noise_pub) = parse_peer_noise_pub(&peer.external_id)
             {
-                let sealed = seal_courier_box(
-                    &noise_sk,
-                    &peer_noise_pub,
-                    peer_fingerprint,
-                    &serde_json::to_vec(&(msg.message_id.clone(), cleartext))
+                let courier_plain = Zeroizing::new(
+                    serde_json::to_vec(&(msg.message_id.clone(), cleartext))
                         .map_err(|_| EngineError::CryptoFailure)?,
-                )?;
+                );
+                let sealed =
+                    seal_courier_box(&noise_sk, &peer_noise_pub, peer_fingerprint, &courier_plain)?;
                 let courier_env = MeshWireEnvelope {
                     magic: "RCM1".into(),
                     version: 1,
@@ -2820,12 +2833,20 @@ impl MeshSubsystem {
                 let session_key = (account_id.to_owned(), env.sender_fingerprint.clone());
                 let plain = {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    if matches!(
+                        guard.sessions.get(&session_key),
+                        Some(PeerNoiseState::Transport { msg_count, .. })
+                            if *msg_count >= MAX_NOISE_SESSION_MESSAGES
+                    ) {
+                        guard.sessions.remove(&session_key);
+                        return Err(EngineError::CryptoFailure);
+                    }
                     let Some(PeerNoiseState::Transport { tp, msg_count }) =
                         guard.sessions.get_mut(&session_key)
                     else {
                         return Err(EngineError::CryptoFailure);
                     };
-                    let mut out = vec![0u8; cipher.len() + 64];
+                    let mut out = Zeroizing::new(vec![0u8; cipher.len() + 64]);
                     let n = tp
                         .read_message(&cipher, &mut out)
                         .map_err(|_| EngineError::CryptoFailure)?;
@@ -2941,13 +2962,15 @@ impl MeshSubsystem {
                 if let Some(ref inline) = clear.attachment
                     && msg.attachments.is_empty()
                 {
-                    let raw_bytes = BASE64_STD
-                        .decode(&inline.data_b64)
-                        .map_err(|_| EngineError::InvalidRequest)?;
+                    let raw_bytes = Zeroizing::new(
+                        BASE64_STD
+                            .decode(&inline.data_b64)
+                            .map_err(|_| EngineError::InvalidRequest)?,
+                    );
                     if raw_bytes.is_empty() || raw_bytes.len() > MAX_OFFLINE_ATTACHMENT_BYTES {
                         return Err(EngineError::PayloadTooLarge);
                     }
-                    if sha256_hex(&raw_bytes) != inline.sha256_hex {
+                    if sha256_hex(&raw_bytes) != inline.sha256_hex.to_ascii_lowercase() {
                         return Err(EngineError::CryptoFailure);
                     }
                     persist_mesh_inline_attachment(
@@ -3016,18 +3039,28 @@ impl MeshSubsystem {
                 let session_key = (account_id.to_owned(), env.sender_fingerprint.clone());
                 let acked_id = {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    if matches!(
+                        guard.sessions.get(&session_key),
+                        Some(PeerNoiseState::Transport { msg_count, .. })
+                            if *msg_count >= MAX_NOISE_SESSION_MESSAGES
+                    ) {
+                        guard.sessions.remove(&session_key);
+                        return Err(EngineError::CryptoFailure);
+                    }
                     let Some(PeerNoiseState::Transport { tp, msg_count }) =
                         guard.sessions.get_mut(&session_key)
                     else {
                         return Err(EngineError::CryptoFailure);
                     };
-                    let mut out = vec![0u8; cipher.len() + 64];
+                    let mut out = Zeroizing::new(vec![0u8; cipher.len() + 64]);
                     let n = tp
                         .read_message(&cipher, &mut out)
                         .map_err(|_| EngineError::CryptoFailure)?;
                     *msg_count = msg_count.saturating_add(1);
                     out.truncate(n);
-                    String::from_utf8(out).map_err(|_| EngineError::InvalidRequest)?
+                    std::str::from_utf8(&out)
+                        .map_err(|_| EngineError::InvalidRequest)?
+                        .to_owned()
                 };
                 if acked_id.trim().is_empty()
                     || acked_id.len() > 128
@@ -3070,7 +3103,8 @@ impl MeshSubsystem {
                     .map_err(|_| EngineError::InvalidRequest)?;
                 let mut peer_pk = [0u8; 32];
                 peer_pk.copy_from_slice(&sender_noise_pub);
-                let plain = open_courier_box(&noise_sk, &peer_pk, &our_fp, &sealed)?;
+                let plain =
+                    Zeroizing::new(open_courier_box(&noise_sk, &peer_pk, &our_fp, &sealed)?);
                 if !store.mark_mesh_seen(
                     account_id,
                     "relaymesh",
@@ -3176,13 +3210,15 @@ impl MeshSubsystem {
                 if let Some(ref inline) = clear.attachment
                     && msg.attachments.is_empty()
                 {
-                    let raw_bytes = BASE64_STD
-                        .decode(&inline.data_b64)
-                        .map_err(|_| EngineError::InvalidRequest)?;
+                    let raw_bytes = Zeroizing::new(
+                        BASE64_STD
+                            .decode(&inline.data_b64)
+                            .map_err(|_| EngineError::InvalidRequest)?,
+                    );
                     if raw_bytes.is_empty() || raw_bytes.len() > MAX_OFFLINE_ATTACHMENT_BYTES {
                         return Err(EngineError::PayloadTooLarge);
                     }
-                    if sha256_hex(&raw_bytes) != inline.sha256_hex {
+                    if sha256_hex(&raw_bytes) != inline.sha256_hex.to_ascii_lowercase() {
                         return Err(EngineError::CryptoFailure);
                     }
                     persist_mesh_inline_attachment(
@@ -3495,6 +3531,13 @@ impl MeshSubsystem {
                 }
                 let text =
                     std::str::from_utf8(&body_bytes).map_err(|_| EngineError::InvalidRequest)?;
+                if text.trim().is_empty()
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
                 if !store.mark_mesh_seen(
                     account_id,
                     "bitchat",
@@ -3644,6 +3687,12 @@ impl MeshSubsystem {
                             outbound.push(enc_raw);
                         }
                         guard.bitchat_responders.remove(&key);
+                        if guard.bitchat_sessions.len() >= MAX_NOISE_SESSIONS
+                            && !guard.bitchat_sessions.contains_key(&key)
+                            && let Some(evict_k) = guard.bitchat_sessions.keys().next().cloned()
+                        {
+                            guard.bitchat_sessions.remove(&evict_k);
+                        }
                         guard
                             .bitchat_sessions
                             .insert(key.clone(), PeerNoiseState::new_transport(tp));
@@ -3717,6 +3766,12 @@ impl MeshSubsystem {
                                 enc_raw.clone(),
                             );
                             outbound.push(enc_raw);
+                        }
+                        if guard.bitchat_sessions.len() >= MAX_NOISE_SESSIONS
+                            && !guard.bitchat_sessions.contains_key(&key)
+                            && let Some(evict_k) = guard.bitchat_sessions.keys().next().cloned()
+                        {
+                            guard.bitchat_sessions.remove(&evict_k);
                         }
                         guard
                             .bitchat_sessions
@@ -3792,12 +3847,20 @@ impl MeshSubsystem {
                 let key = (account_id.to_owned(), pkt.sender_id);
                 let plain = {
                     let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
+                    if matches!(
+                        guard.bitchat_sessions.get(&key),
+                        Some(PeerNoiseState::Transport { msg_count, .. })
+                            if *msg_count >= MAX_NOISE_SESSION_MESSAGES
+                    ) {
+                        guard.bitchat_sessions.remove(&key);
+                        return Err(EngineError::CryptoFailure);
+                    }
                     let Some(PeerNoiseState::Transport { tp, msg_count }) =
                         guard.bitchat_sessions.get_mut(&key)
                     else {
                         return Err(EngineError::CryptoFailure);
                     };
-                    let mut buf = vec![0u8; cipher_payload.len() + 64];
+                    let mut buf = Zeroizing::new(vec![0u8; cipher_payload.len() + 64]);
                     let n = tp
                         .read_message(&cipher_payload, &mut buf)
                         .map_err(|_| EngineError::CryptoFailure)?;
@@ -3905,16 +3968,20 @@ impl MeshSubsystem {
                                 p.fingerprint.filter(|f| f.starts_with(&sender_route_hex))
                             })
                             .unwrap_or_else(|| sender_route_hex.clone());
-                        let _ = store.record_receipt(
-                            account_id,
-                            "bitchat",
-                            &mid,
-                            &peer_fp,
-                            "delivered",
-                            "noise",
-                        );
+                        let resolved = store
+                            .record_receipt(
+                                account_id,
+                                "bitchat",
+                                &mid,
+                                &peer_fp,
+                                "delivered",
+                                "noise",
+                            )
+                            .ok()
+                            .flatten()
+                            .unwrap_or(mid);
                         Ok(MeshIngestOutcome::AckReceived {
-                            message_id: mid,
+                            message_id: resolved,
                             peer_fingerprint: peer_fp,
                             kind: "delivered".into(),
                         })
@@ -3927,10 +3994,13 @@ impl MeshSubsystem {
                                 p.fingerprint.filter(|f| f.starts_with(&sender_route_hex))
                             })
                             .unwrap_or_else(|| sender_route_hex.clone());
-                        let _ = store
-                            .record_receipt(account_id, "bitchat", &mid, &peer_fp, "read", "noise");
+                        let resolved = store
+                            .record_receipt(account_id, "bitchat", &mid, &peer_fp, "read", "noise")
+                            .ok()
+                            .flatten()
+                            .unwrap_or(mid);
                         Ok(MeshIngestOutcome::AckReceived {
-                            message_id: mid,
+                            message_id: resolved,
                             peer_fingerprint: peer_fp,
                             kind: "read".into(),
                         })
@@ -4003,6 +4073,12 @@ impl MeshSubsystem {
         if text.trim().is_empty() {
             return Err(EngineError::EmptyMessage);
         }
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err(EngineError::InvalidRequest);
+        }
         let _ = store.upsert_peer(
             account_id,
             "bitchat",
@@ -4063,13 +4139,25 @@ fn persist_mesh_inline_attachment(
     inline: &MeshInlineAttachment,
     raw_bytes: &[u8],
 ) -> Result<(), EngineError> {
+    if account_id.is_empty()
+        || account_id.len() > 128
+        || !account_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(EngineError::InvalidRequest);
+    }
     if raw_bytes.is_empty() || raw_bytes.len() > MAX_OFFLINE_ATTACHMENT_BYTES {
         return Err(EngineError::PayloadTooLarge);
     }
-    if inline.sha256_hex.len() != 64 || !inline.sha256_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    let sha_lower = inline.sha256_hex.to_ascii_lowercase();
+    if sha_lower.len() != 64 || !sha_lower.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(EngineError::InvalidRequest);
     }
     let encrypted = encrypt_attachment_aes256gcm(raw_bytes)?;
+    if encrypted.plaintext_sha256 != sha_lower {
+        return Err(EngineError::CryptoFailure);
+    }
     let cache_dir = store.data_dir().join("attachments").join(account_id);
     fs::create_dir_all(&cache_dir).map_err(|_| EngineError::CryptoFailure)?;
     let sanitized: String = inline
@@ -4090,7 +4178,7 @@ fn persist_mesh_inline_attachment(
     } else {
         trimmed_dots
     };
-    let cached_plain_path = cache_dir.join(format!("{}_{}", &inline.sha256_hex[..16], safe_name));
+    let cached_plain_path = cache_dir.join(format!("{}_{}", &sha_lower[..16], safe_name));
     crate::media::write_private_file(&cached_plain_path, raw_bytes)?;
     let cache_str = cached_plain_path.to_string_lossy().into_owned();
     let safe_display_name = crate::media::sanitize_display_filename(&inline.file_name);
@@ -4105,7 +4193,7 @@ fn persist_mesh_inline_attachment(
         (inline.duration_ms, Vec::new())
     };
     let desc = AttachmentDescriptor {
-        url: format!("mesh://inline/{}", inline.sha256_hex),
+        url: format!("mesh://inline/{sha_lower}"),
         mime_type: safe_mime,
         file_name: safe_display_name,
         algorithm: "aes-gcm".into(),

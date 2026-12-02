@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -100,7 +101,7 @@ CREATE TABLE IF NOT EXISTS service_preferences (
 CREATE TABLE IF NOT EXISTS service_idempotency (
     user_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (length(operation) BETWEEN 1 AND 128),
     idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 16 AND 128),
     request_digest BLOB NOT NULL CHECK (length(request_digest) = 32),
     response_cipher BLOB,
@@ -140,7 +141,7 @@ CREATE TABLE IF NOT EXISTS service_push_subscriptions (
 CREATE TABLE IF NOT EXISTS service_auth_replays (
     event_id TEXT PRIMARY KEY CHECK (length(event_id) = 64),
     public_key TEXT NOT NULL CHECK (length(public_key) = 64),
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (length(operation) BETWEEN 1 AND 128),
     applied_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -175,16 +176,17 @@ CREATE TABLE IF NOT EXISTS call_allowlist (
 CREATE TABLE IF NOT EXISTS call_participants (
     call_id TEXT NOT NULL,
     participant_id TEXT NOT NULL,
-    public_key TEXT NOT NULL,
+    public_key TEXT NOT NULL CHECK (length(public_key) = 64),
     joined_at TEXT NOT NULL,
     disconnected_at TEXT,
     PRIMARY KEY (call_id, participant_id),
-    FOREIGN KEY (call_id, public_key) REFERENCES call_allowlist(call_id, public_key) ON DELETE CASCADE
+    FOREIGN KEY (call_id, public_key) REFERENCES call_allowlist(call_id, public_key) ON DELETE CASCADE,
+    CHECK (disconnected_at IS NULL OR disconnected_at >= joined_at)
 );
 
 CREATE TABLE IF NOT EXISTS call_idempotency (
     public_key TEXT NOT NULL CHECK (length(public_key) = 64),
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (length(operation) BETWEEN 1 AND 128),
     idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 16 AND 128),
     request_digest BLOB NOT NULL CHECK (length(request_digest) = 32),
     response_cipher BLOB,
@@ -197,7 +199,7 @@ CREATE TABLE IF NOT EXISTS call_idempotency (
 CREATE TABLE IF NOT EXISTS call_auth_replays (
     event_id TEXT PRIMARY KEY CHECK (length(event_id) = 64),
     public_key TEXT NOT NULL CHECK (length(public_key) = 64),
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (length(operation) BETWEEN 1 AND 128),
     applied_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -207,13 +209,13 @@ CREATE TABLE IF NOT EXISTS blossom_blobs (
     uploader_pubkey TEXT NOT NULL CHECK (length(uploader_pubkey) = 64),
     size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
     mime_type TEXT NOT NULL,
-    uploaded_unix INTEGER NOT NULL
+    uploaded_unix INTEGER NOT NULL CHECK (uploaded_unix >= 0)
 );
 
 CREATE TABLE IF NOT EXISTS blossom_blob_owners (
     sha256 TEXT NOT NULL REFERENCES blossom_blobs(sha256) ON DELETE CASCADE,
     uploader_pubkey TEXT NOT NULL CHECK (length(uploader_pubkey) = 64),
-    uploaded_unix INTEGER NOT NULL,
+    uploaded_unix INTEGER NOT NULL CHECK (uploaded_unix >= 0),
     PRIMARY KEY (sha256, uploader_pubkey)
 );
 
@@ -225,6 +227,7 @@ CREATE INDEX IF NOT EXISTS service_diagnostics_expiry ON service_diagnostics(exp
 CREATE INDEX IF NOT EXISTS service_push_expiry ON service_push_subscriptions(expires_at);
 CREATE INDEX IF NOT EXISTS service_auth_replays_expiry ON service_auth_replays(expires_at);
 CREATE INDEX IF NOT EXISTS call_sessions_expiry ON call_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS call_participants_active ON call_participants(call_id, disconnected_at);
 CREATE INDEX IF NOT EXISTS call_idempotency_expiry ON call_idempotency(expires_at);
 CREATE INDEX IF NOT EXISTS call_auth_replays_expiry ON call_auth_replays(expires_at);
 CREATE INDEX IF NOT EXISTS blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
@@ -304,7 +307,7 @@ CREATE TABLE IF NOT EXISTS service_preferences (
 CREATE TABLE IF NOT EXISTS service_idempotency (
     user_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     idempotency_key TEXT NOT NULL CHECK (char_length(idempotency_key) BETWEEN 16 AND 128),
     request_digest BYTEA NOT NULL CHECK (octet_length(request_digest) = 32),
     response_cipher BYTEA,
@@ -344,7 +347,7 @@ CREATE TABLE IF NOT EXISTS service_push_subscriptions (
 CREATE TABLE IF NOT EXISTS service_auth_replays (
     event_id TEXT PRIMARY KEY CHECK (char_length(event_id) = 64),
     public_key TEXT NOT NULL CHECK (char_length(public_key) = 64),
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     applied_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -379,16 +382,17 @@ CREATE TABLE IF NOT EXISTS call_allowlist (
 CREATE TABLE IF NOT EXISTS call_participants (
     call_id TEXT NOT NULL,
     participant_id TEXT NOT NULL,
-    public_key TEXT NOT NULL,
+    public_key TEXT NOT NULL CHECK (char_length(public_key) = 64),
     joined_at TEXT NOT NULL,
     disconnected_at TEXT,
     PRIMARY KEY (call_id, participant_id),
-    FOREIGN KEY (call_id, public_key) REFERENCES call_allowlist(call_id, public_key) ON DELETE CASCADE
+    FOREIGN KEY (call_id, public_key) REFERENCES call_allowlist(call_id, public_key) ON DELETE CASCADE,
+    CHECK (disconnected_at IS NULL OR disconnected_at >= joined_at)
 );
 
 CREATE TABLE IF NOT EXISTS call_idempotency (
     public_key TEXT NOT NULL CHECK (char_length(public_key) = 64),
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     idempotency_key TEXT NOT NULL CHECK (char_length(idempotency_key) BETWEEN 16 AND 128),
     request_digest BYTEA NOT NULL CHECK (octet_length(request_digest) = 32),
     response_cipher BYTEA,
@@ -401,7 +405,7 @@ CREATE TABLE IF NOT EXISTS call_idempotency (
 CREATE TABLE IF NOT EXISTS call_auth_replays (
     event_id TEXT PRIMARY KEY CHECK (char_length(event_id) = 64),
     public_key TEXT NOT NULL CHECK (char_length(public_key) = 64),
-    operation TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     applied_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -411,13 +415,13 @@ CREATE TABLE IF NOT EXISTS blossom_blobs (
     uploader_pubkey TEXT NOT NULL CHECK (char_length(uploader_pubkey) = 64),
     size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
     mime_type TEXT NOT NULL,
-    uploaded_unix BIGINT NOT NULL
+    uploaded_unix BIGINT NOT NULL CHECK (uploaded_unix >= 0)
 );
 
 CREATE TABLE IF NOT EXISTS blossom_blob_owners (
     sha256 TEXT NOT NULL REFERENCES blossom_blobs(sha256) ON DELETE CASCADE,
     uploader_pubkey TEXT NOT NULL CHECK (char_length(uploader_pubkey) = 64),
-    uploaded_unix BIGINT NOT NULL,
+    uploaded_unix BIGINT NOT NULL CHECK (uploaded_unix >= 0),
     PRIMARY KEY (sha256, uploader_pubkey)
 );
 
@@ -429,6 +433,7 @@ CREATE INDEX IF NOT EXISTS service_diagnostics_expiry ON service_diagnostics(exp
 CREATE INDEX IF NOT EXISTS service_push_expiry ON service_push_subscriptions(expires_at);
 CREATE INDEX IF NOT EXISTS service_auth_replays_expiry ON service_auth_replays(expires_at);
 CREATE INDEX IF NOT EXISTS call_sessions_expiry ON call_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS call_participants_active ON call_participants(call_id, disconnected_at);
 CREATE INDEX IF NOT EXISTS call_idempotency_expiry ON call_idempotency(expires_at);
 CREATE INDEX IF NOT EXISTS call_auth_replays_expiry ON call_auth_replays(expires_at);
 CREATE INDEX IF NOT EXISTS blossom_blobs_uploader ON blossom_blobs(uploader_pubkey, uploaded_unix DESC);
@@ -452,11 +457,12 @@ func RebindForDialect(dialect Dialect, query string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(query) + 16)
-	inQuote := false
+	inSingleQuote := false
+	inDoubleQuote := false
 	paramIdx := 1
 	for i := 0; i < len(query); i++ {
 		ch := query[i]
-		if !inQuote && ch == '-' && i+1 < len(query) && query[i+1] == '-' {
+		if !inSingleQuote && !inDoubleQuote && ch == '-' && i+1 < len(query) && query[i+1] == '-' {
 			for i < len(query) && query[i] != '\n' {
 				b.WriteByte(query[i])
 				i++
@@ -466,7 +472,7 @@ func RebindForDialect(dialect Dialect, query string) string {
 			}
 			continue
 		}
-		if !inQuote && ch == '/' && i+1 < len(query) && query[i+1] == '*' {
+		if !inSingleQuote && !inDoubleQuote && ch == '/' && i+1 < len(query) && query[i+1] == '*' {
 			b.WriteByte('/')
 			b.WriteByte('*')
 			i += 2
@@ -482,17 +488,27 @@ func RebindForDialect(dialect Dialect, query string) string {
 			}
 			continue
 		}
-		if ch == '\'' {
+		if ch == '\'' && !inDoubleQuote {
 			b.WriteByte(ch)
-			if inQuote && i+1 < len(query) && query[i+1] == '\'' {
+			if inSingleQuote && i+1 < len(query) && query[i+1] == '\'' {
 				b.WriteByte('\'')
 				i++
 				continue
 			}
-			inQuote = !inQuote
+			inSingleQuote = !inSingleQuote
 			continue
 		}
-		if ch == '?' && !inQuote {
+		if ch == '"' && !inSingleQuote {
+			b.WriteByte(ch)
+			if inDoubleQuote && i+1 < len(query) && query[i+1] == '"' {
+				b.WriteByte('"')
+				i++
+				continue
+			}
+			inDoubleQuote = !inDoubleQuote
+			continue
+		}
+		if ch == '?' && !inSingleQuote && !inDoubleQuote {
 			b.WriteByte('$')
 			b.WriteString(strconv.Itoa(paramIdx))
 			paramIdx++
@@ -520,6 +536,17 @@ func Open(dsn string) (*Store, error) {
 	return OpenSQLite(dsn)
 }
 
+func withSQLitePragmas(dsn string) string {
+	const pragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=secure_delete(1)&_pragma=temp_store(2)"
+	if strings.Contains(dsn, "_pragma=foreign_keys") {
+		return dsn
+	}
+	if strings.Contains(dsn, "?") {
+		return dsn + "&" + pragmas
+	}
+	return dsn + "?" + pragmas
+}
+
 func OpenSQLite(dsn string) (*Store, error) {
 	trimmed := strings.TrimSpace(dsn)
 	if trimmed != "" && trimmed != ":memory:" && !strings.HasPrefix(trimmed, "file:") {
@@ -531,7 +558,11 @@ func OpenSQLite(dsn string) (*Store, error) {
 			_ = f.Close()
 		}
 	}
-	conn, err := sql.Open("sqlite", dsn)
+	openDSN := dsn
+	if trimmed != "" && trimmed != ":memory:" {
+		openDSN = withSQLitePragmas(dsn)
+	}
+	conn, err := sql.Open("sqlite", openDSN)
 	if err != nil {
 		return nil, err
 	}
@@ -539,6 +570,13 @@ func OpenSQLite(dsn string) (*Store, error) {
 	if _, err := conn.Exec(sqliteSchema); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("apply sqlite schema: %w", err)
+	}
+	if trimmed != "" && trimmed != ":memory:" && !strings.HasPrefix(trimmed, "file:") {
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, stErr := os.Stat(trimmed + suffix); stErr == nil {
+				_ = os.Chmod(trimmed+suffix, 0o600)
+			}
+		}
 	}
 	st := &Store{SQL: conn, Dialect: DialectSQLite}
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
@@ -555,8 +593,11 @@ func OpenPostgres(dsn string) (*Store, error) {
 	}
 	conn.SetMaxOpenConns(25)
 	conn.SetMaxIdleConns(5)
+	conn.SetConnMaxIdleTime(5 * time.Minute)
 	conn.SetConnMaxLifetime(30 * time.Minute)
-	if err := conn.Ping(); err != nil {
+	pingCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := conn.PingContext(pingCtx); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}

@@ -1,6 +1,18 @@
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
+use zeroize::Zeroize;
 
-const MAX_STDIO_JSON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_STDIO_JSON_BYTES: u64 = 20 * 1024 * 1024;
+
+fn write_line_handling_broken_pipe(
+    stdout: &mut io::StdoutLock<'_>,
+    line: &str,
+) -> io::Result<bool> {
+    match writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err),
+    }
+}
 
 fn main() -> io::Result<()> {
     let stdin = io::stdin();
@@ -13,9 +25,13 @@ fn main() -> io::Result<()> {
             .take(MAX_STDIO_JSON_BYTES + 2)
             .read_until(b'\n', &mut input)?;
         if length == 0 {
+            input.zeroize();
             break;
         }
-        if input.last() != Some(&b'\n') && length as u64 >= MAX_STDIO_JSON_BYTES + 2 {
+        let oversized_unterminated =
+            input.last() != Some(&b'\n') && length as u64 >= MAX_STDIO_JSON_BYTES + 2;
+        if oversized_unterminated {
+            input.zeroize();
             loop {
                 let available = reader.fill_buf()?;
                 if available.is_empty() {
@@ -28,7 +44,12 @@ fn main() -> io::Result<()> {
                     break;
                 }
             }
-            writeln!(stdout, "{{\"ok\":false,\"error\":\"payload_too_large\"}}")?;
+            if !write_line_handling_broken_pipe(
+                &mut stdout,
+                "{\"ok\":false,\"error\":\"payload_too_large\"}",
+            )? {
+                break;
+            }
         } else {
             if input.last() == Some(&b'\n') {
                 input.pop();
@@ -36,9 +57,16 @@ fn main() -> io::Result<()> {
             if input.last() == Some(&b'\r') {
                 input.pop();
             }
-            writeln!(stdout, "{}", relaychat_nostr::ffi::request_json(&input))?;
+            let response = if input.len() as u64 > MAX_STDIO_JSON_BYTES {
+                "{\"ok\":false,\"error\":\"payload_too_large\"}".to_owned()
+            } else {
+                relaychat_nostr::ffi::request_json(&input)
+            };
+            input.zeroize();
+            if !write_line_handling_broken_pipe(&mut stdout, &response)? {
+                break;
+            }
         }
-        stdout.flush()?;
     }
     Ok(())
 }

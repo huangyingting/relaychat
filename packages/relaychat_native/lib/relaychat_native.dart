@@ -43,17 +43,21 @@ String _callNative(String libraryPath, String encoded) {
   final (request, free) = _resolveIsolateBindings(libraryPath);
   final bytes = utf8.encode(encoded);
   final input = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
-  if (bytes.isNotEmpty) {
-    input.asTypedList(bytes.length).setAll(0, bytes);
-  }
   Pointer<Utf8> output = nullptr;
   try {
+    if (bytes.isNotEmpty) {
+      input.asTypedList(bytes.length).setAll(0, bytes);
+    }
     output = request(input, bytes.length);
     if (output == nullptr) {
       throw const MessagingException(MessagingFailure.protocolFailure);
     }
     return output.toDartString();
   } finally {
+    if (bytes.isNotEmpty) {
+      input.asTypedList(bytes.length).fillRange(0, bytes.length, 0);
+      bytes.fillRange(0, bytes.length, 0);
+    }
     if (output != nullptr) free(output);
     calloc.free(input);
   }
@@ -77,7 +81,11 @@ Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
   }
   if (decoded['ok'] != true) {
     throw MessagingException(switch (decoded['error']) {
-      'invalid_request' || 'invalid_pin' || 'expired' =>
+      'invalid_request' ||
+      'invalid_argument' ||
+      'invalid_pin' ||
+      'expired' ||
+      'not_found' =>
         MessagingFailure.invalidRequest,
       'invalid_recipient' => MessagingFailure.invalidRecipient,
       'empty_message' => MessagingFailure.emptyMessage,
@@ -86,8 +94,10 @@ Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
       'invalid_relay' => MessagingFailure.invalidRelay,
       'relay_rejected' => MessagingFailure.relayRejected,
       'delivery_unknown' => MessagingFailure.deliveryUnknown,
-      'idempotency_conflict' => MessagingFailure.idempotencyConflict,
-      'permission_required' => MessagingFailure.permissionRequired,
+      'idempotency_conflict' || 'conflict' =>
+        MessagingFailure.idempotencyConflict,
+      'permission_required' || 'unauthorized' =>
+        MessagingFailure.permissionRequired,
       'identity_changed' => MessagingFailure.identityChanged,
       'account_locked' => MessagingFailure.accountLocked,
       'crypto_failure' => MessagingFailure.cryptoFailure,

@@ -5,18 +5,18 @@ FROM golang:${GO_VERSION}-alpine AS builder
 WORKDIR /src
 RUN apk add --no-cache ca-certificates tzdata
 COPY services/relaychatd/go.mod services/relaychatd/go.sum ./
-RUN go mod download
+RUN go mod download && go mod verify
 COPY services/relaychatd/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/relaychatd ./cmd/relaychatd
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/relaychatd ./cmd/relaychatd
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata wget \
   && addgroup -S relaychat \
   && adduser -S -G relaychat -h /var/lib/relaychatd relaychat \
-  && mkdir -p /var/lib/relaychatd/blobs \
+  && mkdir -p -m 0700 /var/lib/relaychatd /var/lib/relaychatd/blobs \
   && chown -R relaychat:relaychat /var/lib/relaychatd
 
-COPY --from=builder /out/relaychatd /usr/local/bin/relaychatd
+COPY --chown=root:root --chmod=0755 --from=builder /out/relaychatd /usr/local/bin/relaychatd
 
 USER relaychat
 WORKDIR /var/lib/relaychatd

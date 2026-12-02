@@ -34,7 +34,7 @@ CREATE TABLE call_allowlist (
 CREATE TABLE call_participants (
     call_id uuid NOT NULL,
     participant_id uuid NOT NULL,
-    public_key text NOT NULL,
+    public_key text NOT NULL CHECK (public_key ~ '^[0-9a-f]{64}$'),
     joined_at timestamptz NOT NULL DEFAULT now(),
     disconnected_at timestamptz,
     PRIMARY KEY (call_id, participant_id),
@@ -42,10 +42,11 @@ CREATE TABLE call_participants (
         REFERENCES call_allowlist(call_id, public_key) ON DELETE CASCADE,
     CHECK (disconnected_at IS NULL OR disconnected_at >= joined_at)
 );
+CREATE INDEX call_participants_active ON call_participants(call_id, disconnected_at);
 
 CREATE TABLE call_idempotency (
     public_key text NOT NULL CHECK (public_key ~ '^[0-9a-f]{64}$'),
-    operation text NOT NULL,
+    operation text NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     idempotency_key text NOT NULL CHECK (char_length(idempotency_key) BETWEEN 16 AND 128),
     request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
     response_cipher bytea,
@@ -60,7 +61,7 @@ CREATE INDEX call_idempotency_expiry ON call_idempotency(expires_at);
 CREATE TABLE call_auth_replays (
     event_id text PRIMARY KEY CHECK (event_id ~ '^[0-9a-f]{64}$'),
     public_key text NOT NULL CHECK (public_key ~ '^[0-9a-f]{64}$'),
-    operation text NOT NULL,
+    operation text NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     applied_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
     CHECK (expires_at > applied_at)

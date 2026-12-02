@@ -33,6 +33,7 @@ paths:
         '201':
           description: Admission policy created; not proof media is connected.
           headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
             ETag: {$ref: '#/components/headers/ETag'}
           content:
             application/json:
@@ -48,6 +49,7 @@ paths:
         '200':
           description: Authorized call metadata.
           headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
             ETag: {$ref: '#/components/headers/ETag'}
           content:
             application/json:
@@ -72,6 +74,7 @@ paths:
         '200':
           description: Updated admission metadata, not cryptographic confirmation.
           headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
             ETag: {$ref: '#/components/headers/ETag'}
           content:
             application/json:
@@ -202,7 +205,7 @@ components:
       properties:
         invitees: {$ref: '#/components/schemas/Invitees'}
         join_capability_digest: {$ref: '#/components/schemas/Digest'}
-        key_epoch: {type: integer, minimum: 2}
+        key_epoch: {type: integer, minimum: 2, maximum: 9007199254740991}
     Call:
       type: object
       additionalProperties: false
@@ -251,7 +254,8 @@ components:
           type: string
           enum: [invalid_request, unauthorized, forbidden, not_found,
                  idempotency_conflict, replay_detected, stale_revision,
-                 capacity_exceeded, rate_limited, unavailable]
+                 capacity_exceeded, payload_too_large, rate_limited,
+                 unavailable, internal_error]
         message: {type: string, maxLength: 512}
         request_id: {type: string, format: uuid}
         retryable: {type: boolean}

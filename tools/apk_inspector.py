@@ -9,6 +9,21 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+MAX_DEX_ENTRY_BYTES = 128 * 1024 * 1024
+MAX_META_ENTRY_BYTES = 4 * 1024 * 1024
+
+
+def read_bounded_zip_entry(archive, name, max_bytes):
+    info = archive.getinfo(name)
+    if info.file_size < 0 or info.file_size > max_bytes:
+        raise ValueError(f"Archive entry exceeds size cap ({info.file_size} > {max_bytes}): {name}")
+    with archive.open(info) as stream:
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Archive stream exceeds size cap ({max_bytes}): {name}")
+    return data
+
+
 def endpoint_origin(value):
     """Discard credentials, paths, queries and fragments from endpoint evidence."""
     try:
@@ -51,7 +66,7 @@ def inspect_apk(path):
         names = archive.namelist()
         native_libraries = sorted(n for n in names if n.startswith("lib/"))
         for name in sorted(n for n in names if n.endswith(".dex")):
-            dex = DEX(archive.read(name))
+            dex = DEX(read_bounded_zip_entry(archive, name, MAX_DEX_ENTRY_BYTES))
             dex_files.append(name)
             for value in dex.get_strings():
                 if re.match(r"^(https?|wss?)://", value):
@@ -79,7 +94,7 @@ def inspect_apk(path):
         if module_file in names:
             modules = sorted(
                 line
-                for line in archive.read(module_file).decode().splitlines()
+                for line in read_bounded_zip_entry(archive, module_file, MAX_META_ENTRY_BYTES).decode().splitlines()
                 if re.search(
                     r"^(io\.getstream:|com\.google\.firebase:firebase-messaging:|"
                     r"com\.tencent\.(wcdb|mmkv):|com\.goterl:lazysodium|"

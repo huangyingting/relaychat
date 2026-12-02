@@ -59,7 +59,7 @@ class RelayMeshBleHostBridge {
         _frameSub = _incomingFrames.receiveBroadcastStream().listen(
           (event) {
             final acct = controller.activeAccount;
-            if (acct == null || event is! Map) return;
+            if (acct == null || acct.locked || event is! Map) return;
             final sourceTag = (event['source_tag'] ?? 'ble-peer').toString();
             final rssi = event['rssi'];
             if (rssi is num) {
@@ -69,7 +69,7 @@ class RelayMeshBleHostBridge {
               _peerRssi[sourceTag] = rssi.toInt();
             }
             final frameB64 = (event['frame_b64'] ?? '').toString();
-            if (frameB64.isNotEmpty) {
+            if (frameB64.isNotEmpty && frameB64.length <= 88000) {
               unawaited(
                 controller.gateway
                     .ingestGattFrame(
@@ -164,8 +164,14 @@ class RelayChatMediaHostBridge {
           !Platform.environment.containsKey('FLUTTER_TEST') &&
           (Platform.isAndroid || Platform.isIOS));
 
+  bool get _hasNativeMediaChannel =>
+      _hasMobileHostPlugin ||
+      (!kIsWeb &&
+          !Platform.environment.containsKey('FLUTTER_TEST') &&
+          Platform.isLinux);
+
   Future<String?> getVaultDirectory() async {
-    if (!_hasMobileHostPlugin) return null;
+    if (!_hasNativeMediaChannel) return null;
     try {
       final path = await _media.invokeMethod<String>('getVaultDir');
       if (path != null && path.trim().isNotEmpty) {
@@ -228,7 +234,7 @@ class RelayChatMediaHostBridge {
   }
 
   Future<String?> pickAttachmentFile() async {
-    if (_hasMobileHostPlugin) {
+    if (_hasNativeMediaChannel) {
       try {
         final picked = await _media.invokeMethod<String>('pickFile');
         if (picked != null && picked.isNotEmpty) return picked;
@@ -245,7 +251,11 @@ class RelayChatMediaHostBridge {
         final res = await Process.run('zenity', ['--file-selection']);
         if (res.exitCode == 0) {
           final out = res.stdout.toString().trim();
-          if (out.isNotEmpty) return out;
+          if (out.isNotEmpty &&
+              FileSystemEntity.typeSync(out, followLinks: false) ==
+                  FileSystemEntityType.file) {
+            return out;
+          }
         }
       } catch (_) {}
     }
@@ -302,7 +312,7 @@ class RelayChatMediaHostBridge {
 
   Future<void> playAudioFile(String filePath) async {
     final trimmed = filePath.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty || trimmed.startsWith('-')) return;
     if (_hasMobileHostPlugin) {
       try {
         await _media.invokeMethod<void>('playAudio', {'path': trimmed});
@@ -316,7 +326,8 @@ class RelayChatMediaHostBridge {
     if (!kIsWeb &&
         !Platform.environment.containsKey('FLUTTER_TEST') &&
         Platform.isLinux &&
-        FileSystemEntity.typeSync(trimmed) == FileSystemEntityType.file) {
+        FileSystemEntity.typeSync(trimmed, followLinks: false) ==
+            FileSystemEntityType.file) {
       _linuxAudioProcess?.kill();
       _linuxAudioProcess = null;
       for (final player in const ['paplay', 'aplay']) {
@@ -343,7 +354,7 @@ class RelayChatMediaHostBridge {
   Future<void> stopAudioPlayback() async {
     _linuxAudioProcess?.kill();
     _linuxAudioProcess = null;
-    if (!_hasMobileHostPlugin) return;
+    if (!_hasNativeMediaChannel) return;
     try {
       await _media.invokeMethod<void>('stopAudio');
     } on MissingPluginException {
@@ -497,11 +508,13 @@ class RelayChatStore extends ChangeNotifier {
   }
 
   void _handleSystemCallAction(Map<String, dynamic> event) {
-    final action = event['action']?.toString() ?? '';
+    final action = (event['action'] ?? event['event'] ?? '').toString();
     final callId = event['call_id']?.toString() ?? '';
     switch (action) {
       case 'answer':
-        if (controller.incomingCall != null &&
+        if (controller.activeAccount != null &&
+            !controller.isAccountLocked &&
+            controller.incomingCall != null &&
             (callId.isEmpty || controller.incomingCall!.callId == callId)) {
           unawaited(controller.acceptIncomingCall());
         }
@@ -523,6 +536,9 @@ class RelayChatStore extends ChangeNotifier {
           }
         }
       case 'mute':
+        if (controller.activeAccount == null || controller.isAccountLocked) {
+          return;
+        }
         final muted = event['muted'] == true;
         final targetId = callId.isNotEmpty
             ? callId

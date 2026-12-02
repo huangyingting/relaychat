@@ -14,14 +14,43 @@
 namespace {
 constexpr gint64 kMaxPickedFileBytes = 20LL * 1024LL * 1024LL;
 constexpr size_t kMaxFilePathLen = 4096;
+static gboolean g_pick_in_progress = FALSE;
 
 static bool has_no_control_chars(const gchar* s) {
   if (s == nullptr) return false;
+  if (!g_utf8_validate(s, -1, nullptr)) return false;
   for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
        *p != '\0'; ++p) {
     if (*p < 0x20 || *p == 0x7F) return false;
   }
   return true;
+}
+
+static bool has_dotdot_segment(const gchar* s) {
+  if (s == nullptr) return true;
+  return strstr(s, "/../") != nullptr || g_str_has_suffix(s, "/..") ||
+         g_strcmp0(s, "..") == 0;
+}
+
+static void security_biometrics_method_call_cb(FlMethodChannel* channel,
+                                               FlMethodCall* method_call,
+                                               gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(method_call);
+  g_autoptr(FlMethodResponse) response = nullptr;
+  if (g_strcmp0(method, "setScreenPrivacy") == 0 ||
+      g_strcmp0(method, "clearPin") == 0) {
+    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "savePin") == 0) {
+    g_autoptr(FlValue) val = fl_value_new_bool(FALSE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "unlockPin") == 0) {
+    g_autoptr(FlValue) val = fl_value_new_null();
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else {
+    response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+  }
+  fl_method_call_respond(method_call, response, nullptr);
 }
 
 static void media_host_method_call_cb(FlMethodChannel* channel,
@@ -36,7 +65,10 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
     if (data_root != nullptr && strlen(data_root) > 0) {
       g_autofree gchar* vault_dir =
           g_build_filename(data_root, "relaychat", nullptr);
+      GStatBuf st{};
       if (g_mkdir_with_parents(vault_dir, 0700) == 0 &&
+          g_lstat(vault_dir, &st) == 0 && !S_ISLNK(st.st_mode) &&
+          S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
           g_chmod(vault_dir, 0700) == 0) {
         g_autoptr(FlValue) val = fl_value_new_string(vault_dir);
         response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
@@ -50,29 +82,37 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
           "io_error", "XDG user data directory unavailable", nullptr));
     }
   } else if (g_strcmp0(method, "pickFile") == 0) {
-    GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
-        "选择要加密发送的附件 (≤ 20 MiB)", parent_window,
-        GTK_FILE_CHOOSER_ACTION_OPEN, "选择", "取消");
-    gint res = gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog));
-    if (res == GTK_RESPONSE_ACCEPT) {
-      g_autofree gchar* filename =
-          gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-      GStatBuf st{};
-      if (filename != nullptr && strlen(filename) <= kMaxFilePathLen &&
-          has_no_control_chars(filename) && g_lstat(filename, &st) == 0 &&
-          S_ISREG(st.st_mode) && g_access(filename, R_OK) == 0 &&
-          st.st_size > 0 && st.st_size <= kMaxPickedFileBytes) {
-        g_autoptr(FlValue) val = fl_value_new_string(filename);
-        response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+    if (g_pick_in_progress) {
+      g_autoptr(FlValue) val = fl_value_new_null();
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+    } else {
+      g_pick_in_progress = TRUE;
+      GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
+          "选择要加密发送的附件 (≤ 20 MiB)", parent_window,
+          GTK_FILE_CHOOSER_ACTION_OPEN, "选择", "取消");
+      gint res = gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog));
+      if (res == GTK_RESPONSE_ACCEPT) {
+        g_autofree gchar* filename =
+            gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        GStatBuf st{};
+        if (filename != nullptr && strlen(filename) <= kMaxFilePathLen &&
+            has_no_control_chars(filename) && !has_dotdot_segment(filename) &&
+            g_lstat(filename, &st) == 0 && !S_ISLNK(st.st_mode) &&
+            S_ISREG(st.st_mode) && g_access(filename, R_OK) == 0 &&
+            st.st_size > 0 && st.st_size <= kMaxPickedFileBytes) {
+          g_autoptr(FlValue) val = fl_value_new_string(filename);
+          response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+        } else {
+          g_autoptr(FlValue) val = fl_value_new_null();
+          response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+        }
       } else {
         g_autoptr(FlValue) val = fl_value_new_null();
         response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
       }
-    } else {
-      g_autoptr(FlValue) val = fl_value_new_null();
-      response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+      g_object_unref(dialog);
+      g_pick_in_progress = FALSE;
     }
-    g_object_unref(dialog);
   } else if (g_strcmp0(method, "stopAudio") == 0) {
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
@@ -88,6 +128,7 @@ struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   FlMethodChannel* media_channel;
+  FlMethodChannel* biometrics_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -160,6 +201,11 @@ static void my_application_activate(GApplication* application) {
       messenger, "io.relaychat.media/host", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(
       self->media_channel, media_host_method_call_cb, window, nullptr);
+  self->biometrics_channel = fl_method_channel_new(
+      messenger, "io.relaychat.security/biometrics", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(self->biometrics_channel,
+                                            security_biometrics_method_call_cb,
+                                            window, nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -208,6 +254,7 @@ static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   g_clear_object(&self->media_channel);
+  g_clear_object(&self->biometrics_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

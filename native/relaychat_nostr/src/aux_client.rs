@@ -69,19 +69,21 @@ fn service_base(store: &ClientStore, account_id: &str) -> Result<String, EngineE
 async fn bearer_access_token(
     store: &ClientStore,
     account_id: &str,
-) -> Result<(String, String), EngineError> {
-    let base = service_base(store, account_id)?;
-    if let Ok(Some(saved)) = store.get_setting(account_id, "aux.session")
-        && let Ok(val) = serde_json::from_str::<Value>(&saved)
-        && let Some(tok) = val.get("access_token").and_then(|v| v.as_str())
-        && !tok.is_empty()
-    {
-        let dev_id = val
-            .get("device_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-        return Ok((tok.to_owned(), dev_id));
+) -> Result<(Zeroizing<String>, String), EngineError> {
+    let _base = service_base(store, account_id)?;
+    if let Ok(Some(saved)) = store.get_setting(account_id, "aux.session") {
+        let saved_z = Zeroizing::new(saved);
+        if let Ok(val) = serde_json::from_str::<Value>(&saved_z)
+            && let Some(tok) = val.get("access_token").and_then(|v| v.as_str())
+            && !tok.is_empty()
+        {
+            let dev_id = val
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            return Ok((Zeroizing::new(tok.to_owned()), dev_id));
+        }
     }
     let fresh = register_device_with_auxiliary(store, account_id, std::env::consts::OS).await?;
     let tok = fresh
@@ -94,14 +96,13 @@ async fn bearer_access_token(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
-    let _ = base;
-    Ok((tok, dev_id))
+    Ok((Zeroizing::new(tok), dev_id))
 }
 
 async fn recover_bearer_token_after_401(
     store: &ClientStore,
     account_id: &str,
-) -> Result<(String, String), EngineError> {
+) -> Result<(Zeroizing<String>, String), EngineError> {
     let refreshed = match aux_refresh_session(store, account_id).await {
         Ok(val) => val,
         Err(_) => register_device_with_auxiliary(store, account_id, std::env::consts::OS).await?,
@@ -116,7 +117,7 @@ async fn recover_bearer_token_after_401(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
-    Ok((tok, dev_id))
+    Ok((Zeroizing::new(tok), dev_id))
 }
 
 pub async fn aux_refresh_session(
@@ -124,14 +125,19 @@ pub async fn aux_refresh_session(
     account_id: &str,
 ) -> Result<Value, EngineError> {
     let base = service_base(store, account_id)?;
-    let saved_str = store
-        .get_setting(account_id, "aux.session")?
-        .ok_or(EngineError::SessionClosed)?;
+    let saved_str = Zeroizing::new(
+        store
+            .get_setting(account_id, "aux.session")?
+            .ok_or(EngineError::SessionClosed)?,
+    );
     let saved: Value = serde_json::from_str(&saved_str).map_err(|_| EngineError::InvalidRequest)?;
-    let refresh_token = saved
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .ok_or(EngineError::SessionClosed)?;
+    let refresh_token = Zeroizing::new(
+        saved
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .ok_or(EngineError::SessionClosed)?
+            .to_owned(),
+    );
     let prior_dev_id = saved
         .get("device_id")
         .and_then(|v| v.as_str())
@@ -140,7 +146,7 @@ pub async fn aux_refresh_session(
     let resp = http_client_for(&base)?
         .post(format!("{base}/v1/sessions/refresh"))
         .header("Idempotency-Key", Uuid::new_v4().to_string())
-        .json(&json!({ "refresh_token": refresh_token }))
+        .json(&json!({ "refresh_token": refresh_token.as_str() }))
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
@@ -169,7 +175,8 @@ pub async fn aux_refresh_session(
     {
         obj.insert("device_id".into(), Value::String(prior_dev_id));
     }
-    let _ = store.put_setting(account_id, "aux.session", &tokens.to_string());
+    let serialized = Zeroizing::new(tokens.to_string());
+    let _ = store.put_setting(account_id, "aux.session", &serialized);
     Ok(tokens)
 }
 
@@ -181,15 +188,16 @@ pub async fn aux_revoke_current_session(
     let Some(saved) = store.get_setting(account_id, "aux.session")? else {
         return Ok(());
     };
-    if saved.trim().is_empty() {
+    let saved_z = Zeroizing::new(saved);
+    if saved_z.trim().is_empty() {
         return Ok(());
     }
-    let Some(token) = serde_json::from_str::<Value>(&saved)
+    let Some(token) = serde_json::from_str::<Value>(&saved_z)
         .ok()
         .and_then(|v| {
             v.get("access_token")
                 .and_then(|s| s.as_str())
-                .map(str::to_owned)
+                .map(|s| Zeroizing::new(s.to_owned()))
         })
         .filter(|s| !s.is_empty())
     else {
@@ -198,7 +206,7 @@ pub async fn aux_revoke_current_session(
     };
     let resp = http_client_for(&base)?
         .delete(format!("{base}/v1/sessions/current"))
-        .bearer_auth(token)
+        .bearer_auth(token.as_str())
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
@@ -215,7 +223,7 @@ pub async fn aux_list_devices(store: &ClientStore, account_id: &str) -> Result<V
     let (mut token, _) = bearer_access_token(store, account_id).await?;
     let mut resp = client
         .get(format!("{base}/v1/devices"))
-        .bearer_auth(&token)
+        .bearer_auth(&*token)
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
@@ -223,7 +231,7 @@ pub async fn aux_list_devices(store: &ClientStore, account_id: &str) -> Result<V
         (token, _) = recover_bearer_token_after_401(store, account_id).await?;
         resp = client
             .get(format!("{base}/v1/devices"))
-            .bearer_auth(&token)
+            .bearer_auth(&*token)
             .send()
             .await
             .map_err(|_| EngineError::RelayRejected)?;
@@ -255,7 +263,7 @@ pub async fn aux_rename_device(
     let body = json!({ "label": label.trim() });
     let mut resp = client
         .patch(&url)
-        .bearer_auth(&token)
+        .bearer_auth(&*token)
         .header("If-Match", format!("\"{expected_revision}\""))
         .json(&body)
         .send()
@@ -265,7 +273,7 @@ pub async fn aux_rename_device(
         (token, _) = recover_bearer_token_after_401(store, account_id).await?;
         resp = client
             .patch(&url)
-            .bearer_auth(&token)
+            .bearer_auth(&*token)
             .header("If-Match", format!("\"{expected_revision}\""))
             .json(&body)
             .send()
@@ -295,7 +303,7 @@ pub async fn aux_revoke_device(
     let url = format!("{base}/v1/devices/{}", device_id.trim());
     let mut resp = client
         .delete(&url)
-        .bearer_auth(&token)
+        .bearer_auth(&*token)
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
@@ -303,7 +311,7 @@ pub async fn aux_revoke_device(
         (token, _) = recover_bearer_token_after_401(store, account_id).await?;
         resp = client
             .delete(&url)
-            .bearer_auth(&token)
+            .bearer_auth(&*token)
             .send()
             .await
             .map_err(|_| EngineError::RelayRejected)?;
@@ -359,7 +367,7 @@ pub async fn aux_upsert_push_registration(
     });
     let mut resp = client
         .post(format!("{base}/v1/devices/{target_dev}/push"))
-        .bearer_auth(&bearer)
+        .bearer_auth(&*bearer)
         .header("Idempotency-Key", &idem)
         .json(&body)
         .send()
@@ -372,7 +380,7 @@ pub async fn aux_upsert_push_registration(
         }
         resp = client
             .post(format!("{base}/v1/devices/{target_dev}/push"))
-            .bearer_auth(&bearer)
+            .bearer_auth(&*bearer)
             .header("Idempotency-Key", &idem)
             .json(&body)
             .send()
@@ -403,7 +411,7 @@ pub async fn aux_delete_push_registration(
     }
     let mut resp = client
         .delete(format!("{base}/v1/devices/{target_dev}/push"))
-        .bearer_auth(&bearer)
+        .bearer_auth(&*bearer)
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
@@ -414,7 +422,7 @@ pub async fn aux_delete_push_registration(
         }
         resp = client
             .delete(format!("{base}/v1/devices/{target_dev}/push"))
-            .bearer_auth(&bearer)
+            .bearer_auth(&*bearer)
             .send()
             .await
             .map_err(|_| EngineError::RelayRejected)?;
@@ -436,7 +444,7 @@ pub async fn aux_get_preferences(
     let (mut bearer, _) = bearer_access_token(store, account_id).await?;
     let mut resp = client
         .get(format!("{base}/v1/preferences"))
-        .bearer_auth(&bearer)
+        .bearer_auth(&*bearer)
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
@@ -444,7 +452,7 @@ pub async fn aux_get_preferences(
         (bearer, _) = recover_bearer_token_after_401(store, account_id).await?;
         resp = client
             .get(format!("{base}/v1/preferences"))
-            .bearer_auth(&bearer)
+            .bearer_auth(&*bearer)
             .send()
             .await
             .map_err(|_| EngineError::RelayRejected)?;
@@ -464,11 +472,14 @@ pub async fn aux_get_preferences(
         && let Ok(pref_key) = derive_subkey(&pk, b"aux-prefs-v1")
         && let Ok(raw) = BASE64_STD.decode(cipher_b64)
         && let Ok(plain) = decrypt_field(&pref_key, account_id, "aux_preferences", "v1", &raw)
-        && let Ok(Value::Object(extra_map)) = serde_json::from_slice::<Value>(&plain)
-        && let Some(obj) = merged.as_object_mut()
     {
-        for (k, v) in extra_map {
-            obj.entry(k).or_insert(v);
+        let plain_z = Zeroizing::new(plain);
+        if let Ok(Value::Object(extra_map)) = serde_json::from_slice::<Value>(&plain_z)
+            && let Some(obj) = merged.as_object_mut()
+        {
+            for (k, v) in extra_map {
+                obj.entry(k).or_insert(v);
+            }
         }
     }
     Ok(json!({
@@ -487,6 +498,9 @@ pub async fn aux_put_preferences(
     expected_revision: u64,
     preferences: &Value,
 ) -> Result<Value, EngineError> {
+    if !preferences.is_object() {
+        return Err(EngineError::InvalidRequest);
+    }
     let plain =
         Zeroizing::new(serde_json::to_vec(preferences).map_err(|_| EngineError::InvalidRequest)?);
     if plain.len() > MAX_PREFERENCES_JSON_BYTES {
@@ -537,7 +551,7 @@ pub async fn aux_put_preferences(
     });
     let mut resp = client
         .put(format!("{base}/v1/preferences"))
-        .bearer_auth(&bearer)
+        .bearer_auth(&*bearer)
         .header("If-Match", format!("\"{expected_revision}\""))
         .json(&server_body)
         .send()
@@ -547,7 +561,7 @@ pub async fn aux_put_preferences(
         (bearer, _) = recover_bearer_token_after_401(store, account_id).await?;
         resp = client
             .put(format!("{base}/v1/preferences"))
-            .bearer_auth(&bearer)
+            .bearer_auth(&*bearer)
             .header("If-Match", format!("\"{expected_revision}\""))
             .json(&server_body)
             .send()
@@ -605,10 +619,16 @@ pub async fn aux_submit_diagnostics(
             || lower.contains("bunker://")
             || lower.contains("nostrconnect://")
             || lower.contains("nostr+walletconnect://")
+            || lower.contains("rcpair1:")
+            || lower.contains("rcbackup1")
             || lower.contains("bearer ")
             || lower.contains("nostr_secret_hex")
             || lower.contains("refresh_token")
             || lower.contains("access_token")
+            || lower.contains("pairing_token")
+            || lower.contains("media_secret_b64")
+            || lower.contains("decryption-key")
+            || lower.contains("eyjhbgci")
     };
     if contains_secret(summary) {
         return Err(EngineError::InvalidRequest);
@@ -646,7 +666,7 @@ pub async fn aux_submit_diagnostics(
     });
     let mut resp = client
         .post(format!("{base}/v1/diagnostics"))
-        .bearer_auth(&bearer)
+        .bearer_auth(&*bearer)
         .header("Idempotency-Key", &idem)
         .json(&body)
         .send()
@@ -656,7 +676,7 @@ pub async fn aux_submit_diagnostics(
         (bearer, _) = recover_bearer_token_after_401(store, account_id).await?;
         resp = client
             .post(format!("{base}/v1/diagnostics"))
-            .bearer_auth(&bearer)
+            .bearer_auth(&*bearer)
             .header("Idempotency-Key", &idem)
             .json(&body)
             .send()

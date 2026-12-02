@@ -10,25 +10,34 @@ import zipfile
 from pathlib import Path
 
 
+MAX_SO_ENTRY_BYTES = 128 * 1024 * 1024
+
+
 def inventory(apk):
     result = []
     with zipfile.ZipFile(apk) as archive, tempfile.TemporaryDirectory(
         prefix="relaychat-elf-"
     ) as temporary:
         for name in sorted(archive.namelist()):
-            if not re.fullmatch(r"lib/[^/]+/[^/]+\.so", name):
+            if not re.fullmatch(r"lib/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\.so", name) or ".." in name:
                 continue
-            data = archive.read(name)
+            info = archive.getinfo(name)
+            if info.file_size < 0 or info.file_size > MAX_SO_ENTRY_BYTES:
+                raise ValueError(f"Native library exceeds size cap: {name}")
+            with archive.open(info) as stream:
+                data = stream.read(MAX_SO_ENTRY_BYTES + 1)
+            if len(data) > MAX_SO_ENTRY_BYTES:
+                raise ValueError(f"Native library stream exceeds size cap: {name}")
             path = Path(temporary) / "library.so"
             path.write_bytes(data)
             header = subprocess.check_output(
-                ["readelf", "-h", str(path)], text=True
+                ["readelf", "-h", str(path)], text=True, timeout=15
             )
             dynamic = subprocess.check_output(
-                ["readelf", "-d", str(path)], text=True
+                ["readelf", "-d", str(path)], text=True, timeout=15
             )
             symbols = subprocess.check_output(
-                ["readelf", "--dyn-syms", "--wide", str(path)], text=True
+                ["readelf", "--dyn-syms", "--wide", str(path)], text=True, timeout=15
             )
             exports = []
             for line in symbols.splitlines():
@@ -70,6 +79,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     result = inventory(args.apk)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

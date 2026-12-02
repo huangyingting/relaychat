@@ -4,7 +4,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use chacha20poly1305::{ChaCha20Poly1305, Key as ChaChaKey, Nonce as ChaChaNonce};
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
@@ -17,6 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::session::EngineError;
 
 const FIELD_ENVELOPE_V1: u8 = 0x01;
+const FIELD_ENVELOPE_V2: u8 = 0x02;
 const BACKUP_ENVELOPE_V1: u8 = 0xB1;
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -54,11 +55,21 @@ pub fn derive_subkey(
     Ok(okm)
 }
 
-fn field_aad(account_id: &str, table: &str, row_id: &str) -> String {
+fn field_aad_v1(account_id: &str, table: &str, row_id: &str) -> String {
     format!("relaychat:v1:{account_id}:{table}:{row_id}")
 }
 
-/// Versioned ChaCha20-Poly1305 envelope: `[0x01 || 12B nonce || ciphertext+16B tag]`.
+fn field_aad_v2(account_id: &str, table: &str, row_id: &str) -> String {
+    format!(
+        "relaychat:v2:{}:{account_id}:{}:{table}:{}:{row_id}",
+        account_id.len(),
+        table.len(),
+        row_id.len()
+    )
+}
+
+/// Versioned ChaCha20-Poly1305 envelope: `[0x02 || 12B nonce || ciphertext+16B tag]`
+/// with length-prefixed AAD (`field_aad_v2`), backward-compatible with `0x01` on decrypt.
 /// Output is always >= 29 bytes, satisfying `schema/client.sql` >= 16-byte cipher checks.
 pub fn encrypt_field(
     projection_key: &[u8; 32],
@@ -69,7 +80,7 @@ pub fn encrypt_field(
 ) -> Result<Vec<u8>, EngineError> {
     let cipher = ChaCha20Poly1305::new(ChaChaKey::from_slice(projection_key));
     let nonce_bytes = random_bytes::<12>();
-    let aad = field_aad(account_id, table, row_id);
+    let aad = field_aad_v2(account_id, table, row_id);
     let ciphertext = cipher
         .encrypt(
             ChaChaNonce::from_slice(&nonce_bytes),
@@ -80,7 +91,7 @@ pub fn encrypt_field(
         )
         .map_err(|_| EngineError::CryptoFailure)?;
     let mut envelope = Vec::with_capacity(1 + 12 + ciphertext.len());
-    envelope.push(FIELD_ENVELOPE_V1);
+    envelope.push(FIELD_ENVELOPE_V2);
     envelope.extend_from_slice(&nonce_bytes);
     envelope.extend_from_slice(&ciphertext);
     Ok(envelope)
@@ -93,12 +104,16 @@ pub fn decrypt_field(
     row_id: &str,
     envelope: &[u8],
 ) -> Result<Vec<u8>, EngineError> {
-    if envelope.len() < 1 + 12 + 16 || envelope[0] != FIELD_ENVELOPE_V1 {
+    if envelope.len() < 1 + 12 + 16 {
         return Err(EngineError::CryptoFailure);
     }
+    let aad = match envelope[0] {
+        FIELD_ENVELOPE_V2 => field_aad_v2(account_id, table, row_id),
+        FIELD_ENVELOPE_V1 => field_aad_v1(account_id, table, row_id),
+        _ => return Err(EngineError::CryptoFailure),
+    };
     let cipher = ChaCha20Poly1305::new(ChaChaKey::from_slice(projection_key));
     let nonce = ChaChaNonce::from_slice(&envelope[1..13]);
-    let aad = field_aad(account_id, table, row_id);
     cipher
         .decrypt(
             nonce,
@@ -154,6 +169,9 @@ pub fn encrypt_portable_backup(
     passphrase: &str,
     payload_json: &[u8],
 ) -> Result<String, EngineError> {
+    if payload_json.is_empty() || payload_json.len() > 24 * 1024 * 1024 {
+        return Err(EngineError::PayloadTooLarge);
+    }
     let salt = random_bytes::<16>();
     let key = derive_passphrase_key(passphrase, &salt)?;
     let cipher = ChaCha20Poly1305::new(ChaChaKey::from_slice(key.as_ref()));
@@ -167,12 +185,12 @@ pub fn encrypt_portable_backup(
             },
         )
         .map_err(|_| EngineError::CryptoFailure)?;
-    let mut raw = Vec::with_capacity(1 + 16 + 12 + ciphertext.len());
+    let mut raw = Zeroizing::new(Vec::with_capacity(1 + 16 + 12 + ciphertext.len()));
     raw.push(BACKUP_ENVELOPE_V1);
     raw.extend_from_slice(&salt);
     raw.extend_from_slice(&nonce);
     raw.extend_from_slice(&ciphertext);
-    Ok(BASE64_URL.encode(raw))
+    Ok(BASE64_URL.encode(&*raw))
 }
 
 pub fn decrypt_portable_backup(
@@ -278,6 +296,16 @@ pub fn encrypt_attachment_aes256gcm(
     })
 }
 
+fn decode_sha256_hex_32(digest_hex: &str) -> Result<[u8; 32], EngineError> {
+    let raw = hex::decode(digest_hex.trim()).map_err(|_| EngineError::CryptoFailure)?;
+    if raw.len() != 32 {
+        return Err(EngineError::CryptoFailure);
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    Ok(arr)
+}
+
 pub fn decrypt_attachment_aes256gcm(
     ciphertext: &[u8],
     key_hex: &str,
@@ -285,8 +313,9 @@ pub fn decrypt_attachment_aes256gcm(
     expected_ciphertext_sha256: &str,
     expected_plaintext_sha256: Option<&str>,
 ) -> Result<Vec<u8>, EngineError> {
-    let actual_cipher_hash = sha256_hex(ciphertext);
-    if !actual_cipher_hash.eq_ignore_ascii_case(expected_ciphertext_sha256) {
+    let expected_cipher = decode_sha256_hex_32(expected_ciphertext_sha256)?;
+    let actual_cipher = sha256_bytes(ciphertext);
+    if !constant_time_eq_32(&actual_cipher, &expected_cipher) {
         return Err(EngineError::CryptoFailure);
     }
     let key_vec = Zeroizing::new(hex::decode(key_hex).map_err(|_| EngineError::CryptoFailure)?);
@@ -298,10 +327,12 @@ pub fn decrypt_attachment_aes256gcm(
     let plaintext = cipher
         .decrypt(AesNonce::from_slice(&nonce_vec), ciphertext)
         .map_err(|_| EngineError::CryptoFailure)?;
-    if let Some(expected_plain) = expected_plaintext_sha256
-        && !sha256_hex(&plaintext).eq_ignore_ascii_case(expected_plain)
-    {
-        return Err(EngineError::CryptoFailure);
+    if let Some(expected_plain_hex) = expected_plaintext_sha256 {
+        let expected_plain = decode_sha256_hex_32(expected_plain_hex)?;
+        let actual_plain = sha256_bytes(&plaintext);
+        if !constant_time_eq_32(&actual_plain, &expected_plain) {
+            return Err(EngineError::CryptoFailure);
+        }
     }
     Ok(plaintext)
 }
@@ -409,6 +440,6 @@ pub fn verify_ed25519_detached(
     let vk = VerifyingKey::from_bytes(public_key).map_err(|_| EngineError::CryptoFailure)?;
     let sig =
         ed25519_dalek::Signature::from_slice(signature).map_err(|_| EngineError::CryptoFailure)?;
-    vk.verify(message, &sig)
+    vk.verify_strict(message, &sig)
         .map_err(|_| EngineError::CryptoFailure)
 }

@@ -9,6 +9,7 @@ use nostr_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::engine::RelayChatEngine;
 use crate::nostr_ext::{ProfileMetadataDto, RelayPolicyEntryDto, verify_nip05_identifier};
@@ -867,7 +868,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             peer,
             limit,
         } => Ok(json!(
-            session(handle)?.history(parse_peer(&peer)?, limit).await?
+            session(handle)?
+                .history(parse_peer(&peer)?, limit.clamp(1, 200))
+                .await?
         )),
         Request::SendText {
             handle,
@@ -940,18 +943,23 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         }
         Request::AccountsImportNostr {
             engine_handle,
-            secret_input,
-            password,
+            mut secret_input,
+            mut password,
             display_name,
             endpoints,
         } => {
             let inst = engine(engine_handle)?;
-            let acct = inst.store.import_nostr_account(
+            let acct_res = inst.store.import_nostr_account(
                 &secret_input,
                 password.as_deref(),
                 display_name.as_deref(),
                 endpoints,
-            )?;
+            );
+            secret_input.zeroize();
+            if let Some(ref mut pw) = password {
+                pw.zeroize();
+            }
+            let acct = acct_res?;
             let activated = inst.activate_account(&acct.account_id).await?;
             Ok(json!(activated))
         }
@@ -980,6 +988,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             erase_local_data,
         } => {
+            if account_id.trim().is_empty() || account_id.len() > 128 {
+                return Err(EngineError::InvalidRequest);
+            }
             let inst = engine(engine_handle)?;
             inst.stop_account_runtimes(&account_id).await;
             if erase_local_data {
@@ -994,23 +1005,32 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             engine_handle,
             account_id,
             session_generation,
-            passphrase,
+            mut passphrase,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let (bundle, ncryptsec) = inst.store.export_backup(&account_id, &passphrase)?;
-            Ok(json!({
+            let res = inst.store.export_backup(&account_id, &passphrase);
+            passphrase.zeroize();
+            let (bundle, mut ncryptsec) = res?;
+            let out = json!({
                 "encrypted_bundle": bundle,
                 "ncryptsec": ncryptsec,
-            }))
+            });
+            if let Some(ref mut nc) = ncryptsec {
+                nc.zeroize();
+            }
+            Ok(out)
         }
         Request::AccountsRestore {
             engine_handle,
-            passphrase,
-            encrypted_bundle,
+            mut passphrase,
+            mut encrypted_bundle,
         } => {
             let inst = engine(engine_handle)?;
-            let acct = inst.store.restore_backup(&passphrase, &encrypted_bundle)?;
+            let acct_res = inst.store.restore_backup(&passphrase, &encrypted_bundle);
+            passphrase.zeroize();
+            encrypted_bundle.zeroize();
+            let acct = acct_res?;
             let activated = inst.activate_account(&acct.account_id).await?;
             Ok(json!(activated))
         }
@@ -1428,17 +1448,36 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             let acct = inst.verify_generation(&account_id, session_generation)?;
+            if !matches!(plane.as_str(), "nostr" | "relaymesh" | "bitchat") {
+                return Err(EngineError::InvalidRequest);
+            }
             let normalized = if plane == "nostr" {
                 parse_peer(&external_id)?.to_hex()
             } else {
-                external_id
+                let trimmed = external_id.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 256
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(EngineError::InvalidRecipient);
+                }
+                trimmed.to_owned()
             };
+            let clean_name = name.and_then(|n| {
+                let s: String = n
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect();
+                (!s.is_empty()).then_some(s)
+            });
             let peer = inst.store.upsert_peer(
                 &account_id,
                 &plane,
                 &normalized,
                 None,
-                name.as_deref(),
+                clean_name.as_deref(),
                 None,
             )?;
             inst.emit_bridge_event(
@@ -1487,19 +1526,22 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             session_generation,
             call_id,
             conversation_id,
-            invitation_capability,
+            mut invitation_capability,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(
-                inst.join_call(
+            let res = inst
+                .join_call(
                     &account_id,
                     &call_id,
                     &conversation_id,
                     invitation_capability.as_deref(),
                 )
-                .await?
-            ))
+                .await;
+            if let Some(ref mut cap) = invitation_capability {
+                cap.zeroize();
+            }
+            Ok(json!(res?))
         }
         Request::CallsEnd {
             engine_handle,
@@ -1560,16 +1602,20 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             call_id,
-            frame_b64,
+            mut frame_b64,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                frame_b64.zeroize();
                 return Err(EngineError::InvalidRequest);
             }
-            let raw = BASE64_STD
-                .decode(frame_b64.trim())
-                .map_err(|_| EngineError::InvalidRequest)?;
+            let raw = Zeroizing::new(
+                BASE64_STD
+                    .decode(frame_b64.trim())
+                    .map_err(|_| EngineError::InvalidRequest)?,
+            );
+            frame_b64.zeroize();
             if raw.is_empty() || raw.len() > 262_144 {
                 return Err(EngineError::PayloadTooLarge);
             }
@@ -1587,6 +1633,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.register_device(&account_id, &platform).await
         }
         Request::ServicesBootstrapRelays { service_url } => {
+            if service_url.trim().is_empty() || service_url.len() > 512 {
+                return Err(EngineError::InvalidRequest);
+            }
             crate::calls::fetch_bootstrap_relays(&service_url).await
         }
         Request::SettingsPut {
@@ -1614,35 +1663,40 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         }
         Request::AccountsConnectNip46 {
             engine_handle,
-            bunker_uri,
+            mut bunker_uri,
             display_name,
             endpoints,
         } => {
             let inst = engine(engine_handle)?;
-            let acct = inst
+            let res = inst
                 .connect_nip46_account(&bunker_uri, display_name.as_deref(), endpoints)
-                .await?;
-            Ok(json!(acct))
+                .await;
+            bunker_uri.zeroize();
+            Ok(json!(res?))
         }
         Request::AccountsSetPin {
             engine_handle,
             account_id,
             session_generation,
-            pin,
+            mut pin,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.set_account_pin(&account_id, &pin)?))
+            let res = inst.set_account_pin(&account_id, &pin);
+            pin.zeroize();
+            Ok(json!(res?))
         }
         Request::AccountsClearPin {
             engine_handle,
             account_id,
             session_generation,
-            current_pin,
+            mut current_pin,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.clear_account_pin(&account_id, &current_pin)?))
+            let res = inst.clear_account_pin(&account_id, &current_pin);
+            current_pin.zeroize();
+            Ok(json!(res?))
         }
         Request::AccountsLock {
             engine_handle,
@@ -1657,13 +1711,16 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::AccountsUnlock {
             engine_handle,
             account_id,
-            pin,
+            mut pin,
         } => {
             if account_id.trim().is_empty() || account_id.len() > 128 {
+                pin.zeroize();
                 return Err(EngineError::InvalidRequest);
             }
             let inst = engine(engine_handle)?;
-            Ok(json!(inst.unlock_account(&account_id, &pin).await?))
+            let res = inst.unlock_account(&account_id, &pin).await;
+            pin.zeroize();
+            Ok(json!(res?))
         }
         Request::ProfilePublish {
             engine_handle,
@@ -1703,9 +1760,14 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.verify_generation(&account_id, session_generation)?;
             Ok(json!(inst.sync_contacts(&account_id).await?))
         }
-        Request::Nip05Resolve { identifier } => Ok(json!(
-            verify_nip05_identifier(&identifier, None, true).await?
-        )),
+        Request::Nip05Resolve { identifier } => {
+            if identifier.trim().is_empty() || identifier.len() > 320 {
+                return Err(EngineError::InvalidRequest);
+            }
+            Ok(json!(
+                verify_nip05_identifier(&identifier, None, true).await?
+            ))
+        }
         Request::RelaysPublishNip65 {
             engine_handle,
             account_id,
@@ -1760,17 +1822,24 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::DevicesPairAccept {
             engine_handle,
             account_id,
-            pairing_token,
+            mut pairing_token,
         } => {
             let inst = engine(engine_handle)?;
             if let Some(ref aid) = account_id {
                 if aid.trim().is_empty() || aid.len() > 128 {
+                    pairing_token.zeroize();
                     return Err(EngineError::InvalidRequest);
                 }
-                inst.verify_generation(aid, None)?;
+                if let Err(err) = inst.verify_generation(aid, None) {
+                    pairing_token.zeroize();
+                    return Err(err);
+                }
             }
-            inst.accept_device_pairing(account_id.as_deref(), &pairing_token)
-                .await
+            let res = inst
+                .accept_device_pairing(account_id.as_deref(), &pairing_token)
+                .await;
+            pairing_token.zeroize();
+            res
         }
         Request::AttachmentsDelete {
             engine_handle,
@@ -1803,16 +1872,22 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(EngineError::InvalidRequest);
                 }
-                if meta.len() > 25 * 1024 * 1024 {
+                if meta.len() == 0 || meta.len() > 25 * 1024 * 1024 {
                     return Err(EngineError::PayloadTooLarge);
                 }
                 Some(std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?)
-            } else if let Some(b64) = pcm_b64.filter(|s| !s.trim().is_empty()) {
-                Some(
-                    BASE64_STD
-                        .decode(b64.trim())
-                        .map_err(|_| EngineError::InvalidRequest)?,
-                )
+            } else if let Some(mut b64) = pcm_b64.filter(|s| !s.trim().is_empty()) {
+                if b64.trim().len() > MAX_MEDIA_ENGINE_REQUEST_BYTES {
+                    b64.zeroize();
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                let decoded_res = BASE64_STD.decode(b64.trim());
+                b64.zeroize();
+                let decoded = decoded_res.map_err(|_| EngineError::InvalidRequest)?;
+                if decoded.is_empty() || decoded.len() > MAX_MEDIA_ENGINE_REQUEST_BYTES {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                Some(decoded)
             } else {
                 None
             };
@@ -1887,24 +1962,28 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
                 return Err(EngineError::InvalidRequest);
             }
-            let plain = inst.calls.decrypt_media_frame(&call_id, &ciphertext_b64)?;
-            Ok(json!({"frame_b64": BASE64_STD.encode(plain)}))
+            let plain = Zeroizing::new(inst.calls.decrypt_media_frame(&call_id, &ciphertext_b64)?);
+            Ok(json!({"frame_b64": BASE64_STD.encode(&*plain)}))
         }
         Request::CallsSendMeshFrame {
             engine_handle,
             account_id,
             session_generation,
             call_id,
-            frame_b64,
+            mut frame_b64,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
+                frame_b64.zeroize();
                 return Err(EngineError::InvalidRequest);
             }
-            let raw = BASE64_STD
-                .decode(frame_b64.trim())
-                .map_err(|_| EngineError::InvalidRequest)?;
+            let raw = Zeroizing::new(
+                BASE64_STD
+                    .decode(frame_b64.trim())
+                    .map_err(|_| EngineError::InvalidRequest)?,
+            );
+            frame_b64.zeroize();
             if raw.is_empty() || raw.len() > 262_144 {
                 return Err(EngineError::PayloadTooLarge);
             }
@@ -1969,12 +2048,15 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             session_generation,
             device_id,
             platform,
-            token,
+            mut token,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            inst.aux_upsert_push(&account_id, &device_id, &platform, &token)
-                .await
+            let res = inst
+                .aux_upsert_push(&account_id, &device_id, &platform, &token)
+                .await;
+            token.zeroize();
+            res
         }
         Request::ServicesDeletePush {
             engine_handle,
@@ -2140,11 +2222,17 @@ fn allows_large_engine_payload(bytes: &[u8]) -> bool {
     matches!(
         header.command.as_str(),
         "attachments_send_voice_note"
+            | "attachments.sendVoiceNote"
             | "accounts_restore"
+            | "accounts.restore"
             | "calls_encrypt_frame"
+            | "calls.encryptFrame"
             | "calls_decrypt_frame"
+            | "calls.decryptFrame"
             | "calls_send_mesh_frame"
+            | "calls.sendMeshFrame"
             | "mesh_ingest_gatt_frame"
+            | "mesh.ingestGattFrame"
     )
 }
 

@@ -76,6 +76,25 @@ paths:
                     type: array
                     items: {type: string, format: uri}
         default: {$ref: '#/components/responses/Error'}
+  /v1/bootstrap/relays:
+    get:
+      operationId: listBootstrapRelaysCompat
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Compatibility alias for recommended public Nostr bootstrap relays.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [relays]
+                properties:
+                  relays:
+                    type: array
+                    items: {type: string, format: uri}
+        default: {$ref: '#/components/responses/Error'}
   /list/{pubkey}:
     parameters:
       - name: pubkey
@@ -94,7 +113,9 @@ paths:
     get:
       operationId: listBlossomBlobs
       tags: [Blossom]
-      security: []
+      security:
+        - {}
+        - BUD11Proof: []
       responses:
         '200':
           description: Blossom BUD-02 ciphertext blob descriptors uploaded by pubkey.
@@ -142,7 +163,9 @@ paths:
     get:
       operationId: getBlossomBlob
       tags: [Blossom]
-      security: []
+      security:
+        - {}
+        - BUD11Proof: []
       parameters:
         - name: Range
           in: header
@@ -153,6 +176,8 @@ paths:
           description: Ciphertext blob bytes.
           headers:
             Accept-Ranges: {schema: {type: string, const: bytes}}
+            Cache-Control: {schema: {type: string}}
+            Content-Disposition: {schema: {type: string}}
           content:
             application/octet-stream:
               schema:
@@ -171,7 +196,9 @@ paths:
     head:
       operationId: headBlossomBlob
       tags: [Blossom]
-      security: []
+      security:
+        - {}
+        - BUD11Proof: []
       responses:
         '200':
           description: Ciphertext blob headers without body.
@@ -304,6 +331,8 @@ paths:
       responses:
         '200':
           description: Authenticated auxiliary-service session metadata.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SessionView'}
@@ -325,6 +354,8 @@ paths:
       responses:
         '200':
           description: Devices of the authenticated user only.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
           content:
             application/json:
               schema:
@@ -360,6 +391,7 @@ paths:
         '200':
           description: Updated device and revision.
           headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
             ETag: {$ref: '#/components/headers/ETag'}
           content:
             application/json:
@@ -385,6 +417,7 @@ paths:
         '200':
           description: Non-secret auxiliary preferences.
           headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
             ETag: {$ref: '#/components/headers/ETag'}
           content:
             application/json:
@@ -405,6 +438,7 @@ paths:
         '200':
           description: New preference revision.
           headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
             ETag: {$ref: '#/components/headers/ETag'}
           content:
             application/json:
@@ -431,6 +465,8 @@ paths:
       responses:
         '201':
           description: Subscription stored, not proof OS delivery is guaranteed.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
           content:
             application/json:
               schema:
@@ -466,6 +502,8 @@ paths:
       responses:
         '202':
           description: Wake push dispatch queued/attempted.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
           content:
             application/json:
               schema:
@@ -493,6 +531,8 @@ paths:
       responses:
         '201':
           description: Diagnostic counters accepted.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
           content:
             application/json:
               schema:
@@ -728,7 +768,7 @@ components:
           items: {$ref: '#/components/schemas/NostrPublicKey'}
         reason:
           type: string
-          maxLength: 64
+          enum: ['', sync, call]
     Sha256Hex:
       type: string
       pattern: '^[0-9a-f]{64}$'

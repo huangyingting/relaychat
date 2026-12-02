@@ -74,6 +74,42 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return nil, ErrUnauthorized
 }
 
+func decodeSingleJSONObject(raw []byte, dst any, strictFields bool) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if strictFields {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.More() {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLowerOrUpperHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func ParseAndVerifyNostrEvent(authHeader string) (*NostrEvent, error) {
 	if len(authHeader) == 0 || len(authHeader) > MaxAuthHeaderBytes {
 		return nil, ErrUnauthorized
@@ -83,14 +119,14 @@ func ParseAndVerifyNostrEvent(authHeader string) (*NostrEvent, error) {
 		return nil, ErrUnauthorized
 	}
 	rawJSON, err := decodeBase64Flexible(parts[1])
-	if err != nil {
+	if err != nil || len(rawJSON) == 0 || len(rawJSON) > MaxAuthHeaderBytes {
 		return nil, ErrUnauthorized
 	}
 	var ev NostrEvent
-	if err := json.Unmarshal(rawJSON, &ev); err != nil {
+	if err := decodeSingleJSONObject(rawJSON, &ev, false); err != nil {
 		return nil, ErrUnauthorized
 	}
-	if ev.Kind < 0 || ev.Kind > 65535 || ev.CreatedAt <= 0 || len(ev.Content) > 4096 {
+	if ev.Kind < 0 || ev.Kind > 65535 || ev.CreatedAt <= 0 || ev.CreatedAt > (1<<40) || len(ev.Content) > 4096 {
 		return nil, ErrUnauthorized
 	}
 	if len(ev.Tags) > MaxEventTags {
@@ -203,6 +239,9 @@ func VerifyNIP98(authHeader, exactURL, method string, body []byte, now time.Time
 	if dup {
 		return nil, ErrUnauthorized
 	}
+	if ok && !isLowerOrUpperHex64(pTag) {
+		return nil, ErrUnauthorized
+	}
 	if len(body) > 0 {
 		if !ok || !strings.EqualFold(pTag, SHA256Hex(body)) {
 			return nil, ErrUnauthorized
@@ -241,8 +280,14 @@ func VerifyBUD11(authHeader, expectedAction, expectedOrigin, expectedSHA256 stri
 	if srvDup {
 		return nil, ErrUnauthorized
 	}
-	if expectedOrigin != "" && srvPresent && srv != "" && !strings.EqualFold(strings.TrimRight(srv, "/"), strings.TrimRight(expectedOrigin, "/")) {
-		return nil, ErrUnauthorized
+	if srvPresent {
+		cleanSrv := strings.TrimSpace(srv)
+		if cleanSrv == "" {
+			return nil, ErrUnauthorized
+		}
+		if expectedOrigin != "" && !strings.EqualFold(strings.TrimRight(cleanSrv, "/"), strings.TrimRight(expectedOrigin, "/")) {
+			return nil, ErrUnauthorized
+		}
 	}
 	seenX := map[string]struct{}{}
 	xMatched := false
@@ -287,6 +332,19 @@ func DecodeEd25519PublicKey(pubB64URL string) (ed25519.PublicKey, error) {
 	if err != nil || len(raw) != ed25519.PublicKeySize {
 		return nil, ErrInvalidProof
 	}
+	allZero := true
+	identityPoint := raw[0] == 1
+	for i, b := range raw {
+		if b != 0 {
+			allZero = false
+			if i > 0 {
+				identityPoint = false
+			}
+		}
+	}
+	if allZero || identityPoint {
+		return nil, ErrInvalidProof
+	}
 	return ed25519.PublicKey(raw), nil
 }
 
@@ -316,10 +374,18 @@ func VerifyDeviceProofJWS(
 		return ErrInvalidProof
 	}
 	var hdr struct {
-		Alg string `json:"alg"`
+		Alg  string   `json:"alg"`
+		Typ  string   `json:"typ,omitempty"`
+		Crit []string `json:"crit,omitempty"`
 	}
-	if err := json.Unmarshal(headerBytes, &hdr); err != nil || hdr.Alg != "EdDSA" {
+	if err := decodeSingleJSONObject(headerBytes, &hdr, false); err != nil || hdr.Alg != "EdDSA" || len(hdr.Crit) > 0 {
 		return ErrInvalidProof
+	}
+	if hdr.Typ != "" {
+		normTyp := strings.ToUpper(strings.TrimSpace(hdr.Typ))
+		if normTyp != "JWT" && normTyp != "JWS" && normTyp != "DEVICE-PROOF+JWT" {
+			return ErrInvalidProof
+		}
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
@@ -334,7 +400,7 @@ func VerifyDeviceProofJWS(
 		return ErrInvalidProof
 	}
 	var claims DeviceJWSClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+	if err := decodeSingleJSONObject(payloadBytes, &claims, false); err != nil {
 		return ErrInvalidProof
 	}
 	if claims.ChallengeID != expectedChallengeID || len(claims.Nonce) < 16 || len(claims.Nonce) > 256 {
@@ -404,7 +470,13 @@ func OpenGCM(key [32]byte, aad, blob []byte) ([]byte, error) {
 // MintLiveKitJWT issues a short-lived (<=60s) scoped LiveKit HS256 JWT.
 // Media encryption keys NEVER enter this token or service.
 func MintLiveKitJWT(apiKey, apiSecret, roomID, participantID string, ttlSeconds int, now time.Time) (string, error) {
-	if strings.TrimSpace(apiKey) == "" || len(apiSecret) < 16 || strings.TrimSpace(roomID) == "" || strings.TrimSpace(participantID) == "" {
+	cleanKey := strings.TrimSpace(apiKey)
+	cleanRoom := strings.TrimSpace(roomID)
+	cleanParticipant := strings.TrimSpace(participantID)
+	if cleanKey == "" || len(cleanKey) > 128 || hasControlChars(cleanKey) ||
+		len(apiSecret) < 16 || hasControlChars(apiSecret) ||
+		cleanRoom == "" || len(cleanRoom) > 128 || hasControlChars(cleanRoom) ||
+		cleanParticipant == "" || len(cleanParticipant) > 128 || hasControlChars(cleanParticipant) {
 		return "", errors.New("invalid LiveKit JWT parameters")
 	}
 	if ttlSeconds < 1 || ttlSeconds > 60 {
@@ -419,17 +491,19 @@ func MintLiveKitJWT(apiKey, apiSecret, roomID, participantID string, ttlSeconds 
 		return "", err
 	}
 	claims := map[string]any{
-		"iss": apiKey,
-		"sub": participantID,
+		"iss": cleanKey,
+		"sub": cleanParticipant,
 		"jti": jti,
 		"iat": now.Unix(),
 		"nbf": now.Unix(),
 		"exp": now.Add(time.Duration(ttlSeconds) * time.Second).Unix(),
 		"video": map[string]any{
-			"room":         roomID,
-			"roomJoin":     true,
-			"canPublish":   true,
-			"canSubscribe": true,
+			"room":                 cleanRoom,
+			"roomJoin":             true,
+			"roomAdmin":            false,
+			"canPublish":           true,
+			"canSubscribe":         true,
+			"canUpdateOwnMetadata": false,
 		},
 	}
 	claimsJSON, err := json.Marshal(claims)
@@ -446,7 +520,11 @@ func MintLiveKitJWT(apiKey, apiSecret, roomID, participantID string, ttlSeconds 
 // MintLiveKitAdminJWT issues a short-lived (<=60s) server-side LiveKit RoomService HS256 JWT
 // scoped exclusively to room administration (RemoveParticipant / DeleteRoom) for a single room.
 func MintLiveKitAdminJWT(apiKey, apiSecret, roomID string, ttlSeconds int, now time.Time) (string, error) {
-	if strings.TrimSpace(apiKey) == "" || len(apiSecret) < 16 || strings.TrimSpace(roomID) == "" {
+	cleanKey := strings.TrimSpace(apiKey)
+	cleanRoom := strings.TrimSpace(roomID)
+	if cleanKey == "" || len(cleanKey) > 128 || hasControlChars(cleanKey) ||
+		len(apiSecret) < 16 || hasControlChars(apiSecret) ||
+		cleanRoom == "" || len(cleanRoom) > 128 || hasControlChars(cleanRoom) {
 		return "", errors.New("invalid LiveKit admin JWT parameters")
 	}
 	if ttlSeconds < 1 || ttlSeconds > 60 {
@@ -461,13 +539,13 @@ func MintLiveKitAdminJWT(apiKey, apiSecret, roomID string, ttlSeconds int, now t
 		return "", err
 	}
 	claims := map[string]any{
-		"iss": apiKey,
+		"iss": cleanKey,
 		"jti": jti,
 		"iat": now.Unix(),
 		"nbf": now.Unix(),
 		"exp": now.Add(time.Duration(ttlSeconds) * time.Second).Unix(),
 		"video": map[string]any{
-			"room":       roomID,
+			"room":       cleanRoom,
 			"roomAdmin":  true,
 			"roomCreate": true,
 		},

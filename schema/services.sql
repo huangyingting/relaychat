@@ -90,7 +90,7 @@ CREATE TABLE service_preferences (
 CREATE TABLE service_idempotency (
     user_id uuid NOT NULL,
     device_id uuid NOT NULL,
-    operation text NOT NULL,
+    operation text NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     idempotency_key text NOT NULL CHECK (char_length(idempotency_key) BETWEEN 16 AND 128),
     request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
     response_cipher bytea,
@@ -140,7 +140,7 @@ CREATE INDEX service_push_expiry ON service_push_subscriptions(expires_at);
 CREATE TABLE service_auth_replays (
     event_id text PRIMARY KEY CHECK (event_id ~ '^[0-9a-f]{64}$'),
     public_key text NOT NULL CHECK (public_key ~ '^[0-9a-f]{64}$'),
-    operation text NOT NULL,
+    operation text NOT NULL CHECK (char_length(operation) BETWEEN 1 AND 128),
     applied_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
     CHECK (expires_at > applied_at)

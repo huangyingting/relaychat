@@ -146,10 +146,11 @@ pub fn parse_peer(input: &str) -> Result<PublicKey, EngineError> {
 }
 
 pub fn parse_relay(input: &str) -> Result<RelayUrl, EngineError> {
-    if input.len() > 512 {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(EngineError::InvalidRelay);
     }
-    let parsed = url::Url::parse(input).map_err(|_| EngineError::InvalidRelay)?;
+    let parsed = url::Url::parse(trimmed).map_err(|_| EngineError::InvalidRelay)?;
     if !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
@@ -159,14 +160,29 @@ pub fn parse_relay(input: &str) -> Result<RelayUrl, EngineError> {
         return Err(EngineError::InvalidRelay);
     }
     let loopback = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
+        Some(url::Host::Ipv4(ip)) => {
+            if !ip.is_loopback()
+                && crate::nostr_ext::is_ssrf_blocked_ip(std::net::IpAddr::V4(ip), false)
+            {
+                return Err(EngineError::InvalidRelay);
+            }
+            ip.is_loopback()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if !ip.is_loopback()
+                && crate::nostr_ext::is_ssrf_blocked_ip(std::net::IpAddr::V6(ip), false)
+            {
+                return Err(EngineError::InvalidRelay);
+            }
+            ip.is_loopback()
+        }
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
     };
     if parsed.scheme() != "wss" && !(parsed.scheme() == "ws" && loopback) {
         return Err(EngineError::InvalidRelay);
     }
-    RelayUrl::parse(input).map_err(|_| EngineError::InvalidRelay)
+    RelayUrl::parse(trimmed).map_err(|_| EngineError::InvalidRelay)
 }
 
 fn relay_list(values: &[String]) -> Result<Vec<RelayUrl>, EngineError> {
@@ -514,6 +530,9 @@ impl Nip17Session {
                 return Err(EngineError::InvalidRelay);
             }
             let url = parse_relay(&values[1])?;
+            if !crate::nostr_ext::is_safe_discovered_relay_url(&values[1], true).await {
+                return Err(EngineError::InvalidRelay);
+            }
             if seen.insert(url.clone()) {
                 urls.push(url);
             }

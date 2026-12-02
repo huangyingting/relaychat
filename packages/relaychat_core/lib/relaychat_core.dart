@@ -133,7 +133,7 @@ class ConversationService {
 
   Future<List<DirectMessage>> history({int limit = 100}) async {
     _checkSession();
-    if (limit < 1) throw ArgumentError.value(limit, 'limit');
+    if (limit < 1 || limit > 100) throw ArgumentError.value(limit, 'limit');
     final messages = await gateway.loadMessages(peer, limit: limit);
     _checkSession();
     final byId = <String, DirectMessage>{};

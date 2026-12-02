@@ -53,6 +53,10 @@ class _SettingsViewState extends State<SettingsView> {
 
   @override
   void dispose() {
+    _backupPassCtrl.clear();
+    _pinCtrl.clear();
+    _pairAcceptCtrl.clear();
+    _pushTokenCtrl.clear();
     _relaysCtrl.dispose();
     _dmRelaysCtrl.dispose();
     _blossomCtrl.dispose();
@@ -362,6 +366,8 @@ class _SettingsViewState extends State<SettingsView> {
                       key: const Key('settings-pin-input'),
                       controller: _pinCtrl,
                       obscureText: true,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       decoration: InputDecoration(
                         labelText: acct.hasPin
                             ? '输入当前或新 PIN 口令'
@@ -634,6 +640,8 @@ class _SettingsViewState extends State<SettingsView> {
                           child: TextField(
                             key: const Key('settings-pair-token-input'),
                             controller: _pairAcceptCtrl,
+                            enableSuggestions: false,
+                            autocorrect: false,
                             decoration: const InputDecoration(
                               labelText: '从另一台设备粘贴/扫码配对令牌',
                               border: OutlineInputBorder(),
@@ -732,6 +740,8 @@ class _SettingsViewState extends State<SettingsView> {
                             child: TextField(
                               key: const Key('settings-push-token-input'),
                               controller: _pushTokenCtrl,
+                              enableSuggestions: false,
+                              autocorrect: false,
                               decoration: const InputDecoration(
                                 labelText:
                                     '零明文唤醒推送令牌 (FCM / APNs / UnifiedPush)',
@@ -798,6 +808,8 @@ class _SettingsViewState extends State<SettingsView> {
                       key: const Key('settings-backup-passphrase'),
                       controller: _backupPassCtrl,
                       obscureText: true,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       decoration: const InputDecoration(
                         labelText: '设置备份加密口令（Argon2id + XChaCha20-Poly1305）',
                         border: OutlineInputBorder(),

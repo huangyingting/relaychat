@@ -28,8 +28,12 @@ String? _sanitizePathCandidate(String? raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) return null;
   for (var i = 0; i < trimmed.length; i++) {
-    if (trimmed.codeUnitAt(i) < 0x20) return null;
+    if (trimmed.codeUnitAt(i) < 0x20 || trimmed.codeUnitAt(i) == 0x7F) {
+      return null;
+    }
   }
+  final segments = trimmed.split(RegExp(r'[/\\]+'));
+  if (segments.contains('..')) return null;
   return trimmed;
 }
 
@@ -122,6 +126,7 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
     var ownsGateway = false;
     try {
       final mediaBridge = RelayChatMediaHostBridge();
+      unawaited(mediaBridge.setScreenPrivacy(enabled: true));
       gw =
           widget.gatewayOverride ??
           await WorkerIsolateEngineGateway.open(
@@ -248,7 +253,8 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
       final acct = widget.store.controller.activeAccount;
       if (_addingAccount && acct != null && acct.hasPin && mounted) {
         setState(() => _addingAccount = false);

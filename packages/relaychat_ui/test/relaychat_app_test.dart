@@ -1,5 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:relaychat_ui/relaychat_app.dart';
@@ -1482,6 +1484,148 @@ void main() {
       expect(find.text('设置'), findsWidgets);
 
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'v9 Cohort 10: native CallKit/ConnectionService event["event"] key parity, PIN-locked CallKit answer guard, biometric failure cooldown + stale PIN purge, and oversized QrCodeView fallback',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // 1. Oversized (>3500 chars) QrCodeView falls back cleanly without allocating massive RS blocks
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(child: QrCodeView(data: 'Q' * 4000, size: 180)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('载荷超过单张 QR 容量'), findsOneWidget);
+
+      // 2. Native CallKit / Android Telecom emits {"event": "answer"|"end"} (not just "action")
+      MockStreamHandlerEventSink? callkitSink;
+      var clearedBioCount = 0;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('io.relaychat.media/host'),
+        (call) async => null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('io.relaychat.rtc/callkit'),
+        (call) async => null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('io.relaychat.security/biometrics'),
+        (call) async {
+          if (call.method == 'unlockPin') return 'wrong-stale-pin';
+          if (call.method == 'clearPin') {
+            clearedBioCount += 1;
+            return true;
+          }
+          return true;
+        },
+      );
+      messenger.setMockStreamHandler(
+        const EventChannel('io.relaychat.rtc/callkit_events'),
+        MockStreamHandler.inline(
+          onListen: (args, events) {
+            callkitSink = events;
+          },
+          onCancel: (args) {},
+        ),
+      );
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('io.relaychat.media/host'),
+          null,
+        );
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('io.relaychat.rtc/callkit'),
+          null,
+        );
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('io.relaychat.security/biometrics'),
+          null,
+        );
+        messenger.setMockStreamHandler(
+          const EventChannel('io.relaychat.rtc/callkit_events'),
+          null,
+        );
+      });
+
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'V9User');
+      final conv = await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'V9Caller',
+        invitees: ['8' * 64],
+      );
+      final mediaBridge = RelayChatMediaHostBridge(mobileHostOverride: true);
+      final store = RelayChatStore(ctrl, mediaBridge: mediaBridge);
+
+      gw.emitTestEvent(
+        BridgeEvent(
+          accountId: ctrl.activeAccount!.accountId,
+          sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+          sequence: 910,
+          type: 'callInviteReceived',
+          payload: {
+            'call_id': 'call-v9-native-event',
+            'conversation_id': conv!.conversationId,
+            'sender_pubkey': '8' * 64,
+            'video': false,
+          },
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 30));
+
+      // Native Android ConnectionService & iOS CallKit emit key 'event': 'answer'
+      callkitSink?.success(<String, dynamic>{
+        'event': 'answer',
+        'call_id': 'call-v9-native-event',
+      });
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(ctrl.activeCall?.callId, 'call-v9-native-event');
+
+      callkitSink?.success(<String, dynamic>{
+        'event': 'end',
+        'call_id': 'call-v9-native-event',
+      });
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(ctrl.activeCall, isNull);
+
+      // 3. Biometric stale PIN rejection purges Keychain/Keystore entry and triggers LockScreen cooldown after 3 failures
+      await ctrl.setPinCode('9753');
+      await ctrl.lockCurrentAccount();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RelayChatLockScreen(
+            store: store,
+            onAddAnotherAccount: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      for (var i = 0; i < 3; i++) {
+        await tester.tap(find.byIcon(Icons.fingerprint));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(clearedBioCount, 3);
+      expect(find.byKey(const Key('pin-cooldown-banner')), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+      store.dispose();
+      unawaited(ctrl.dispose());
+      unawaited(gw.close());
+      await tester.pump();
     },
   );
 }

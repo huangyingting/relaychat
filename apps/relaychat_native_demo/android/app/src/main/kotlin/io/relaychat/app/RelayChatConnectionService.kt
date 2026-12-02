@@ -14,6 +14,8 @@ import android.telecom.TelecomManager
  */
 class RelayChatConnectionService : ConnectionService() {
     companion object {
+        private val stateLock = Any()
+
         @Volatile
         var activeConnection: Connection? = null
 
@@ -24,14 +26,17 @@ class RelayChatConnectionService : ConnectionService() {
         var eventListener: ((Map<String, Any?>) -> Unit)? = null
 
         fun dismissFromEngine(callId: String? = null) {
-            if (callId != null && activeCallId != null && callId != activeCallId) {
-                return
+            val connToDestroy: Connection?
+            synchronized(stateLock) {
+                if (callId != null && activeCallId != null && callId != activeCallId) {
+                    return
+                }
+                connToDestroy = activeConnection
+                activeConnection = null
+                activeCallId = null
             }
-            val conn = activeConnection ?: return
-            activeConnection = null
-            activeCallId = null
-            conn.setDisconnected(DisconnectCause(DisconnectCause.REMOTE))
-            conn.destroy()
+            connToDestroy?.setDisconnected(DisconnectCause(DisconnectCause.REMOTE))
+            connToDestroy?.destroy()
         }
     }
 
@@ -39,10 +44,15 @@ class RelayChatConnectionService : ConnectionService() {
         connectionManagerPhoneAccount: PhoneAccountHandle?,
         request: ConnectionRequest?
     ): Connection {
-        activeConnection?.let { stale ->
+        val staleConn: Connection?
+        synchronized(stateLock) {
+            staleConn = activeConnection
+            activeConnection = null
+            activeCallId = null
+        }
+        staleConn?.let { stale ->
             stale.setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
             stale.destroy()
-            activeConnection = null
         }
         val rawCallId = request?.extras?.getString("call_id")?.trim()
         val callId = if (!rawCallId.isNullOrEmpty()) {
@@ -56,7 +66,6 @@ class RelayChatConnectionService : ConnectionService() {
         } else {
             "RelayChat E2EE Peer"
         }
-        activeCallId = callId
         val conn = object : Connection() {
             override fun onAnswer() {
                 setActive()
@@ -66,9 +75,11 @@ class RelayChatConnectionService : ConnectionService() {
             override fun onReject() {
                 setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
                 destroy()
-                if (activeConnection === this) {
-                    activeConnection = null
-                    activeCallId = null
+                synchronized(stateLock) {
+                    if (activeConnection === this) {
+                        activeConnection = null
+                        activeCallId = null
+                    }
                 }
                 eventListener?.invoke(mapOf("event" to "reject", "call_id" to callId))
             }
@@ -76,9 +87,11 @@ class RelayChatConnectionService : ConnectionService() {
             override fun onDisconnect() {
                 setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
                 destroy()
-                if (activeConnection === this) {
-                    activeConnection = null
-                    activeCallId = null
+                synchronized(stateLock) {
+                    if (activeConnection === this) {
+                        activeConnection = null
+                        activeCallId = null
+                    }
                 }
                 eventListener?.invoke(mapOf("event" to "end", "call_id" to callId))
             }
@@ -88,7 +101,10 @@ class RelayChatConnectionService : ConnectionService() {
         conn.setAddress(Uri.fromParts("sip", caller.take(16), null), TelecomManager.PRESENTATION_ALLOWED)
         conn.setCallerDisplayName("RelayChat (${caller.take(12)}…)", TelecomManager.PRESENTATION_ALLOWED)
         conn.setRinging()
-        activeConnection = conn
+        synchronized(stateLock) {
+            activeCallId = callId
+            activeConnection = conn
+        }
         return conn
     }
 
@@ -97,9 +113,11 @@ class RelayChatConnectionService : ConnectionService() {
         request: ConnectionRequest?
     ) {
         val callId = request?.extras?.getString("call_id")
-        if (callId != null && callId == activeCallId) {
-            activeConnection = null
-            activeCallId = null
+        synchronized(stateLock) {
+            if (callId != null && callId == activeCallId) {
+                activeConnection = null
+                activeCallId = null
+            }
         }
     }
 }

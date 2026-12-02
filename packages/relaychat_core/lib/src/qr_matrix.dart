@@ -51,11 +51,15 @@ class QrCodeMatrix {
     return QrCodeMatrix._(
       version: spec.version,
       size: size,
-      modules: List<List<bool>>.generate(
-        size,
-        (r) => List<bool>.generate(size, (c) => bestGrid[r][c] != 0,
-            growable: false),
-        growable: false,
+      modules: List<List<bool>>.unmodifiable(
+        List<List<bool>>.generate(
+          size,
+          (r) => List<bool>.unmodifiable(
+            List<bool>.generate(size, (c) => bestGrid[r][c] != 0,
+                growable: false),
+          ),
+          growable: false,
+        ),
       ),
     );
   }

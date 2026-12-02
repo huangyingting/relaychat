@@ -1,6 +1,8 @@
 import CoreBluetooth
+import CryptoKit
 import Flutter
 import Foundation
+import Security
 
 /// Dual-role CoreBluetooth Central + Peripheral bridge for RelayMesh v1 & BitChat on iOS.
 /// Supports CoreBluetooth State Restoration (`bluetooth-central`, `bluetooth-peripheral`)
@@ -26,6 +28,11 @@ final class RelayMeshBlePlugin: NSObject,
     private var rxCharacteristics: [UUID: CBCharacteristic] = [:]
     private var lastRssi: [UUID: NSNumber] = [:]
     private var desiredMode: String = "off"
+    private let sessionSalt: Data = {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes)
+    }()
 
     static func register(with messenger: FlutterBinaryMessenger) -> RelayMeshBlePlugin {
         let instance = RelayMeshBlePlugin()
@@ -233,8 +240,12 @@ final class RelayMeshBlePlugin: NSObject,
         }
     }
 
-    private static func peerSourceTag(_ uuid: UUID) -> String {
-        return "ble-\(uuid.uuidString.prefix(8).lowercased())"
+    private func peerSourceTag(_ uuid: UUID) -> String {
+        var input = Data(sessionSalt)
+        input.append(contentsOf: uuid.uuidString.utf8)
+        let digest = SHA256.hash(data: input)
+        let prefixHex = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        return "ble-\(prefixHex)"
     }
 
     func centralManager(
@@ -293,11 +304,11 @@ final class RelayMeshBlePlugin: NSObject,
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        if let value = characteristic.value, !value.isEmpty {
+        if let value = characteristic.value, !value.isEmpty, value.count <= 65536 {
             emitInbound(
                 value,
                 rssi: lastRssi[peripheral.identifier],
-                sourceTag: Self.peerSourceTag(peripheral.identifier)
+                sourceTag: peerSourceTag(peripheral.identifier)
             )
         }
     }
@@ -307,6 +318,9 @@ final class RelayMeshBlePlugin: NSObject,
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         if peripheral.state == .poweredOn {
             syncRadioIfPoweredOn()
+        } else if peripheral.state == .resetting {
+            txCharacteristic = nil
+            bitchatCharacteristic = nil
         }
     }
 
@@ -349,7 +363,7 @@ final class RelayMeshBlePlugin: NSObject,
                 emitInbound(
                     value,
                     rssi: nil,
-                    sourceTag: Self.peerSourceTag(req.central.identifier)
+                    sourceTag: peerSourceTag(req.central.identifier)
                 )
             }
             peripheral.respond(to: req, withResult: .success)

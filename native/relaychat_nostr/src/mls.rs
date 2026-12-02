@@ -10,7 +10,7 @@ use openmls_memory_storage::MemoryStorage;
 use openmls_rust_crypto::RustCrypto;
 use serde::{Deserialize, Serialize};
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{random_bytes, sha256_hex};
 use crate::session::EngineError;
@@ -51,6 +51,15 @@ impl OpenMlsProvider for RelayMlsProvider {
 struct PersistedMlsEnvelope {
     signer_bytes: Vec<u8>,
     storage_entries: BTreeMap<String, String>,
+}
+
+impl Drop for PersistedMlsEnvelope {
+    fn drop(&mut self) {
+        self.signer_bytes.zeroize();
+        for val in self.storage_entries.values_mut() {
+            val.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,10 +151,9 @@ impl MarmotEngine {
         let (provider, signer) = match store.load_mls_storage(account_id)? {
             Some(raw) => {
                 let raw = Zeroizing::new(raw);
-                let mut env: PersistedMlsEnvelope =
+                let env: PersistedMlsEnvelope =
                     serde_json::from_slice(&raw).map_err(|_| EngineError::CryptoFailure)?;
                 if env.storage_entries.len() > MAX_MLS_STORAGE_ENTRIES {
-                    env.signer_bytes.fill(0);
                     return Err(EngineError::CryptoFailure);
                 }
                 let storage = MemoryStorage::default();
@@ -167,10 +175,7 @@ impl MarmotEngine {
                 })();
                 let signer_res = serde_json::from_slice::<SignatureKeyPair>(&env.signer_bytes)
                     .map_err(|_| EngineError::CryptoFailure);
-                env.signer_bytes.fill(0);
-                for (_, mut v) in env.storage_entries {
-                    unsafe { v.as_bytes_mut().fill(0) };
-                }
+                drop(env);
                 load_entries_res?;
                 let signer = signer_res?;
                 (
@@ -217,18 +222,14 @@ impl MarmotEngine {
                 storage_entries.insert(BASE64_STD.encode(k), BASE64_STD.encode(v));
             }
         }
-        let mut signer_bytes =
+        let signer_bytes =
             Zeroizing::new(serde_json::to_vec(signer).map_err(|_| EngineError::CryptoFailure)?);
-        let mut env = PersistedMlsEnvelope {
+        let env = PersistedMlsEnvelope {
             signer_bytes: (*signer_bytes).clone(),
             storage_entries,
         };
-        signer_bytes.fill(0);
         let raw_res = serde_json::to_vec(&env);
-        env.signer_bytes.fill(0);
-        for (_, mut v) in env.storage_entries {
-            unsafe { v.as_bytes_mut().fill(0) };
-        }
+        drop(env);
         let raw = Zeroizing::new(raw_res.map_err(|_| EngineError::CryptoFailure)?);
         store.save_mls_storage(account_id, &raw)
     }
@@ -564,6 +565,12 @@ impl MarmotEngine {
         conversation_id: &str,
         member_key_packages_b64: &[String],
     ) -> Result<(u64, String, Vec<String>, MarmotWelcomeEnvelope), EngineError> {
+        if member_key_packages_b64.is_empty() {
+            return Err(EngineError::InvalidRequest);
+        }
+        if member_key_packages_b64.len() > 256 {
+            return Err(EngineError::PayloadTooLarge);
+        }
         let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
         let (mls_group_id_hex, routing_id_hex, _, role) = store
             .get_mls_group_meta(account_id, conversation_id)?
@@ -580,6 +587,7 @@ impl MarmotEngine {
         if group.pending_commit().is_some() {
             let _ = group.clear_pending_commit(provider.storage());
         }
+        let existing_member_count = group.members().count();
         let mut kps = Vec::new();
         let mut added_pubkeys = Vec::new();
         for s in member_key_packages_b64 {
@@ -594,7 +602,11 @@ impl MarmotEngine {
             {
                 return Err(EngineError::IdempotencyConflict);
             }
-            let member_id = extract_credential_identity(kp.leaf_node().credential());
+            let member_id = nostr_sdk::prelude::PublicKey::from_hex(&extract_credential_identity(
+                kp.leaf_node().credential(),
+            ))
+            .map_err(|_| EngineError::InvalidRecipient)?
+            .to_hex();
             if !added_pubkeys.iter().any(|existing| existing == &member_id) {
                 added_pubkeys.push(member_id);
             }
@@ -602,6 +614,9 @@ impl MarmotEngine {
         }
         if kps.is_empty() {
             return Err(EngineError::InvalidRequest);
+        }
+        if existing_member_count.saturating_add(kps.len()) > 256 {
+            return Err(EngineError::ResourceLimit);
         }
         let (commit_msg, welcome_msg, _) = group
             .add_members(&provider, &signer, &kps)
@@ -661,6 +676,9 @@ impl MarmotEngine {
         conversation_id: &str,
         target_nostr_pubkey: &str,
     ) -> Result<(u64, String), EngineError> {
+        let norm_target_pk = nostr_sdk::prelude::PublicKey::parse(target_nostr_pubkey.trim())
+            .map_err(|_| EngineError::InvalidRecipient)?
+            .to_hex();
         let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
         let (mls_group_id_hex, routing_id_hex, _, role) = store
             .get_mls_group_meta(account_id, conversation_id)?
@@ -680,7 +698,8 @@ impl MarmotEngine {
             .members()
             .filter(|m| {
                 m.index != own_idx
-                    && extract_credential_identity(&m.credential) == target_nostr_pubkey
+                    && extract_credential_identity(&m.credential)
+                        .eq_ignore_ascii_case(&norm_target_pk)
             })
             .map(|m| m.index)
             .collect();
@@ -707,7 +726,7 @@ impl MarmotEngine {
             account_id,
             "marmot",
             conversation_id,
-            target_nostr_pubkey,
+            &norm_target_pk,
             "leave",
             "member",
         )?;
@@ -856,13 +875,14 @@ impl MarmotEngine {
         routing_id_hex: &str,
         ciphertext_b64: &str,
     ) -> Result<ProcessedMarmotOutcome, EngineError> {
+        let norm_routing_id = normalize_routing_id_hex(routing_id_hex)?;
         let cipher_trimmed = ciphertext_b64.trim();
         if cipher_trimmed.is_empty() || cipher_trimmed.len() > 524_288 {
             return Err(EngineError::PayloadTooLarge);
         }
         let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
         let (conversation_id, mls_group_id_hex, _) = store
-            .lookup_mls_group_by_routing(account_id, routing_id_hex)?
+            .lookup_mls_group_by_routing(account_id, &norm_routing_id)?
             .ok_or(EngineError::InvalidRequest)?;
         let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
         let gid = GroupId::from_slice(
@@ -903,6 +923,9 @@ impl MarmotEngine {
         let outcome = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app_msg) => {
                 let bytes = app_msg.into_bytes();
+                if bytes.len() > 262_144 {
+                    return Err(EngineError::PayloadTooLarge);
+                }
                 let payload: MarmotApplicationPayload =
                     serde_json::from_slice(&bytes).map_err(|_| EngineError::InvalidRequest)?;
                 validate_marmot_application_payload(&payload)?;
@@ -995,6 +1018,7 @@ impl MarmotEngine {
                 }
             }
             ProcessedMessageContent::ProposalMessage(queued_proposal) => {
+                let is_add_proposal = matches!(queued_proposal.proposal(), Proposal::Add(_));
                 group
                     .store_pending_proposal(provider.storage(), *queued_proposal)
                     .map_err(|_| EngineError::CryptoFailure)?;
@@ -1002,7 +1026,8 @@ impl MarmotEngine {
                     .get_mls_group_meta(account_id, &conversation_id)?
                     .map(|(_, _, _, r)| r)
                     .unwrap_or_else(|| "member".into());
-                if meta_role == "owner"
+                if !is_add_proposal
+                    && meta_role == "owner"
                     && let Ok((commit_msg, _welcome_opt, _)) =
                         group.commit_to_pending_proposals(&provider, &signer)
                     && group.merge_pending_commit(&provider).is_ok()
@@ -1023,7 +1048,7 @@ impl MarmotEngine {
                         account_id,
                         &conversation_id,
                         &mls_group_id_hex,
-                        routing_id_hex,
+                        &norm_routing_id,
                         new_epoch,
                         &meta_role,
                     )?;
@@ -1039,6 +1064,20 @@ impl MarmotEngine {
                                 &ex.role,
                             );
                         }
+                    }
+                    for m in &members {
+                        let _ = store.upsert_participant(
+                            account_id,
+                            "marmot",
+                            &conversation_id,
+                            m,
+                            "join",
+                            if m.eq_ignore_ascii_case(nostr_pubkey_hex) {
+                                &meta_role
+                            } else {
+                                "member"
+                            },
+                        );
                     }
                     let commit_b64 = BASE64_STD.encode(
                         commit_msg
@@ -1116,6 +1155,18 @@ fn validate_marmot_application_payload(
     if payload.created_at_ms > max_created_ms {
         return Err(EngineError::InvalidRequest);
     }
+    if let Some(ref att) = payload.attachment
+        && (att.bytes == 0
+            || att.bytes > 64 * 1024 * 1024
+            || att.key_hex.len() != 64
+            || !att.key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || att.nonce_hex.len() != 24
+            || !att.nonce_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || att.ciphertext_sha256.len() != 64
+            || !att.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(EngineError::InvalidRequest);
+    }
     Ok(())
 }
 
@@ -1140,6 +1191,20 @@ pub struct DevicePairingPayload {
     pub endpoints: crate::store::EndpointConfig,
     pub issued_at_ms: u64,
     pub device_signature_b64: String,
+}
+
+impl Drop for DevicePairingPayload {
+    fn drop(&mut self) {
+        if let Some(ref mut sk) = self.nostr_secret_hex {
+            sk.zeroize();
+        }
+        if let Some(ref mut buri) = self.bunker_uri {
+            buri.zeroize();
+        }
+        if let Some(ref mut csec) = self.nip46_client_secret_hex {
+            csec.zeroize();
+        }
+    }
 }
 
 impl MarmotEngine {
@@ -1172,7 +1237,7 @@ impl MarmotEngine {
             ts
         );
         let sig = crate::crypto::sign_ed25519_detached(&device_sk, canonical.as_bytes());
-        let mut payload = DevicePairingPayload {
+        let payload = DevicePairingPayload {
             format: "relaychat-device-pair-v1".into(),
             nostr_public_key: acct.nostr_public_key,
             nostr_secret_hex: if include_account_keys {
@@ -1204,15 +1269,7 @@ impl MarmotEngine {
             b"relaychat-pair-bundle-v1",
         )?);
         let plain_res = serde_json::to_vec(&payload);
-        if let Some(ref mut sk) = payload.nostr_secret_hex {
-            unsafe { sk.as_bytes_mut().fill(0) };
-        }
-        if let Some(ref mut csec) = payload.nip46_client_secret_hex {
-            unsafe { csec.as_bytes_mut().fill(0) };
-        }
-        if let Some(ref mut buri) = payload.bunker_uri {
-            unsafe { buri.as_bytes_mut().fill(0) };
-        }
+        drop(payload);
         let plain = Zeroizing::new(plain_res.map_err(|_| EngineError::CryptoFailure)?);
         let cipher = crate::crypto::encrypt_field(&aead_key, "pair", "bundle", "v1", &plain)?;
         let sec_encoded = Zeroizing::new(BASE64_STD.encode(*otp_secret));
@@ -1260,7 +1317,7 @@ impl MarmotEngine {
         let plain = Zeroizing::new(crate::crypto::decrypt_field(
             &aead_key, "pair", "bundle", "v1", &cipher,
         )?);
-        let mut payload: DevicePairingPayload =
+        let payload: DevicePairingPayload =
             serde_json::from_slice(&plain).map_err(|_| EngineError::InvalidRequest)?;
         if payload.format != "relaychat-device-pair-v1" {
             return Err(EngineError::InvalidRequest);
@@ -1371,15 +1428,6 @@ impl MarmotEngine {
                 acct_res.map(|a| a.account_id)
             }
         };
-        if let Some(ref mut sk) = payload.nostr_secret_hex {
-            unsafe { sk.as_bytes_mut().fill(0) };
-        }
-        if let Some(ref mut csec) = payload.nip46_client_secret_hex {
-            unsafe { csec.as_bytes_mut().fill(0) };
-        }
-        if let Some(ref mut buri) = payload.bunker_uri {
-            unsafe { buri.as_bytes_mut().fill(0) };
-        }
         let target_account_id = match import_res {
             Ok(id) => id,
             Err(e) => {

@@ -37,12 +37,46 @@ final class RelayChatHostPlugin: NSObject,
     private weak var rootController: UIViewController?
     private var audioPlayer: AVAudioPlayer?
     private var audioRecorder: AVAudioRecorder?
+    private var activeVoiceTempUrl: URL?
     private var pendingPickResult: FlutterResult?
     private var pendingScanResult: FlutterResult?
+    private var isEvaluatingBiometrics: Bool = false
     private var scannerController: UIViewController?
     private var captureSession: AVCaptureSession?
     private var callEventSink: FlutterEventSink?
     private(set) var screenPrivacyEnabled: Bool = true
+
+    func dispose() {
+        captureSession?.stopRunning()
+        captureSession = nil
+        scannerController?.dismiss(animated: false)
+        scannerController = nil
+        audioRecorder?.stop()
+        audioRecorder = nil
+        if let tempUrl = activeVoiceTempUrl {
+            Self.secureRemoveFile(at: tempUrl)
+            activeVoiceTempUrl = nil
+        }
+        audioPlayer?.stop()
+        audioPlayer = nil
+    }
+
+    private static func secureRemoveFile(at url: URL) {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? Int, size > 0, size <= 16 * 1024 * 1024,
+           let handle = try? FileHandle(forWritingTo: url) {
+            let zeros = Data(repeating: 0, count: min(size, 65536))
+            var remaining = size
+            while remaining > 0 {
+                let chunk = remaining >= zeros.count ? zeros : zeros.prefix(remaining)
+                try? handle.write(contentsOf: chunk)
+                remaining -= chunk.count
+            }
+            try? handle.synchronize()
+            try? handle.close()
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
 
     private lazy var callProvider: CXProvider = {
         let config = CXProviderConfiguration(localizedName: "RelayChat")
@@ -103,7 +137,21 @@ final class RelayChatHostPlugin: NSObject,
                     create: true
                 )
                 var vaultUrl = appSupport.appendingPathComponent("RelayChat", isDirectory: true)
-                try fm.createDirectory(at: vaultUrl, withIntermediateDirectories: true)
+                try fm.createDirectory(
+                    at: vaultUrl,
+                    withIntermediateDirectories: true,
+                    attributes: [
+                        .posixPermissions: NSNumber(value: Int16(0o700)),
+                        .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+                    ]
+                )
+                try fm.setAttributes(
+                    [
+                        .posixPermissions: NSNumber(value: Int16(0o700)),
+                        .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+                    ],
+                    ofItemAtPath: vaultUrl.path
+                )
                 var resourceValues = URLResourceValues()
                 resourceValues.isExcludedFromBackup = true
                 try vaultUrl.setResourceValues(resourceValues)
@@ -199,12 +247,29 @@ final class RelayChatHostPlugin: NSObject,
                 try AVAudioSession.sharedInstance().setActive(true)
                 let recorder = try AVAudioRecorder(url: tempUrl, settings: settings)
                 self.audioRecorder = recorder
-                recorder.record()
+                self.activeVoiceTempUrl = tempUrl
+                guard recorder.record() else {
+                    self.audioRecorder = nil
+                    self.activeVoiceTempUrl = nil
+                    Self.secureRemoveFile(at: tempUrl)
+                    DispatchQueue.main.async {
+                        result(FlutterError(code: "record_failed", message: "Recorder failed to start", details: nil))
+                    }
+                    return
+                }
+                try? FileManager.default.setAttributes(
+                    [
+                        .posixPermissions: NSNumber(value: Int16(0o600)),
+                        .protectionKey: FileProtectionType.complete,
+                    ],
+                    ofItemAtPath: tempUrl.path
+                )
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(durationMs)) {
                     recorder.stop()
                     self.audioRecorder = nil
+                    self.activeVoiceTempUrl = nil
+                    defer { Self.secureRemoveFile(at: tempUrl) }
                     if let wavData = try? Data(contentsOf: tempUrl) {
-                        try? FileManager.default.removeItem(at: tempUrl)
                         let rawPcm = Self.extractWavDataChunk(from: wavData)
                         result([
                             "pcm_base64": rawPcm.base64EncodedString(),
@@ -215,6 +280,9 @@ final class RelayChatHostPlugin: NSObject,
                     }
                 }
             } catch {
+                self.audioRecorder = nil
+                self.activeVoiceTempUrl = nil
+                Self.secureRemoveFile(at: tempUrl)
                 DispatchQueue.main.async {
                     result(FlutterError(code: "record_failed", message: error.localizedDescription, details: nil))
                 }
@@ -363,6 +431,7 @@ final class RelayChatHostPlugin: NSObject,
         guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let str = readable.stringValue,
               !str.isEmpty,
+              !str.contains("\0"),
               str.count <= 4096
         else { return }
         finishScan(with: str)
@@ -412,6 +481,7 @@ final class RelayChatHostPlugin: NSObject,
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: "io.relaychat.vault.pin",
                 kSecAttrAccount as String: accountId,
+                kSecAttrSynchronizable as String: kCFBooleanFalse!,
             ]
             SecItemDelete(query as CFDictionary)
             var addQuery = query
@@ -424,22 +494,29 @@ final class RelayChatHostPlugin: NSObject,
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: "io.relaychat.vault.pin",
                 kSecAttrAccount as String: accountId,
+                kSecAttrSynchronizable as String: kCFBooleanFalse!,
             ]
             let status = SecItemDelete(query as CFDictionary)
             result(status == errSecSuccess || status == errSecItemNotFound)
 
         case "unlockPin":
+            guard !isEvaluatingBiometrics else {
+                result(nil)
+                return
+            }
             let context = LAContext()
             var authError: NSError?
             guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
                 result(nil)
                 return
             }
+            isEvaluatingBiometrics = true
             context.evaluatePolicy(
                 .deviceOwnerAuthentication,
                 localizedReason: "验证面容 ID 或设备密码以解锁 RelayChat 加密保险箱"
-            ) { success, _ in
+            ) { [weak self] success, _ in
                 DispatchQueue.main.async {
+                    self?.isEvaluatingBiometrics = false
                     guard success else {
                         result(nil)
                         return
@@ -448,6 +525,7 @@ final class RelayChatHostPlugin: NSObject,
                         kSecClass as String: kSecClassGenericPassword,
                         kSecAttrService as String: "io.relaychat.vault.pin",
                         kSecAttrAccount as String: accountId,
+                        kSecAttrSynchronizable as String: kCFBooleanFalse!,
                         kSecReturnData as String: true,
                         kSecMatchLimit as String: kSecMatchLimitOne,
                     ]

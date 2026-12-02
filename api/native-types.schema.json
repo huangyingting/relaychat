@@ -39,7 +39,7 @@
     "MessageView": {
       "type":"object","additionalProperties":false,
       "required":["message_id","conversation_id","plane","sender_external_id","created_at_ms","content_state","delivery_state"],
-      "properties":{"message_id":{"type":"string","format":"uuid"},"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"sender_external_id":{"type":"string","minLength":1,"maxLength":512},"created_at_ms":{"type":"integer","minimum":0},"content_state":{"enum":["available","undecryptable","redacted"]},"delivery_state":{"enum":["queued","sending","accepted","carried","delivered","read","uncertain","failed","expired"]},"decrypted_body":{"type":"string","maxLength":65535}},
+      "properties":{"message_id":{"type":"string","format":"uuid"},"conversation_id":{"type":"string","format":"uuid"},"plane":{"enum":["nostr","marmot","relaymesh","bitchat"]},"sender_external_id":{"type":"string","minLength":1,"maxLength":512},"created_at_ms":{"type":"integer","minimum":0},"content_state":{"enum":["available","undecryptable","redacted"]},"delivery_state":{"enum":["queued","sending","accepted","carried","delivered","read","uncertain","failed","expired"]},"decrypted_body":{"type":"string","maxLength":65535},"reply_to_message_id":{"type":"string","format":"uuid"},"edited_at_ms":{"type":"integer","minimum":0},"expires_at_ms":{"type":"integer","minimum":0},"reactions":{"type":"object","additionalProperties":{"type":"integer","minimum":0}}},
       "allOf":[{"if":{"properties":{"content_state":{"const":"available"}}},"then":{"required":["decrypted_body"]},"else":{"not":{"required":["decrypted_body"]}}}]
     },
     "TimelinePage": {
@@ -56,7 +56,7 @@
     "BridgeEvent": {
       "type":"object","additionalProperties":false,
       "required":["account_id","session_generation","sequence","type","payload"],
-      "properties":{"account_id":{"type":"string","format":"uuid"},"session_generation":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":1},"type":{"enum":["accountState","timelineChanged","operationChanged","peerChanged","peersChanged","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callUpdated","incomingCall","callInviteReceived","callDismissed","callMediaFrame","attachmentProgress","resyncRequired"]},"payload":{"type":"object"}}
+      "properties":{"account_id":{"type":"string","format":"uuid"},"session_generation":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":1},"type":{"enum":["accountState","timelineChanged","operationChanged","deliveryUpdated","peerChanged","peersChanged","peerDiscovered","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callStateChanged","callUpdated","incomingCall","callInviteReceived","callDismissed","callMediaFrame","attachmentProgress","resyncRequired"]},"payload":{"type":"object"}}
     }
   }
 }

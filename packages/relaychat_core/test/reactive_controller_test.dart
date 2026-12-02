@@ -788,6 +788,128 @@ void main() {
     await ctrl.dispose();
     await gw.close();
   });
+
+  test(
+      'v9 Cohort 09: RTLO/BiDi spoofing sanitization, immutable QrCodeMatrix, listener fault isolation, locked-vault event suppression, callStateChanged banner dismissal, and account erase isolation',
+      () async {
+    // 1. Pass 085-086: Strip Unicode BiDi overrides & control chars, case-insensitive MIME, and deep QR immutability
+    final spoofPeer = PeerSummary.fromJson({
+      'peer_id': 'p-rtlo',
+      'plane': 'nostr',
+      'external_id': 'a' * 64,
+      'name': 'Invoice\u202Egpj.exe\u0007',
+      'trust': 'unknown',
+    });
+    expect(spoofPeer.displayName, 'Invoicegpj.exe');
+
+    final upperAudio = AttachmentSummary.fromJson({
+      'attachment_id': 'att-upper',
+      'file_name': 'voice\u202Ecod.wav',
+      'mime_type': 'AUDIO/WAV',
+      'bytes': 128,
+      'ciphertext_sha256': '1' * 64,
+    });
+    expect(upperAudio.isAudio, isTrue);
+    expect(upperAudio.fileName.contains('\u202E'), isFalse);
+
+    final qr = QrCodeMatrix.fromString('relaychat-v9-immutable');
+    expect(() => qr.modules[0][0] = false, throwsUnsupportedError);
+
+    // 2. Pass 087-090: Listener exception isolation, locked-account event drop, callStateChanged banner clear, and erase isolation
+    final gw = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gw);
+    await ctrl.initialize();
+    var secondListenerNotified = 0;
+    ctrl.addListener(() {
+      throw StateError('faulty listener');
+    });
+    ctrl.addListener(() {
+      secondListenerNotified += 1;
+    });
+
+    await ctrl.createNostrAccount(displayName: 'Acct1\u202ESafe');
+    expect(ctrl.activeAccount!.title, 'Acct1Safe');
+    expect(secondListenerNotified, greaterThan(0));
+
+    final acct1Id = ctrl.activeAccount!.accountId;
+    final conv1 = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'Peer1',
+      invitees: ['b' * 64],
+    );
+    await ctrl.startCall(conversationId: conv1!.conversationId, video: false);
+    ctrl.acceptPublicBroadcastConsent();
+    expect(ctrl.hasAcceptedPublicBroadcastConsent, isTrue);
+
+    // Switch to Acct2: Acct1's active call MUST NOT leak into Acct2's snapshot!
+    await ctrl.createNostrAccount(displayName: 'Acct2');
+    expect(ctrl.activeCall, isNull);
+
+    final conv2 = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'Peer2',
+      invitees: ['c' * 64],
+    );
+
+    // Incoming call banner cleared by callStateChanged(state='ended')
+    gw.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 901,
+      type: 'callInviteReceived',
+      payload: {
+        'call_id': 'call-v9-state',
+        'conversation_id': conv2!.conversationId,
+        'sender_pubkey': 'c' * 64,
+        'video': false,
+      },
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.incomingCall?.callId, 'call-v9-state');
+
+    gw.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 902,
+      type: 'callStateChanged',
+      payload: const {
+        'call_id': 'call-v9-state',
+        'state': 'ended',
+      },
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.incomingCall, isNull);
+
+    // Locking Acct2 suppresses incoming call invitations while locked
+    await ctrl.setPinCode('2468');
+    await ctrl.lockCurrentAccount();
+    gw.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 903,
+      type: 'callInviteReceived',
+      payload: {
+        'call_id': 'call-while-locked',
+        'conversation_id': conv2.conversationId,
+        'sender_pubkey': 'c' * 64,
+        'video': false,
+      },
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.incomingCall, isNull);
+
+    // Erase Acct1 completely -> consent set & calls cleaned
+    await ctrl.switchAccount(acct1Id);
+    await ctrl.logoutCurrentAccount(eraseLocalData: true);
+    expect(ctrl.accounts.any((a) => a.accountId == acct1Id), isFalse);
+
+    await ctrl.dispose();
+    await gw.close();
+  });
 }
 
 class _MarkReadCountingGateway extends InMemoryMultiPlaneGateway {

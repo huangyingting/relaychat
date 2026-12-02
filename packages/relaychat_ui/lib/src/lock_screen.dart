@@ -29,6 +29,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
   @override
   void dispose() {
     _cooldownTimer?.cancel();
+    _pinCtrl.clear();
     _pinCtrl.dispose();
     super.dispose();
   }
@@ -80,8 +81,8 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
 
   Future<void> _tryBiometricUnlock() async {
     if (_remainingCooldownSeconds() > 0) return;
-    final targetAccountId =
-        widget.store.controller.activeAccount?.accountId ?? '';
+    final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId ?? '';
     if (targetAccountId.isEmpty) return;
     final pin = await widget.store.mediaBridge.authenticateBiometricPin(
       accountId: targetAccountId,
@@ -89,10 +90,27 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
     if (!mounted ||
         pin == null ||
         pin.isEmpty ||
-        widget.store.controller.activeAccount?.accountId != targetAccountId) {
+        ctrl.activeAccount?.accountId != targetAccountId) {
       return;
     }
-    await widget.store.controller.unlockCurrentAccount(pin);
+    await ctrl.unlockCurrentAccount(pin);
+    if (!mounted || ctrl.activeAccount?.accountId != targetAccountId) return;
+    if (ctrl.isAccountLocked) {
+      unawaited(
+        widget.store.mediaBridge.clearBiometricPin(accountId: targetAccountId),
+      );
+      _failedAttempts += 1;
+      if (_failedAttempts >= 3) {
+        final shift = (_failedAttempts - 3).clamp(0, 4);
+        final seconds = (2 << shift).clamp(2, 30);
+        _startCooldown(Duration(seconds: seconds));
+      }
+      setState(() {});
+    } else {
+      _failedAttempts = 0;
+      _cooldownTimer?.cancel();
+      _cooldownRemainingSec = 0;
+    }
   }
 
   @override
@@ -193,6 +211,8 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     controller: _pinCtrl,
                     enabled: cooldownSec == 0 && !ctrl.busy,
                     obscureText: true,
+                    enableSuggestions: false,
+                    autocorrect: false,
                     onSubmitted: (_) => _unlockWithPin(),
                     decoration: const InputDecoration(
                       labelText: '应用锁 PIN / 口令',

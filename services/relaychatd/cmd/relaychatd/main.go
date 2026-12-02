@@ -94,9 +94,20 @@ func main() {
 		if len(trimmedSeed) < 32 {
 			log.Printf("WARN: RELAYCHATD_MASTER_KEY seed is shorter than 32 bytes (%d bytes); use at least 32 high-entropy bytes in production", len(trimmedSeed))
 		}
-		masterKey = sha256.Sum256([]byte(trimmedSeed))
+		seedBytes := []byte(trimmedSeed)
+		masterKey = sha256.Sum256(seedBytes)
+		clear(seedBytes)
 	} else {
 		log.Printf("WARN: RELAYCHATD_MASTER_KEY not set; server will generate a fresh ephemeral CSPRNG master key")
+	}
+	for _, secretEnv := range []string{
+		"RELAYCHATD_MASTER_KEY",
+		"RELAYCHATD_LIVEKIT_SECRET",
+		"RELAYCHATD_FCM_TOKEN",
+		"RELAYCHATD_APNS_TOKEN",
+		"RELAYCHATD_POSTGRES_DSN",
+	} {
+		_ = os.Unsetenv(secretEnv)
 	}
 
 	srv, err := server.New(store, server.Config{
@@ -118,8 +129,14 @@ func main() {
 		TrustForwardedHeaders:     *trustProxy,
 		RequireAuthForBlossomList: *requireListAuth,
 	})
+	clear(masterKey[:])
 	if err != nil {
 		log.Fatalf("init relaychatd server: %v", err)
+	}
+	if pruned, err := srv.PruneExpired(time.Now().UTC()); err != nil {
+		log.Printf("initial prune expired rows error: %v", err)
+	} else if pruned > 0 {
+		log.Printf("initial startup sweep pruned %d expired rows", pruned)
 	}
 
 	ln, err := net.Listen("tcp", *listenAddr)

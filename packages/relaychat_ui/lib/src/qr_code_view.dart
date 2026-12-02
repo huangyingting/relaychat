@@ -24,7 +24,7 @@ class QrCodeView extends StatelessWidget {
     final effectiveQuietZone = quietZoneModules.clamp(1, 8);
     QrCodeMatrix? matrix;
     try {
-      if (data.isNotEmpty) {
+      if (data.isNotEmpty && data.length <= 3500) {
         matrix = QrCodeMatrix.fromString(data);
       }
     } catch (_) {
@@ -136,6 +136,8 @@ Future<String?> showQrScannerOrPasteDialog({
             const SizedBox(height: 12),
             TextField(
               controller: textCtrl,
+              enableSuggestions: false,
+              autocorrect: false,
               minLines: 2,
               maxLines: 5,
               decoration: InputDecoration(

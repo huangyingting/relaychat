@@ -124,6 +124,9 @@ CREATE UNIQUE INDEX messages_client_dedup
     WHERE client_id IS NOT NULL;
 CREATE INDEX messages_timeline
     ON messages(account_id, conversation_id, created_at_ms, message_id);
+CREATE INDEX messages_expiry
+    ON messages(account_id, expires_at_ms)
+    WHERE expires_at_ms IS NOT NULL;
 
 CREATE TABLE attachments (
     account_id TEXT NOT NULL,

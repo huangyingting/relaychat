@@ -214,7 +214,12 @@ class RelayChatController {
   void _notify() {
     if (_disposed) return;
     for (final listener in List<void Function()>.of(_listeners)) {
-      listener();
+      if (!_listeners.contains(listener)) continue;
+      try {
+        listener();
+      } catch (_) {
+        // Isolate individual listener exceptions so remaining UI listeners still update.
+      }
     }
   }
 
@@ -377,6 +382,9 @@ class RelayChatController {
         acct.accountId,
         eraseLocalData: eraseLocalData,
       );
+      if (eraseLocalData) {
+        _publicBroadcastConsentedAccounts.remove(acct.accountId);
+      }
       _purgeSensitiveSessionState();
       _accounts = await gateway.listAccounts();
       if (eraseLocalData && _accounts.isNotEmpty) {
@@ -912,7 +920,7 @@ class RelayChatController {
         sessionGeneration: acct.sessionGeneration,
         query: query.trim(),
       );
-      if (_isCurrentSession(acct)) {
+      if (_isCurrentSession(acct) && _searchQuery == query) {
         _searchResults = hits;
       }
     });
@@ -1873,6 +1881,9 @@ class RelayChatController {
         event.sessionGeneration != acct.sessionGeneration) {
       return;
     }
+    if (acct.locked && event.type != 'accountLocked') {
+      return;
+    }
     if (event.type == 'resyncRequired') {
       final keep = _selectedConversationId;
       _timelines.removeWhere((k, _) => k != keep);
@@ -1897,7 +1908,8 @@ class RelayChatController {
       _lastMeshCallFrame = event.payload;
       _notify();
       return;
-    } else if (event.type == 'callUpdated') {
+    } else if (event.type == 'callUpdated' ||
+        event.type == 'callStateChanged') {
       final cid = event.payload['call_id']?.toString();
       final state = event.payload['state']?.toString();
       if (cid != null &&
@@ -2094,14 +2106,23 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final acct = _accounts[accountId];
     if (acct == null) return;
     if (eraseLocalData) {
+      final ownedConvIds = (_conversations.remove(accountId) ?? const [])
+          .map((c) => c.conversationId)
+          .toSet();
+      for (final cid in ownedConvIds) {
+        _messages.remove(cid);
+        _members.remove(cid);
+        _calls.removeWhere((_, call) => call.conversationId == cid);
+      }
       _accounts.remove(accountId);
       _endpoints.remove(accountId);
-      _conversations.remove(accountId);
       _peers.remove(accountId);
       _pins.remove(accountId);
       _localDevices.remove(accountId);
       _serviceDevices.remove(accountId);
       _identityBindings.remove(accountId);
+      _settings.removeWhere((k, _) => k.startsWith('$accountId:'));
+      _pushTokens.removeWhere((k, _) => k.startsWith('$accountId:'));
     } else {
       _accounts[accountId] =
           acct.copyWith(sessionGeneration: acct.sessionGeneration + 1);
@@ -2251,7 +2272,10 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       ),
       peers: List.unmodifiable(_peers[accountId] ?? const []),
       mesh: _meshStatus,
-      calls: _calls.values.toList(growable: false),
+      calls: _calls.values
+          .where((call) => (_conversations[accountId] ?? const [])
+              .any((c) => c.conversationId == call.conversationId))
+          .toList(growable: false),
       sequence: _seq,
     );
   }

@@ -1,5 +1,12 @@
 // Immutable multi-plane domain models matching Rust `relaychat_nostr` FFI DTOs.
 
+final RegExp _bidiOverrideControls = RegExp(
+  r'[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]',
+);
+
+String _sanitizeDisplayLabel(String input) =>
+    input.replaceAll(_bidiOverrideControls, '').trim();
+
 int _nonNegativeInt(num? value, [int fallback = 0]) {
   final v = value?.toInt() ?? fallback;
   return v < 0 ? 0 : v;
@@ -28,7 +35,7 @@ class AccountSummary {
   });
 
   factory AccountSummary.fromJson(Map<String, dynamic> json) => AccountSummary(
-        accountId: json['account_id'] as String,
+        accountId: json['account_id'] as String? ?? '',
         kind: json['kind'] as String? ?? 'nostr',
         sessionGeneration: (json['session_generation'] as num?)?.toInt() ?? 1,
         meshFingerprint: json['mesh_fingerprint'] as String? ?? '',
@@ -79,8 +86,9 @@ class AccountSummary {
       );
 
   String get title {
-    if (displayName != null && displayName!.trim().isNotEmpty) {
-      return displayName!.trim();
+    if (displayName != null) {
+      final clean = _sanitizeDisplayLabel(displayName!);
+      if (clean.isNotEmpty) return clean;
     }
     if (npub != null && npub!.runes.length > 16) {
       return _truncateRunesMiddle(npub!, head: 12, tail: 6);
@@ -208,7 +216,7 @@ class ConversationSummary {
 
   factory ConversationSummary.fromJson(Map<String, dynamic> json) =>
       ConversationSummary(
-        conversationId: json['conversation_id'] as String,
+        conversationId: json['conversation_id'] as String? ?? '',
         plane: json['plane'] as String? ?? 'nostr',
         externalId: json['external_id'] as String? ?? '',
         cryptoSuite: json['crypto_suite'] as String? ?? 'nip17',
@@ -266,11 +274,13 @@ class ConversationSummary {
       );
 
   String get displayTitle {
-    if (title.trim().isNotEmpty) return title.trim();
-    if (externalId.runes.length > 16) {
-      return _truncateRunesMiddle(externalId, head: 10, tail: 6);
+    final cleanTitle = _sanitizeDisplayLabel(title);
+    if (cleanTitle.isNotEmpty) return cleanTitle;
+    final cleanExt = _sanitizeDisplayLabel(externalId);
+    if (cleanExt.runes.length > 16) {
+      return _truncateRunesMiddle(cleanExt, head: 10, tail: 6);
     }
-    return externalId.isEmpty ? conversationId : externalId;
+    return cleanExt.isEmpty ? conversationId : cleanExt;
   }
 
   String get protocolBadge => switch ((plane, cryptoSuite)) {
@@ -339,7 +349,7 @@ class PeerSummary {
   });
 
   factory PeerSummary.fromJson(Map<String, dynamic> json) => PeerSummary(
-        peerId: json['peer_id'] as String,
+        peerId: json['peer_id'] as String? ?? '',
         plane: json['plane'] as String? ?? 'nostr',
         externalId: json['external_id'] as String? ?? '',
         trust: json['trust'] as String? ?? 'unknown',
@@ -360,11 +370,15 @@ class PeerSummary {
   bool get isQuarantined => trust == 'quarantined';
 
   String get displayName {
-    if (name != null && name!.trim().isNotEmpty) return name!.trim();
-    if (externalId.runes.length > 16) {
-      return _truncateRunesMiddle(externalId, head: 12, tail: 6);
+    if (name != null) {
+      final clean = _sanitizeDisplayLabel(name!);
+      if (clean.isNotEmpty) return clean;
     }
-    return externalId;
+    final cleanExt = _sanitizeDisplayLabel(externalId);
+    if (cleanExt.runes.length > 16) {
+      return _truncateRunesMiddle(cleanExt, head: 12, tail: 6);
+    }
+    return cleanExt;
   }
 }
 
@@ -383,24 +397,28 @@ class AttachmentSummary {
     this.waveform = const [],
   });
 
-  factory AttachmentSummary.fromJson(Map<String, dynamic> json) =>
-      AttachmentSummary(
-        attachmentId: json['attachment_id'] as String,
-        messageId: json['message_id'] as String? ?? '',
-        fileName: json['file_name'] as String? ?? 'attachment.bin',
-        mimeType: json['mime_type'] as String? ?? 'application/octet-stream',
-        url: json['url'] as String? ?? '',
-        ciphertextSha256: json['ciphertext_sha256'] as String? ?? '',
-        bytes: _nonNegativeInt(json['bytes'] as num?),
-        state: json['state'] as String? ?? 'remote',
-        localCachePath: json['local_cache_path'] as String?,
-        durationMs: json['duration_ms'] != null
-            ? _nonNegativeInt(json['duration_ms'] as num?)
-            : null,
-        waveform: (json['waveform'] as List<dynamic>? ?? const [])
-            .map((e) => (e as num).toInt().clamp(0, 255))
-            .toList(growable: false),
-      );
+  factory AttachmentSummary.fromJson(Map<String, dynamic> json) {
+    final rawName = _sanitizeDisplayLabel(
+      json['file_name'] as String? ?? 'attachment.bin',
+    );
+    return AttachmentSummary(
+      attachmentId: json['attachment_id'] as String? ?? '',
+      messageId: json['message_id'] as String? ?? '',
+      fileName: rawName.isEmpty ? 'attachment.bin' : rawName,
+      mimeType: json['mime_type'] as String? ?? 'application/octet-stream',
+      url: json['url'] as String? ?? '',
+      ciphertextSha256: json['ciphertext_sha256'] as String? ?? '',
+      bytes: _nonNegativeInt(json['bytes'] as num?),
+      state: json['state'] as String? ?? 'remote',
+      localCachePath: json['local_cache_path'] as String?,
+      durationMs: json['duration_ms'] != null
+          ? _nonNegativeInt(json['duration_ms'] as num?)
+          : null,
+      waveform: (json['waveform'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt().clamp(0, 255))
+          .toList(growable: false),
+    );
+  }
 
   final String attachmentId;
   final String messageId;
@@ -415,9 +433,9 @@ class AttachmentSummary {
   final List<int> waveform;
 
   bool get isDownloaded => localCachePath != null && localCachePath!.isNotEmpty;
-  bool get isImage => mimeType.startsWith('image/');
-  bool get isVideo => mimeType.startsWith('video/');
-  bool get isAudio => mimeType.startsWith('audio/');
+  bool get isImage => mimeType.toLowerCase().startsWith('image/');
+  bool get isVideo => mimeType.toLowerCase().startsWith('video/');
+  bool get isAudio => mimeType.toLowerCase().startsWith('audio/');
   bool get isRelayMeshInline => url.startsWith('relaymesh://');
 
   String get formattedDuration {
@@ -465,7 +483,7 @@ class MessageItem {
       }
     }
     return MessageItem(
-      messageId: json['message_id'] as String,
+      messageId: json['message_id'] as String? ?? '',
       conversationId: json['conversation_id'] as String? ?? '',
       plane: json['plane'] as String? ?? 'nostr',
       providerEventId: json['provider_event_id'] as String?,
@@ -626,7 +644,7 @@ class CallSessionView {
 
   factory CallSessionView.fromJson(Map<String, dynamic> json) =>
       CallSessionView(
-        callId: json['call_id'] as String,
+        callId: json['call_id'] as String? ?? '',
         conversationId: json['conversation_id'] as String? ?? '',
         state: json['state'] as String? ?? 'ringing',
         mediaE2ee: json['media_e2ee'] as bool? ?? true,

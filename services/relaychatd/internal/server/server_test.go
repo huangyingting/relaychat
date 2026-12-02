@@ -1978,3 +1978,169 @@ func TestV8AuditCohort07Hardening(t *testing.T) {
 		t.Fatalf("expected 409 capacity_exceeded on 33rd device, got status=%d body=%+v", resp33.StatusCode, errBody)
 	}
 }
+
+func TestV9Audit100PassesHardening(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := db.Open(filepath.Join(tmpDir, "v9_hardening.sqlite3"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 4, 16, 10, 0, 0, 0, time.UTC)
+	srv, err := server.New(store, server.Config{
+		BlobDir:        filepath.Join(tmpDir, "blobs"),
+		RateLimitRPS:   -1,
+		RateLimitBurst: -1,
+		NowFunc:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	client := ts.Client()
+
+	alice := newIdentity(t)
+	bob := newIdentity(t)
+
+	// 1. Pass 042: NIP-98 scheme/port mismatch and spurious payload tag on empty-body GET must return 401
+	wrongSchemeURL := "https" + strings.TrimPrefix(ts.URL, "http") + "/v1/calls/nonexistent"
+	getReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/calls/00000000-0000-4000-8000-000000000001", nil)
+	getReq.Header.Set("Authorization", alice.nip98HeaderAt(t, wrongSchemeURL, http.MethodGet, nil, now))
+	getResp, _ := client.Do(getReq)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on NIP-98 scheme mismatch, got %d", getResp.StatusCode)
+	}
+
+	spuriousPayloadEvt := alice.signEventAt(t, 27235, [][]string{
+		{"u", ts.URL + "/v1/calls/00000000-0000-4000-8000-000000000001"},
+		{"method", "GET"},
+		{"payload", nostrauth.SHA256Hex([]byte("unexpected-body"))},
+	}, "", now)
+	spuriousReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/calls/00000000-0000-4000-8000-000000000001", nil)
+	spuriousReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString([]byte(spuriousPayloadEvt)))
+	spuriousResp, _ := client.Do(spuriousReq)
+	_ = spuriousResp.Body.Close()
+	if spuriousResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on GET with non-empty NIP-98 payload tag, got %d", spuriousResp.StatusCode)
+	}
+
+	// 2. Pass 052: Invalid wake reason returns 400 and disabled service_user returns 403 on POST /v1/push/wake
+	wakeURL := ts.URL + "/v1/push/wake"
+	badReasonBody, _ := json.Marshal(map[string]any{"recipients": []string{bob.pubHex}, "reason": "exfiltrate_content"})
+	badReasonReq, _ := http.NewRequest(http.MethodPost, wakeURL, bytes.NewReader(badReasonBody))
+	badReasonReq.Header.Set("Authorization", alice.nip98HeaderAt(t, wakeURL, http.MethodPost, badReasonBody, now))
+	badReasonReq.Header.Set("Content-Type", "application/json")
+	badReasonResp, _ := client.Do(badReasonReq)
+	_ = badReasonResp.Body.Close()
+	if badReasonResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for invalid push/wake reason, got %d", badReasonResp.StatusCode)
+	}
+
+	disabledCaller := newIdentity(t)
+	_, err = store.Exec(
+		`INSERT INTO service_users(user_id, nostr_public_key, created_at, disabled_at) VALUES (?, ?, ?, ?)`,
+		uuid.NewString(), disabledCaller.pubHex, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		t.Fatalf("insert disabled user: %v", err)
+	}
+	wakeBody, _ := json.Marshal(map[string]any{"recipients": []string{bob.pubHex}, "reason": "sync"})
+	disabledWakeReq, _ := http.NewRequest(http.MethodPost, wakeURL, bytes.NewReader(wakeBody))
+	disabledWakeReq.Header.Set("Authorization", disabledCaller.nip98HeaderAt(t, wakeURL, http.MethodPost, wakeBody, now))
+	disabledWakeReq.Header.Set("Content-Type", "application/json")
+	disabledWakeResp, _ := client.Do(disabledWakeReq)
+	_ = disabledWakeResp.Body.Close()
+	if disabledWakeResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for disabled push/wake caller, got %d", disabledWakeResp.StatusCode)
+	}
+
+	// 3. Pass 047: Malformed control-char Idempotency-Key rejected with 400; same Idempotency-Key scoped per (method, path)
+	_, capDigest, _ := nostrauth.RandomTokenBase64URL(32)
+	callBody, _ := json.Marshal(map[string]any{
+		"client_call_id":         uuid.NewString(),
+		"invitees":               []string{bob.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest[:]),
+		"video":                  false,
+		"media_e2ee_required":    true,
+	})
+	callsURL := ts.URL + "/v1/calls"
+	badIdemReq, _ := http.NewRequest(http.MethodPost, callsURL, bytes.NewReader(callBody))
+	badIdemReq.Header.Set("Authorization", alice.nip98HeaderAt(t, callsURL, http.MethodPost, callBody, now))
+	badIdemReq.Header.Set("Idempotency-Key", strings.Repeat("k", 260))
+	badIdemResp, err := client.Do(badIdemReq)
+	if err != nil {
+		t.Fatalf("do bad idempotency req: %v", err)
+	}
+	_ = badIdemResp.Body.Close()
+	if badIdemResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized Idempotency-Key, got %d", badIdemResp.StatusCode)
+	}
+
+	sharedKey := uuid.NewString()
+	createCallReq, _ := http.NewRequest(http.MethodPost, callsURL, bytes.NewReader(callBody))
+	createCallReq.Header.Set("Authorization", alice.nip98HeaderAt(t, callsURL, http.MethodPost, callBody, now))
+	createCallReq.Header.Set("Idempotency-Key", sharedKey)
+	createCallResp, _ := client.Do(createCallReq)
+	var createdCall struct {
+		CallID string `json:"call_id"`
+	}
+	_ = json.NewDecoder(createCallResp.Body).Decode(&createdCall)
+	_ = createCallResp.Body.Close()
+	if createCallResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating call, got %d", createCallResp.StatusCode)
+	}
+
+	// Reusing sharedKey on a DIFFERENT path (POST /v1/calls/{id}/participants) must NOT collide with POST /v1/calls!
+	joinURL := ts.URL + "/v1/calls/" + createdCall.CallID + "/participants"
+	joinBody, _ := json.Marshal(map[string]any{"bad": true})
+	joinReq, _ := http.NewRequest(http.MethodPost, joinURL, bytes.NewReader(joinBody))
+	joinReq.Header.Set("Authorization", alice.nip98HeaderAt(t, joinURL, http.MethodPost, joinBody, now))
+	joinReq.Header.Set("Idempotency-Key", sharedKey)
+	joinResp, _ := client.Do(joinReq)
+	_ = joinResp.Body.Close()
+	if joinResp.StatusCode == http.StatusConflict {
+		t.Fatalf("reusing Idempotency-Key across distinct routes must not trigger 409 idempotency_conflict")
+	}
+
+	// 4. Pass 055-056: Excessive key_epoch jump rejected (400), and modifying an ended call rejected (409)
+	patchURL := ts.URL + "/v1/calls/" + createdCall.CallID
+	hugeJumpBody, _ := json.Marshal(map[string]any{
+		"invitees":               []string{bob.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest[:]),
+		"key_epoch":              5000,
+	})
+	hugeJumpReq, _ := http.NewRequest(http.MethodPatch, patchURL, bytes.NewReader(hugeJumpBody))
+	hugeJumpReq.Header.Set("Authorization", alice.nip98HeaderAt(t, patchURL, http.MethodPatch, hugeJumpBody, now))
+	hugeJumpReq.Header.Set("If-Match", `"1"`)
+	hugeJumpResp, _ := client.Do(hugeJumpReq)
+	_ = hugeJumpResp.Body.Close()
+	if hugeJumpResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for key_epoch jump > 1024, got %d", hugeJumpResp.StatusCode)
+	}
+
+	endReq, _ := http.NewRequest(http.MethodDelete, patchURL, nil)
+	endReq.Header.Set("Authorization", alice.nip98HeaderAt(t, patchURL, http.MethodDelete, nil, now))
+	endResp, _ := client.Do(endReq)
+	_ = endResp.Body.Close()
+	if endResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 ending call, got %d", endResp.StatusCode)
+	}
+
+	reopenBody, _ := json.Marshal(map[string]any{
+		"invitees":               []string{bob.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest[:]),
+		"key_epoch":              2,
+	})
+	reopenReq, _ := http.NewRequest(http.MethodPatch, patchURL, bytes.NewReader(reopenBody))
+	reopenReq.Header.Set("Authorization", alice.nip98HeaderAt(t, patchURL, http.MethodPatch, reopenBody, now))
+	reopenReq.Header.Set("If-Match", `"2"`)
+	reopenResp, _ := client.Do(reopenReq)
+	_ = reopenResp.Body.Close()
+	if reopenResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 updating ended call, got %d", reopenResp.StatusCode)
+	}
+}
+

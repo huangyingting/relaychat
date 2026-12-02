@@ -57,6 +57,7 @@ class _NativeRelayChatState extends State<NativeRelayChat> {
       if (!Platform.isLinux) {
         throw const MessagingException(MessagingFailure.nativeUnavailable);
       }
+      const isProduct = bool.fromEnvironment('dart.vm.product');
       const configuredLibrary = String.fromEnvironment(
         'RELAYCHAT_NATIVE_LIBRARY',
       );
@@ -72,9 +73,11 @@ class _NativeRelayChatState extends State<NativeRelayChat> {
           ? runtimeLibrary
           : File(bundledLibrary).existsSync()
           ? bundledLibrary
-          : File(releaseLibrary).existsSync()
+          : (!isProduct && File(releaseLibrary).existsSync())
           ? releaseLibrary
-          : 'native/relaychat_nostr/target/debug/librelaychat_nostr.so';
+          : !isProduct
+          ? 'native/relaychat_nostr/target/debug/librelaychat_nostr.so'
+          : bundledLibrary;
       final gateway = await NativeNip17Gateway.open(
         libraryPath: libraryPath,
         relays: _urls(_discovery.text),

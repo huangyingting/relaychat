@@ -229,7 +229,22 @@ impl BitchatFragmentFrame {
         let index = u16::from_be_bytes([data[8], data[9]]);
         let total = u16::from_be_bytes([data[10], data[11]]);
         let original_type = data[12];
-        if total == 0 || total > 64 || index >= total {
+        if total == 0
+            || total > 64
+            || index >= total
+            || original_type == BITCHAT_TYPE_FRAGMENT
+            || !matches!(
+                original_type,
+                BITCHAT_TYPE_ANNOUNCE
+                    | BITCHAT_TYPE_PUBLIC_MESSAGE
+                    | BITCHAT_TYPE_LEAVE
+                    | BITCHAT_TYPE_COURIER_ENVELOPE
+                    | BITCHAT_TYPE_NOISE_HANDSHAKE
+                    | BITCHAT_TYPE_NOISE_ENCRYPTED
+                    | BITCHAT_TYPE_FILE_TRANSFER
+                    | BITCHAT_TYPE_VOICE_FRAME
+            )
+        {
             return Err(EngineError::InvalidRequest);
         }
         Ok(Self {
@@ -275,6 +290,7 @@ pub fn unpad_bitchat_frame(raw: &[u8]) -> &[u8] {
         let pad_len = usize::from(pad_byte);
         if pad_len > 0
             && pad_len < raw.len()
+            && raw.len() - pad_len >= BITCHAT_HEADER_LEN_V1 + BITCHAT_SENDER_ID_LEN
             && raw[raw.len() - pad_len..].iter().all(|&b| b == pad_byte)
         {
             return &raw[..raw.len() - pad_len];
@@ -320,6 +336,9 @@ impl BitchatWirePacket {
     /// Splits a full serialized `BitchatWirePacket` across `BITCHAT_TYPE_FRAGMENT` (`0x20`) frames
     /// when BLE ATT MTU limits require multi-packet BitChat delivery.
     pub fn fragment(&self, max_chunk_bytes: usize) -> Result<Vec<Self>, EngineError> {
+        if self.msg_type == BITCHAT_TYPE_FRAGMENT {
+            return Err(EngineError::InvalidRequest);
+        }
         let full_raw = self.encode(false)?;
         let chunk_cap = max_chunk_bytes.clamp(32, 460);
         let total = full_raw.len().div_ceil(chunk_cap);
@@ -547,6 +566,11 @@ pub struct BitchatAnnouncement {
 
 impl BitchatAnnouncement {
     pub fn encode_tlv(&self) -> Result<Vec<u8>, EngineError> {
+        if self.nickname.chars().any(char::is_control)
+            || self.noise_public_key.iter().all(|&b| b == 0)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
         let nick_bytes = self.nickname.as_bytes();
         if nick_bytes.len() > 255 {
             return Err(EngineError::PayloadTooLarge);
@@ -607,7 +631,7 @@ impl BitchatAnnouncement {
                     nickname = Some(s.to_owned());
                 }
                 0x02 if len == 32 => {
-                    if noise_pk.is_some() {
+                    if noise_pk.is_some() || val.iter().all(|&b| b == 0) {
                         return Err(EngineError::InvalidRequest);
                     }
                     let mut arr = [0u8; 32];
@@ -660,6 +684,9 @@ pub struct BitchatPrivateMessage {
 
 impl BitchatPrivateMessage {
     pub fn encode_tlv(&self) -> Result<Vec<u8>, EngineError> {
+        if self.message_id.chars().any(char::is_control) {
+            return Err(EngineError::InvalidRequest);
+        }
         let id_bytes = self.message_id.as_bytes();
         let content_bytes = self.content.as_bytes();
         if id_bytes.is_empty()
@@ -748,7 +775,7 @@ impl BitchatNoisePayload {
                 Ok(out)
             }
             Self::ReadReceipt(mid) => {
-                if mid.is_empty() || mid.len() > 255 {
+                if mid.is_empty() || mid.len() > 255 || mid.chars().any(char::is_control) {
                     return Err(EngineError::InvalidRequest);
                 }
                 let mut out = Vec::with_capacity(1 + mid.len());
@@ -757,7 +784,7 @@ impl BitchatNoisePayload {
                 Ok(out)
             }
             Self::Delivered(mid) => {
-                if mid.is_empty() || mid.len() > 255 {
+                if mid.is_empty() || mid.len() > 255 || mid.chars().any(char::is_control) {
                     return Err(EngineError::InvalidRequest);
                 }
                 let mut out = Vec::with_capacity(1 + mid.len());
@@ -807,10 +834,17 @@ pub fn build_signed_bitchat_announcement(
     timestamp_ms: u64,
     ttl: u8,
 ) -> Result<BitchatWirePacket, EngineError> {
+    let mut safe_nick = String::new();
+    for ch in nickname.trim().chars().filter(|c| !c.is_control()) {
+        if safe_nick.len() + ch.len_utf8() > 64 {
+            break;
+        }
+        safe_nick.push(ch);
+    }
     let signing_key = SigningKey::from_bytes(ed25519_secret);
     let sign_pub = signing_key.verifying_key().to_bytes();
     let ann = BitchatAnnouncement {
-        nickname: nickname.to_owned(),
+        nickname: safe_nick,
         noise_public_key: *noise_pub,
         signing_public_key: sign_pub,
         direct_neighbors: Vec::new(),

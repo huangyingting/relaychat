@@ -32,17 +32,21 @@ class _NativeBindings {
   String invoke(String encodedJson) {
     final bytes = utf8.encode(encodedJson);
     final ptr = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
-    if (bytes.isNotEmpty) {
-      ptr.asTypedList(bytes.length).setAll(0, bytes);
-    }
     Pointer<Utf8> out = nullptr;
     try {
+      if (bytes.isNotEmpty) {
+        ptr.asTypedList(bytes.length).setAll(0, bytes);
+      }
       out = request(ptr, bytes.length);
       if (out == nullptr) {
         return '{"ok":false,"error":"protocol_failure"}';
       }
       return out.toDartString();
     } finally {
+      if (bytes.isNotEmpty) {
+        ptr.asTypedList(bytes.length).fillRange(0, bytes.length, 0);
+        bytes.fillRange(0, bytes.length, 0);
+      }
       if (out != nullptr) free(out);
       calloc.free(ptr);
     }
@@ -189,31 +193,38 @@ String resolveNativeLibraryPath({String? overridePath}) {
           : 'librelaychat_nostr.so';
 
   final exeDir = File(Platform.resolvedExecutable).parent.path;
+  const isProductMode = bool.fromEnvironment('dart.vm.product');
   final candidates = <String>[
     '$exeDir/lib/$libFileName',
     '$exeDir/$libFileName',
-    'native/relaychat_nostr/target/release/$libFileName',
-    'native/relaychat_nostr/target/debug/$libFileName',
-    '../../native/relaychat_nostr/target/release/$libFileName',
-    '../../native/relaychat_nostr/target/debug/$libFileName',
+    if (!isProductMode) ...[
+      'native/relaychat_nostr/target/release/$libFileName',
+      'native/relaychat_nostr/target/debug/$libFileName',
+      '../../native/relaychat_nostr/target/release/$libFileName',
+      '../../native/relaychat_nostr/target/debug/$libFileName',
+    ],
   ];
   for (final candidate in candidates) {
     if (File(candidate).existsSync()) {
       return File(candidate).absolute.path;
     }
   }
-  return candidates[2];
+  return candidates.first;
 }
 
 int _sourceTagToU16(String sourceTag) {
   final parsed = int.tryParse(sourceTag);
-  if (parsed != null) return parsed & 0xffff;
+  if (parsed != null) {
+    final masked = parsed & 0xffff;
+    return masked == 0 ? 1 : masked;
+  }
   var hash = 0x811c9dc5;
-  for (final codeUnit in sourceTag.codeUnits) {
-    hash ^= codeUnit & 0xff;
+  for (final byte in utf8.encode(sourceTag)) {
+    hash ^= byte & 0xff;
     hash = (hash * 0x01000193) & 0xffffffff;
   }
-  return ((hash >> 16) ^ hash) & 0xffff;
+  final folded = ((hash >> 16) ^ hash) & 0xffff;
+  return folded == 0 ? 1 : folded;
 }
 
 /// Production multi-plane gateway backed by:
@@ -302,9 +313,17 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   Future<void>? _closing;
 
   int _allocateReqId() {
-    final id = _nextReqId;
-    _nextReqId = _nextReqId >= 0x7ffffffe ? 1 : _nextReqId + 1;
-    return id;
+    for (var attempts = 0; attempts < _maxPendingRequests + 8; attempts++) {
+      final id = _nextReqId;
+      _nextReqId = _nextReqId >= 0x7ffffffe ? 1 : _nextReqId + 1;
+      if (!_pending.containsKey(id)) {
+        return id;
+      }
+    }
+    throw const MessagingException(
+      MessagingFailure.resourceLimit,
+      'Unable to allocate unique native request ID',
+    );
   }
 
   @override
@@ -519,7 +538,9 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   void _onPumpEvent(Object? raw) {
-    if (raw is! String || _eventsController.isClosed) return;
+    if (_closing != null || raw is! String || _eventsController.isClosed) {
+      return;
+    }
     try {
       final map = jsonDecode(raw) as Map<String, dynamic>;
       _eventsController.add(BridgeEvent.fromJson(map));
@@ -554,7 +575,11 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     if (decoded['ok'] != true) {
       final code = decoded['error']?.toString() ?? 'protocol_failure';
       final failure = switch (code) {
-        'invalid_request' || 'invalid_pin' || 'expired' =>
+        'invalid_request' ||
+        'invalid_argument' ||
+        'invalid_pin' ||
+        'expired' ||
+        'not_found' =>
           MessagingFailure.invalidRequest,
         'invalid_recipient' => MessagingFailure.invalidRecipient,
         'empty_message' => MessagingFailure.emptyMessage,
@@ -563,10 +588,12 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         'invalid_relay' => MessagingFailure.invalidRelay,
         'relay_rejected' => MessagingFailure.relayRejected,
         'delivery_unknown' => MessagingFailure.deliveryUnknown,
-        'idempotency_conflict' => MessagingFailure.idempotencyConflict,
+        'idempotency_conflict' || 'conflict' =>
+          MessagingFailure.idempotencyConflict,
         'session_closed' => MessagingFailure.sessionChanged,
         'account_locked' => MessagingFailure.accountLocked,
-        'permission_required' => MessagingFailure.permissionRequired,
+        'permission_required' || 'unauthorized' =>
+          MessagingFailure.permissionRequired,
         'identity_changed' => MessagingFailure.identityChanged,
         'crypto_failure' => MessagingFailure.cryptoFailure,
         'unsupported_capability' => MessagingFailure.unsupportedCapability,

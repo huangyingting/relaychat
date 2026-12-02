@@ -46,6 +46,7 @@ import UIKit
 
     override func applicationWillTerminate(_ application: UIApplication) {
         blePlugin?.stopAll()
+        hostPlugin?.dispose()
         super.applicationWillTerminate(application)
     }
 }

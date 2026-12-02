@@ -2,6 +2,8 @@ services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-relaychat}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-relaychat-change-me}
@@ -19,11 +21,19 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.relaychatd
     restart: unless-stopped
+    stop_grace_period: 15s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "${RELAYCHATD_PORT:-8787}:8787"
+      - "${RELAYCHATD_BIND_IP:-127.0.0.1}:${RELAYCHATD_PORT:-8787}:8787"
     environment:
       RELAYCHATD_LISTEN: "0.0.0.0:8787"
       RELAYCHATD_POSTGRES_DSN: "postgres://${POSTGRES_USER:-relaychat}:${POSTGRES_PASSWORD:-relaychat-change-me}@postgres:5432/${POSTGRES_DB:-relaychat}?sslmode=disable"
@@ -41,6 +51,12 @@ services:
       RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH: "${RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH:-false}"
     volumes:
       - relaychat_blobs:/var/lib/relaychatd/blobs
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/v1/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
 
 volumes:
   relaychat_pgdata:

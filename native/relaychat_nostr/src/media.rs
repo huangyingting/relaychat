@@ -130,9 +130,13 @@ async fn validate_and_build_pinned_blossom_client(
             return Err(EngineError::InvalidRelay);
         }
     } else {
-        let addrs = tokio::net::lookup_host((clean_host, port))
-            .await
-            .map_err(|_| EngineError::RelayRejected)?;
+        let addrs = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::net::lookup_host((clean_host, port)),
+        )
+        .await
+        .map_err(|_| EngineError::RelayRejected)?
+        .map_err(|_| EngineError::RelayRejected)?;
         for sock in addrs {
             let ip = sock.ip();
             if is_publicly_routable_ip(ip) {
@@ -156,6 +160,7 @@ async fn validate_and_build_pinned_blossom_client(
 
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(25));
     if all_loopback {
         builder = builder.no_proxy();
@@ -174,17 +179,40 @@ fn sanitize_uploaded_blob_url(
     allow_loopback_http: bool,
 ) -> String {
     let fallback = format!("{fallback_base}/{expected_sha256}");
-    let Some(raw) = returned_url.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = returned_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control))
+    else {
         return fallback;
     };
-    let Ok(parsed) = Url::parse(raw) else {
+    let Ok(mut parsed) = Url::parse(raw) else {
         return fallback;
     };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() {
         return fallback;
     }
-    let valid_scheme =
-        parsed.scheme() == "https" || (parsed.scheme() == "http" && allow_loopback_http);
+    parsed.set_fragment(None);
+    let Some(host) = parsed.host_str().map(str::to_owned) else {
+        return fallback;
+    };
+    let clean_host = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    let is_loopback_host =
+        clean_host == "localhost" || clean_host == "127.0.0.1" || clean_host == "::1";
+    if clean_host.ends_with(".local") || clean_host.ends_with(".internal") {
+        return fallback;
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        let allowed_ip = is_publicly_routable_ip(ip) || (ip.is_loopback() && allow_loopback_http);
+        if !allowed_ip {
+            return fallback;
+        }
+    } else if is_loopback_host && !allow_loopback_http {
+        return fallback;
+    }
+    let valid_scheme = parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && allow_loopback_http && is_loopback_host);
     if !valid_scheme {
         return fallback;
     }
@@ -564,15 +592,15 @@ pub async fn download_and_decrypt_attachment(
             return Ok(AttachmentView {
                 attachment_id: attachment_id.to_owned(),
                 message_id,
-                file_name: desc.file_name,
-                mime_type: desc.mime_type,
-                url: desc.url,
-                ciphertext_sha256: desc.ciphertext_sha256,
+                file_name: desc.file_name.clone(),
+                mime_type: desc.mime_type.clone(),
+                url: desc.url.clone(),
+                ciphertext_sha256: desc.ciphertext_sha256.clone(),
                 bytes: desc.bytes,
                 state: "available".into(),
                 local_cache_path: Some(path_str.clone()),
                 duration_ms: desc.duration_ms,
-                waveform: desc.waveform,
+                waveform: desc.waveform.clone(),
             });
         }
         store.safe_remove_cached_attachment(path_str);
@@ -705,15 +733,15 @@ pub async fn download_and_decrypt_attachment(
     Ok(AttachmentView {
         attachment_id: attachment_id.to_owned(),
         message_id,
-        file_name: desc.file_name,
-        mime_type: desc.mime_type,
-        url: desc.url,
-        ciphertext_sha256: desc.ciphertext_sha256,
+        file_name: desc.file_name.clone(),
+        mime_type: desc.mime_type.clone(),
+        url: desc.url.clone(),
+        ciphertext_sha256: desc.ciphertext_sha256.clone(),
         bytes: desc.bytes,
         state: "available".into(),
         local_cache_path: Some(out_path_str),
         duration_ms: desc.duration_ms,
-        waveform: desc.waveform,
+        waveform: desc.waveform.clone(),
     })
 }
 
@@ -930,10 +958,22 @@ pub fn parse_attachment_descriptor_from_tags(
     raw_url: &str,
     tags: &Tags,
 ) -> Option<AttachmentDescriptor> {
-    let url = raw_url.trim().to_owned();
-    if url.is_empty() || url.len() > 2048 {
+    let trimmed_url = raw_url.trim();
+    if trimmed_url.is_empty()
+        || trimmed_url.len() > 2048
+        || trimmed_url.chars().any(char::is_control)
+    {
         return None;
     }
+    let mut parsed_url = Url::parse(trimmed_url).ok()?;
+    if !matches!(parsed_url.scheme(), "https" | "http" | "file")
+        || !parsed_url.username().is_empty()
+        || parsed_url.password().is_some()
+    {
+        return None;
+    }
+    parsed_url.set_fragment(None);
+    let url = parsed_url.to_string();
     let find_tag = |name: &str| -> Option<String> {
         tags.iter().find_map(|t| {
             let slice = t.as_slice();

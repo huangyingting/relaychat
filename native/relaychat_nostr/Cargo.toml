@@ -45,3 +45,9 @@ zeroize = { version = "1", features = ["derive"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util"] }
 tokio-tungstenite = "0.28"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1
+

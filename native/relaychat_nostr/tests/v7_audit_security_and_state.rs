@@ -531,10 +531,8 @@ async fn v7_pass03_04_filename_bidi_sanitization_and_call_tombstone_single_activ
     );
 
     // Ringing call answered on sibling device (`dismiss_answered_elsewhere`) clears local ringing session
-    let fresh_invite = CallSignalPayload {
-        call_id: "call-v7-ringing-2".into(),
-        ..replayed_invite
-    };
+    let mut fresh_invite = replayed_invite.clone();
+    fresh_invite.call_id = "call-v7-ringing-2".into();
     let ringing = engine
         .calls
         .ingest_call_signal_for_account(Some(aid), &fresh_invite, None)

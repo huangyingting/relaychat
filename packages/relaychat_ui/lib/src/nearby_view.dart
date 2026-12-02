@@ -25,9 +25,11 @@ class _NearbyViewState extends State<NearbyView> {
   final _peerUdpCtrl = TextEditingController();
   final _verifyQrInputCtrl = TextEditingController();
   bool _bindNostrInQr = true;
+  String? _loadedAccountId;
 
   @override
   void dispose() {
+    _verifyQrInputCtrl.clear();
     _peerUdpCtrl.dispose();
     _verifyQrInputCtrl.dispose();
     super.dispose();
@@ -42,6 +44,11 @@ class _NearbyViewState extends State<NearbyView> {
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.store.controller;
+    final acctId = ctrl.activeAccount?.accountId;
+    if (_loadedAccountId != acctId) {
+      _loadedAccountId = acctId;
+      _verifyQrInputCtrl.clear();
+    }
     final mesh = ctrl.mesh;
     final meshPeers = ctrl.peers
         .where((p) => p.plane == 'relaymesh' || p.plane == 'bitchat')
@@ -325,9 +332,8 @@ class _NearbyViewState extends State<NearbyView> {
                         ),
                         if (ctrl.lastMeshQr != null)
                           OutlinedButton.icon(
-                            onPressed: () => Clipboard.setData(
-                              ClipboardData(text: ctrl.lastMeshQr!),
-                            ),
+                            onPressed: () => widget.store.mediaBridge
+                                .copySensitiveToClipboard(ctrl.lastMeshQr!),
                             icon: const Icon(Icons.copy),
                             label: const Text('复制二维码载荷'),
                           ),

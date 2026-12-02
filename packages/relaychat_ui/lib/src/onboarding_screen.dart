@@ -50,6 +50,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   @override
   void dispose() {
+    _clearSensitiveFields();
     _nameCtrl.dispose();
     _relaysCtrl.dispose();
     _serviceUrlCtrl.dispose();
@@ -281,6 +282,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 TextField(
                   key: const Key('onboarding-bunker-uri'),
                   controller: _bunkerUriCtrl,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   decoration: const InputDecoration(
                     labelText:
                         'NIP-46 远程签名器 URI (bunker://<pubkey>?relay=wss://...)',
@@ -296,6 +299,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       child: TextField(
                         key: const Key('onboarding-pair-token'),
                         controller: _pairTokenCtrl,
+                        enableSuggestions: false,
+                        autocorrect: false,
                         minLines: 2,
                         maxLines: 4,
                         decoration: const InputDecoration(
@@ -326,6 +331,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   key: const Key('onboarding-secret-input'),
                   controller: _secretInputCtrl,
                   obscureText: true,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   decoration: const InputDecoration(
                     labelText:
                         'Nostr 私钥（nsec1... / 64位Hex / NIP-49 ncryptsec1...）',
@@ -337,6 +344,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   key: const Key('onboarding-nip49-password'),
                   controller: _nip49PassCtrl,
                   obscureText: true,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   decoration: const InputDecoration(
                     labelText: 'NIP-49 解密口令（仅导入 ncryptsec1 时必填）',
                     border: OutlineInputBorder(),
@@ -396,6 +405,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 TextField(
                   key: const Key('onboarding-backup-bundle'),
                   controller: _backupBundleCtrl,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   minLines: 3,
                   maxLines: 5,
                   decoration: const InputDecoration(
@@ -408,6 +419,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   key: const Key('onboarding-backup-passphrase'),
                   controller: _backupPassCtrl,
                   obscureText: true,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   decoration: const InputDecoration(
                     labelText: '备份口令（Argon2id 密钥派生）',
                     border: OutlineInputBorder(),

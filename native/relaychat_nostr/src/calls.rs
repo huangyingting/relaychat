@@ -101,12 +101,21 @@ pub(crate) fn is_loopback_http_host(host: &str) -> bool {
 }
 
 pub(crate) fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError> {
-    let parsed = reqwest::Url::parse(base.trim()).map_err(|_| EngineError::InvalidRelay)?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    let trimmed = base.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return Err(EngineError::InvalidRelay);
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| EngineError::InvalidRelay)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
         return Err(EngineError::InvalidRelay);
     }
     let host = parsed.host_str().ok_or(EngineError::InvalidRelay)?;
-    let ip_host = host.trim_matches(|c| c == '[' || c == ']');
+    let ip_host = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if ip_host.ends_with(".local") || ip_host.ends_with(".internal") {
+        return Err(EngineError::InvalidRelay);
+    }
     if let Ok(ip) = ip_host.parse::<std::net::IpAddr>()
         && crate::nostr_ext::is_ssrf_blocked_ip(ip, true)
     {
@@ -220,8 +229,20 @@ pub struct CallSignalPayload {
     pub sender_pubkey: String,
 }
 
+impl Drop for CallSignalPayload {
+    fn drop(&mut self) {
+        if let Some(ref mut cap) = self.invitation_capability {
+            cap.zeroize();
+        }
+        if let Some(ref mut sec) = self.media_secret_b64 {
+            sec.zeroize();
+        }
+    }
+}
+
 struct ActiveCallState {
     account_id: Option<String>,
+    owner_pubkey: Option<String>,
     created_at_ms: u64,
     view: CallSessionViewDto,
     media_secret: [u8; 32],
@@ -455,11 +476,17 @@ impl CallSubsystem {
             sfu_url,
             join_token,
         };
+        let local_owner_pk = store
+            .account_nostr_signer(account_id)
+            .ok()
+            .flatten()
+            .map(|s| s.public_key().to_hex());
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         guard.insert(
             call_id,
             ActiveCallState {
                 account_id: Some(account_id.to_owned()),
+                owner_pubkey: local_owner_pk,
                 created_at_ms: now_ms(),
                 view: view.clone(),
                 media_secret: *media_secret,
@@ -603,6 +630,7 @@ impl CallSubsystem {
             call_id.to_owned(),
             ActiveCallState {
                 account_id: Some(account_id.to_owned()),
+                owner_pubkey: None,
                 created_at_ms: now_ms(),
                 view: view.clone(),
                 media_secret: *media_secret,
@@ -643,6 +671,9 @@ impl CallSubsystem {
         let next = ratchet_media_secret(&st.media_secret)?;
         let prev_epoch = st.view.key_epoch;
         let prev_secret = st.media_secret;
+        if let Some((_, ref mut old_prev)) = st.prev_media_secret {
+            old_prev.zeroize();
+        }
         st.prev_media_secret = Some((prev_epoch, prev_secret));
         st.prev_rx_max_seq = st.rx_max_seq;
         st.prev_rx_bitmap = st.rx_window_bitmap;
@@ -785,7 +816,7 @@ impl CallSubsystem {
                     .send()
                     .await
                     .map_err(|_| EngineError::RelayRejected)?;
-                if !resp.status().is_success() {
+                if !resp.status().is_success() && !matches!(resp.status().as_u16(), 404 | 410) {
                     return Err(EngineError::RelayRejected);
                 }
             } else if let Some(pid) = maybe_pid {
@@ -800,7 +831,7 @@ impl CallSubsystem {
                     .send()
                     .await
                     .map_err(|_| EngineError::RelayRejected)?;
-                if !resp.status().is_success() {
+                if !resp.status().is_success() && !matches!(resp.status().as_u16(), 404 | 410) {
                     return Err(EngineError::RelayRejected);
                 }
             }
@@ -1026,10 +1057,15 @@ impl CallSubsystem {
                     join_token: None,
                 };
                 if !already_busy {
+                    let owner_pubkey = {
+                        let trimmed = signal.sender_pubkey.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+                    };
                     guard.insert(
                         signal.call_id.clone(),
                         ActiveCallState {
                             account_id: account_id.map(str::to_owned),
+                            owner_pubkey,
                             created_at_ms: now,
                             view: view.clone(),
                             media_secret: *media_secret,
@@ -1129,6 +1165,11 @@ impl CallSubsystem {
                 if st.view.conversation_id != conv_id {
                     return Err(EngineError::InvalidRequest);
                 }
+                if let Some(ref owner_pk) = st.owner_pubkey
+                    && !signal.sender_pubkey.trim().eq_ignore_ascii_case(owner_pk)
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
                 if signal.key_epoch <= st.view.key_epoch {
                     return Err(EngineError::IdempotencyConflict);
                 }
@@ -1146,6 +1187,9 @@ impl CallSubsystem {
                 }
                 let prev_epoch = st.view.key_epoch;
                 let prev_secret = st.media_secret;
+                if let Some((_, ref mut old_prev)) = st.prev_media_secret {
+                    old_prev.zeroize();
+                }
                 st.prev_media_secret = Some((prev_epoch, prev_secret));
                 st.prev_rx_max_seq = st.rx_max_seq;
                 st.prev_rx_bitmap = st.rx_window_bitmap;
@@ -1353,6 +1397,9 @@ impl CallSubsystem {
         } else {
             let prev_epoch = st.view.key_epoch;
             let prev_secret = st.media_secret;
+            if let Some((_, ref mut old_prev)) = st.prev_media_secret {
+                old_prev.zeroize();
+            }
             st.prev_media_secret = Some((prev_epoch, prev_secret));
             st.prev_rx_max_seq = st.rx_max_seq;
             st.prev_rx_bitmap = st.rx_window_bitmap;
@@ -1434,7 +1481,20 @@ pub async fn register_device_with_auxiliary(
         &nostr_pk_hex,
         exp_secs,
     )?;
-    let label = format!("RelayChat ({})", platform.trim());
+    let clean_platform: String = platform
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(32)
+        .collect();
+    let label = format!(
+        "RelayChat ({})",
+        if clean_platform.is_empty() {
+            "client"
+        } else {
+            &clean_platform
+        }
+    );
     let s_body = serde_json::to_vec(&serde_json::json!({
         "challenge_id": challenge_id,
         "nostr_public_key": nostr_pk_hex,

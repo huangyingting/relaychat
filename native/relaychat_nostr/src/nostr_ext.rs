@@ -126,6 +126,11 @@ impl AccountNostrSigner {
                     || ev.kind != unsigned.kind
                     || ev.content != unsigned.content
                     || ev.tags != unsigned.tags
+                    || ev
+                        .created_at
+                        .as_secs()
+                        .abs_diff(unsigned.created_at.as_secs())
+                        > 600
                 {
                     return Err(EngineError::CryptoFailure);
                 }
@@ -139,7 +144,7 @@ impl AccountNostrSigner {
         recipient: PublicKey,
         mut rumor: UnsignedEvent,
     ) -> Result<Event, EngineError> {
-        let _ = rumor.id();
+        rumor.ensure_id();
         match self {
             Self::Local(keys) => GiftWrapBuilder::new(recipient, rumor)
                 .finalize(keys)
@@ -243,9 +248,13 @@ impl AccountNostrSigner {
                 (sj, Some((client_keys, bunker)))
             }
         };
+        if seal_json.len() > crate::session::MAX_EVENT_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
         let seal = Event::from_json(&seal_json).map_err(|_| EngineError::CryptoFailure)?;
         seal.verify().map_err(|_| EngineError::CryptoFailure)?;
         if seal.kind != Kind::Seal
+            || seal.created_at.as_secs() > now_secs.saturating_add(172_800)
             || seal.tags.iter().any(|t| {
                 let s = t.as_slice();
                 !(s.len() == 2
@@ -272,7 +281,10 @@ impl AccountNostrSigner {
             }
             _ => return Err(EngineError::CryptoFailure),
         };
-        let mut rumor =
+        if rumor_json.len() > crate::session::MAX_EVENT_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let rumor =
             UnsignedEvent::from_json(&rumor_json).map_err(|_| EngineError::CryptoFailure)?;
         if rumor.pubkey != seal.pubkey {
             return Err(EngineError::CryptoFailure);
@@ -307,7 +319,7 @@ impl AccountNostrSigner {
         if rumor.pubkey != self.public_key() && has_p_tag && !addressed_to_me {
             return Err(EngineError::InvalidRecipient);
         }
-        let _ = rumor.id();
+        let _ = rumor.id.ok_or(EngineError::InvalidRequest)?;
         rumor.verify_id().map_err(|_| EngineError::CryptoFailure)?;
         Ok((seal.pubkey, rumor))
     }
@@ -343,16 +355,38 @@ fn sanitize_profile_field(input: &Option<String>, max_chars: usize) -> Option<St
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn is_safe_public_avatar_url(u: &str) -> bool {
+    let Ok(parsed) = Url::parse(u) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "https" | "http")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+        && is_ssrf_blocked_ip(ip, false)
+    {
+        return false;
+    }
+    true
+}
+
 pub fn sanitize_profile_metadata(
     meta: &ProfileMetadataDto,
 ) -> Result<ProfileMetadataDto, EngineError> {
     let picture = match sanitize_profile_field(&meta.picture, 1024) {
         Some(u) => {
-            let parsed = Url::parse(&u).map_err(|_| EngineError::InvalidRequest)?;
-            if !matches!(parsed.scheme(), "https" | "http")
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-            {
+            if !is_safe_public_avatar_url(&u) {
                 return Err(EngineError::InvalidRequest);
             }
             Some(u)
@@ -393,10 +427,8 @@ pub fn parse_kind0_metadata_event(event: &Event) -> Result<ProfileMetadataDto, E
         name: sanitize_profile_field(&raw.name, 128),
         display_name: sanitize_profile_field(&raw.display_name, 128),
         about: sanitize_profile_field(&raw.about, 2048),
-        picture: sanitize_profile_field(&raw.picture, 1024).filter(|u| {
-            Url::parse(u)
-                .is_ok_and(|p| matches!(p.scheme(), "https" | "http") && p.username().is_empty())
-        }),
+        picture: sanitize_profile_field(&raw.picture, 1024)
+            .filter(|u| is_safe_public_avatar_url(u)),
         nip05: sanitize_profile_field(&raw.nip05, 256),
         lud16: sanitize_profile_field(&raw.lud16, 256),
     })
@@ -744,7 +776,9 @@ pub async fn verify_nip05_identifier(
         None => ("_", trimmed),
     };
     if local_part.is_empty()
+        || local_part.len() > 64
         || domain_part.is_empty()
+        || domain_part.len() > 253
         || domain_part.contains(['/', '?', '#', '@', '\\'])
     {
         return Err(EngineError::InvalidRequest);
@@ -789,11 +823,14 @@ pub async fn verify_nip05_identifier(
     };
 
     let port = parsed_url.port_or_known_default().unwrap_or(443);
-    let resolved_addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((bare_host.as_str(), port))
-            .await
-            .map_err(|_| EngineError::RelayRejected)?
-            .collect();
+    let resolved_addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::lookup_host((bare_host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| EngineError::RelayRejected)?
+    .map_err(|_| EngineError::RelayRejected)?
+    .collect();
     if resolved_addrs.is_empty()
         || resolved_addrs
             .iter()
@@ -877,8 +914,12 @@ pub async fn verify_nip05_identifier(
 
 /// Parses a NIP-46 `bunker://<remote-signer-pubkey>?relay=wss://...&secret=...` URI.
 pub fn parse_bunker_uri(uri: &str) -> Result<ParsedBunkerUri, EngineError> {
-    let parsed = Url::parse(uri.trim()).map_err(|_| EngineError::InvalidRequest)?;
-    if parsed.scheme() != "bunker" {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(EngineError::InvalidRequest);
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| EngineError::InvalidRequest)?;
+    if parsed.scheme() != "bunker" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(EngineError::InvalidRequest);
     }
     let host_or_path = parsed
@@ -897,13 +938,21 @@ pub fn parse_bunker_uri(uri: &str) -> Result<ParsedBunkerUri, EngineError> {
     for (k, v) in parsed.query_pairs() {
         match k.as_ref() {
             "relay" => {
-                let r = v.trim();
-                if is_valid_nostr_relay_url(r) {
-                    relays.push(r.to_owned());
+                if let Some(norm) = normalize_nostr_relay_url(v.trim())
+                    && !relays.contains(&norm)
+                {
+                    if relays.len() >= 8 {
+                        return Err(EngineError::ResourceLimit);
+                    }
+                    relays.push(norm);
                 }
             }
             "secret" if !v.trim().is_empty() => {
-                secret = Some(v.trim().to_owned());
+                let s = v.trim();
+                if s.len() > 256 || s.chars().any(char::is_control) {
+                    return Err(EngineError::InvalidRequest);
+                }
+                secret = Some(s.to_owned());
             }
             _ => {}
         }
@@ -918,6 +967,19 @@ pub fn parse_bunker_uri(uri: &str) -> Result<ParsedBunkerUri, EngineError> {
     })
 }
 
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Executes a single NIP-46 RPC call (`kind 24133`, NIP-44v2 encrypted) against a remote bunker.
 pub async fn nip46_rpc_call(
     client_keys: &Keys,
@@ -930,14 +992,21 @@ pub async fn nip46_rpc_call(
         .authenticator(SignerAuthenticator::new(client_keys.clone()))
         .build();
     for r in &bunker.relays {
+        let mut limits = RelayLimits::default();
+        limits.messages.max_size = Some(crate::session::MAX_EVENT_BYTES as u32);
+        limits.events.max_size = Some(crate::session::MAX_EVENT_BYTES as u32);
+        limits.events.max_num_tags = Some(128);
         client
             .add_relay(r.as_str())
+            .limits(limits)
+            .connect_timeout(Duration::from_secs(4))
             .and_connect()
             .await
             .map_err(|_| EngineError::InvalidRelay)?;
     }
     client.connect().and_wait(Duration::from_secs(2)).await;
 
+    let bounded_timeout_ms = timeout_ms.clamp(1000, 15_000);
     let rpc_outcome: Result<String, EngineError> = async {
         let mut notifications = client.notifications();
         let client_pk_hex = client_keys.public_key().to_hex();
@@ -971,7 +1040,7 @@ pub async fn nip46_rpc_call(
 
         let mut seen = std::collections::HashSet::with_capacity(64);
         let mut seen_order = std::collections::VecDeque::with_capacity(64);
-        tokio::time::timeout(Duration::from_millis(timeout_ms.max(1000)), async {
+        tokio::time::timeout(Duration::from_millis(bounded_timeout_ms), async {
             while let Some(notif) = notifications.next().await {
                 let maybe_ev = match notif {
                     ClientNotification::Event { event, .. } => Some(*event),
@@ -1121,6 +1190,8 @@ pub async fn spawn_nip46_bunker_daemon(
 
     let handle = tokio::spawn(async move {
         const MAX_BUNKER_SEEN: usize = 2048;
+        const MAX_AUTHORIZED_CLIENTS: usize = 64;
+        let bunker_pk_hex = user_keys.public_key().to_hex();
         let mut seen = std::collections::HashSet::with_capacity(128);
         let mut seen_order = std::collections::VecDeque::with_capacity(128);
         let mut authorized_clients: std::collections::HashSet<PublicKey> =
@@ -1137,10 +1208,17 @@ pub async fn spawn_nip46_bunker_daemon(
             let Some(ev) = maybe_ev else {
                 continue;
             };
-            if ev.kind.as_u16() != 24133 || ev.pubkey == user_keys.public_key() {
+            if ev.kind.as_u16() != 24133
+                || ev.pubkey == user_keys.public_key()
+                || ev.as_json().len() > crate::session::MAX_EVENT_BYTES
+            {
                 continue;
             }
-            if !seen.insert(ev.id) || ev.verify().is_err() {
+            let addressed_to_bunker = ev.tags.iter().any(|t| {
+                let s = t.as_slice();
+                s.len() >= 2 && s[0] == "p" && s[1] == bunker_pk_hex
+            });
+            if !addressed_to_bunker || !seen.insert(ev.id) || ev.verify().is_err() {
                 continue;
             }
             seen_order.push_back(ev.id);
@@ -1187,15 +1265,28 @@ pub async fn spawn_nip46_bunker_daemon(
                 },
                 "connect" => {
                     let secret_ok = match &expected_secret {
-                        Some(exp) => req.params.get(1).is_some_and(|got| got == exp),
+                        Some(exp) => req
+                            .params
+                            .get(1)
+                            .is_some_and(|got| constant_time_str_eq(got, exp)),
                         None => true,
                     };
                     if secret_ok {
-                        authorized_clients.insert(ev.pubkey);
-                        Nip46RpcResponse {
-                            id: req.id,
-                            result: Some("ack".into()),
-                            error: None,
+                        if !authorized_clients.contains(&ev.pubkey)
+                            && authorized_clients.len() >= MAX_AUTHORIZED_CLIENTS
+                        {
+                            Nip46RpcResponse {
+                                id: req.id,
+                                result: None,
+                                error: Some("client_limit_reached".into()),
+                            }
+                        } else {
+                            authorized_clients.insert(ev.pubkey);
+                            Nip46RpcResponse {
+                                id: req.id,
+                                result: Some("ack".into()),
+                                error: None,
+                            }
                         }
                     } else {
                         Nip46RpcResponse {

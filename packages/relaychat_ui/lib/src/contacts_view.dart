@@ -330,6 +330,8 @@ class _ContactsViewState extends State<ContactsView> {
                                   tooltip: '发起端到端加密聊天',
                                   icon: const Icon(Icons.chat_bubble_outline),
                                   onPressed: () async {
+                                    final targetAccountId =
+                                        ctrl.activeAccount?.accountId;
                                     final isMesh = p.plane == 'relaymesh';
                                     final conv = await ctrl.createConversation(
                                       plane: isMesh ? 'relaymesh' : 'nostr',
@@ -338,7 +340,10 @@ class _ContactsViewState extends State<ContactsView> {
                                       title: p.displayName,
                                       invitees: [p.externalId],
                                     );
-                                    if (mounted && conv != null) {
+                                    if (mounted &&
+                                        conv != null &&
+                                        ctrl.activeAccount?.accountId ==
+                                            targetAccountId) {
                                       widget.onJumpToChats();
                                     }
                                   },

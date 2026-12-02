@@ -77,6 +77,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
                 override fun onCancel(arguments: Any?) {
                     plugin.callEventSink = null
+                    RelayChatConnectionService.eventListener = null
                 }
             })
             return plugin
@@ -99,12 +100,17 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     result.error("io_error", "Unable to create no-backup vault directory", null)
                     return
                 }
+                if (Files.isSymbolicLink(dir.toPath()) || !dir.isDirectory) {
+                    result.error("io_error", "Vault path must be a regular directory", null)
+                    return
+                }
                 dir.setReadable(false, false)
                 dir.setReadable(true, true)
                 dir.setWritable(false, false)
                 dir.setWritable(true, true)
                 dir.setExecutable(false, false)
                 dir.setExecutable(true, true)
+                runCatching { File(dir, ".nomedia").createNewFile() }
                 result.success(dir.absolutePath)
             }
             "pickFile" -> {
@@ -208,17 +214,24 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val totalBytes = (sampleRate * 2 * durationMs) / 1000
                 val out = ByteArrayOutputStream(totalBytes)
                 val chunk = ByteArray(minBuf)
-                recorder.startRecording()
-                while (out.size() < totalBytes) {
-                    val remaining = totalBytes - out.size()
-                    val read = recorder.read(chunk, 0, minOf(chunk.size, remaining))
-                    if (read <= 0) break
-                    out.write(chunk, 0, read)
-                }
-                recorder.stop()
-                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                activity.runOnUiThread {
-                    result.success(mapOf("pcm_base64" to b64, "duration_ms" to durationMs))
+                var rawPcm: ByteArray? = null
+                try {
+                    recorder.startRecording()
+                    while (out.size() < totalBytes) {
+                        val remaining = totalBytes - out.size()
+                        val read = recorder.read(chunk, 0, minOf(chunk.size, remaining))
+                        if (read <= 0) break
+                        out.write(chunk, 0, read)
+                    }
+                    recorder.stop()
+                    rawPcm = out.toByteArray()
+                    val b64 = Base64.encodeToString(rawPcm, Base64.NO_WRAP)
+                    activity.runOnUiThread {
+                        result.success(mapOf("pcm_base64" to b64, "duration_ms" to durationMs))
+                    }
+                } finally {
+                    chunk.fill(0)
+                    rawPcm?.fill(0)
                 }
             } catch (e: Exception) {
                 activity.runOnUiThread {
@@ -325,8 +338,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
         val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         when (call.method) {
             "reportIncomingCall" -> {
-                val callId = call.argument<String>("call_id") ?: "call"
-                val caller = call.argument<String>("caller_pubkey") ?: "peer"
+                val rawCallId = call.argument<String>("call_id")?.trim()
+                val callId = rawCallId?.filter { !it.isISOControl() }?.take(128)?.ifEmpty { "call" } ?: "call"
+                val rawCaller = call.argument<String>("caller_pubkey")?.trim()
+                val caller = rawCaller?.filter { !it.isISOControl() }?.take(128)?.ifEmpty { "peer" } ?: "peer"
                 val video = call.argument<Boolean>("video") ?: false
                 reportTelecomOrNotification(callId, caller, video, nm)
                 result.success(true)
@@ -408,7 +423,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val cb = pendingScanResult ?: return false
                 pendingScanResult = null
                 val contents = if (resultCode == Activity.RESULT_OK) {
-                    data?.getStringExtra("SCAN_RESULT")?.take(4096)
+                    data?.getStringExtra("SCAN_RESULT")
+                        ?.takeIf { !it.contains('\u0000') }
+                        ?.filter { !it.isISOControl() || it == '\n' }
+                        ?.take(4096)
                 } else null
                 cb.success(contents)
                 return true
@@ -456,22 +474,32 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 .ifEmpty { "picked_${System.currentTimeMillis()}.bin" }
             val outFile = File(activity.cacheDir, "relaychat_pick_${System.currentTimeMillis()}_$safeName")
             var totalBytes = 0L
-            activity.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(outFile).use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        totalBytes += read
-                        if (totalBytes > MAX_PICKED_FILE_BYTES) {
-                            output.close()
-                            outFile.delete()
-                            return null
+            val buf = ByteArray(16 * 1024)
+            try {
+                activity.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            totalBytes += read
+                            if (totalBytes > MAX_PICKED_FILE_BYTES) {
+                                output.close()
+                                outFile.delete()
+                                return null
+                            }
+                            output.write(buf, 0, read)
                         }
-                        output.write(buf, 0, read)
                     }
+                } ?: run {
+                    outFile.delete()
+                    return null
                 }
-            } ?: return null
+            } catch (e: Exception) {
+                outFile.delete()
+                throw e
+            } finally {
+                buf.fill(0)
+            }
             if (totalBytes <= 0L) {
                 outFile.delete()
                 return null

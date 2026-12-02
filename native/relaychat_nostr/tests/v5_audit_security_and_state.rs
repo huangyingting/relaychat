@@ -615,7 +615,11 @@ async fn v5_call_signal_isolation_rekey_replay_and_mls_removal_auto_kick() {
     assert_eq!(ratcheted.key_epoch, 2);
     let rekey_sig = alice_engine
         .calls
-        .build_call_signal(&alice_call.call_id, "rekey", "aa")
+        .build_call_signal(
+            &alice_call.call_id,
+            "rekey",
+            alice.nostr_public_key.as_deref().unwrap(),
+        )
         .unwrap();
     assert!(
         rekey_sig.invitation_capability.is_some(),

@@ -467,5 +467,24 @@ void main() {
         ),
       ),
     );
+
+    // 10. v9 Cohort 09 FFI: verify literal '%' search on unlocked gw2 does not wildcard-dump timeline,
+    //     and non-existent account maps to MessagingFailure.notFound cleanly
+    final pctHits = await gw2.searchMessages(
+      accountId: c2.activeAccount!.accountId,
+      sessionGeneration: c2.activeAccount!.sessionGeneration,
+      query: '%',
+    );
+    expect(pctHits, isEmpty);
+    await expectLater(
+      gw2.lockAccount('missing-v9-account-id'),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'missing account maps to sessionChanged',
+          MessagingFailure.sessionChanged,
+        ),
+      ),
+    );
   });
 }

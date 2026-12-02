@@ -48,6 +48,8 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:directBootAware="false"
+            android:resizeableActivity="true"
             android:launchMode="singleTop"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
@@ -59,6 +61,7 @@
         </activity>
         <service
             android:name=".RelayChatConnectionService"
+            android:directBootAware="false"
             android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE"
             android:exported="true">
             <intent-filter>

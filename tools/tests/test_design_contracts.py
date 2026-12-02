@@ -117,6 +117,19 @@ class ClientSchemaTest(unittest.TestCase):
             self.db.execute(sql, ("noise",))
         self.db.execute(sql, ("nip59_seal",))
 
+    def test_v9_message_timestamp_and_expiry_bounds(self):
+        sql = (
+            "INSERT INTO messages(account_id,message_id,plane,conversation_id,"
+            "sender_external_id,kind,body_cipher,content_state,created_at_ms,"
+            "received_at_ms,delivery_state,expires_at_ms) "
+            "VALUES ('a',?,'nostr','na','sender','text',?,'available',?,2,'accepted',?)"
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(sql, ("neg-ts", b"x" * 16, -1, None))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(sql, ("bad-exp", b"x" * 16, 100, 100))
+        self.db.execute(sql, ("ok-exp", b"x" * 16, 100, 101))
+
 
 class DesignContractTest(unittest.TestCase):
     def test_design_package_is_consistent(self):
