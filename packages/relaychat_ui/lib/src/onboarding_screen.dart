@@ -223,67 +223,156 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     ),
                   ),
                   const SizedBox(height: 28),
-                  Container(
-                    padding: const EdgeInsets.all(22),
-                    decoration: BoxDecoration(
-                      color: WeChatColors.cellBg,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (_showLoginMethods ||
-                            _mode != _OnboardingMode.createNostr) ...[
-                          Wrap(
-                            key: const Key('onboarding-mode-selector'),
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              for (final (m, label, icon) in modeOptions)
-                                ChoiceChip(
-                                  selected: _mode == m,
-                                  avatar: Icon(icon, size: 16),
-                                  label: Text(label),
-                                  onSelected: (_) {
-                                    if (m != _mode) {
-                                      _clearSensitiveFields();
-                                      setState(() => _mode = m);
-                                    }
-                                  },
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 18),
-                        ],
-                        if (ctrl.errorMessage != null)
-                          Container(
-                            margin: const EdgeInsets.only(bottom: 14),
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFFFF1F0),
-                              borderRadius: BorderRadius.circular(6),
+                  Material(
+                    color: WeChatColors.cellBg,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(22),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_showLoginMethods ||
+                              _mode != _OnboardingMode.createNostr) ...[
+                            Wrap(
+                              key: const Key('onboarding-mode-selector'),
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                for (final (m, label, icon) in modeOptions)
+                                  ChoiceChip(
+                                    selected: _mode == m,
+                                    avatar: Icon(icon, size: 16),
+                                    label: Text(label),
+                                    onSelected: (_) {
+                                      if (m != _mode) {
+                                        _clearSensitiveFields();
+                                        setState(() => _mode = m);
+                                      }
+                                    },
+                                  ),
+                              ],
                             ),
-                            child: Text(
-                              ctrl.errorMessage!,
-                              style: const TextStyle(
-                                color: WeChatColors.unreadRed,
-                                fontSize: 13,
+                            const SizedBox(height: 18),
+                          ],
+                          if (ctrl.errorMessage != null)
+                            Container(
+                              margin: const EdgeInsets.only(bottom: 14),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFFF1F0),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                ctrl.errorMessage!,
+                                style: const TextStyle(
+                                  color: WeChatColors.unreadRed,
+                                  fontSize: 13,
+                                ),
                               ),
                             ),
-                          ),
-                        if (_mode != _OnboardingMode.restoreBackup &&
-                            _mode != _OnboardingMode.pairDevice) ...[
-                          TextField(
-                            key: const Key('onboarding-display-name'),
-                            controller: _nameCtrl,
-                            decoration: const InputDecoration(
-                              labelText: '你的昵称',
-                              hintText: '例如：陈明 / Alice',
-                              prefixIcon: Icon(Icons.person_outline, size: 20),
+                          if (_mode != _OnboardingMode.restoreBackup &&
+                              _mode != _OnboardingMode.pairDevice) ...[
+                            ValueListenableBuilder<TextEditingValue>(
+                              valueListenable: _nameCtrl,
+                              builder: (context, val, _) {
+                                final previewName = val.text.trim().isEmpty
+                                    ? '微'
+                                    : val.text.trim();
+                                return Column(
+                                  children: [
+                                    Center(
+                                      child: Stack(
+                                        clipBehavior: Clip.none,
+                                        children: [
+                                          WeChatAvatar(
+                                            label: previewName,
+                                            seed: previewName,
+                                            size: 64,
+                                          ),
+                                          Positioned(
+                                            right: -4,
+                                            bottom: -4,
+                                            child: Container(
+                                              padding: const EdgeInsets.all(4),
+                                              decoration: BoxDecoration(
+                                                color: WeChatColors.chromeBg,
+                                                shape: BoxShape.circle,
+                                                border: Border.all(
+                                                  color: WeChatColors.divider,
+                                                ),
+                                              ),
+                                              child: const Icon(
+                                                Icons.camera_alt_outlined,
+                                                size: 13,
+                                                color:
+                                                    WeChatColors.textSecondary,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(height: 18),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 4,
+                                      ),
+                                      decoration: const BoxDecoration(
+                                        border: Border(
+                                          top: BorderSide(
+                                            color: WeChatColors.divider,
+                                            width: 0.6,
+                                          ),
+                                          bottom: BorderSide(
+                                            color: WeChatColors.divider,
+                                            width: 0.6,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          const SizedBox(
+                                            width: 68,
+                                            child: Text(
+                                              '昵称',
+                                              style: TextStyle(
+                                                fontSize: 16,
+                                                color: WeChatColors.textPrimary,
+                                              ),
+                                            ),
+                                          ),
+                                          Expanded(
+                                            child: TextField(
+                                              key: const Key(
+                                                'onboarding-display-name',
+                                              ),
+                                              controller: _nameCtrl,
+                                              style: const TextStyle(
+                                                fontSize: 16,
+                                              ),
+                                              decoration: const InputDecoration(
+                                                hintText: '例如：陈明 / Alice',
+                                                filled: false,
+                                                border: InputBorder.none,
+                                                enabledBorder: InputBorder.none,
+                                                focusedBorder: InputBorder.none,
+                                                isDense: true,
+                                                contentPadding:
+                                                    EdgeInsets.symmetric(
+                                                      vertical: 10,
+                                                    ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
                             ),
-                          ),
-                          const SizedBox(height: 16),
-                        ],
+                            const SizedBox(height: 20),
+                          ],
                         if (_mode == _OnboardingMode.nip46Bunker) ...[
                           TextField(
                             key: const Key('onboarding-bunker-uri'),
@@ -469,6 +558,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       ],
                     ),
                   ),
+                ),
                   const SizedBox(height: 16),
                   Wrap(
                     alignment: WrapAlignment.center,

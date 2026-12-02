@@ -311,24 +311,47 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
       (3, Icons.person_outline_rounded, Icons.person_rounded, '我', 0, false),
     ];
 
-    return Container(
-      width: 68,
+    return Material(
       color: WeChatColors.desktopRailBg,
-      padding: const EdgeInsets.symmetric(vertical: 16),
-      child: Column(
-        children: [
-          GestureDetector(
-            onTap: () => setState(() => _tabIndex = 3),
-            child: Tooltip(
-              message: acct.title,
-              child: WeChatAvatar(
-                label: acct.title,
-                seed: acct.accountId,
-                size: 38,
+      child: SizedBox(
+        width: 68,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          child: Column(
+            children: [
+              GestureDetector(
+                onTap: () => setState(() => _tabIndex = 3),
+                child: Tooltip(
+                  message: '${acct.title} · 在线',
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      WeChatAvatar(
+                        label: acct.title,
+                        seed: acct.accountId,
+                        size: 38,
+                      ),
+                      Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: Container(
+                          width: 11,
+                          height: 11,
+                          decoration: BoxDecoration(
+                            color: WeChatColors.brandGreen,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: WeChatColors.desktopRailBg,
+                              width: 2,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
-          const SizedBox(height: 22),
+              const SizedBox(height: 22),
           for (final (idx, icon, activeIcon, label, unread, dot) in items)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),
@@ -428,7 +451,9 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               color: WeChatColors.desktopRailIcon,
             ),
           ),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }

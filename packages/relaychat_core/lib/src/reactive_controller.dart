@@ -1820,6 +1820,20 @@ class RelayChatController {
       accountId: acct.accountId,
       sessionGeneration: acct.sessionGeneration,
     );
+    for (final c in allConvs) {
+      if (c.kind == 'group' && !_members.containsKey(c.conversationId)) {
+        try {
+          final groupMembers = await gateway.listMembers(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            conversationId: c.conversationId,
+          );
+          if (_isCurrentSession(acct)) {
+            _members[c.conversationId] = groupMembers;
+          }
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> _loadConversationDetails(

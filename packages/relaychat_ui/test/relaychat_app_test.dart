@@ -1774,6 +1774,109 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'WeChat Phase 2 UI polish: Emoji picker, + media tray, group mosaic avatar, desktop 2-column Contacts business card + A-Z bar, and Me status pill',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final gw = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gw));
+      await tester.pumpAndSettle();
+
+      // 1. Register account with live avatar preview + borderless nickname row
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        '陈明',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // 2. Create a Marmot group with >= 2 members -> renders WeChatGroupMosaicAvatar
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('发起群聊（多人安全群）').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('new-conv-title')), '周末徒步群');
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        '${'a' * 64},${'b' * 64}',
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(WeChatGroupMosaicAvatar), findsOneWidget);
+
+      // Open 群聊信息 -> verify inline '+' invite grid tile is rendered
+      await tester.tap(find.byKey(const Key('mls-inspector-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('group-grid-invite-tile')), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+
+      // 3. Composer Emoji panel & '+' Multimedia tray
+      await tester.tap(find.byKey(const Key('toggle-emoji-panel-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer-emoji-panel')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('emoji-item-🎉')));
+      await tester.pumpAndSettle();
+
+      // Opening '+' tray automatically closes Emoji panel
+      await tester.tap(find.byKey(const Key('toggle-plus-panel-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer-emoji-panel')), findsNothing);
+      expect(find.byKey(const Key('composer-plus-panel')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('plus-action-ttl')));
+      await tester.pumpAndSettle();
+
+      // Send the inserted emoji message -> renders inside WeChatBubbleContainer
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byType(WeChatBubbleContainer), findsWidgets);
+
+      // 4. Desktop 2-column Contacts split view + A-Z index bar + Personal Business Card
+      await tester.tap(find.byKey(const Key('nav-tab-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open-add-contact-btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('contact-external-id')),
+        'c' * 64,
+      );
+      await tester.enterText(
+        find.byKey(const Key('contact-alias')),
+        '张伟',
+      );
+      await tester.tap(find.byKey(const Key('contact-save-btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('contacts-az-index-bar')), findsOneWidget);
+      // Right detail pane starts as placeholder until contact row is clicked
+      expect(find.text('选择左侧联系人查看名片'), findsOneWidget);
+      await tester.tap(find.text('张伟'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('contact-card-send-msg-btn')), findsOneWidget);
+
+      // 5. Me tab: friendly wx_ ID (no raw npub1 prefix) + interactive '+ 状态' pill
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('npub1'), findsNothing);
+      expect(find.textContaining('微联号：wx_'), findsOneWidget);
+      expect(find.text('+ 状态'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('me-status-pill')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('💻 工作中').last);
+      await tester.pumpAndSettle();
+      expect(find.text('💻 工作中'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

@@ -53,10 +53,11 @@ The **Chats (`消息`)** workspace uses authentic WeChat visual cues: a dark-cha
 
 ### Everyday Messaging Features
 
-- **Voice Messages (`🎤`)**: Tap the microphone button to send a voice note with an interactive waveform and duration label.
-- **Photos & Files (`+`)**: Tap `+` beside the input box to send encrypted PDFs, images, or documents; recipients tap **Download (`下载`)** inside the clean file card.
-- **Quote, React & Recall (`···`)**: Tap `···` on any bubble to **Quote (`引用`)**, **React (`👍` / `🔥`)**, **Edit**, **Forward**, or **Recall** a message.
-- **Auto-Delete Timer (`⏱`)**: Set messages to self-destruct automatically after 30 seconds, 5 minutes, 1 hour, or 24 hours.
+- **Composite 4/9-Grid Group Avatars & Beaked Bubbles**: Group chats automatically synthesize WeChat's signature 4/9-grid mosaic avatar, paired with side-beaked white/`#95EC69` speech bubbles and centered 5-minute interval timestamps.
+- **Emoji Picker (`😊`) & Expandable `+` Action Tray**: Tap `😊` for quick emoji input, or tap `+` to expand the classic bottom action grid (**Album/Files · Voice Note · Audio Call · Video Call · Auto-Delete Timer · Group Info**).
+- **Proportional Voice Bars (`🎤`)**: Send voice notes rendered as sleek single-row proportional-width bars with animated waveforms.
+- **Standalone File Cards**: PDFs, documents, spreadsheets, and archives render as crisp white WeChat file cards with color-coded type badges and one-tap **Download (`下载`)**.
+- **Quote, React & Recall (`···`)**: Tap `···` beside any bubble to **Quote (`引用`)**, **React (`👍` / `🔥`)**, **Edit**, **Forward**, or **Recall** a message.
 
 ---
 
@@ -104,8 +105,8 @@ Open **Contacts (`通讯录`)** to manage friends and start conversations in one
 
 ![WeChat-Style Contacts List and Device-Change Safety Prompt](screenshots/06-contacts-trust-quarantine.png)
 
-- **Add Friend (`添加朋友`)**: Enter a friend's ID or scan their QR card.
-- **Lookup by Verified Handle (`按账号查找`)**: Look up friends by human-readable `name@domain.com` addresses.
+- **A–Z Directory, Quick-Index Gutter & Personal Business Card**: Friends are grouped alphabetically (`A–Z #`) with a right-hand quick-jump index bar; on desktop, selecting any contact displays their WeChat-style **Personal Business Card** with one-click **Message (`发消息`)** and **Voice Call (`语音通话`)** actions.
+- **New Friends & Handle Lookup**: Add friends by short `wx_...` ID, face-to-face QR scan, or human-readable `name@domain.com` addresses.
 - **Cloud Contact Sync (`云端通讯录同步`)**: Back up or restore your contact list with one click.
 - **Device-Change Safety Reminder**: If a previously verified friend switches to an unrecognized device key, RelayChat displays a clear yellow safety card at the top and pauses messages to them until you tap **Confirm It's Them (`确认是本人`)**.
 
@@ -117,7 +118,7 @@ Open **Me (`我`)** to view your profile card and manage security, devices, and 
 
 ![WeChat-Style Me Tab Profile Card and Clean Cell Groups](screenshots/07-settings-relays-devices-backup.png)
 
-- **Profile Header**: Shows your avatar, nickname, and copyable ID (`微联号`), plus quick profile editing.
+- **Profile Header & Status Pill**: Shows your avatar, nickname, friendly `wx_...` ID, and an interactive WeChat 8.0-style status pill (`🟢 在线`, `💻 工作中`, `☕ 休息一下`, `🏕 户外无网`).
 - **Account & Lock Security (`账号与锁屏安全`)**: Set a screen-lock PIN and enable screenshot/app-switcher privacy protection.
 - **Logged-in Devices (`登录设备管理`)**: Generate a QR code to sign in on your tablet or desktop, or sign out old devices remotely.
 - **Chat & Account Backup (`聊天与账号备份`)**: Export a password-protected backup code before switching phones.

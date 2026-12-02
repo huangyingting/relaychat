@@ -45,6 +45,7 @@ class _SettingsViewState extends State<SettingsView> {
   bool _showDevicesSection = false;
   bool _showBackupSection = false;
   bool _showAdvancedNetwork = false;
+  String? _userStatus;
   String? _loadedForAccountId;
 
   @override
@@ -200,6 +201,63 @@ class _SettingsViewState extends State<SettingsView> {
                                     ),
                                   ),
                                 ],
+                              ),
+                              const SizedBox(height: 8),
+                              PopupMenuButton<String>(
+                                key: const Key('me-status-pill'),
+                                tooltip: '设置我的状态',
+                                onSelected: (val) => setState(
+                                  () => _userStatus = val == '_clear' ? null : val,
+                                ),
+                                itemBuilder: (_) => [
+                                  const PopupMenuItem(
+                                    value: '🟢 在线',
+                                    child: Text('🟢 在线'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: '💻 工作中',
+                                    child: Text('💻 工作中'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: '☕ 休息一下',
+                                    child: Text('☕ 休息一下'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: '🏕 户外无网',
+                                    child: Text('🏕 户外无网'),
+                                  ),
+                                  if (_userStatus != null)
+                                    const PopupMenuItem(
+                                      value: '_clear',
+                                      child: Text('清除状态'),
+                                    ),
+                                ],
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: _userStatus != null
+                                        ? const Color(0xFFE6F8EE)
+                                        : Colors.white,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: _userStatus != null
+                                          ? const Color(0xFF95EC69)
+                                          : WeChatColors.divider,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    _userStatus ?? '+ 状态',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: _userStatus != null
+                                          ? WeChatColors.brandGreenDark
+                                          : WeChatColors.textSecondary,
+                                    ),
+                                  ),
+                                ),
                               ),
                             ],
                           ),

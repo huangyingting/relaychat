@@ -161,86 +161,125 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     ),
                   ),
                   const SizedBox(height: 24),
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: WeChatColors.cellBg,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (ctrl.accounts.length > 1) ...[
-                          Wrap(
-                            alignment: WrapAlignment.center,
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (final item in ctrl.accounts)
-                                ChoiceChip(
-                                  selected: item.accountId == acct?.accountId,
-                                  label: Text(item.title),
-                                  onSelected: (_) =>
-                                      ctrl.switchAccount(item.accountId),
+                  Material(
+                    color: WeChatColors.cellBg,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (ctrl.accounts.length > 1) ...[
+                            Wrap(
+                              alignment: WrapAlignment.center,
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final item in ctrl.accounts)
+                                  ChoiceChip(
+                                    selected: item.accountId == acct?.accountId,
+                                    label: Text(item.title),
+                                    onSelected: (_) =>
+                                        ctrl.switchAccount(item.accountId),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                          ],
+                          if (cooldownSec > 0)
+                            Padding(
+                              key: const Key('pin-cooldown-banner'),
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: Text(
+                                '密码多次输入有误，请等待 ${cooldownSec}s 后再试',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: WeChatColors.unreadRed,
+                                  fontSize: 13,
                                 ),
-                            ],
+                              ),
+                            )
+                          else if (ctrl.errorMessage != null)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: Text(
+                                ctrl.errorMessage!,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: WeChatColors.unreadRed,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            decoration: const BoxDecoration(
+                              border: Border(
+                                top: BorderSide(
+                                  color: WeChatColors.divider,
+                                  width: 0.6,
+                                ),
+                                bottom: BorderSide(
+                                  color: WeChatColors.divider,
+                                  width: 0.6,
+                                ),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const SizedBox(
+                                  width: 68,
+                                  child: Text(
+                                    '密码',
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      color: WeChatColors.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: TextField(
+                                    key: const Key('pin-unlock-input'),
+                                    controller: _pinCtrl,
+                                    enabled: cooldownSec == 0 && !ctrl.busy,
+                                    obscureText: true,
+                                    enableSuggestions: false,
+                                    autocorrect: false,
+                                    onSubmitted: (_) => _unlockWithPin(),
+                                    style: const TextStyle(fontSize: 16),
+                                    decoration: const InputDecoration(
+                                      hintText: '填写锁屏密码',
+                                      filled: false,
+                                      border: InputBorder.none,
+                                      enabledBorder: InputBorder.none,
+                                      focusedBorder: InputBorder.none,
+                                      isDense: true,
+                                      contentPadding: EdgeInsets.symmetric(
+                                        vertical: 10,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                          const SizedBox(height: 14),
+                          const SizedBox(height: 18),
+                          SizedBox(
+                            height: 44,
+                            child: FilledButton(
+                              key: const Key('pin-unlock-btn'),
+                              onPressed: ctrl.busy || cooldownSec > 0
+                                  ? null
+                                  : _unlockWithPin,
+                              child: Text(
+                                cooldownSec > 0
+                                    ? '请稍候 (${cooldownSec}s)'
+                                    : '进入微联',
+                              ),
+                            ),
+                          ),
                         ],
-                        if (cooldownSec > 0)
-                          Padding(
-                            key: const Key('pin-cooldown-banner'),
-                            padding: const EdgeInsets.only(bottom: 12),
-                            child: Text(
-                              '密码多次输入有误，请等待 ${cooldownSec}s 后再试',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: WeChatColors.unreadRed,
-                                fontSize: 13,
-                              ),
-                            ),
-                          )
-                        else if (ctrl.errorMessage != null)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 12),
-                            child: Text(
-                              ctrl.errorMessage!,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: WeChatColors.unreadRed,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
-                        TextField(
-                          key: const Key('pin-unlock-input'),
-                          controller: _pinCtrl,
-                          enabled: cooldownSec == 0 && !ctrl.busy,
-                          obscureText: true,
-                          enableSuggestions: false,
-                          autocorrect: false,
-                          onSubmitted: (_) => _unlockWithPin(),
-                          decoration: const InputDecoration(
-                            labelText: '锁屏密码',
-                            prefixIcon: Icon(Icons.lock_outline, size: 20),
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        SizedBox(
-                          height: 44,
-                          child: FilledButton(
-                            key: const Key('pin-unlock-btn'),
-                            onPressed: ctrl.busy || cooldownSec > 0
-                                ? null
-                                : _unlockWithPin,
-                            child: Text(
-                              cooldownSec > 0
-                                  ? '请稍候 (${cooldownSec}s)'
-                                  : '进入微联',
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                   const SizedBox(height: 16),
