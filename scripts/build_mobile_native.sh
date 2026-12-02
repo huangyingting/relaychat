@@ -133,12 +133,13 @@ if [[ "$BUILD_IOS" -eq 1 ]]; then
   echo "[RelayChat] Building iOS static libraries (aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios)..."
   (
     cd "$CRATE_DIR"
+    export IPHONEOS_DEPLOYMENT_TARGET="15.0"
     if command -v rustup >/dev/null 2>&1; then
       rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
     fi
-    cargo build --release --lib --locked --target aarch64-apple-ios
-    cargo build --release --lib --locked --target aarch64-apple-ios-sim
-    cargo build --release --lib --locked --target x86_64-apple-ios
+    cargo rustc --release --lib --locked --target aarch64-apple-ios --crate-type staticlib
+    cargo rustc --release --lib --locked --target aarch64-apple-ios-sim --crate-type staticlib
+    cargo rustc --release --lib --locked --target x86_64-apple-ios --crate-type staticlib
     lipo -create \
       "target/aarch64-apple-ios-sim/release/librelaychat_nostr.a" \
       "target/x86_64-apple-ios/release/librelaychat_nostr.a" \

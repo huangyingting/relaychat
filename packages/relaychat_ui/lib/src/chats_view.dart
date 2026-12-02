@@ -2254,8 +2254,9 @@ class _ChatsViewState extends State<ChatsView> {
                                     ),
                                     onPressed: () => setState(() {
                                       _showEmojiPanel = !_showEmojiPanel;
-                                      if (_showEmojiPanel)
+                                      if (_showEmojiPanel) {
                                         _showPlusPanel = false;
+                                      }
                                     }),
                                   ),
                                   if (ctrl.disappearingTtlMs != null)
@@ -2293,8 +2294,9 @@ class _ChatsViewState extends State<ChatsView> {
                                       ),
                                       onPressed: () => setState(() {
                                         _showPlusPanel = !_showPlusPanel;
-                                        if (_showPlusPanel)
+                                        if (_showPlusPanel) {
                                           _showEmojiPanel = false;
+                                        }
                                       }),
                                     ),
                                   if (!showBack ||
