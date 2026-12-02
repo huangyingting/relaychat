@@ -81,7 +81,7 @@ runs:
     # with a key that is stable across runs, and a restore-keys prefix so a
     # changed pubspec still starts from the last cache rather than nothing.
     - name: Cache pub dependencies
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/.pub-cache
         key: pub-v2-${{ runner.os }}-${{ inputs.flutter-version }}-${{ hashFiles('**/pubspec.yaml') }}

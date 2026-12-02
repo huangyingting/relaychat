@@ -13,8 +13,8 @@ jobs:
   relaychat-full-stack:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: 'stable'
           cache-dependency-path: services/relaychatd/go.mod
@@ -79,7 +79,7 @@ jobs:
           flutter build linux --release
           test -x build/linux/x64/release/bundle/relaychat
           test -f build/linux/x64/release/bundle/lib/librelaychat_nostr.so
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: relaychat-linux-x64-ci
           path: apps/relaychat/build/linux/x64/release/bundle

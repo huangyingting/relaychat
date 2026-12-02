@@ -21,6 +21,10 @@ on:
         description: Optional version tag override (e.g. v0.2.0; defaults to apps/relaychat/pubspec.yaml)
         type: string
         default: ''
+      publish_release:
+        description: Publish or update a GitHub Release with the built assets
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,7 +41,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       is_tag: ${{ steps.ver.outputs.is_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: ver
         name: Resolve and validate release version
         shell: bash
@@ -69,8 +73,8 @@ jobs:
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -118,7 +122,7 @@ jobs:
 
           # Verify Rust native library is packaged in the APK
           unzip -l "dist/relaychat-${VERSION}-android-universal.apk" | grep -q "lib/arm64-v8a/librelaychat_nostr.so"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: apps/relaychat/dist/*
@@ -130,7 +134,7 @@ jobs:
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
@@ -156,7 +160,7 @@ jobs:
           cp -a build/linux/x64/release/bundle/. "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "dist/${STAGE}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: apps/relaychat/dist/*.tar.gz
@@ -168,7 +172,7 @@ jobs:
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
@@ -197,7 +201,7 @@ jobs:
           Copy-Item -Recurse -Force "$releaseDir/*" "dist/$stage/"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip" -Force
           Remove-Item -Recurse -Force "dist/$stage"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: apps/relaychat/dist/*.zip
@@ -209,7 +213,7 @@ jobs:
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
@@ -236,7 +240,7 @@ jobs:
           VERSION="${{ needs.meta.outputs.version }}"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "dist/relaychat-${VERSION}-macos-arm64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: apps/relaychat/dist/*.zip
@@ -248,7 +252,7 @@ jobs:
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
@@ -275,7 +279,7 @@ jobs:
           cp -R build/ios/iphoneos/Runner.app dist/Payload/RelayChat.app
           (cd dist && zip -qry "relaychat-${VERSION}-ios-arm64-unsigned.ipa" Payload)
           rm -rf dist/Payload
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-ios
           path: apps/relaychat/dist/*.ipa
@@ -289,9 +293,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Download built platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-dist
           pattern: release-*
@@ -303,13 +307,13 @@ jobs:
           sha256sum relaychat-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload combined release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: relaychat-${{ needs.meta.outputs.version }}-release-bundle
           path: release-dist/*
           if-no-files-found: error
-      - name: Publish GitHub Release on v* tag
-        if: needs.meta.outputs.is_tag == 'true'
+      - name: Publish GitHub Release on v* tag or explicit dispatch
+        if: needs.meta.outputs.is_tag == 'true' || inputs.publish_release == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.meta.outputs.version }}
