@@ -30,29 +30,13 @@ abstract final class WeChatColors {
   static const Color indigoAccent = Color(0xFF6366F1);
 
   static const List<BoxShadow> cardShadow = <BoxShadow>[
-    BoxShadow(
-      color: Color(0x0A0F172A),
-      blurRadius: 16,
-      offset: Offset(0, 4),
-    ),
-    BoxShadow(
-      color: Color(0x050F172A),
-      blurRadius: 3,
-      offset: Offset(0, 1),
-    ),
+    BoxShadow(color: Color(0x0A0F172A), blurRadius: 16, offset: Offset(0, 4)),
+    BoxShadow(color: Color(0x050F172A), blurRadius: 3, offset: Offset(0, 1)),
   ];
 
   static const List<BoxShadow> elevatedShadow = <BoxShadow>[
-    BoxShadow(
-      color: Color(0x140F172A),
-      blurRadius: 32,
-      offset: Offset(0, 12),
-    ),
-    BoxShadow(
-      color: Color(0x080F172A),
-      blurRadius: 6,
-      offset: Offset(0, 2),
-    ),
+    BoxShadow(color: Color(0x140F172A), blurRadius: 32, offset: Offset(0, 12)),
+    BoxShadow(color: Color(0x080F172A), blurRadius: 6, offset: Offset(0, 2)),
   ];
 
   static const List<Color> avatarPalette = <Color>[
@@ -122,24 +106,25 @@ abstract final class WeChatLayout {
 
 /// Builds the WeChat-inspired Material theme with CJK/Emoji font fallback.
 ThemeData buildWeChatTheme({required List<String> fontFallback}) {
-  final scheme = ColorScheme.fromSeed(
-    seedColor: WeChatColors.brandGreen,
-    brightness: Brightness.light,
-  ).copyWith(
-    primary: WeChatColors.brandGreen,
-    onPrimary: Colors.white,
-    primaryContainer: WeChatColors.outgoingBubble,
-    onPrimaryContainer: WeChatColors.textPrimary,
-    secondary: WeChatColors.linkBlue,
-    surface: WeChatColors.cellBg,
-    onSurface: WeChatColors.textPrimary,
-    surfaceContainerLowest: WeChatColors.cellBg,
-    surfaceContainerLow: WeChatColors.chromeBg,
-    surfaceContainer: WeChatColors.canvasBg,
-    surfaceContainerHigh: WeChatColors.cellBg,
-    outlineVariant: WeChatColors.divider,
-    error: WeChatColors.unreadRed,
-  );
+  final scheme =
+      ColorScheme.fromSeed(
+        seedColor: WeChatColors.brandGreen,
+        brightness: Brightness.light,
+      ).copyWith(
+        primary: WeChatColors.brandGreen,
+        onPrimary: Colors.white,
+        primaryContainer: WeChatColors.outgoingBubble,
+        onPrimaryContainer: WeChatColors.textPrimary,
+        secondary: WeChatColors.linkBlue,
+        surface: WeChatColors.cellBg,
+        onSurface: WeChatColors.textPrimary,
+        surfaceContainerLowest: WeChatColors.cellBg,
+        surfaceContainerLow: WeChatColors.chromeBg,
+        surfaceContainer: WeChatColors.canvasBg,
+        surfaceContainerHigh: WeChatColors.cellBg,
+        outlineVariant: WeChatColors.divider,
+        error: WeChatColors.unreadRed,
+      );
 
   final base = ThemeData(
     useMaterial3: true,
@@ -439,7 +424,9 @@ class WeChatCellGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = borderRadius > 0 ? BorderRadius.circular(borderRadius) : null;
+    final radius = borderRadius > 0
+        ? BorderRadius.circular(borderRadius)
+        : null;
     return Padding(
       padding: margin,
       child: Column(
@@ -571,90 +558,87 @@ class WeChatCell extends StatelessWidget {
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13.5),
-        child: Row(
-          children: [
-            if (leading != null) ...[
-              leading!,
-              const SizedBox(width: 12),
-            ] else if (icon != null) ...[
-              Container(
-                width: 30,
-                height: 30,
-                decoration: BoxDecoration(
-                  gradient: WeChatColors.avatarGradientFor(
-                    '',
-                    baseColor: iconColor,
-                  ),
-                  borderRadius: BorderRadius.circular(8),
-                  boxShadow: [
-                    BoxShadow(
-                      color: iconColor.withValues(alpha: 0.22),
-                      blurRadius: 6,
-                      offset: const Offset(0, 2),
+          child: Row(
+            children: [
+              if (leading != null) ...[
+                leading!,
+                const SizedBox(width: 12),
+              ] else if (icon != null) ...[
+                Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    gradient: WeChatColors.avatarGradientFor(
+                      '',
+                      baseColor: iconColor,
                     ),
+                    borderRadius: BorderRadius.circular(8),
+                    boxShadow: [
+                      BoxShadow(
+                        color: iconColor.withValues(alpha: 0.22),
+                        blurRadius: 6,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: Icon(icon, color: Colors.white, size: 17),
+                ),
+                const SizedBox(width: 12),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w500,
+                        color: WeChatColors.textPrimary,
+                      ),
+                    ),
+                    if (subtitle != null && subtitle!.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle!,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: WeChatColors.textSecondary,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
-                child: Icon(icon, color: Colors.white, size: 17),
               ),
-              const SizedBox(width: 12),
-            ],
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(
-                      fontSize: 15.5,
-                      fontWeight: FontWeight.w500,
-                      color: WeChatColors.textPrimary,
-                    ),
-                  ),
-                  if (subtitle != null && subtitle!.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle!,
+              if (valueText != null && valueText!.isNotEmpty)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 180),
+                  child: Padding(
+                    padding: const EdgeInsets.only(left: 10),
+                    child: Text(
+                      valueText!,
+                      textAlign: TextAlign.end,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 12.5,
+                        fontSize: 13.5,
                         color: WeChatColors.textSecondary,
                       ),
                     ),
-                  ],
-                ],
-              ),
-            ),
-            if (valueText != null && valueText!.isNotEmpty)
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 180),
-                child: Padding(
-                  padding: const EdgeInsets.only(left: 10),
-                  child: Text(
-                    valueText!,
-                    textAlign: TextAlign.end,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      color: WeChatColors.textSecondary,
-                    ),
                   ),
                 ),
-              ),
-            if (trailing != null) ...[
-              const SizedBox(width: 8),
-              trailing!,
+              if (trailing != null) ...[const SizedBox(width: 8), trailing!],
+              if (showChevron && onTap != null) ...[
+                const SizedBox(width: 4),
+                const Icon(
+                  Icons.chevron_right,
+                  size: 20,
+                  color: WeChatColors.textHint,
+                ),
+              ],
             ],
-            if (showChevron && onTap != null) ...[
-              const SizedBox(width: 4),
-              const Icon(
-                Icons.chevron_right,
-                size: 20,
-                color: WeChatColors.textHint,
-              ),
-            ],
-          ],
+          ),
         ),
-      ),
       ),
     );
   }
@@ -706,29 +690,158 @@ abstract final class WeChatFormatters {
   }
 
   static const Map<String, String> _cjkInitialMap = <String, String>{
-    '阿': 'A', '艾': 'A', '安': 'A',
-    '白': 'B', '包': 'B', '毕': 'B', '边': 'B', '卜': 'B',
-    '蔡': 'C', '曹': 'C', '岑': 'C', '常': 'C', '陈': 'C', '程': 'C', '崔': 'C',
-    '戴': 'D', '邓': 'D', '丁': 'D', '董': 'D', '杜': 'D', '段': 'D',
-    '范': 'F', '方': 'F', '冯': 'F', '傅': 'F', '付': 'F',
-    '高': 'G', '葛': 'G', '龚': 'G', '顾': 'G', '郭': 'G',
-    '韩': 'H', '郝': 'H', '何': 'H', '贺': 'H', '侯': 'H', '胡': 'H', '户': 'H', '黄': 'H',
-    '吉': 'J', '纪': 'J', '季': 'J', '贾': 'J', '江': 'J', '姜': 'J', '蒋': 'J', '金': 'J',
-    '康': 'K', '柯': 'K', '孔': 'K',
-    '赖': 'L', '兰': 'L', '老': 'L', '雷': 'L', '黎': 'L', '李': 'L', '梁': 'L', '廖': 'L',
-    '林': 'L', '刘': 'L', '龙': 'L', '卢': 'L', '陆': 'L', '路': 'L', '吕': 'L', '罗': 'L',
-    '马': 'M', '毛': 'M', '孟': 'M', '米': 'M', '莫': 'M', '穆': 'M',
-    '倪': 'N', '聂': 'N', '宁': 'N', '牛': 'N',
+    '阿': 'A',
+    '艾': 'A',
+    '安': 'A',
+    '白': 'B',
+    '包': 'B',
+    '毕': 'B',
+    '边': 'B',
+    '卜': 'B',
+    '蔡': 'C',
+    '曹': 'C',
+    '岑': 'C',
+    '常': 'C',
+    '陈': 'C',
+    '程': 'C',
+    '崔': 'C',
+    '戴': 'D',
+    '邓': 'D',
+    '丁': 'D',
+    '董': 'D',
+    '杜': 'D',
+    '段': 'D',
+    '范': 'F',
+    '方': 'F',
+    '冯': 'F',
+    '傅': 'F',
+    '付': 'F',
+    '高': 'G',
+    '葛': 'G',
+    '龚': 'G',
+    '顾': 'G',
+    '郭': 'G',
+    '韩': 'H',
+    '郝': 'H',
+    '何': 'H',
+    '贺': 'H',
+    '侯': 'H',
+    '胡': 'H',
+    '户': 'H',
+    '黄': 'H',
+    '吉': 'J',
+    '纪': 'J',
+    '季': 'J',
+    '贾': 'J',
+    '江': 'J',
+    '姜': 'J',
+    '蒋': 'J',
+    '金': 'J',
+    '康': 'K',
+    '柯': 'K',
+    '孔': 'K',
+    '赖': 'L',
+    '兰': 'L',
+    '老': 'L',
+    '雷': 'L',
+    '黎': 'L',
+    '李': 'L',
+    '梁': 'L',
+    '廖': 'L',
+    '林': 'L',
+    '刘': 'L',
+    '龙': 'L',
+    '卢': 'L',
+    '陆': 'L',
+    '路': 'L',
+    '吕': 'L',
+    '罗': 'L',
+    '马': 'M',
+    '毛': 'M',
+    '孟': 'M',
+    '米': 'M',
+    '莫': 'M',
+    '穆': 'M',
+    '倪': 'N',
+    '聂': 'N',
+    '宁': 'N',
+    '牛': 'N',
     '欧': 'O',
-    '潘': 'P', '庞': 'P', '裴': 'P', '彭': 'P',
-    '戚': 'Q', '齐': 'Q', '钱': 'Q', '乔': 'Q', '秦': 'Q', '覃': 'Q', '邱': 'Q', '裘': 'Q',
-    '任': 'R', '饶': 'R', '阮': 'R',
-    '邵': 'S', '沈': 'S', '施': 'S', '石': 'S', '史': 'S', '宋': 'S', '苏': 'S', '孙': 'S',
-    '谭': 'T', '汤': 'T', '唐': 'T', '陶': 'T', '田': 'T', '童': 'T',
-    '万': 'W', '汪': 'W', '王': 'W', '韦': 'W', '魏': 'W', '温': 'W', '文': 'W', '翁': 'W', '吴': 'W', '武': 'W',
-    '夏': 'X', '向': 'X', '肖': 'X', '萧': 'X', '小': 'X', '谢': 'X', '熊': 'X', '徐': 'X', '许': 'X', '薛': 'X',
-    '严': 'Y', '闫': 'Y', '杨': 'Y', '姚': 'Y', '叶': 'Y', '易': 'Y', '殷': 'Y', '尹': 'Y', '尤': 'Y', '于': 'Y', '余': 'Y', '俞': 'Y', '袁': 'Y', '岳': 'Y',
-    '曾': 'Z', '翟': 'Z', '詹': 'Z', '张': 'Z', '章': 'Z', '赵': 'Z', '郑': 'Z', '钟': 'Z', '周': 'Z', '朱': 'Z', '庄': 'Z', '邹': 'Z',
+    '潘': 'P',
+    '庞': 'P',
+    '裴': 'P',
+    '彭': 'P',
+    '戚': 'Q',
+    '齐': 'Q',
+    '钱': 'Q',
+    '乔': 'Q',
+    '秦': 'Q',
+    '覃': 'Q',
+    '邱': 'Q',
+    '裘': 'Q',
+    '任': 'R',
+    '饶': 'R',
+    '阮': 'R',
+    '邵': 'S',
+    '沈': 'S',
+    '施': 'S',
+    '石': 'S',
+    '史': 'S',
+    '宋': 'S',
+    '苏': 'S',
+    '孙': 'S',
+    '谭': 'T',
+    '汤': 'T',
+    '唐': 'T',
+    '陶': 'T',
+    '田': 'T',
+    '童': 'T',
+    '万': 'W',
+    '汪': 'W',
+    '王': 'W',
+    '韦': 'W',
+    '魏': 'W',
+    '温': 'W',
+    '文': 'W',
+    '翁': 'W',
+    '吴': 'W',
+    '武': 'W',
+    '夏': 'X',
+    '向': 'X',
+    '肖': 'X',
+    '萧': 'X',
+    '小': 'X',
+    '谢': 'X',
+    '熊': 'X',
+    '徐': 'X',
+    '许': 'X',
+    '薛': 'X',
+    '严': 'Y',
+    '闫': 'Y',
+    '杨': 'Y',
+    '姚': 'Y',
+    '叶': 'Y',
+    '易': 'Y',
+    '殷': 'Y',
+    '尹': 'Y',
+    '尤': 'Y',
+    '于': 'Y',
+    '余': 'Y',
+    '俞': 'Y',
+    '袁': 'Y',
+    '岳': 'Y',
+    '曾': 'Z',
+    '翟': 'Z',
+    '詹': 'Z',
+    '张': 'Z',
+    '章': 'Z',
+    '赵': 'Z',
+    '郑': 'Z',
+    '钟': 'Z',
+    '周': 'Z',
+    '朱': 'Z',
+    '庄': 'Z',
+    '邹': 'Z',
   };
 
   static String contactIndexLetter(String name) {
@@ -1283,4 +1396,3 @@ class WeChatFilterPill extends StatelessWidget {
     );
   }
 }
-

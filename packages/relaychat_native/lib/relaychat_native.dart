@@ -94,9 +94,11 @@ Future<Object?> _rpc(String libraryPath, Map<String, Object?> request) async {
       'invalid_relay' => MessagingFailure.invalidRelay,
       'relay_rejected' => MessagingFailure.relayRejected,
       'delivery_unknown' => MessagingFailure.deliveryUnknown,
-      'idempotency_conflict' || 'conflict' =>
+      'idempotency_conflict' ||
+      'conflict' =>
         MessagingFailure.idempotencyConflict,
-      'permission_required' || 'unauthorized' =>
+      'permission_required' ||
+      'unauthorized' =>
         MessagingFailure.permissionRequired,
       'identity_changed' => MessagingFailure.identityChanged,
       'account_locked' => MessagingFailure.accountLocked,

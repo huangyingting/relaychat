@@ -213,231 +213,231 @@ class _ContactsViewState extends State<ContactsView> {
           constraints: const BoxConstraints(maxWidth: 500),
           child: Container(
             key: Key('contact-profile-card-${peer.peerId}'),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: WeChatColors.cardBorder, width: 0.9),
-            boxShadow: WeChatColors.elevatedShadow,
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Container(
-                padding: const EdgeInsets.fromLTRB(26, 26, 26, 22),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [Color(0xFFF0FAF4), Colors.white],
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: WeChatColors.cardBorder, width: 0.9),
+              boxShadow: WeChatColors.elevatedShadow,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  padding: const EdgeInsets.fromLTRB(26, 26, 26, 22),
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [Color(0xFFF0FAF4), Colors.white],
+                    ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(2.5),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: const Color(0x3307C160),
-                          width: 1.5,
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(2.5),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: const Color(0x3307C160),
+                            width: 1.5,
+                          ),
+                        ),
+                        child: WeChatAvatar(
+                          label: peer.displayName,
+                          seed: peer.externalId,
+                          size: 64,
                         ),
                       ),
-                      child: WeChatAvatar(
-                        label: peer.displayName,
-                        seed: peer.externalId,
-                        size: 64,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  peer.displayName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 20,
-                                    fontWeight: FontWeight.w700,
-                                    letterSpacing: -0.3,
-                                    color: WeChatColors.textPrimary,
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    peer.displayName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.3,
+                                      color: WeChatColors.textPrimary,
+                                    ),
                                   ),
                                 ),
+                                if (peer.trust == 'verified') ...[
+                                  const SizedBox(width: 6),
+                                  const Icon(
+                                    Icons.verified_rounded,
+                                    size: 18,
+                                    color: WeChatColors.brandGreen,
+                                  ),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 3,
                               ),
-                              if (peer.trust == 'verified') ...[
-                                const SizedBox(width: 6),
-                                const Icon(
-                                  Icons.verified_rounded,
-                                  size: 18,
-                                  color: WeChatColors.brandGreen,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF3F5F8),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                '微联号：${WeChatFormatters.shortId(peer.externalId)}',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: WeChatColors.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(26, 4, 26, 26),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF6F8FA),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          children: [
+                            Row(
+                              children: [
+                                const SizedBox(
+                                  width: 72,
+                                  child: Text(
+                                    '来源',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      color: WeChatColors.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    peer.plane == 'relaymesh'
+                                        ? '附近面对面添加'
+                                        : '微联号添加',
+                                    style: const TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: WeChatColors.textPrimary,
+                                    ),
+                                  ),
                                 ),
                               ],
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 9,
-                              vertical: 3,
                             ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFF3F5F8),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              '微联号：${WeChatFormatters.shortId(peer.externalId)}',
-                              style: const TextStyle(
-                                fontSize: 12.5,
-                                color: WeChatColors.textSecondary,
+                            const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 9),
+                              child: Divider(
+                                height: 0.6,
+                                thickness: 0.6,
+                                color: WeChatColors.divider,
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(26, 4, 26, 26),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 12,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF6F8FA),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Column(
-                        children: [
-                          Row(
-                            children: [
-                              const SizedBox(
-                                width: 72,
-                                child: Text(
-                                  '来源',
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: WeChatColors.textSecondary,
+                            Row(
+                              children: [
+                                const SizedBox(
+                                  width: 72,
+                                  child: Text(
+                                    '安全状态',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      color: WeChatColors.textSecondary,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              Expanded(
-                                child: Text(
-                                  peer.plane == 'relaymesh'
-                                      ? '附近面对面添加'
-                                      : '微联号添加',
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: WeChatColors.textPrimary,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 9),
-                            child: Divider(
-                              height: 0.6,
-                              thickness: 0.6,
-                              color: WeChatColors.divider,
-                            ),
-                          ),
-                          Row(
-                            children: [
-                              const SizedBox(
-                                width: 72,
-                                child: Text(
-                                  '安全状态',
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: WeChatColors.textSecondary,
-                                  ),
-                                ),
-                              ),
-                              Expanded(
-                                child: Text(
-                                  peer.trust == 'verified'
-                                      ? '已当面核实本人'
-                                      : peer.trust == 'blocked'
-                                      ? '已加入黑名单'
-                                      : '隐私加密保护中',
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: peer.trust == 'verified'
-                                        ? WeChatColors.brandGreen
+                                Expanded(
+                                  child: Text(
+                                    peer.trust == 'verified'
+                                        ? '已当面核实本人'
                                         : peer.trust == 'blocked'
-                                        ? WeChatColors.unreadRed
-                                        : WeChatColors.textPrimary,
+                                        ? '已加入黑名单'
+                                        : '隐私加密保护中',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: peer.trust == 'verified'
+                                          ? WeChatColors.brandGreen
+                                          : peer.trust == 'blocked'
+                                          ? WeChatColors.unreadRed
+                                          : WeChatColors.textPrimary,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    if (peer.trust == 'blocked')
-                      OutlinedButton(
-                        onPressed: () =>
-                            ctrl.updatePeerTrust(peer.peerId, 'unknown'),
-                        child: const Text('移出黑名单'),
-                      )
-                    else
-                      Row(
-                        children: [
-                          Expanded(
-                            child: FilledButton.icon(
-                              key: const Key('contact-card-send-msg-btn'),
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 13,
-                                ),
-                              ),
-                              onPressed: () => _startChatWithPeer(peer),
-                              icon: const Icon(
-                                Icons.chat_bubble_outline_rounded,
-                                size: 18,
-                              ),
-                              label: const Text('发消息'),
+                              ],
                             ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              key: const Key('contact-card-audio-call-btn'),
-                              style: OutlinedButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 13,
-                                ),
-                              ),
-                              onPressed: () => _startAudioCallWithPeer(peer),
-                              icon: const Icon(Icons.call_outlined, size: 18),
-                              label: const Text('语音通话'),
-                            ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                  ],
+                      const SizedBox(height: 20),
+                      if (peer.trust == 'blocked')
+                        OutlinedButton(
+                          onPressed: () =>
+                              ctrl.updatePeerTrust(peer.peerId, 'unknown'),
+                          child: const Text('移出黑名单'),
+                        )
+                      else
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton.icon(
+                                key: const Key('contact-card-send-msg-btn'),
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 13,
+                                  ),
+                                ),
+                                onPressed: () => _startChatWithPeer(peer),
+                                icon: const Icon(
+                                  Icons.chat_bubble_outline_rounded,
+                                  size: 18,
+                                ),
+                                label: const Text('发消息'),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                key: const Key('contact-card-audio-call-btn'),
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 13,
+                                  ),
+                                ),
+                                onPressed: () => _startAudioCallWithPeer(peer),
+                                icon: const Icon(Icons.call_outlined, size: 18),
+                                label: const Text('语音通话'),
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
-      ),
       ),
     );
   }
@@ -509,22 +509,44 @@ class _ContactsViewState extends State<ContactsView> {
 
     final selectedPeer = _selectedPeerId == null
         ? null
-        : [...ctrl.peers, ...ctrl.blockedPeers]
-              .where((p) => p.peerId == _selectedPeerId)
-              .firstOrNull;
+        : [
+            ...ctrl.peers,
+            ...ctrl.blockedPeers,
+          ].where((p) => p.peerId == _selectedPeerId).firstOrNull;
 
     final isNostr = ctrl.activeAccount?.isNostr ?? false;
     final nip05Res = ctrl.lastNip05Verification;
     const azLetters = <String>[
-      'A', 'B', 'C', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'M',
-      'N', 'P', 'Q', 'R', 'S', 'T', 'W', 'X', 'Y', 'Z', '#',
+      'A',
+      'B',
+      'C',
+      'D',
+      'F',
+      'G',
+      'H',
+      'J',
+      'K',
+      'L',
+      'M',
+      'N',
+      'P',
+      'Q',
+      'R',
+      'S',
+      'T',
+      'W',
+      'X',
+      'Y',
+      'Z',
+      '#',
     ];
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide =
             constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
-        final showAzGutter = _planeFilter != 'blocked' && sortedPeers.isNotEmpty;
+        final showAzGutter =
+            _planeFilter != 'blocked' && sortedPeers.isNotEmpty;
         final directoryPane = Stack(
           children: [
             ListView(

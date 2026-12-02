@@ -56,33 +56,30 @@ class RelayMeshBleHostBridge {
       await _control.invokeMethod<void>('startMesh', {'mode': mode});
       if (!_active) {
         _active = true;
-        _frameSub = _incomingFrames.receiveBroadcastStream().listen(
-          (event) {
-            final acct = controller.activeAccount;
-            if (acct == null || acct.locked || event is! Map) return;
-            final sourceTag = (event['source_tag'] ?? 'ble-peer').toString();
-            final rssi = event['rssi'];
-            if (rssi is num) {
-              if (_peerRssi.length >= 512 && !_peerRssi.containsKey(sourceTag)) {
-                _peerRssi.remove(_peerRssi.keys.first);
-              }
-              _peerRssi[sourceTag] = rssi.toInt();
+        _frameSub = _incomingFrames.receiveBroadcastStream().listen((event) {
+          final acct = controller.activeAccount;
+          if (acct == null || acct.locked || event is! Map) return;
+          final sourceTag = (event['source_tag'] ?? 'ble-peer').toString();
+          final rssi = event['rssi'];
+          if (rssi is num) {
+            if (_peerRssi.length >= 512 && !_peerRssi.containsKey(sourceTag)) {
+              _peerRssi.remove(_peerRssi.keys.first);
             }
-            final frameB64 = (event['frame_b64'] ?? '').toString();
-            if (frameB64.isNotEmpty && frameB64.length <= 88000) {
-              unawaited(
-                controller.gateway
-                    .ingestGattFrame(
-                      accountId: acct.accountId,
-                      sourceTag: sourceTag,
-                      frameBase64: frameB64,
-                    )
-                    .catchError((Object _) {}),
-              );
-            }
-          },
-          onError: (Object _) {},
-        );
+            _peerRssi[sourceTag] = rssi.toInt();
+          }
+          final frameB64 = (event['frame_b64'] ?? '').toString();
+          if (frameB64.isNotEmpty && frameB64.length <= 88000) {
+            unawaited(
+              controller.gateway
+                  .ingestGattFrame(
+                    accountId: acct.accountId,
+                    sourceTag: sourceTag,
+                    frameBase64: frameB64,
+                  )
+                  .catchError((Object _) {}),
+            );
+          }
+        }, onError: (Object _) {});
         _outboundPump = Timer.periodic(const Duration(milliseconds: 120), (
           _,
         ) async {

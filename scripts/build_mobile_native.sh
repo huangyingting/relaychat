@@ -9,7 +9,7 @@ export LC_ALL=C
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CRATE_DIR="$REPO_ROOT/native/relaychat_nostr"
-APP_DIR="$REPO_ROOT/apps/relaychat_native_demo"
+APP_DIR="$REPO_ROOT/apps/relaychat"
 
 usage() {
   cat <<'EOF'

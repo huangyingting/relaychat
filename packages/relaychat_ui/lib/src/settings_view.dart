@@ -575,7 +575,9 @@ class _SettingsViewState extends State<SettingsView> {
             value: _screenPrivacyEnabled,
             onChanged: (val) {
               setState(() => _screenPrivacyEnabled = val);
-              unawaited(widget.store.mediaBridge.setScreenPrivacy(enabled: val));
+              unawaited(
+                widget.store.mediaBridge.setScreenPrivacy(enabled: val),
+              );
             },
           ),
         ],
@@ -812,8 +814,8 @@ class _SettingsViewState extends State<SettingsView> {
                     children: [
                       FilledButton.icon(
                         key: const Key('copy-backup-bundle-btn'),
-                        onPressed: () => widget.store.mediaBridge
-                            .copySensitiveToClipboard(
+                        onPressed: () =>
+                            widget.store.mediaBridge.copySensitiveToClipboard(
                               ctrl.lastBackup!.encryptedBundle,
                             ),
                         icon: const Icon(Icons.copy, size: 16),
@@ -822,8 +824,8 @@ class _SettingsViewState extends State<SettingsView> {
                       if (ctrl.lastBackup!.ncryptsec != null)
                         OutlinedButton.icon(
                           key: const Key('copy-ncryptsec-btn'),
-                          onPressed: () => widget.store.mediaBridge
-                              .copySensitiveToClipboard(
+                          onPressed: () =>
+                              widget.store.mediaBridge.copySensitiveToClipboard(
                                 ctrl.lastBackup!.ncryptsec!,
                               ),
                           icon: const Icon(Icons.key_outlined, size: 16),
@@ -976,11 +978,7 @@ class _SettingsViewState extends State<SettingsView> {
                           final urls = _parseList(_relaysCtrl.text);
                           ctrl.publishNip65RelayPolicy([
                             for (final u in urls)
-                              RelayPolicyEntry(
-                                url: u,
-                                read: true,
-                                write: true,
-                              ),
+                              RelayPolicyEntry(url: u, read: true, write: true),
                           ]);
                         },
                   child: const Text('同步服务器设置到云端'),
@@ -1288,7 +1286,11 @@ class _SettingsViewState extends State<SettingsView> {
               ],
             ),
           ),
-          const Divider(height: 0.6, thickness: 0.6, color: WeChatColors.divider),
+          const Divider(
+            height: 0.6,
+            thickness: 0.6,
+            color: WeChatColors.divider,
+          ),
           Padding(
             padding: const EdgeInsets.all(24),
             child: Column(

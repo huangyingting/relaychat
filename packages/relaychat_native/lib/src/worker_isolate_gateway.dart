@@ -143,8 +143,9 @@ void _eventPumpEntry(List<Object?> args) {
             break;
           } else {
             await Future<void>.delayed(Duration(milliseconds: retryBackoffMs));
-            retryBackoffMs =
-                retryBackoffMs < 500 ? (retryBackoffMs * 2).clamp(50, 500) : 500;
+            retryBackoffMs = retryBackoffMs < 500
+                ? (retryBackoffMs * 2).clamp(50, 500)
+                : 500;
           }
         }
       } catch (_) {
@@ -195,6 +196,7 @@ String resolveNativeLibraryPath({String? overridePath}) {
   final exeDir = File(Platform.resolvedExecutable).parent.path;
   const isProductMode = bool.fromEnvironment('dart.vm.product');
   final candidates = <String>[
+    if (Platform.isMacOS) '$exeDir/../Frameworks/$libFileName',
     '$exeDir/lib/$libFileName',
     '$exeDir/$libFileName',
     if (!isProductMode) ...[
@@ -548,7 +550,9 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   void _onEventPumpExit(Object? _) {
-    if (_closing != null || _engineHandle == null || _eventsController.isClosed) {
+    if (_closing != null ||
+        _engineHandle == null ||
+        _eventsController.isClosed) {
       return;
     }
     _eventsController.add(
@@ -588,11 +592,13 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         'invalid_relay' => MessagingFailure.invalidRelay,
         'relay_rejected' => MessagingFailure.relayRejected,
         'delivery_unknown' => MessagingFailure.deliveryUnknown,
-        'idempotency_conflict' || 'conflict' =>
+        'idempotency_conflict' ||
+        'conflict' =>
           MessagingFailure.idempotencyConflict,
         'session_closed' => MessagingFailure.sessionChanged,
         'account_locked' => MessagingFailure.accountLocked,
-        'permission_required' || 'unauthorized' =>
+        'permission_required' ||
+        'unauthorized' =>
           MessagingFailure.permissionRequired,
         'identity_changed' => MessagingFailure.identityChanged,
         'crypto_failure' => MessagingFailure.cryptoFailure,
@@ -635,7 +641,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     final maxBytes = _largePayloadCommands.contains(command)
         ? _maxMediaEngineRequestBytes
         : _maxControlRequestBytes;
-    if (encoded.length * 3 > maxBytes && utf8.encode(encoded).length > maxBytes) {
+    if (encoded.length * 3 > maxBytes &&
+        utf8.encode(encoded).length > maxBytes) {
       throw const MessagingException(MessagingFailure.payloadTooLarge);
     }
     final reqId = _allocateReqId();

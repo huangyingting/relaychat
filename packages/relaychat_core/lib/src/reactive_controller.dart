@@ -103,6 +103,7 @@ class RelayChatController {
       _lastMarkedReadMessageId.remove(victim);
     }
   }
+
   // === Read-only selectors ===
   bool get initialized => _initialized;
   bool get busy => _busyDepth > 0;
@@ -712,8 +713,7 @@ class RelayChatController {
       );
       if (_isCurrentSession(acct)) {
         await _refreshSnapshotFor(acct);
-        _statusMessage =
-            '已完成通话成员变更与媒体密钥轮换 (Epoch ${updated.keyEpoch})';
+        _statusMessage = '已完成通话成员变更与媒体密钥轮换 (Epoch ${updated.keyEpoch})';
       }
     });
   }
@@ -1331,8 +1331,7 @@ class RelayChatController {
     Nip05Verification? res;
     await _runGuarded(() async {
       res = await gateway.resolveNip05(identifier.trim());
-      if (_disposed ||
-          (startAcct != null && !_isCurrentSession(startAcct))) {
+      if (_disposed || (startAcct != null && !_isCurrentSession(startAcct))) {
         return;
       }
       _lastNip05Verification = res;
@@ -1859,8 +1858,8 @@ class RelayChatController {
     _timelineHasMore[conversationId] = page.hasMore;
     _members[conversationId] = List.unmodifiable(members);
     if (sorted.isNotEmpty) {
-      final idx = _conversations
-          .indexWhere((c) => c.conversationId == conversationId);
+      final idx =
+          _conversations.indexWhere((c) => c.conversationId == conversationId);
       final hadUnread = idx != -1 && _conversations[idx].unreadCount > 0;
       if (hadUnread) {
         final copy = List<ConversationSummary>.of(_conversations);
@@ -4021,8 +4020,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     if (targetConv == null) {
       throw const MessagingException(MessagingFailure.invalidRecipient);
     }
-    final crossesBoundary =
-        src.conversationId != targetConversationId || src.plane != targetConv.plane;
+    final crossesBoundary = src.conversationId != targetConversationId ||
+        src.plane != targetConv.plane;
     if (crossesBoundary && !audienceConfirmed) {
       throw const MessagingException(MessagingFailure.permissionRequired);
     }

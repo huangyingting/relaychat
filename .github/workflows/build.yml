@@ -40,7 +40,7 @@
 # from windows/packaging/oxchat.iss. The installer is unsigned, so SmartScreen
 # will warn on first run until an Authenticode certificate is wired in.
 
-name: Build & Package
+name: Legacy 0xchat Build & Package
 
 on:
   workflow_dispatch:
@@ -61,9 +61,6 @@ on:
           code permanently and creates a draft release.
         type: boolean
         default: false
-  push:
-    tags:
-      - 'v*'
 
 permissions:
   contents: read

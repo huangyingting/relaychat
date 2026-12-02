@@ -1,0 +1,26 @@
+name: relaychat
+description: RelayChat (微联) multi-plane client — Nostr NIP-17, Marmot OpenMLS, NIP-28, Blossom E2EE, LiveKit Calls, and RelayMesh/BitChat Offline Mesh.
+publish_to: none
+version: 0.2.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  relaychat_core:
+    path: ../../packages/relaychat_core
+  relaychat_ui:
+    path: ../../packages/relaychat_ui
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  relaychat_native:
+    path: ../../packages/relaychat_native
+
+flutter:
+  uses-material-design: true

@@ -498,9 +498,8 @@ void main() {
     );
     expect(ctrl.errorMessage, isNull);
     expect(
-      ctrl
-          .timelineFor(convNewer.conversationId)
-          .any((m) => (m.decryptedBody ?? '').contains('Top secret NIP-17 note')),
+      ctrl.timelineFor(convNewer.conversationId).any(
+          (m) => (m.decryptedBody ?? '').contains('Top secret NIP-17 note')),
       isTrue,
     );
 
@@ -520,7 +519,8 @@ void main() {
     expect(ctrl.identityBindings, isNotEmpty);
     final bindingId = ctrl.identityBindings.first.bindingId;
     await ctrl.revokeIdentityBinding(bindingId);
-    expect(ctrl.identityBindings.where((b) => b.bindingId == bindingId), isEmpty);
+    expect(
+        ctrl.identityBindings.where((b) => b.bindingId == bindingId), isEmpty);
 
     // 5. Background auto-lock triggers only when PIN is configured
     await ctrl.handleAppBackgroundedAutoLock();
@@ -550,8 +550,8 @@ void main() {
     );
     expect(emojiPeer.displayName.runes.length, greaterThan(10));
     expect(
-      emojiPeer.displayName.codeUnits
-          .any((u) => u >= 0xD800 && u <= 0xDFFF && emojiPeer.displayName.isEmpty),
+      emojiPeer.displayName.codeUnits.any(
+          (u) => u >= 0xD800 && u <= 0xDFFF && emojiPeer.displayName.isEmpty),
       isFalse,
     );
 
@@ -771,11 +771,13 @@ void main() {
     }
     // Earliest unselected conversation was evicted from in-memory cache while latest stays resident
     expect(ctrl.timelineFor(convIds.first), isEmpty);
-    expect(ctrl.timelineFor(convIds.last).single.decryptedBody, 'Hello LRU #35');
+    expect(
+        ctrl.timelineFor(convIds.last).single.decryptedBody, 'Hello LRU #35');
 
     // Re-selecting convIds.first seamlessly reloads its timeline from gateway storage
     await ctrl.selectConversation(convIds.first);
-    expect(ctrl.timelineFor(convIds.first).single.decryptedBody, 'Hello LRU #0');
+    expect(
+        ctrl.timelineFor(convIds.first).single.decryptedBody, 'Hello LRU #0');
 
     await ctrl.logoutCurrentAccount(eraseLocalData: false);
     final savedAcct = (await gw.listAccounts()).firstWhere(

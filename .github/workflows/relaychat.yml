@@ -70,15 +70,16 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libgtk-3-dev
       - name: Build & verify standalone RelayChat desktop release bundle
-        working-directory: apps/relaychat_native_demo
+        working-directory: apps/relaychat
         run: |
           flutter pub get
           dart format --output=none --set-exit-if-changed lib test
           flutter analyze
           flutter test
           flutter build linux --release
+          test -x build/linux/x64/release/bundle/relaychat
           test -f build/linux/x64/release/bundle/lib/librelaychat_nostr.so
       - uses: actions/upload-artifact@v4
         with:
-          name: relaychat-linux-x64-release
-          path: apps/relaychat_native_demo/build/linux/x64/release/bundle
+          name: relaychat-linux-x64-ci
+          path: apps/relaychat/build/linux/x64/release/bundle

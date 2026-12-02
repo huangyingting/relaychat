@@ -109,7 +109,7 @@ build/
 .idea/libraries/Dart_SDK.xml
 .idea/workspace.xml
 pubspec.lock
-!apps/relaychat_native_demo/pubspec.lock
+!apps/relaychat/pubspec.lock
 !/pubspec.lock
 !/packages/relaychat_core/pubspec.lock
 Podfile.lock

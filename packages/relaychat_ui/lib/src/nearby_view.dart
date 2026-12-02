@@ -614,9 +614,7 @@ class _NearbyViewState extends State<NearbyView> {
             key: const Key('mesh-courier-switch'),
             contentPadding: EdgeInsets.zero,
             title: const Text('顺路帮忙捎带离线消息'),
-            subtitle: Text(
-              '路过时自动帮断网好友转交加密消息（待转交 ${mesh.courierQueueLen} 条）',
-            ),
+            subtitle: Text('路过时自动帮断网好友转交加密消息（待转交 ${mesh.courierQueueLen} 条）'),
             value: mesh.courierEnabled,
             onChanged: ctrl.busy ? null : ctrl.setMeshCourierOptIn,
           ),

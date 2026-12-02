@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -1065,7 +1066,10 @@ void main() {
       await tester.tap(find.byKey(const Key('new-conv-confirm')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('jump-to-active-call-conv-btn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('jump-to-active-call-conv-btn')),
+        findsOneWidget,
+      );
       await tester.tap(find.byKey(const Key('jump-to-active-call-conv-btn')));
       await tester.pumpAndSettle();
       expect(
@@ -1166,152 +1170,149 @@ void main() {
     },
   );
 
-  test(
-    'v7 Host Bridges: no-backup getVaultDir, sensitive clipboard auto-scrub, call_id-scoped CallKit dismiss, stale action guard, and lock stopAudio',
-    () async {
-      TestWidgetsFlutterBinding.ensureInitialized();
-      final mediaCalls = <MethodCall>[];
-      final callkitCalls = <MethodCall>[];
-      var mockClipboard = '';
-      MockStreamHandlerEventSink? callkitEventSink;
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  test('v7 Host Bridges: no-backup getVaultDir, sensitive clipboard auto-scrub, call_id-scoped CallKit dismiss, stale action guard, and lock stopAudio', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final mediaCalls = <MethodCall>[];
+    final callkitCalls = <MethodCall>[];
+    var mockClipboard = '';
+    MockStreamHandlerEventSink? callkitEventSink;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('io.relaychat.media/host'),
+      (call) async {
+        mediaCalls.add(call);
+        if (call.method == 'getVaultDir') {
+          return '/data/user/0/io.relaychat.app/no_backup/relaychat';
+        }
+        return null;
+      },
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('io.relaychat.rtc/callkit'),
+      (call) async {
+        callkitCalls.add(call);
+        return null;
+      },
+    );
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        mockClipboard = (args?['text'] ?? '').toString();
+        return null;
+      }
+      if (call.method == 'Clipboard.getData') {
+        return <String, dynamic>{'text': mockClipboard};
+      }
+      return null;
+    });
+    messenger.setMockStreamHandler(
+      const EventChannel('io.relaychat.rtc/callkit_events'),
+      MockStreamHandler.inline(
+        onListen: (args, events) {
+          callkitEventSink = events;
+        },
+      ),
+    );
+    addTearDown(() {
       messenger.setMockMethodCallHandler(
         const MethodChannel('io.relaychat.media/host'),
-        (call) async {
-          mediaCalls.add(call);
-          if (call.method == 'getVaultDir') {
-            return '/data/user/0/io.relaychat.app/no_backup/relaychat';
-          }
-          return null;
-        },
+        null,
       );
       messenger.setMockMethodCallHandler(
         const MethodChannel('io.relaychat.rtc/callkit'),
-        (call) async {
-          callkitCalls.add(call);
-          return null;
-        },
+        null,
       );
-      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') {
-          final args = call.arguments as Map<dynamic, dynamic>?;
-          mockClipboard = (args?['text'] ?? '').toString();
-          return null;
-        }
-        if (call.method == 'Clipboard.getData') {
-          return <String, dynamic>{'text': mockClipboard};
-        }
-        return null;
-      });
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
       messenger.setMockStreamHandler(
         const EventChannel('io.relaychat.rtc/callkit_events'),
-        MockStreamHandler.inline(
-          onListen: (args, events) {
-            callkitEventSink = events;
-          },
-        ),
+        null,
       );
-      addTearDown(() {
-        messenger.setMockMethodCallHandler(
-          const MethodChannel('io.relaychat.media/host'),
-          null,
-        );
-        messenger.setMockMethodCallHandler(
-          const MethodChannel('io.relaychat.rtc/callkit'),
-          null,
-        );
-        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
-        messenger.setMockStreamHandler(
-          const EventChannel('io.relaychat.rtc/callkit_events'),
-          null,
-        );
-      });
+    });
 
-      final hostGw = InMemoryMultiPlaneGateway();
-      final hostCtrl = RelayChatController(hostGw);
-      await hostCtrl.initialize();
-      await hostCtrl.createNostrAccount(displayName: 'V7HostUser');
-      final hostConv = await hostCtrl.createConversation(
-        plane: 'nostr',
-        cryptoSuite: 'nip17',
-        kind: 'direct',
-        title: 'CallerV7',
-        invitees: ['7' * 64],
-      );
-      final mediaBridge = RelayChatMediaHostBridge(mobileHostOverride: true);
-      expect(
-        await mediaBridge.getVaultDirectory(),
-        '/data/user/0/io.relaychat.app/no_backup/relaychat',
-      );
-      await mediaBridge.copySensitiveToClipboard(
-        'RCHATBK1:top-secret-bundle',
-        clearAfter: const Duration(milliseconds: 40),
-      );
-      expect(mockClipboard, 'RCHATBK1:top-secret-bundle');
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(mockClipboard, isEmpty);
+    final hostGw = InMemoryMultiPlaneGateway();
+    final hostCtrl = RelayChatController(hostGw);
+    await hostCtrl.initialize();
+    await hostCtrl.createNostrAccount(displayName: 'V7HostUser');
+    final hostConv = await hostCtrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'CallerV7',
+      invitees: ['7' * 64],
+    );
+    final mediaBridge = RelayChatMediaHostBridge(mobileHostOverride: true);
+    expect(
+      await mediaBridge.getVaultDirectory(),
+      '/data/user/0/io.relaychat.app/no_backup/relaychat',
+    );
+    await mediaBridge.copySensitiveToClipboard(
+      'RCHATBK1:top-secret-bundle',
+      clearAfter: const Duration(milliseconds: 40),
+    );
+    expect(mockClipboard, 'RCHATBK1:top-secret-bundle');
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(mockClipboard, isEmpty);
 
-      final hostStore = RelayChatStore(hostCtrl, mediaBridge: mediaBridge);
-      hostGw.emitTestEvent(
-        BridgeEvent(
-          accountId: hostCtrl.activeAccount!.accountId,
-          sessionGeneration: hostCtrl.activeAccount!.sessionGeneration,
-          sequence: 701,
-          type: 'callInviteReceived',
-          payload: {
-            'call_id': 'call-v7-live',
-            'conversation_id': hostConv!.conversationId,
-            'sender_pubkey': '7' * 64,
-            'video': false,
-          },
-        ),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+    final hostStore = RelayChatStore(hostCtrl, mediaBridge: mediaBridge);
+    hostGw.emitTestEvent(
+      BridgeEvent(
+        accountId: hostCtrl.activeAccount!.accountId,
+        sessionGeneration: hostCtrl.activeAccount!.sessionGeneration,
+        sequence: 701,
+        type: 'callInviteReceived',
+        payload: {
+          'call_id': 'call-v7-live',
+          'conversation_id': hostConv!.conversationId,
+          'sender_pubkey': '7' * 64,
+          'video': false,
+        },
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
 
-      // Stale CallKit 'reject' for an older call_id must NOT reject 'call-v7-live'
-      callkitEventSink?.success(<String, dynamic>{
-        'action': 'reject',
-        'call_id': 'stale-old-call',
-      });
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      expect(hostCtrl.incomingCall?.callId, 'call-v7-live');
+    // Stale CallKit 'reject' for an older call_id must NOT reject 'call-v7-live'
+    callkitEventSink?.success(<String, dynamic>{
+      'action': 'reject',
+      'call_id': 'stale-old-call',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(hostCtrl.incomingCall?.callId, 'call-v7-live');
 
-      // Multi-device callDismissed ('answered_elsewhere') triggers dismissIncomingCall with {'call_id': 'call-v7-live'}
-      hostGw.emitTestEvent(
-        BridgeEvent(
-          accountId: hostCtrl.activeAccount!.accountId,
-          sessionGeneration: hostCtrl.activeAccount!.sessionGeneration,
-          sequence: 702,
-          type: 'callDismissed',
-          payload: const {
-            'call_id': 'call-v7-live',
-            'reason': 'answered_elsewhere',
-          },
-        ),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      final dismissCall = callkitCalls.lastWhere(
-        (c) => c.method == 'dismissIncomingCall',
-      );
-      expect(
-        (dismissCall.arguments as Map<dynamic, dynamic>?)?['call_id'],
-        'call-v7-live',
-      );
+    // Multi-device callDismissed ('answered_elsewhere') triggers dismissIncomingCall with {'call_id': 'call-v7-live'}
+    hostGw.emitTestEvent(
+      BridgeEvent(
+        accountId: hostCtrl.activeAccount!.accountId,
+        sessionGeneration: hostCtrl.activeAccount!.sessionGeneration,
+        sequence: 702,
+        type: 'callDismissed',
+        payload: const {
+          'call_id': 'call-v7-live',
+          'reason': 'answered_elsewhere',
+        },
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    final dismissCall = callkitCalls.lastWhere(
+      (c) => c.method == 'dismissIncomingCall',
+    );
+    expect(
+      (dismissCall.arguments as Map<dynamic, dynamic>?)?['call_id'],
+      'call-v7-live',
+    );
 
-      // Locking account automatically invokes stopAudio on host media plugin
-      await hostCtrl.setPinCode('4321');
-      mediaCalls.clear();
-      await hostCtrl.lockCurrentAccount();
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      expect(mediaCalls.any((c) => c.method == 'stopAudio'), isTrue);
+    // Locking account automatically invokes stopAudio on host media plugin
+    await hostCtrl.setPinCode('4321');
+    mediaCalls.clear();
+    await hostCtrl.lockCurrentAccount();
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(mediaCalls.any((c) => c.method == 'stopAudio'), isTrue);
 
-      hostStore.dispose();
-      await hostCtrl.dispose();
-      await hostGw.close();
-    },
-  );
+    hostStore.dispose();
+    await hostCtrl.dispose();
+    await hostGw.close();
+  });
 
   testWidgets(
     'v7 UI: edit-draft isolation on conversation switch and backup passphrase field auto-clear',
@@ -1461,7 +1462,9 @@ void main() {
       expect(find.byKey(const Key('onboarding-submit-button')), findsOneWidget);
 
       // 4. Onboarding existing-account login clears sensitive secret input controller on mode switch / submit
-      await tester.tap(find.byKey(const Key('onboarding-toggle-login-methods')));
+      await tester.tap(
+        find.byKey(const Key('onboarding-toggle-login-methods')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text('已有账号登录'));
       await tester.pumpAndSettle();
@@ -1650,10 +1653,7 @@ void main() {
       await ctrl.lockCurrentAccount();
       await tester.pumpWidget(
         MaterialApp(
-          home: RelayChatLockScreen(
-            store: store,
-            onAddAnotherAccount: () {},
-          ),
+          home: RelayChatLockScreen(store: store, onAddAnotherAccount: () {}),
         ),
       );
       await tester.pumpAndSettle();
@@ -1697,7 +1697,8 @@ void main() {
           expect(
             find.textContaining(term),
             findsNothing,
-            reason: 'Consumer screen must not expose raw technical term "$term"',
+            reason:
+                'Consumer screen must not expose raw technical term "$term"',
           );
         }
       }
@@ -1852,10 +1853,7 @@ void main() {
         find.byKey(const Key('contact-external-id')),
         'c' * 64,
       );
-      await tester.enterText(
-        find.byKey(const Key('contact-alias')),
-        '张伟',
-      );
+      await tester.enterText(find.byKey(const Key('contact-alias')), '张伟');
       await tester.tap(find.byKey(const Key('contact-save-btn')));
       await tester.pumpAndSettle();
 
@@ -1864,7 +1862,10 @@ void main() {
       expect(find.text('选择左侧联系人查看名片'), findsOneWidget);
       await tester.tap(find.text('张伟'));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('contact-card-send-msg-btn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('contact-card-send-msg-btn')),
+        findsOneWidget,
+      );
 
       // 5. Me tab: friendly wx_ ID (no raw npub1 prefix) + interactive '+ 状态' pill
       await tester.tap(find.byKey(const Key('nav-tab-3')));

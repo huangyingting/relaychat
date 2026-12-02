@@ -188,11 +188,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [
-              Color(0xFFEAF7F0),
-              Color(0xFFF3F6FA),
-              Color(0xFFF9FAFC),
-            ],
+            colors: [Color(0xFFEAF7F0), Color(0xFFF3F6FA), Color(0xFFF9FAFC)],
           ),
         ),
         child: SafeArea(
@@ -274,396 +270,414 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                          if (_showLoginMethods ||
-                              _mode != _OnboardingMode.createNostr) ...[
-                            Wrap(
-                              key: const Key('onboarding-mode-selector'),
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: [
-                                for (final (m, label, icon) in modeOptions)
-                                  ChoiceChip(
-                                    selected: _mode == m,
-                                    avatar: Icon(icon, size: 16),
-                                    label: Text(label),
-                                    onSelected: (_) {
-                                      if (m != _mode) {
-                                        _clearSensitiveFields();
-                                        setState(() => _mode = m);
-                                      }
-                                    },
-                                  ),
-                              ],
-                            ),
-                            const SizedBox(height: 18),
-                          ],
-                          if (ctrl.errorMessage != null)
-                            Container(
-                              margin: const EdgeInsets.only(bottom: 14),
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFFFF1F0),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                ctrl.errorMessage!,
-                                style: const TextStyle(
-                                  color: WeChatColors.unreadRed,
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ),
-                          if (_mode != _OnboardingMode.restoreBackup &&
-                              _mode != _OnboardingMode.pairDevice) ...[
-                            ValueListenableBuilder<TextEditingValue>(
-                              valueListenable: _nameCtrl,
-                              builder: (context, val, _) {
-                                final previewName = val.text.trim().isEmpty
-                                    ? '微'
-                                    : val.text.trim();
-                                return Column(
+                              if (_showLoginMethods ||
+                                  _mode != _OnboardingMode.createNostr) ...[
+                                Wrap(
+                                  key: const Key('onboarding-mode-selector'),
+                                  spacing: 8,
+                                  runSpacing: 8,
                                   children: [
-                                    Center(
-                                      child: Stack(
-                                        clipBehavior: Clip.none,
-                                        children: [
-                                          WeChatAvatar(
-                                            label: previewName,
-                                            seed: previewName,
-                                            size: 64,
-                                          ),
-                                          Positioned(
-                                            right: -4,
-                                            bottom: -4,
-                                            child: Container(
-                                              padding: const EdgeInsets.all(4),
-                                              decoration: BoxDecoration(
-                                                color: WeChatColors.chromeBg,
-                                                shape: BoxShape.circle,
-                                                border: Border.all(
-                                                  color: WeChatColors.divider,
+                                    for (final (m, label, icon) in modeOptions)
+                                      ChoiceChip(
+                                        selected: _mode == m,
+                                        avatar: Icon(icon, size: 16),
+                                        label: Text(label),
+                                        onSelected: (_) {
+                                          if (m != _mode) {
+                                            _clearSensitiveFields();
+                                            setState(() => _mode = m);
+                                          }
+                                        },
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 18),
+                              ],
+                              if (ctrl.errorMessage != null)
+                                Container(
+                                  margin: const EdgeInsets.only(bottom: 14),
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFFF1F0),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    ctrl.errorMessage!,
+                                    style: const TextStyle(
+                                      color: WeChatColors.unreadRed,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              if (_mode != _OnboardingMode.restoreBackup &&
+                                  _mode != _OnboardingMode.pairDevice) ...[
+                                ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: _nameCtrl,
+                                  builder: (context, val, _) {
+                                    final previewName = val.text.trim().isEmpty
+                                        ? '微'
+                                        : val.text.trim();
+                                    return Column(
+                                      children: [
+                                        Center(
+                                          child: Stack(
+                                            clipBehavior: Clip.none,
+                                            children: [
+                                              WeChatAvatar(
+                                                label: previewName,
+                                                seed: previewName,
+                                                size: 64,
+                                              ),
+                                              Positioned(
+                                                right: -4,
+                                                bottom: -4,
+                                                child: Container(
+                                                  padding: const EdgeInsets.all(
+                                                    4,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color:
+                                                        WeChatColors.chromeBg,
+                                                    shape: BoxShape.circle,
+                                                    border: Border.all(
+                                                      color:
+                                                          WeChatColors.divider,
+                                                    ),
+                                                  ),
+                                                  child: const Icon(
+                                                    Icons.camera_alt_outlined,
+                                                    size: 13,
+                                                    color: WeChatColors
+                                                        .textSecondary,
+                                                  ),
                                                 ),
                                               ),
-                                              child: const Icon(
-                                                Icons.camera_alt_outlined,
-                                                size: 13,
-                                                color:
-                                                    WeChatColors.textSecondary,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(height: 18),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        vertical: 4,
-                                      ),
-                                      decoration: const BoxDecoration(
-                                        border: Border(
-                                          top: BorderSide(
-                                            color: WeChatColors.divider,
-                                            width: 0.6,
-                                          ),
-                                          bottom: BorderSide(
-                                            color: WeChatColors.divider,
-                                            width: 0.6,
+                                            ],
                                           ),
                                         ),
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          const SizedBox(
-                                            width: 68,
-                                            child: Text(
-                                              '昵称',
-                                              style: TextStyle(
-                                                fontSize: 16,
-                                                color: WeChatColors.textPrimary,
+                                        const SizedBox(height: 18),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 4,
+                                          ),
+                                          decoration: const BoxDecoration(
+                                            border: Border(
+                                              top: BorderSide(
+                                                color: WeChatColors.divider,
+                                                width: 0.6,
+                                              ),
+                                              bottom: BorderSide(
+                                                color: WeChatColors.divider,
+                                                width: 0.6,
                                               ),
                                             ),
                                           ),
-                                          Expanded(
-                                            child: TextField(
-                                              key: const Key(
-                                                'onboarding-display-name',
+                                          child: Row(
+                                            children: [
+                                              const SizedBox(
+                                                width: 68,
+                                                child: Text(
+                                                  '昵称',
+                                                  style: TextStyle(
+                                                    fontSize: 16,
+                                                    color: WeChatColors
+                                                        .textPrimary,
+                                                  ),
+                                                ),
                                               ),
-                                              controller: _nameCtrl,
-                                              style: const TextStyle(
-                                                fontSize: 16,
+                                              Expanded(
+                                                child: TextField(
+                                                  key: const Key(
+                                                    'onboarding-display-name',
+                                                  ),
+                                                  controller: _nameCtrl,
+                                                  style: const TextStyle(
+                                                    fontSize: 16,
+                                                  ),
+                                                  decoration:
+                                                      const InputDecoration(
+                                                        hintText:
+                                                            '例如：陈明 / Alice',
+                                                        filled: false,
+                                                        border:
+                                                            InputBorder.none,
+                                                        enabledBorder:
+                                                            InputBorder.none,
+                                                        focusedBorder:
+                                                            InputBorder.none,
+                                                        isDense: true,
+                                                        contentPadding:
+                                                            EdgeInsets.symmetric(
+                                                              vertical: 10,
+                                                            ),
+                                                      ),
+                                                ),
                                               ),
-                                              decoration: const InputDecoration(
-                                                hintText: '例如：陈明 / Alice',
-                                                filled: false,
-                                                border: InputBorder.none,
-                                                enabledBorder: InputBorder.none,
-                                                focusedBorder: InputBorder.none,
-                                                isDense: true,
-                                                contentPadding:
-                                                    EdgeInsets.symmetric(
-                                                      vertical: 10,
-                                                    ),
-                                              ),
-                                            ),
+                                            ],
                                           ),
-                                        ],
+                                        ),
+                                      ],
+                                    );
+                                  },
+                                ),
+                                const SizedBox(height: 20),
+                              ],
+                              if (_mode == _OnboardingMode.nip46Bunker) ...[
+                                TextField(
+                                  key: const Key('onboarding-bunker-uri'),
+                                  controller: _bunkerUriCtrl,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  decoration: const InputDecoration(
+                                    labelText: '远程签名连接地址',
+                                    hintText: 'bunker://...',
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+                              if (_mode == _OnboardingMode.pairDevice) ...[
+                                const Text(
+                                  '打开已登录手机或电脑上的「我 → 登录设备管理」，扫描二维码即可同步账号：',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: WeChatColors.textSecondary,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: TextField(
+                                        key: const Key('onboarding-pair-token'),
+                                        controller: _pairTokenCtrl,
+                                        enableSuggestions: false,
+                                        autocorrect: false,
+                                        minLines: 2,
+                                        maxLines: 3,
+                                        decoration: const InputDecoration(
+                                          labelText: '同步登录码',
+                                          hintText: '点击右侧扫码或粘贴登录码',
+                                        ),
                                       ),
                                     ),
+                                    const SizedBox(width: 8),
+                                    OutlinedButton.icon(
+                                      onPressed: () async {
+                                        final scanned =
+                                            await showQrScannerOrPasteDialog(
+                                              context: context,
+                                              store: widget.store,
+                                              title: '扫描登录二维码',
+                                            );
+                                        if (scanned != null) {
+                                          _pairTokenCtrl.text = scanned;
+                                        }
+                                      },
+                                      icon: const Icon(Icons.qr_code_scanner),
+                                      label: const Text('扫一扫'),
+                                    ),
                                   ],
-                                );
-                              },
-                            ),
-                            const SizedBox(height: 20),
-                          ],
-                        if (_mode == _OnboardingMode.nip46Bunker) ...[
-                          TextField(
-                            key: const Key('onboarding-bunker-uri'),
-                            controller: _bunkerUriCtrl,
-                            enableSuggestions: false,
-                            autocorrect: false,
-                            decoration: const InputDecoration(
-                              labelText: '远程签名连接地址',
-                              hintText: 'bunker://...',
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                        if (_mode == _OnboardingMode.pairDevice) ...[
-                          const Text(
-                            '打开已登录手机或电脑上的「我 → 登录设备管理」，扫描二维码即可同步账号：',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: WeChatColors.textSecondary,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  key: const Key('onboarding-pair-token'),
-                                  controller: _pairTokenCtrl,
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+                              if (_mode == _OnboardingMode.importKey) ...[
+                                TextField(
+                                  key: const Key('onboarding-secret-input'),
+                                  controller: _secretInputCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  decoration: const InputDecoration(
+                                    labelText: '账号密钥',
+                                    hintText: '粘贴备份的账号密钥',
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                                TextField(
+                                  key: const Key('onboarding-nip49-password'),
+                                  controller: _nip49PassCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  decoration: const InputDecoration(
+                                    labelText: '保护密码（若设置了密码请填写）',
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+                              if (_mode == _OnboardingMode.localMesh)
+                                Container(
+                                  margin: const EdgeInsets.only(bottom: 16),
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: WeChatColors.chromeBg,
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Text(
+                                    '无网离线模式无需连接互联网，开启后即可直接与身边同样打开微联的朋友面对面聊天。',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      color: WeChatColors.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              if (_mode == _OnboardingMode.restoreBackup) ...[
+                                TextField(
+                                  key: const Key('onboarding-backup-bundle'),
+                                  controller: _backupBundleCtrl,
                                   enableSuggestions: false,
                                   autocorrect: false,
                                   minLines: 2,
-                                  maxLines: 3,
+                                  maxLines: 4,
                                   decoration: const InputDecoration(
-                                    labelText: '同步登录码',
-                                    hintText: '点击右侧扫码或粘贴登录码',
+                                    labelText: '粘贴账号备份内容',
                                   ),
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              OutlinedButton.icon(
-                                onPressed: () async {
-                                  final scanned =
-                                      await showQrScannerOrPasteDialog(
-                                        context: context,
-                                        store: widget.store,
-                                        title: '扫描登录二维码',
-                                      );
-                                  if (scanned != null) {
-                                    _pairTokenCtrl.text = scanned;
-                                  }
-                                },
-                                icon: const Icon(Icons.qr_code_scanner),
-                                label: const Text('扫一扫'),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                        if (_mode == _OnboardingMode.importKey) ...[
-                          TextField(
-                            key: const Key('onboarding-secret-input'),
-                            controller: _secretInputCtrl,
-                            obscureText: true,
-                            enableSuggestions: false,
-                            autocorrect: false,
-                            decoration: const InputDecoration(
-                              labelText: '账号密钥',
-                              hintText: '粘贴备份的账号密钥',
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            key: const Key('onboarding-nip49-password'),
-                            controller: _nip49PassCtrl,
-                            obscureText: true,
-                            enableSuggestions: false,
-                            autocorrect: false,
-                            decoration: const InputDecoration(
-                              labelText: '保护密码（若设置了密码请填写）',
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                        if (_mode == _OnboardingMode.localMesh)
-                          Container(
-                            margin: const EdgeInsets.only(bottom: 16),
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: WeChatColors.chromeBg,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: const Text(
-                              '无网离线模式无需连接互联网，开启后即可直接与身边同样打开微联的朋友面对面聊天。',
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: WeChatColors.textSecondary,
-                              ),
-                            ),
-                          ),
-                        if (_mode == _OnboardingMode.restoreBackup) ...[
-                          TextField(
-                            key: const Key('onboarding-backup-bundle'),
-                            controller: _backupBundleCtrl,
-                            enableSuggestions: false,
-                            autocorrect: false,
-                            minLines: 2,
-                            maxLines: 4,
-                            decoration: const InputDecoration(
-                              labelText: '粘贴账号备份内容',
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            key: const Key('onboarding-backup-passphrase'),
-                            controller: _backupPassCtrl,
-                            obscureText: true,
-                            enableSuggestions: false,
-                            autocorrect: false,
-                            decoration: const InputDecoration(
-                              labelText: '备份时设置的密码',
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                        if (_showCustomServer &&
-                            (_mode == _OnboardingMode.createNostr ||
-                                _mode == _OnboardingMode.importKey ||
-                                _mode == _OnboardingMode.nip46Bunker)) ...[
-                          TextField(
-                            key: const Key('onboarding-relays'),
-                            controller: _relaysCtrl,
-                            minLines: 1,
-                            maxLines: 2,
-                            decoration: const InputDecoration(
-                              labelText: '消息服务器地址（已自动配置默认节点）',
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  key: const Key('onboarding-service-url'),
-                                  controller: _serviceUrlCtrl,
+                                const SizedBox(height: 12),
+                                TextField(
+                                  key: const Key(
+                                    'onboarding-backup-passphrase',
+                                  ),
+                                  controller: _backupPassCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
                                   decoration: const InputDecoration(
-                                    labelText: '私有文件与通话服务器（选填）',
+                                    labelText: '备份时设置的密码',
                                   ),
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              OutlinedButton(
-                                onPressed: ctrl.busy ? null : _bootstrap,
-                                child: const Text('自动获取'),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                        SizedBox(
-                          height: 46,
-                          child: FilledButton(
-                            key: const Key('onboarding-submit-button'),
-                            onPressed: ctrl.busy ? null : _submit,
-                            child: ctrl.busy
-                                ? const SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: Colors.white,
+                                const SizedBox(height: 16),
+                              ],
+                              if (_showCustomServer &&
+                                  (_mode == _OnboardingMode.createNostr ||
+                                      _mode == _OnboardingMode.importKey ||
+                                      _mode ==
+                                          _OnboardingMode.nip46Bunker)) ...[
+                                TextField(
+                                  key: const Key('onboarding-relays'),
+                                  controller: _relaysCtrl,
+                                  minLines: 1,
+                                  maxLines: 2,
+                                  decoration: const InputDecoration(
+                                    labelText: '消息服务器地址（已自动配置默认节点）',
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: TextField(
+                                        key: const Key(
+                                          'onboarding-service-url',
+                                        ),
+                                        controller: _serviceUrlCtrl,
+                                        decoration: const InputDecoration(
+                                          labelText: '私有文件与通话服务器（选填）',
+                                        ),
+                                      ),
                                     ),
-                                  )
-                                : Text(switch (_mode) {
-                                    _OnboardingMode.createNostr => '开始使用',
-                                    _OnboardingMode.importKey => '登录账号',
-                                    _OnboardingMode.nip46Bunker => '连接并登录',
-                                    _OnboardingMode.localMesh => '进入无网畅聊',
-                                    _OnboardingMode.pairDevice => '确认同步登录',
-                                    _OnboardingMode.restoreBackup => '恢复并进入',
-                                  }),
+                                    const SizedBox(width: 8),
+                                    OutlinedButton(
+                                      onPressed: ctrl.busy ? null : _bootstrap,
+                                      child: const Text('自动获取'),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+                              SizedBox(
+                                height: 46,
+                                child: FilledButton(
+                                  key: const Key('onboarding-submit-button'),
+                                  onPressed: ctrl.busy ? null : _submit,
+                                  child: ctrl.busy
+                                      ? const SizedBox(
+                                          width: 20,
+                                          height: 20,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Colors.white,
+                                          ),
+                                        )
+                                      : Text(switch (_mode) {
+                                          _OnboardingMode.createNostr => '开始使用',
+                                          _OnboardingMode.importKey => '登录账号',
+                                          _OnboardingMode.nip46Bunker =>
+                                            '连接并登录',
+                                          _OnboardingMode.localMesh => '进入无网畅聊',
+                                          _OnboardingMode.pairDevice =>
+                                            '确认同步登录',
+                                          _OnboardingMode.restoreBackup =>
+                                            '恢复并进入',
+                                        }),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        ],
                       ),
                     ),
-                  ),
-                ),
-                  const SizedBox(height: 16),
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: 16,
-                    children: [
-                      TextButton(
-                        key: const Key('onboarding-toggle-login-methods'),
-                        style: TextButton.styleFrom(
-                          foregroundColor: WeChatColors.linkBlue,
-                        ),
-                        onPressed: () => setState(
-                          () => _showLoginMethods = !_showLoginMethods,
-                        ),
-                        child: Text(
-                          _showLoginMethods
-                              ? '收起其他登录方式'
-                              : '已有账号 / 扫码登录 / 恢复备份',
-                        ),
-                      ),
-                      if (_mode == _OnboardingMode.createNostr ||
-                          _mode == _OnboardingMode.importKey ||
-                          _mode == _OnboardingMode.nip46Bunker)
+                    const SizedBox(height: 16),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 16,
+                      children: [
                         TextButton(
-                          key: const Key('onboarding-toggle-custom-server'),
+                          key: const Key('onboarding-toggle-login-methods'),
                           style: TextButton.styleFrom(
-                            foregroundColor: WeChatColors.textSecondary,
+                            foregroundColor: WeChatColors.linkBlue,
                           ),
                           onPressed: () => setState(
-                            () => _showCustomServer = !_showCustomServer,
+                            () => _showLoginMethods = !_showLoginMethods,
                           ),
                           child: Text(
-                            _showCustomServer ? '隐藏服务器设置' : '自定义服务器',
+                            _showLoginMethods
+                                ? '收起其他登录方式'
+                                : '已有账号 / 扫码登录 / 恢复备份',
                           ),
                         ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.verified_user_outlined,
-                        size: 13.5,
-                        color: WeChatColors.textHint,
-                      ),
-                      SizedBox(width: 5),
-                      Text(
-                        '全程私密保护 · 聊天记录仅存于本机',
-                        style: TextStyle(
-                          fontSize: 12,
+                        if (_mode == _OnboardingMode.createNostr ||
+                            _mode == _OnboardingMode.importKey ||
+                            _mode == _OnboardingMode.nip46Bunker)
+                          TextButton(
+                            key: const Key('onboarding-toggle-custom-server'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: WeChatColors.textSecondary,
+                            ),
+                            onPressed: () => setState(
+                              () => _showCustomServer = !_showCustomServer,
+                            ),
+                            child: Text(
+                              _showCustomServer ? '隐藏服务器设置' : '自定义服务器',
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.verified_user_outlined,
+                          size: 13.5,
                           color: WeChatColors.textHint,
                         ),
-                      ),
-                    ],
-                  ),
-                ],
+                        SizedBox(width: 5),
+                        Text(
+                          '全程私密保护 · 聊天记录仅存于本机',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: WeChatColors.textHint,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
         ),
-      ),
       ),
     );
   }

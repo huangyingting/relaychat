@@ -4,7 +4,7 @@ RelayChat is a full-stack decentralized messenger combining **online Nostr messa
 
 ## Full-Stack Architecture & Latest Stable Frameworks
 
-- **Client UI (`packages/relaychat_ui` & `apps/relaychat_native_demo`)**: **Flutter `3.50.1` / Dart `3.14.0`** (`material_ui: ^1.1.0`), authentic **WeChat (`微联`) consumer UX & visual language** (`#07C160` brand green, `#95EC69` / `#FFFFFF` speech bubbles, `#EDEDED` chat canvas, `#2E2E2E` desktop sidebar, mobile full-screen conversation immersion, `消息 · 通讯录 · 发现 · 我` 4-tab navigation, zero-jargon progressive disclosure hiding cryptographic/server internals by default, 1-step nickname onboarding, PIN/biometric lock screen, QR business card, inline image & waveform voice-note player, incoming call banner, and public-broadcast consent guard), plus native Android (`RelayMeshBlePlugin.kt`, `RelayChatHostPlugin.kt`, `RelayChatConnectionService.kt`) and iOS (`RelayMeshBlePlugin.swift`, `RelayChatHostPlugin.swift`) bridges for BLE GATT (`RelayMesh` + `BitChat` UUIDs), 16kHz PCM audio, camera QR scanning, Keystore/Keychain biometrics, and Telecom `ConnectionService` / `CallKit`.
+- **Client UI (`packages/relaychat_ui` & `apps/relaychat`)**: **Flutter `3.50.1` / Dart `3.14.0`** (`material_ui: ^1.1.0`), authentic **WeChat (`微联`) consumer UX & visual language** (`#07C160` brand green, `#95EC69` / `#FFFFFF` speech bubbles, `#EDEDED` chat canvas, `#2E2E2E` desktop sidebar, mobile full-screen conversation immersion, `消息 · 通讯录 · 发现 · 我` 4-tab navigation, zero-jargon progressive disclosure hiding cryptographic/server internals by default, 1-step nickname onboarding, PIN/biometric lock screen, QR business card, inline image & waveform voice-note player, incoming call banner, and public-broadcast consent guard), plus native Android (`RelayMeshBlePlugin.kt`, `RelayChatHostPlugin.kt`, `RelayChatConnectionService.kt`), iOS (`RelayMeshBlePlugin.swift`, `RelayChatHostPlugin.swift`), Linux, macOS, and Windows host projects (`io.relaychat.app`).
 - **Reactive Domain (`packages/relaychat_core`)**: Pure-Dart immutable state snapshots, ISO 18004 QR encoder (`QrCodeMatrix`), `RelayChatEngineGateway`, and unidirectional `RelayChatController` enforcing `session_generation` isolation across account switches, PIN vault locks, wipes, and background completions.
 - **Zero-Jank FFI Bridge (`packages/relaychat_native`)**: `WorkerIsolateEngineGateway` spawns a **persistent Command Worker Isolate** (`relaychat-ffi-worker`), a **Realtime Query/Media Isolate** (`relaychat-ffi-realtime`), and a **dedicated Event-Pump Isolate** (`relaychat-event-pump`) over C-ABI (`librelaychat_nostr`), keeping heavy Argon2id KDFs, cryptography, SQLite WAL I/O, and network operations 100% off the Flutter UI thread with zero timer polling.
 - **Native Core Engine (`native/relaychat_nostr`)**: **Rust `1.100.0` (`edition = "2024"`)** implementing `schema/client.sql` with XChaCha20-Poly1305 encrypted at-rest storage, Argon2id PIN vault lock + NIP-49 (`ncryptsec1`) portable backups, NIP-17 / NIP-44 v2 / NIP-59 / NIP-42 / NIP-00 / NIP-02 / NIP-05 / NIP-46 (`bunker://`) / NIP-65, `openmls 0.9.2` Marmot groups (`kind 443/444/445`) & multi-device leaf pairing, Blossom E2EE media & 16kHz WAV voice notes (`BUD-01/02/06/11`), WebRTC ICE/DTLS-SRTP SDP negotiation + AES-256-GCM SFrame media ratchets with encrypted NIP-17/MLS call signaling, `RelayMesh v1` binary wire (`100B` header + `ciborium` CBOR + up to 512 GATT chunks + key-pin quarantine), and authentic `BitChat v1` binary wire (`13B/14B` big-endian header, Ed25519 signatures, LZ4 decompression, and `0x10/0x11` Noise XX DMs).
@@ -31,7 +31,7 @@ cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --lib --e
 (cd packages/relaychat_core && flutter analyze && flutter test)
 (cd packages/relaychat_native && flutter analyze && flutter test)
 (cd packages/relaychat_ui && flutter analyze && flutter test)
-(cd apps/relaychat_native_demo && flutter analyze && flutter test && flutter build linux --release)
+(cd apps/relaychat && flutter analyze && flutter test && flutter build linux --release)
 
 # 4. Cross-compile mobile native artifacts when building Android APK / iOS IPA
 # ./scripts/build_mobile_native.sh --android   # requires Android NDK + cargo-ndk
@@ -39,18 +39,33 @@ cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --lib --e
 
 # 5. Launch optional local Go service + RelayChat desktop client
 ./services/relaychatd/bin/relaychatd -listen 127.0.0.1:8787 &
-./apps/relaychat_native_demo/build/linux/x64/release/bundle/relaychat_native_demo
+./apps/relaychat/build/linux/x64/release/bundle/relaychat
 
 # 6. Or self-host Auxiliary + Blossom + Call Admission + PostgreSQL via Docker Compose
 # docker compose -f deploy/docker-compose.yml up -d --build
 ```
+
+### Multi-Platform Release Artifacts & Naming Convention
+
+Automated multi-platform client releases are built by [`.github/workflows/relaychat-release.yml`](.github/workflows/relaychat-release.yml) on every `v*` tag push or manual `workflow_dispatch` trigger (application ID: `io.relaychat.app`):
+
+| Platform | Standardized Filename (`<version>` = `vX.Y.Z`) | Format |
+| :--- | :--- | :--- |
+| Android (Universal) | `relaychat-<version>-android-universal.apk` | Universal APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`) |
+| Android (ARM64) | `relaychat-<version>-android-arm64-v8a.apk` | Split ABI APK (`arm64-v8a`) |
+| Android (Google Play) | `relaychat-<version>-android.aab` | Android App Bundle |
+| iOS (ARM64) | `relaychat-<version>-ios-arm64-unsigned.ipa` | Unsigned IPA (ad-hoc/re-sign ready) |
+| Linux (x64) | `relaychat-<version>-linux-x64.tar.gz` | Portable tarball (`relaychat` + `librelaychat_nostr.so`) |
+| macOS (ARM64) | `relaychat-<version>-macos-arm64.zip` | Signed/ad-hoc `.app` bundle (`RelayChat.app`) |
+| Windows (x64) | `relaychat-<version>-windows-x64.zip` | Portable zip (`relaychat.exe` + `relaychat_nostr.dll`) |
+| Checksums | `SHA256SUMS.txt` | SHA-256 manifest covering every published artifact |
 
 ---
 
 ## Legacy Bootstrap Boundary (Initial Historical Reference)
 
 The repository originally bootstrapped from [0xchat](https://github.com/0xchat-app/0xchat-app-main).
-The legacy upstream shell remains isolated in root `lib/` while `apps/relaychat_native_demo`, `packages/relaychat_*`, `native/relaychat_nostr`, and `services/relaychatd` contain our completely independent implementation.
+The legacy upstream shell remains isolated in root `lib/` while `apps/relaychat`, `packages/relaychat_*`, `native/relaychat_nostr`, and `services/relaychatd` contain our completely independent implementation.
 
 ## Our application boundary
 
@@ -104,23 +119,19 @@ relay communication or real delivery. It is not the production browser client.
 relay discovery, NIP-42 authentication, self copies, deduplication and relay-OK
 tracking. `packages/relaychat_native` connects our existing Flutter interface to
 it through a C JSON ABI, off the UI thread. Neither package imports 0xchat.
-`apps/relaychat_native_demo` packages this frontend independently: it uses only
+`apps/relaychat` packages this frontend independently: it uses only
 Flutter and our own UI/domain/bridge packages, without upstream Tor, wallet or
 WebRTC plugins. The root native entry remains a bootstrap compatibility wrapper.
 The [implementation record](docs/implementation/nip17-p0.zh-CN.md) describes the
 actual API, data, behavior, interoperability fixtures and remaining work.
 
-**Test identities and history are memory-only. Closing the session loses the
-key. No import, backup, persistence, MLS, BLE, attachments or calls yet.
-Do not use important identities or conversations.**
-
-Requires stable Rust, Flutter `3.38.10` and standard Flutter Linux build tools
-(Clang/LLVM/LLD, CMake, Ninja, pkg-config and GTK3 development packages).
+Requires stable Rust, Flutter `3.50+` and standard Flutter desktop/mobile build tools
+(Clang/LLVM/LLD, CMake, Ninja, pkg-config and GTK3 development packages on Linux).
 
 ```sh
 cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --lib --example local_relay
 NATIVE_LIBRARY="$PWD/native/relaychat_nostr/target/debug/librelaychat_nostr.so"
-cd apps/relaychat_native_demo
+cd apps/relaychat
 flutter pub get
 flutter run -d linux --dart-define=RELAYCHAT_NATIVE_LIBRARY="$NATIVE_LIBRARY"
 ```
@@ -137,12 +148,12 @@ native/relaychat_nostr/target/debug/examples/local_relay
 ```
 
 This localhost relay is a fault-injection **test fixture, not a production relay**.
-For a release-mode development bundle, run from the repository root:
+For a release-mode bundle, run from the repository root:
 
 ```sh
-(cd apps/relaychat_native_demo && flutter pub get && flutter build linux)
-cp native/relaychat_nostr/target/debug/librelaychat_nostr.so apps/relaychat_native_demo/build/linux/x64/release/bundle/lib/
-apps/relaychat_native_demo/build/linux/x64/release/bundle/relaychat_native_demo
+./scripts/build_mobile_native.sh --linux
+(cd apps/relaychat && flutter pub get && flutter build linux --release)
+./apps/relaychat/build/linux/x64/release/bundle/relaychat
 ```
 
 The entry finds the bundled library, then falls back to the source-tree debug
@@ -169,7 +180,7 @@ cargo fmt --manifest-path native/relaychat_nostr/Cargo.toml --check
 cargo clippy --manifest-path native/relaychat_nostr/Cargo.toml --all-targets --locked -- -D warnings
 (cd packages/relaychat_native && dart pub get && dart test && dart analyze)
 flutter test test/relaychat_native_interop_test.dart
-(cd apps/relaychat_native_demo && flutter pub get && flutter test && flutter analyze)
+(cd apps/relaychat && flutter pub get && flutter test && flutter analyze)
 ```
 
 ## Mosavi artifact research
