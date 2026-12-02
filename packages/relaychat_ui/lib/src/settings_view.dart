@@ -7,9 +7,10 @@ import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
 import 'store.dart';
+import 'wechat_theme.dart';
 
-/// U13–U15 Multi-Account Vault, Relays/Blossom/Call Service Configuration,
-/// NIP-98 + Ed25519 Device Session Registration, and Argon2id Key Backup.
+/// Authentic WeChat `我` (Me) profile header and grouped consumer cells with
+/// advanced server/protocol options collapsed by default.
 class SettingsView extends StatefulWidget {
   const SettingsView({
     super.key,
@@ -37,7 +38,13 @@ class _SettingsViewState extends State<SettingsView> {
   final _profileAboutCtrl = TextEditingController();
   final _pairAcceptCtrl = TextEditingController();
   final _pushTokenCtrl = TextEditingController();
+
   bool _screenPrivacyEnabled = true;
+  bool _showProfileEdit = false;
+  bool _showSecuritySection = false;
+  bool _showDevicesSection = false;
+  bool _showBackupSection = false;
+  bool _showAdvancedNetwork = false;
   String? _loadedForAccountId;
 
   @override
@@ -116,368 +123,112 @@ class _SettingsViewState extends State<SettingsView> {
     _syncFieldsFromStore();
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
-    final theme = Theme.of(context);
     if (acct == null) return const SizedBox.shrink();
 
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 880),
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 8,
-                      runSpacing: 8,
+    final copyableId = acct.npub ?? acct.meshFingerprint;
+    final displayId = (acct.nip05 != null && acct.nip05!.isNotEmpty)
+        ? acct.nip05!
+        : WeChatFormatters.shortId(copyableId);
+
+    return ColoredBox(
+      color: WeChatColors.canvasBg,
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 820),
+          child: ListView(
+            padding: const EdgeInsets.only(bottom: 24),
+            children: [
+              // Authentic WeChat Top Profile Card
+              Material(
+                color: WeChatColors.cellBg,
+                child: InkWell(
+                  key: const Key('me-profile-header-card'),
+                  onTap: acct.isNostr
+                      ? () => setState(
+                          () => _showProfileEdit = !_showProfileEdit,
+                        )
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 26, 16, 24),
+                    child: Row(
                       children: [
-                        Text(
-                          '当前加密账户与多身份切换 (U13)',
-                          style: theme.textTheme.titleMedium,
+                        WeChatAvatar(
+                          label: acct.title,
+                          seed: acct.accountId,
+                          size: 64,
                         ),
-                        OutlinedButton.icon(
-                          key: const Key('settings-add-account-btn'),
-                          onPressed: widget.onAddAnotherAccount,
-                          icon: const Icon(Icons.person_add_alt),
-                          label: const Text('新增/导入账户'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final item in ctrl.accounts)
-                          ChoiceChip(
-                            selected: item.accountId == acct.accountId,
-                            label: Text('${item.title} (${item.kind})'),
-                            onSelected: (_) =>
-                                ctrl.switchAccount(item.accountId),
-                          ),
-                      ],
-                    ),
-                    const Divider(height: 24),
-                    if (acct.npub != null)
-                      ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('Nostr 公开身份 (npub)'),
-                        subtitle: SelectableText(acct.npub!),
-                        trailing: IconButton(
-                          tooltip: '复制 npub 公开身份',
-                          icon: const Icon(Icons.copy),
-                          onPressed: () => Clipboard.setData(
-                            ClipboardData(text: acct.npub!),
-                          ),
-                        ),
-                      ),
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('RelayMesh 节点指纹 (SHA-256)'),
-                      subtitle: SelectableText(acct.meshFingerprint),
-                      trailing: IconButton(
-                        tooltip: '复制 RelayMesh 节点指纹',
-                        icon: const Icon(Icons.copy),
-                        onPressed: () => Clipboard.setData(
-                          ClipboardData(text: acct.meshFingerprint),
-                        ),
-                      ),
-                    ),
-                    Text(
-                      '账户类型: ${acct.kind} · 会话隔离代数 (Session Generation): #${acct.sessionGeneration}',
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '中继网络、Blossom 加密媒体与通话服务配置 (U14)',
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      key: const Key('settings-relays'),
-                      controller: _relaysCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Nostr 读写中继 (wss://...)',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('settings-dm-relays'),
-                      controller: _dmRelaysCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'NIP-17 私信收件箱中继 (kind 10050)',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('settings-blossom-url'),
-                      controller: _blossomCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Blossom 密文对象存储服务 URL (BUD-01/02/06/11)',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('settings-service-url'),
-                      controller: _serviceCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '辅助服务 URL (NIP-98 设备推送与引导 API)',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('settings-call-url'),
-                      controller: _callCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '音视频通话准入服务 URL (LiveKit SFU JoinGrant API)',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.icon(
-                          key: const Key('settings-save-endpoints-btn'),
-                          onPressed: ctrl.busy ? null : _saveEndpoints,
-                          icon: const Icon(Icons.save_outlined),
-                          label: const Text('保存并重连端点'),
-                        ),
-                        if (ctrl.pendingOutboxCount > 0)
-                          OutlinedButton.icon(
-                            key: const Key('settings-flush-outbox-btn'),
-                            onPressed: ctrl.busy
-                                ? null
-                                : ctrl.flushPendingOutbox,
-                            icon: const Icon(Icons.sync_outlined),
-                            label: Text(
-                              '立即重发离线待发队列 (${ctrl.pendingOutboxCount})',
-                            ),
-                          ),
-                        OutlinedButton.icon(
-                          onPressed: ctrl.busy
-                              ? null
-                              : () async {
-                                  final svc = _serviceCtrl.text.trim();
-                                  if (svc.isEmpty) return;
-                                  final targetAccountId = acct.accountId;
-                                  final found = await ctrl
-                                      .discoverBootstrapRelays(svc);
-                                  if (mounted &&
-                                      found.isNotEmpty &&
-                                      ctrl.activeAccount?.accountId ==
-                                          targetAccountId) {
-                                    _relaysCtrl.text = found.join(', ');
-                                    _dmRelaysCtrl.text = found.join(', ');
-                                  }
-                                },
-                          icon: const Icon(Icons.explore_outlined),
-                          label: const Text('拉取推荐中继'),
-                        ),
-                        if (acct.isNostr) ...[
-                          OutlinedButton.icon(
-                            onPressed: ctrl.busy
-                                ? null
-                                : () => ctrl.registerDeviceSession(),
-                            icon: Icon(
-                              ctrl.deviceSessionRegistered
-                                  ? Icons.check_circle
-                                  : Icons.verified_outlined,
-                            ),
-                            label: Text(
-                              ctrl.deviceSessionRegistered
-                                  ? '设备会话已激活'
-                                  : '注册 NIP-98 设备会话',
-                            ),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: ctrl.busy
-                                ? null
-                                : ctrl.publishMlsKeyPackage,
-                            icon: const Icon(Icons.vpn_key_outlined),
-                            label: const Text('发布 OpenMLS KeyPackage'),
-                          ),
-                          OutlinedButton.icon(
-                            key: const Key('settings-publish-nip65-btn'),
-                            onPressed: ctrl.busy
-                                ? null
-                                : () {
-                                    final urls = _parseList(_relaysCtrl.text);
-                                    ctrl.publishNip65RelayPolicy([
-                                      for (final u in urls)
-                                        RelayPolicyEntry(
-                                          url: u,
-                                          read: true,
-                                          write: true,
-                                        ),
-                                    ]);
-                                  },
-                            icon: const Icon(Icons.route_outlined),
-                            label: const Text('发布 NIP-65 读写中继表'),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'PIN / 生物识别应用锁 (Argon2id Vault Lock)',
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      key: const Key('settings-pin-input'),
-                      controller: _pinCtrl,
-                      obscureText: true,
-                      enableSuggestions: false,
-                      autocorrect: false,
-                      decoration: InputDecoration(
-                        labelText: acct.hasPin
-                            ? '输入当前或新 PIN 口令'
-                            : '设置应用锁 PIN 口令（推荐 ≥4 位）',
-                        border: const OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.tonal(
-                          key: const Key('settings-set-pin-btn'),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () async {
-                                  final v = _pinCtrl.text.trim();
-                                  if (v.isEmpty) return;
-                                  final targetAccountId = acct.accountId;
-                                  _pinCtrl.clear();
-                                  await ctrl.setPinCode(v);
-                                  if (mounted &&
-                                      ctrl.errorMessage == null &&
-                                      ctrl.activeAccount?.accountId ==
-                                          targetAccountId &&
-                                      (ctrl.activeAccount?.hasPin ?? false)) {
-                                    unawaited(
-                                      widget.store.mediaBridge.saveBiometricPin(
-                                        accountId: targetAccountId,
-                                        pin: v,
+                        const SizedBox(width: 16),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                acct.title,
+                                style: const TextStyle(
+                                  fontSize: 21,
+                                  fontWeight: FontWeight.w600,
+                                  color: WeChatColors.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      '微联号：$displayId',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 13.5,
+                                        color: WeChatColors.textSecondary,
                                       ),
-                                    );
-                                  }
-                                },
-                          child: Text(acct.hasPin ? '更新 PIN' : '启用 PIN'),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  InkWell(
+                                    key: const Key('me-copy-account-id-btn'),
+                                    onTap: () => Clipboard.setData(
+                                      ClipboardData(text: copyableId),
+                                    ),
+                                    child: const Padding(
+                                      padding: EdgeInsets.all(2),
+                                      child: Icon(
+                                        Icons.copy_rounded,
+                                        size: 15,
+                                        color: WeChatColors.linkBlue,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
-                        if (acct.hasPin) ...[
-                          OutlinedButton(
-                            key: const Key('settings-clear-pin-btn'),
-                            onPressed: ctrl.busy
-                                ? null
-                                : () async {
-                                    final v = _pinCtrl.text.trim();
-                                    if (v.isEmpty) return;
-                                    final targetAccountId = acct.accountId;
-                                    _pinCtrl.clear();
-                                    await ctrl.clearPinCode(v);
-                                    if (mounted &&
-                                        ctrl.errorMessage == null &&
-                                        ctrl.activeAccount?.accountId ==
-                                            targetAccountId &&
-                                        !(ctrl.activeAccount?.hasPin ?? true)) {
-                                      unawaited(
-                                        widget.store.mediaBridge
-                                            .clearBiometricPin(
-                                              accountId: targetAccountId,
-                                            ),
-                                      );
-                                    }
-                                  },
-                            child: const Text('解除 PIN'),
+                        const Icon(
+                          Icons.qr_code_2_rounded,
+                          size: 22,
+                          color: WeChatColors.textSecondary,
+                        ),
+                        if (acct.isNostr)
+                          const Icon(
+                            Icons.chevron_right,
+                            size: 22,
+                            color: WeChatColors.textHint,
                           ),
-                          FilledButton.icon(
-                            key: const Key('settings-lock-now-btn'),
-                            onPressed: ctrl.busy
-                                ? null
-                                : ctrl.lockCurrentAccount,
-                            icon: const Icon(Icons.lock_outline, size: 16),
-                            label: const Text('立即锁定'),
-                          ),
-                        ],
                       ],
                     ),
-                    const SizedBox(height: 8),
-                    SwitchListTile(
-                      key: const Key('settings-screen-privacy-switch'),
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('防截屏与后台应用切换器模糊保护'),
-                      subtitle: const Text(
-                        'Android FLAG_SECURE 截屏阻断 · iOS App Switcher 高斯遮罩 · 后台自动锁库',
-                      ),
-                      value: _screenPrivacyEnabled,
-                      onChanged: (val) {
-                        setState(() => _screenPrivacyEnabled = val);
-                        unawaited(
-                          widget.store.mediaBridge.setScreenPrivacy(
-                            enabled: val,
-                          ),
-                        );
-                      },
-                    ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-            if (acct.isNostr) ...[
-              const SizedBox(height: 16),
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
+              if (_showProfileEdit && acct.isNostr)
+                Container(
+                  color: WeChatColors.cellBg,
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text(
-                        'NIP-00 公开个人资料元数据 (kind 0)',
-                        style: theme.textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 10),
+                      const Divider(height: 1),
+                      const SizedBox(height: 12),
                       Row(
                         children: [
                           Expanded(
@@ -485,8 +236,7 @@ class _SettingsViewState extends State<SettingsView> {
                               key: const Key('settings-profile-display-name'),
                               controller: _profileDisplayCtrl,
                               decoration: const InputDecoration(
-                                labelText: '昵称 (display_name)',
-                                border: OutlineInputBorder(),
+                                labelText: '昵称',
                                 isDense: true,
                               ),
                             ),
@@ -497,8 +247,7 @@ class _SettingsViewState extends State<SettingsView> {
                               key: const Key('settings-profile-nip05'),
                               controller: _profileNip05Ctrl,
                               decoration: const InputDecoration(
-                                labelText: 'NIP-05 标识 (user@domain.com)',
-                                border: OutlineInputBorder(),
+                                labelText: '认证账号（如 name@domain.com）',
                                 isDense: true,
                               ),
                             ),
@@ -510,480 +259,836 @@ class _SettingsViewState extends State<SettingsView> {
                         key: const Key('settings-profile-about'),
                         controller: _profileAboutCtrl,
                         decoration: const InputDecoration(
-                          labelText: '简介 (about)',
-                          border: OutlineInputBorder(),
+                          labelText: '个性签名',
                           isDense: true,
                         ),
                       ),
                       const SizedBox(height: 10),
-                      FilledButton.tonalIcon(
-                        key: const Key('settings-publish-profile-btn'),
-                        onPressed: ctrl.busy
-                            ? null
-                            : () => ctrl.publishProfileMetadata(
-                                ProfileMetadata(
-                                  name: _profileDisplayCtrl.text.trim(),
-                                  displayName: _profileDisplayCtrl.text.trim(),
-                                  nip05: _profileNip05Ctrl.text.trim(),
-                                  about: _profileAboutCtrl.text.trim(),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FilledButton(
+                          key: const Key('settings-publish-profile-btn'),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () => ctrl.publishProfileMetadata(
+                                  ProfileMetadata(
+                                    name: _profileDisplayCtrl.text.trim(),
+                                    displayName: _profileDisplayCtrl.text
+                                        .trim(),
+                                    nip05: _profileNip05Ctrl.text.trim(),
+                                    about: _profileAboutCtrl.text.trim(),
+                                  ),
                                 ),
-                              ),
-                        icon: const Icon(Icons.badge_outlined),
-                        label: const Text('签名并发布 NIP-00 个人资料'),
+                          child: const Text('保存个人资料'),
+                        ),
                       ),
                     ],
                   ),
                 ),
+              const SizedBox(height: 8),
+
+              // Account switching if multiple accounts exist
+              if (ctrl.accounts.length > 1)
+                Container(
+                  color: WeChatColors.cellBg,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Text(
+                        '切换账号：',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: WeChatColors.textSecondary,
+                        ),
+                      ),
+                      for (final item in ctrl.accounts)
+                        ChoiceChip(
+                          selected: item.accountId == acct.accountId,
+                          label: Text(item.title),
+                          onSelected: (_) => ctrl.switchAccount(item.accountId),
+                        ),
+                    ],
+                  ),
+                ),
+
+              // Group 1: Security, Devices, Backup
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-security-cell'),
+                    icon: Icons.lock_outline_rounded,
+                    iconColor: WeChatColors.brandGreen,
+                    title: '账号与锁屏安全',
+                    valueText: acct.hasPin ? '锁屏已开启' : '未设置密码',
+                    onTap: () => setState(
+                      () => _showSecuritySection = !_showSecuritySection,
+                    ),
+                  ),
+                  WeChatCell(
+                    key: const Key('me-devices-cell'),
+                    icon: Icons.devices_rounded,
+                    iconColor: WeChatColors.blueAccent,
+                    title: '登录设备管理',
+                    subtitle: '扫码在另一台手机或电脑上同步登录',
+                    onTap: () => setState(
+                      () => _showDevicesSection = !_showDevicesSection,
+                    ),
+                  ),
+                  WeChatCell(
+                    key: const Key('me-backup-cell'),
+                    icon: Icons.cloud_done_rounded,
+                    iconColor: WeChatColors.orangeAccent,
+                    title: '聊天与账号备份',
+                    subtitle: '换机前生成备份，避免账号丢失',
+                    onTap: () => setState(
+                      () => _showBackupSection = !_showBackupSection,
+                    ),
+                  ),
+                ],
               ),
-            ],
-            const SizedBox(height: 16),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Marmot 多设备 MLS 配对与辅助推送服务',
-                            style: theme.textTheme.titleMedium,
-                          ),
+
+              if (_showSecuritySection)
+                WeChatPanel(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '设置锁屏密码',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
                         ),
-                        TextButton.icon(
-                          onPressed: ctrl.busy
-                              ? null
-                              : ctrl.refreshPairedDevices,
-                          icon: const Icon(Icons.devices_outlined, size: 18),
-                          label: const Text('刷新设备列表'),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('settings-pin-input'),
+                        controller: _pinCtrl,
+                        obscureText: true,
+                        enableSuggestions: false,
+                        autocorrect: false,
+                        decoration: InputDecoration(
+                          labelText: acct.hasPin ? '输入当前密码或新密码' : '设置 4 位以上锁屏密码',
+                          isDense: true,
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.tonalIcon(
-                          key: const Key('settings-export-device-pair-btn'),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () => ctrl.exportMlsDevicePairing(),
-                          icon: const Icon(Icons.qr_code_2),
-                          label: const Text('生成新设备扫码配对码'),
-                        ),
-                        if (acct.isNostr &&
-                            _serviceCtrl.text.trim().isNotEmpty) ...[
-                          OutlinedButton.icon(
-                            key: const Key('settings-sync-prefs-btn'),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton(
+                            key: const Key('settings-set-pin-btn'),
                             onPressed: ctrl.busy
                                 ? null
-                                : () => ctrl.saveSyncedPreferences({
-                                    'theme': 'system',
-                                    'courier_opt_in': ctrl.mesh.courierEnabled,
-                                  }),
-                            icon: const Icon(Icons.cloud_sync_outlined),
-                            label: const Text('同步加密偏好'),
+                                : () async {
+                                    final v = _pinCtrl.text.trim();
+                                    if (v.isEmpty) return;
+                                    final targetAccountId = acct.accountId;
+                                    _pinCtrl.clear();
+                                    await ctrl.setPinCode(v);
+                                    if (mounted &&
+                                        ctrl.errorMessage == null &&
+                                        ctrl.activeAccount?.accountId ==
+                                            targetAccountId &&
+                                        (ctrl.activeAccount?.hasPin ?? false)) {
+                                      unawaited(
+                                        widget.store.mediaBridge
+                                            .saveBiometricPin(
+                                              accountId: targetAccountId,
+                                              pin: v,
+                                            ),
+                                      );
+                                    }
+                                  },
+                            child: Text(acct.hasPin ? '修改密码' : '开启锁屏密码'),
                           ),
-                          OutlinedButton.icon(
-                            key: const Key('settings-submit-diag-btn'),
-                            onPressed: ctrl.busy
-                                ? null
-                                : () => ctrl.submitDiagnosticBundle(
-                                    summary: 'RelayChat v2 client health ok',
-                                    entries: ['mesh=${ctrl.mesh.mode}'],
-                                  ),
-                            icon: const Icon(
-                              Icons.medical_information_outlined,
+                          if (acct.hasPin) ...[
+                            OutlinedButton(
+                              key: const Key('settings-clear-pin-btn'),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () async {
+                                      final v = _pinCtrl.text.trim();
+                                      if (v.isEmpty) return;
+                                      final targetAccountId = acct.accountId;
+                                      _pinCtrl.clear();
+                                      await ctrl.clearPinCode(v);
+                                      if (mounted &&
+                                          ctrl.errorMessage == null &&
+                                          ctrl.activeAccount?.accountId ==
+                                              targetAccountId &&
+                                          !(ctrl.activeAccount?.hasPin ??
+                                              true)) {
+                                        unawaited(
+                                          widget.store.mediaBridge
+                                              .clearBiometricPin(
+                                                accountId: targetAccountId,
+                                              ),
+                                        );
+                                      }
+                                    },
+                              child: const Text('关闭密码'),
                             ),
-                            label: const Text('上报脱敏诊断'),
-                          ),
+                            OutlinedButton.icon(
+                              key: const Key('settings-lock-now-btn'),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : ctrl.lockCurrentAccount,
+                              icon: const Icon(Icons.lock_outline, size: 16),
+                              label: const Text('立即锁屏'),
+                            ),
+                          ],
                         ],
-                      ],
-                    ),
-                    if (ctrl.lastDevicePairingToken != null) ...[
-                      const SizedBox(height: 12),
-                      Center(
-                        child: QrCodeView(
-                          key: const Key('device-pairing-qr-matrix'),
-                          data: ctrl.lastDevicePairingToken!,
-                          size: 200,
-                        ),
                       ),
                       const SizedBox(height: 6),
+                      SwitchListTile(
+                        key: const Key('settings-screen-privacy-switch'),
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('防截屏隐私保护'),
+                        subtitle: const Text('开启后防止他人截屏或在后台预览聊天画面'),
+                        value: _screenPrivacyEnabled,
+                        onChanged: (val) {
+                          setState(() => _screenPrivacyEnabled = val);
+                          unawaited(
+                            widget.store.mediaBridge.setScreenPrivacy(
+                              enabled: val,
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+
+              if (_showDevicesSection || ctrl.lastDevicePairingToken != null)
+                WeChatPanel(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                       Row(
                         children: [
-                          Expanded(
-                            child: SelectableText(
-                              ctrl.lastDevicePairingToken!,
-                              maxLines: 2,
-                              style: theme.textTheme.bodySmall,
+                          const Expanded(
+                            child: Text(
+                              '已登录设备与扫码同步',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                          IconButton(
-                            key: const Key('copy-device-pair-token-btn'),
-                            tooltip: '安全复制配对令牌（45秒后自动清空剪贴板）',
-                            icon: const Icon(Icons.copy, size: 18),
-                            onPressed: () => widget.store.mediaBridge
-                                .copySensitiveToClipboard(
-                                  ctrl.lastDevicePairingToken!,
-                                ),
+                          TextButton(
+                            onPressed: ctrl.busy
+                                ? null
+                                : ctrl.refreshPairedDevices,
+                            child: const Text('刷新'),
                           ),
                         ],
                       ),
-                    ],
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            key: const Key('settings-pair-token-input'),
-                            controller: _pairAcceptCtrl,
-                            enableSuggestions: false,
-                            autocorrect: false,
-                            decoration: const InputDecoration(
-                              labelText: '从另一台设备粘贴/扫码配对令牌',
-                              border: OutlineInputBorder(),
-                              isDense: true,
-                            ),
+                      const SizedBox(height: 8),
+                      FilledButton.icon(
+                        key: const Key('settings-export-device-pair-btn'),
+                        onPressed: ctrl.busy
+                            ? null
+                            : () => ctrl.exportMlsDevicePairing(),
+                        icon: const Icon(Icons.qr_code_2, size: 18),
+                        label: const Text('生成新设备登录二维码'),
+                      ),
+                      if (ctrl.lastDevicePairingToken != null) ...[
+                        const SizedBox(height: 14),
+                        Center(
+                          child: Column(
+                            children: [
+                              QrCodeView(
+                                key: const Key('device-pairing-qr-matrix'),
+                                data: ctrl.lastDevicePairingToken!,
+                                size: 190,
+                              ),
+                              const SizedBox(height: 8),
+                              OutlinedButton.icon(
+                                key: const Key('copy-device-pair-token-btn'),
+                                onPressed: () => widget.store.mediaBridge
+                                    .copySensitiveToClipboard(
+                                      ctrl.lastDevicePairingToken!,
+                                    ),
+                                icon: const Icon(Icons.copy, size: 16),
+                                label: const Text('复制登录同步码'),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        IconButton.outlined(
-                          key: const Key('scan-device-pair-qr-btn'),
-                          tooltip: '扫码导入配对令牌',
-                          onPressed: ctrl.busy
-                              ? null
-                              : () async {
-                                  final raw = await showQrScannerOrPasteDialog(
-                                    context: context,
-                                    store: widget.store,
-                                    title: '扫描新设备 MLS 配对二维码',
-                                  );
-                                  if (raw != null && raw.isNotEmpty) {
-                                    await ctrl.acceptMlsDevicePairing(raw);
-                                  }
-                                },
-                          icon: const Icon(Icons.qr_code_scanner),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
-                          key: const Key('settings-accept-device-pair-btn'),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () async {
-                                  final v = _pairAcceptCtrl.text.trim();
-                                  if (v.isEmpty) return;
-                                  _pairAcceptCtrl.clear();
-                                  await ctrl.acceptMlsDevicePairing(v);
-                                },
-                          child: const Text('配对设备'),
-                        ),
                       ],
-                    ),
-                    if (ctrl.localDevices.isNotEmpty ||
-                        ctrl.serviceDevices.isNotEmpty) ...[
-                      const Divider(height: 20),
-                      for (final dev in ctrl.localDevices)
-                        ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.smartphone_outlined),
-                          title: Text('${dev.label} (${dev.platform})'),
-                          subtitle: Text('ID: ${dev.deviceId}'),
-                          trailing: dev.current
-                              ? const Chip(label: Text('本机'))
-                              : dev.revoked
-                              ? const Chip(label: Text('已吊销'))
-                              : IconButton(
-                                  key: Key(
-                                    'revoke-local-device-${dev.deviceId}',
-                                  ),
-                                  tooltip: '吊销本地配对设备',
-                                  icon: const Icon(Icons.link_off),
-                                  onPressed: ctrl.busy
-                                      ? null
-                                      : () => ctrl.revokeLocalPairedDevice(
-                                          dev.deviceId,
-                                        ),
-                                ),
-                        ),
-                      for (final dev in ctrl.serviceDevices)
-                        ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.cloud_done_outlined),
-                          title: Text('${dev.label} (${dev.platform})'),
-                          subtitle: Text('ID: ${dev.deviceId}'),
-                          trailing: dev.current
-                              ? const Chip(label: Text('本机'))
-                              : dev.revoked
-                              ? const Chip(label: Text('已吊销'))
-                              : IconButton(
-                                  tooltip: '吊销辅助服务设备会话',
-                                  icon: const Icon(Icons.link_off),
-                                  onPressed: ctrl.busy
-                                      ? null
-                                      : () => ctrl.revokeAuxiliaryDevice(
-                                          dev.deviceId,
-                                        ),
-                                ),
-                        ),
-                    ],
-                    if (acct.isNostr &&
-                        _serviceCtrl.text.trim().isNotEmpty) ...[
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 12),
                       Row(
                         children: [
                           Expanded(
                             child: TextField(
-                              key: const Key('settings-push-token-input'),
-                              controller: _pushTokenCtrl,
+                              key: const Key('settings-pair-token-input'),
+                              controller: _pairAcceptCtrl,
                               enableSuggestions: false,
                               autocorrect: false,
                               decoration: const InputDecoration(
-                                labelText:
-                                    '零明文唤醒推送令牌 (FCM / APNs / UnifiedPush)',
-                                border: OutlineInputBorder(),
+                                labelText: '输入另一台设备的登录同步码',
                                 isDense: true,
                               ),
                             ),
                           ),
                           const SizedBox(width: 8),
-                          OutlinedButton(
-                            key: const Key('settings-register-push-btn'),
+                          IconButton.outlined(
+                            key: const Key('scan-device-pair-qr-btn'),
+                            tooltip: '扫码同步',
                             onPressed: ctrl.busy
                                 ? null
                                 : () async {
-                                    final tok = _pushTokenCtrl.text.trim();
-                                    if (tok.isEmpty) return;
-                                    _pushTokenCtrl.clear();
-                                    final currentDev = ctrl.serviceDevices
-                                            .where((d) => d.current)
-                                            .firstOrNull ??
-                                        ctrl.localDevices
-                                            .where((d) => d.current)
-                                            .firstOrNull;
-                                    final devPlatform = currentDev?.platform ??
-                                        '';
-                                    final pushPlatform =
-                                        const {'fcm', 'apns'}.contains(
-                                          devPlatform,
-                                        )
-                                        ? devPlatform
-                                        : Platform.isIOS
-                                        ? 'apns'
-                                        : 'fcm';
-                                    await ctrl.registerPushToken(
-                                      deviceId:
-                                          currentDev?.deviceId ??
-                                          'primary-device',
-                                      platform: pushPlatform,
-                                      token: tok,
-                                    );
+                                    final raw =
+                                        await showQrScannerOrPasteDialog(
+                                          context: context,
+                                          store: widget.store,
+                                          title: '扫描登录二维码',
+                                        );
+                                    if (raw != null && raw.isNotEmpty) {
+                                      await ctrl.acceptMlsDevicePairing(raw);
+                                    }
                                   },
-                            child: const Text('注册推送'),
+                            icon: const Icon(Icons.qr_code_scanner),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            key: const Key('settings-accept-device-pair-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () async {
+                                    final v = _pairAcceptCtrl.text.trim();
+                                    if (v.isEmpty) return;
+                                    _pairAcceptCtrl.clear();
+                                    await ctrl.acceptMlsDevicePairing(v);
+                                  },
+                            child: const Text('确认同步'),
                           ),
                         ],
                       ),
+                      if (ctrl.localDevices.isNotEmpty ||
+                          ctrl.serviceDevices.isNotEmpty) ...[
+                        const Divider(height: 20),
+                        for (final dev in ctrl.localDevices)
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.smartphone_outlined),
+                            title: Text(dev.label),
+                            subtitle: Text(
+                              dev.current ? '当前正在使用' : dev.platform,
+                            ),
+                            trailing: dev.current
+                                ? const Text(
+                                    '本机',
+                                    style: TextStyle(
+                                      color: WeChatColors.brandGreen,
+                                    ),
+                                  )
+                                : dev.revoked
+                                ? const Text(
+                                    '已退出',
+                                    style: TextStyle(
+                                      color: WeChatColors.textHint,
+                                    ),
+                                  )
+                                : TextButton(
+                                    key: Key(
+                                      'revoke-local-device-${dev.deviceId}',
+                                    ),
+                                    onPressed: ctrl.busy
+                                        ? null
+                                        : () => ctrl.revokeLocalPairedDevice(
+                                            dev.deviceId,
+                                          ),
+                                    child: const Text('退出该设备'),
+                                  ),
+                          ),
+                        for (final dev in ctrl.serviceDevices)
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.devices_other_outlined),
+                            title: Text(dev.label),
+                            subtitle: Text(dev.platform),
+                            trailing: dev.current
+                                ? const Text(
+                                    '本机',
+                                    style: TextStyle(
+                                      color: WeChatColors.brandGreen,
+                                    ),
+                                  )
+                                : dev.revoked
+                                ? const Text('已退出')
+                                : TextButton(
+                                    onPressed: ctrl.busy
+                                        ? null
+                                        : () => ctrl.revokeAuxiliaryDevice(
+                                            dev.deviceId,
+                                          ),
+                                    child: const Text('退出该设备'),
+                                  ),
+                          ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '加密保险箱备份与会话销毁 (U15)',
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      key: const Key('settings-backup-passphrase'),
-                      controller: _backupPassCtrl,
-                      obscureText: true,
-                      enableSuggestions: false,
-                      autocorrect: false,
-                      decoration: const InputDecoration(
-                        labelText: '设置备份加密口令（Argon2id + XChaCha20-Poly1305）',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.tonalIcon(
-                          key: const Key('settings-export-backup-btn'),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () {
-                                  final pass = _backupPassCtrl.text;
-                                  if (pass.isEmpty) return;
-                                  _backupPassCtrl.clear();
-                                  ctrl.exportBackup(pass);
-                                },
-                          icon: const Icon(Icons.enhanced_encryption),
-                          label: const Text('生成加密备份'),
+
+              if (_showBackupSection || ctrl.lastBackup != null)
+                WeChatPanel(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '生成账号安全备份',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
                         ),
-                        OutlinedButton.icon(
-                          key: const Key('settings-sweep-expired-btn'),
-                          onPressed: ctrl.busy
-                              ? null
-                              : ctrl.sweepExpiredMessages,
-                          icon: const Icon(Icons.auto_delete_outlined),
-                          label: const Text('清理已到期阅后即焚消息'),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        '请设置一个容易记住的备份密码，换手机时输入该密码即可完整找回账号。',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: WeChatColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('settings-backup-passphrase'),
+                        controller: _backupPassCtrl,
+                        obscureText: true,
+                        enableSuggestions: false,
+                        autocorrect: false,
+                        decoration: const InputDecoration(
+                          labelText: '设置备份保护密码',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.icon(
+                            key: const Key('settings-export-backup-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () {
+                                    final pass = _backupPassCtrl.text;
+                                    if (pass.isEmpty) return;
+                                    _backupPassCtrl.clear();
+                                    ctrl.exportBackup(pass);
+                                  },
+                            icon: const Icon(Icons.save_alt, size: 18),
+                            label: const Text('生成备份'),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('settings-sweep-expired-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : ctrl.sweepExpiredMessages,
+                            icon: const Icon(
+                              Icons.cleaning_services_outlined,
+                              size: 17,
+                            ),
+                            label: const Text('清理已到期消息'),
+                          ),
+                        ],
+                      ),
+                      if (ctrl.lastBackup != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: WeChatColors.chromeBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                '备份已生成！请点击下方按钮复制并妥善保存：',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: WeChatColors.brandGreen,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  FilledButton.icon(
+                                    key: const Key('copy-backup-bundle-btn'),
+                                    onPressed: () => widget.store.mediaBridge
+                                        .copySensitiveToClipboard(
+                                          ctrl.lastBackup!.encryptedBundle,
+                                        ),
+                                    icon: const Icon(Icons.copy, size: 16),
+                                    label: const Text('复制完整账号备份'),
+                                  ),
+                                  if (ctrl.lastBackup!.ncryptsec != null)
+                                    OutlinedButton.icon(
+                                      key: const Key('copy-ncryptsec-btn'),
+                                      onPressed: () => widget.store.mediaBridge
+                                          .copySensitiveToClipboard(
+                                            ctrl.lastBackup!.ncryptsec!,
+                                          ),
+                                      icon: const Icon(
+                                        Icons.key_outlined,
+                                        size: 16,
+                                      ),
+                                      label: const Text('复制加密账号密钥'),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ],
+                    ],
+                  ),
+                ),
+
+              // Group 2: Account Management + Collapsed Advanced Network Settings
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('settings-add-account-btn'),
+                    icon: Icons.switch_account_rounded,
+                    iconColor: WeChatColors.blueAccent,
+                    title: '添加或切换其他账号',
+                    onTap: widget.onAddAnotherAccount,
+                  ),
+                  WeChatCell(
+                    key: const Key('me-advanced-network-cell'),
+                    icon: Icons.settings_ethernet_rounded,
+                    iconColor: WeChatColors.indigoAccent,
+                    title: '网络与服务器设置（高级）',
+                    valueText: _showAdvancedNetwork ? '收起' : '默认自动连接',
+                    onTap: () => setState(
+                      () => _showAdvancedNetwork = !_showAdvancedNetwork,
                     ),
-                    if (ctrl.lastBackup != null) ...[
+                  ),
+                ],
+              ),
+
+              if (_showAdvancedNetwork)
+                WeChatPanel(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '自定义消息与通话服务器（普通用户保持默认即可）',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: WeChatColors.textSecondary,
+                        ),
+                      ),
                       const SizedBox(height: 12),
-                      Row(
+                      TextField(
+                        key: const Key('settings-relays'),
+                        controller: _relaysCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '主消息服务器地址',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('settings-dm-relays'),
+                        controller: _dmRelaysCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '私聊收件服务器地址',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('settings-blossom-url'),
+                        controller: _blossomCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '图片与文件传输服务地址',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('settings-service-url'),
+                        controller: _serviceCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '通知与同步辅助服务地址',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('settings-call-url'),
+                        controller: _callCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '语音视频通话服务地址',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
                         children: [
-                          Expanded(
-                            child: Text(
-                              '便携全账户加密备份包:',
-                              style: theme.textTheme.labelMedium,
+                          FilledButton(
+                            key: const Key('settings-save-endpoints-btn'),
+                            onPressed: ctrl.busy ? null : _saveEndpoints,
+                            child: const Text('保存服务器设置'),
+                          ),
+                          if (ctrl.pendingOutboxCount > 0)
+                            OutlinedButton(
+                              key: const Key('settings-flush-outbox-btn'),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : ctrl.flushPendingOutbox,
+                              child: Text(
+                                '重发待发消息 (${ctrl.pendingOutboxCount})',
+                              ),
                             ),
+                          OutlinedButton(
+                            onPressed: ctrl.busy
+                                ? null
+                                : () async {
+                                    final svc = _serviceCtrl.text.trim();
+                                    if (svc.isEmpty) return;
+                                    final targetAccountId = acct.accountId;
+                                    final found = await ctrl
+                                        .discoverBootstrapRelays(svc);
+                                    if (mounted &&
+                                        found.isNotEmpty &&
+                                        ctrl.activeAccount?.accountId ==
+                                            targetAccountId) {
+                                      _relaysCtrl.text = found.join(', ');
+                                      _dmRelaysCtrl.text = found.join(', ');
+                                    }
+                                  },
+                            child: const Text('获取推荐节点'),
                           ),
-                          IconButton(
-                            key: const Key('copy-backup-bundle-btn'),
-                            tooltip: '安全复制备份包（45秒后自动清空剪贴板）',
-                            icon: const Icon(Icons.copy, size: 18),
-                            onPressed: () => widget.store.mediaBridge
-                                .copySensitiveToClipboard(
-                                  ctrl.lastBackup!.encryptedBundle,
-                                ),
-                          ),
+                          if (acct.isNostr) ...[
+                            OutlinedButton(
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () => ctrl.registerDeviceSession(),
+                              child: Text(
+                                ctrl.deviceSessionRegistered
+                                    ? '在线通知已连接'
+                                    : '连接在线通知服务',
+                              ),
+                            ),
+                            OutlinedButton(
+                              key: const Key('settings-publish-nip65-btn'),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () {
+                                      final urls = _parseList(_relaysCtrl.text);
+                                      ctrl.publishNip65RelayPolicy([
+                                        for (final u in urls)
+                                          RelayPolicyEntry(
+                                            url: u,
+                                            read: true,
+                                            write: true,
+                                          ),
+                                      ]);
+                                    },
+                              child: const Text('同步服务器设置到云端'),
+                            ),
+                          ],
+                          if (acct.isNostr &&
+                              _serviceCtrl.text.trim().isNotEmpty) ...[
+                            OutlinedButton(
+                              key: const Key('settings-sync-prefs-btn'),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () => ctrl.saveSyncedPreferences({
+                                      'theme': 'wechat_light',
+                                      'courier_opt_in':
+                                          ctrl.mesh.courierEnabled,
+                                    }),
+                              child: const Text('同步使用偏好'),
+                            ),
+                            OutlinedButton(
+                              key: const Key('settings-submit-diag-btn'),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () => ctrl.submitDiagnosticBundle(
+                                      summary: 'RelayChat v2 client health ok',
+                                      entries: ['mesh=${ctrl.mesh.mode}'],
+                                    ),
+                              child: const Text('发送问题反馈日志'),
+                            ),
+                          ],
                         ],
                       ),
-                      SelectableText(
-                        ctrl.lastBackup!.encryptedBundle,
-                        maxLines: 3,
-                        style: theme.textTheme.bodySmall,
-                      ),
-                      if (ctrl.lastBackup!.ncryptsec != null) ...[
-                        const SizedBox(height: 8),
+                      if (acct.isNostr &&
+                          _serviceCtrl.text.trim().isNotEmpty) ...[
+                        const SizedBox(height: 10),
                         Row(
                           children: [
                             Expanded(
-                              child: Text(
-                                'NIP-49 标准私钥密文 (ncryptsec1):',
-                                style: theme.textTheme.labelMedium,
+                              child: TextField(
+                                key: const Key('settings-push-token-input'),
+                                controller: _pushTokenCtrl,
+                                enableSuggestions: false,
+                                autocorrect: false,
+                                decoration: const InputDecoration(
+                                  labelText: '系统消息推送标识',
+                                  isDense: true,
+                                ),
                               ),
                             ),
-                            IconButton(
-                              key: const Key('copy-ncryptsec-btn'),
-                              tooltip: '安全复制 ncryptsec1（45秒后自动清空剪贴板）',
-                              icon: const Icon(Icons.copy, size: 18),
-                              onPressed: () => widget.store.mediaBridge
-                                  .copySensitiveToClipboard(
-                                    ctrl.lastBackup!.ncryptsec!,
-                                  ),
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              key: const Key('settings-register-push-btn'),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () async {
+                                      final tok = _pushTokenCtrl.text.trim();
+                                      if (tok.isEmpty) return;
+                                      _pushTokenCtrl.clear();
+                                      final currentDev =
+                                          ctrl.serviceDevices
+                                              .where((d) => d.current)
+                                              .firstOrNull ??
+                                          ctrl.localDevices
+                                              .where((d) => d.current)
+                                              .firstOrNull;
+                                      final devPlatform =
+                                          currentDev?.platform ?? '';
+                                      final pushPlatform =
+                                          const {'fcm', 'apns'}.contains(
+                                            devPlatform,
+                                          )
+                                          ? devPlatform
+                                          : Platform.isIOS
+                                          ? 'apns'
+                                          : 'fcm';
+                                      await ctrl.registerPushToken(
+                                        deviceId:
+                                            currentDev?.deviceId ??
+                                            'primary-device',
+                                        platform: pushPlatform,
+                                        token: tok,
+                                      );
+                                    },
+                              child: const Text('开启推送'),
                             ),
                           ],
                         ),
-                        SelectableText(
-                          ctrl.lastBackup!.ncryptsec!,
-                          maxLines: 2,
-                          style: theme.textTheme.bodySmall,
-                        ),
                       ],
                     ],
-                    const Divider(height: 24),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
-                      children: [
-                        OutlinedButton.icon(
-                          key: const Key('settings-logout-btn'),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () => ctrl.logoutCurrentAccount(
-                                  eraseLocalData: false,
-                                ),
-                          icon: const Icon(Icons.logout),
-                          label: const Text('锁定并退出当前会话'),
+                  ),
+                ),
+
+              // Classic WeChat full-bleed Centered Logout Button
+              Material(
+                color: WeChatColors.cellBg,
+                child: InkWell(
+                  key: const Key('settings-logout-btn'),
+                  onTap: ctrl.busy
+                      ? null
+                      : () => ctrl.logoutCurrentAccount(eraseLocalData: false),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Center(
+                      child: Text(
+                        '退出登录',
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: WeChatColors.textPrimary,
+                          fontWeight: FontWeight.w500,
                         ),
-                        FilledButton.icon(
-                          key: const Key('settings-wipe-btn'),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: theme.colorScheme.error,
-                            foregroundColor: theme.colorScheme.onError,
-                          ),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () async {
-                                  final targetAccountId = acct.accountId;
-                                  final confirmed = await showDialog<bool>(
-                                    context: context,
-                                    builder: (ctx) => AlertDialog(
-                                      key: const Key(
-                                        'confirm-wipe-account-dialog',
-                                      ),
-                                      title: const Text('确认彻底擦除本地账户？'),
-                                      content: Text(
-                                        '此操作将永久销毁本地加密保险箱中的账户（${acct.title}）私钥、MLS 群组树状态与全部解密历史记录，且无法恢复。请确保您已妥善保存加密备份包。',
-                                      ),
-                                      actions: [
-                                        TextButton(
-                                          key: const Key(
-                                            'cancel-wipe-account-btn',
-                                          ),
-                                          onPressed: () =>
-                                              Navigator.pop(ctx, false),
-                                          child: const Text('取消'),
-                                        ),
-                                        FilledButton(
-                                          key: const Key(
-                                            'confirm-wipe-account-btn',
-                                          ),
-                                          style: FilledButton.styleFrom(
-                                            backgroundColor:
-                                                theme.colorScheme.error,
-                                            foregroundColor:
-                                                theme.colorScheme.onError,
-                                          ),
-                                          onPressed: () =>
-                                              Navigator.pop(ctx, true),
-                                          child: const Text('确认永久销毁'),
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                  if (confirmed != true ||
-                                      !mounted ||
-                                      ctrl.activeAccount?.accountId !=
-                                          targetAccountId) {
-                                    return;
-                                  }
-                                  unawaited(
-                                    widget.store.mediaBridge.clearBiometricPin(
-                                      accountId: targetAccountId,
-                                    ),
-                                  );
-                                  await ctrl.logoutCurrentAccount(
-                                    eraseLocalData: true,
-                                  );
-                                },
-                          icon: const Icon(Icons.delete_forever_outlined),
-                          label: const Text('彻底擦除本地账户与密文库'),
-                        ),
-                      ],
+                      ),
                     ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-          ],
+              const SizedBox(height: 8),
+              Material(
+                color: WeChatColors.cellBg,
+                child: InkWell(
+                  key: const Key('settings-wipe-btn'),
+                  onTap: ctrl.busy
+                      ? null
+                      : () async {
+                          final targetAccountId = acct.accountId;
+                          final confirmed = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              key: const Key('confirm-wipe-account-dialog'),
+                              title: const Text('确认清空本机账号数据？'),
+                              content: Text(
+                                '清空后，本机保存的「${acct.title}」聊天记录与账号信息将被永久删除。建议先在「聊天与账号备份」中生成备份。',
+                              ),
+                              actions: [
+                                TextButton(
+                                  key: const Key('cancel-wipe-account-btn'),
+                                  onPressed: () => Navigator.pop(ctx, false),
+                                  child: const Text('取消'),
+                                ),
+                                FilledButton(
+                                  key: const Key('confirm-wipe-account-btn'),
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: WeChatColors.unreadRed,
+                                    foregroundColor: Colors.white,
+                                  ),
+                                  onPressed: () => Navigator.pop(ctx, true),
+                                  child: const Text('确认清空'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (confirmed != true ||
+                              !mounted ||
+                              ctrl.activeAccount?.accountId !=
+                                  targetAccountId) {
+                            return;
+                          }
+                          unawaited(
+                            widget.store.mediaBridge.clearBiometricPin(
+                              accountId: targetAccountId,
+                            ),
+                          );
+                          await ctrl.logoutCurrentAccount(eraseLocalData: true);
+                        },
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Center(
+                      child: Text(
+                        '清空本机账号与聊天记录',
+                        style: TextStyle(
+                          fontSize: 15,
+                          color: WeChatColors.unreadRed,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

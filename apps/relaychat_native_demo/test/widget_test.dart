@@ -21,7 +21,7 @@ void main() {
       await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('RelayChat · 去中心化全栈加密通信'), findsOneWidget);
+      expect(find.textContaining('欢迎使用微联'), findsOneWidget);
       expect(find.byKey(const Key('onboarding-submit-button')), findsOneWidget);
 
       await tester.ensureVisible(
@@ -30,10 +30,10 @@ void main() {
       await tester.tap(find.byKey(const Key('onboarding-submit-button')));
       await tester.pumpAndSettle();
 
-      expect(find.text('聊天'), findsOneWidget);
-      expect(find.text('附近'), findsOneWidget);
-      expect(find.text('联系人'), findsOneWidget);
-      expect(find.text('设置'), findsOneWidget);
+      expect(find.text('消息'), findsOneWidget);
+      expect(find.text('通讯录'), findsOneWidget);
+      expect(find.text('发现'), findsOneWidget);
+      expect(find.text('我'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
     },

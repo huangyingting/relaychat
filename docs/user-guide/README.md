@@ -1,259 +1,162 @@
-# RelayChat End-User Guide
+# RelayChat (微联) End-User Guide — WeChat-Style Consumer Edition
 
 > **Languages**: **English** | [简体中文](README.zh-CN.md)  
 > **Related Docs**: [System Architecture & Design](../architecture/system-architecture.md) · [中文架构与设计文档](../architecture/system-architecture.zh-CN.md)
 
-Welcome to **RelayChat** — a sovereign, decentralized, multi-plane encrypted communication client that works seamlessly across global **Nostr** relays, **IETF OpenMLS (RFC 9420)** group trees, and **zero-internet BLE / Wi-Fi Direct** offline mesh networks (including **BitChat** compatibility).
+Welcome to **RelayChat (微联)** — a private messenger designed to feel **as effortless and familiar as WeChat**, requiring **zero phone number or email**, and working seamlessly both online and completely offline via nearby Bluetooth.
 
-No phone number, email address, or central account server is ever required.
+RelayChat adopts the familiar **4-tab WeChat layout (`消息 Chats · 通讯录 Contacts · 发现 Discover · 我 Me`)**, automatically hiding complex cryptographic protocols and server settings behind the scenes so anyone can start chatting in seconds.
 
 ---
 
 ## Table of Contents
 
-1. [Communication Planes at a Glance](#1-communication-planes-at-a-glance)
-2. [Onboarding & Sovereign Identity Modes](#2-onboarding--sovereign-identity-modes)
-3. [Unified Inbox, Encrypted Messaging, Attachments & Voice Notes](#3-unified-inbox-encrypted-messaging-attachments--voice-notes)
-4. [End-to-End Encrypted Audio & Video Calls](#4-end-to-end-encrypted-audio--video-calls)
-5. [Marmot OpenMLS Group Security Inspector](#5-marmot-openmls-group-security-inspector)
-6. [Offline Nearby Mesh (`RelayMesh`) & `BitChat` Compatibility](#6-offline-nearby-mesh-relaymesh--bitchat-compatibility)
-7. [Contacts, NIP-05 Verification & Key-Rotation Quarantine](#7-contacts-nip-05-verification--key-rotation-quarantine)
-8. [Settings, Relays, Multi-Device Pairing & Encrypted Backups](#8-settings-relays-multi-device-pairing--encrypted-backups)
-9. [Encrypted Local Vault Lock (PIN & Biometrics)](#9-encrypted-local-vault-lock-pin--biometrics)
-10. [Mobile & Desktop Adaptive Experience](#10-mobile--desktop-adaptive-experience)
-11. [Troubleshooting & Security FAQ](#11-troubleshooting--security-faq)
+1. [One-Step Welcome: Enter Your Nickname & Start](#1-one-step-welcome-enter-your-nickname--start)
+2. [Chats (`消息`): WeChat Speech Bubbles, Voice Notes, Files & Groups](#2-chats-消息-wechat-speech-bubbles-voice-notes-files--groups)
+3. [Private Audio & Video Calls](#3-private-audio--video-calls)
+4. [Group Chat Info (`群聊信息`): Member Grid & Quick Invites](#4-group-chat-info-群聊信息-member-grid--quick-invites)
+5. [Discover (`发现`): One-Switch Offline Nearby Chat & Face-to-Face QR Card](#5-discover-发现-one-switch-offline-nearby-chat--face-to-face-qr-card)
+6. [Contacts (`通讯录`): Add Friends, Handle Lookup & Device-Change Alerts](#6-contacts-通讯录-add-friends-handle-lookup--device-change-alerts)
+7. [Me (`我`): Personal Card, Multi-Device QR Sync & Account Backup](#7-me-我-personal-card-multi-device-qr-sync--account-backup)
+8. [Screen Lock PIN & Biometric Unlock](#8-screen-lock-pin--biometric-unlock)
+9. [Desktop & Mobile Adaptive WeChat Experience](#9-desktop--mobile-adaptive-wechat-experience)
+10. [Frequently Asked Questions (FAQ)](#10-frequently-asked-questions-faq)
 
 ---
 
-## 1. Communication Planes at a Glance
+## 1. One-Step Welcome: Enter Your Nickname & Start
 
-RelayChat unifies four cryptographic transport planes into a single inbox while enforcing strict security boundaries between encrypted and public channels:
+Launching RelayChat for the first time requires no phone number, no SMS code, and zero server configuration:
 
-| Plane | Use Case | Cryptographic Suite | Internet Needed? |
-| :--- | :--- | :--- | :--- |
-| **Nostr NIP-17 DM** | Metadata-private 1:1 direct messages | `NIP-44 v2` (XChaCha20-Poly1305) + `NIP-59` Gift-Wrap | Yes (Relays) |
-| **Marmot OpenMLS Group** | Scalable group chat with forward secrecy & post-compromise healing | `OpenMLS` (`RFC 9420`, X25519 + ChaCha20-Poly1305) | Yes (Relays) |
-| **Nostr NIP-28 Channel** | Open community discussion rooms | `BIP-340` Schnorr-signed public events (`kind 40–44`) | Yes (Relays) |
-| **RelayMesh & BitChat** | Zero-internet nearby DMs, store-and-forward courier & public emergency broadcast | `Noise_XX_25519_ChaChaPoly_BLAKE2s` (DMs) / `BitChat v1` ≤255B frames | **No** (BLE / Wi-Fi Direct / LAN UDP) |
+![One-Step WeChat-Style Welcome Card](screenshots/01-onboarding-identity.png)
 
----
-
-## 2. Onboarding & Sovereign Identity Modes
-
-When you launch RelayChat for the first time (or click **Add Account** in the top bar / Settings), the **Onboarding Screen** lets you initialize or recover your cryptographic identity.
-
-![RelayChat Sovereign Onboarding Screen](screenshots/01-onboarding-identity.png)
-
-### Choosing an Onboarding Mode
-
-Use the segmented mode selector at the top of the card to choose how to sign in:
-
-1. **Create Identity (`创建身份`) — Recommended for new users**
-   - Generates a fresh **secp256k1** Nostr keypair (`npub1...`) and an independent **Ed25519 / X25519** offline `RelayMesh` keypair locally inside your encrypted vault.
-   - Enter an optional **Display Name** (e.g., `Alice Sovereign`), verify your default Nostr relay list (`wss://relay.damus.io`, `wss://nos.lol`, etc.), and click the green submit button.
-2. **Import Key (`导入私钥`)**
-   - Paste an existing `nsec1...` Bech32 secret key, raw 64-character hex secret key, or a password-encrypted **NIP-49 (`ncryptsec1...`)** key.
-   - If importing `ncryptsec1...`, enter its decryption password in the NIP-49 password field.
-3. **NIP-46 Remote Signer (`远程签名`)**
-   - Enter a `bunker://<pubkey>?relay=wss://...&secret=...` URI.
-   - Your private signing key stays inside your remote hardware/bunker signer; RelayChat negotiates encrypted NIP-46 RPC signing requests over Nostr relays.
-4. **MLS Multi-Device Pairing (`扫码配对`)**
-   - Paste or scan a `relaychat.device.pair.v1` token exported from your primary device to enroll this device as an authenticated OpenMLS leaf device.
-5. **Restore Encrypted Backup (`恢复备份`)**
-   - Paste a portable `RCHATBK1:...` backup bundle and enter your Argon2id passphrase to restore your identity, endpoints, and paired metadata.
-6. **Pure Offline Local Mesh (`纯离线近场`)**
-   - Creates an air-gapped `RelayMesh` identity for zero-internet field operations without touching any Nostr relay.
+1. **Instant Start (Recommended)**: Simply enter your **Nickname** (e.g., `林晓薇`) and tap the green **Start (`开始使用`)** button. Your private identity and default connection are configured automatically.
+2. **Existing Account / Offline Mode**: Tap **`已有账号 / 扫码登录 / 恢复备份`** below the card to:
+   - Scan a login QR code from another phone or computer;
+   - Paste an encrypted backup bundle and passphrase to restore your account;
+   - Create a pure offline nearby account when completely off-grid.
+3. **Custom Server (Optional)**: Advanced self-hosters can tap `自定义服务器`; everyday users never need to touch it.
 
 ---
 
-## 3. Unified Inbox, Encrypted Messaging, Attachments & Voice Notes
+## 2. Chats (`消息`): WeChat Speech Bubbles, Voice Notes, Files & Groups
 
-After onboarding, RelayChat opens the **Chats (`聊天`)** workspace. On desktop and tablet screens (`≥ 860 px`), the left pane displays your unified multi-plane inbox while the right pane renders the active encrypted timeline.
+The **Chats (`消息`)** workspace uses authentic WeChat visual cues: a dark-charcoal left icon sidebar on desktop, a clean conversation list with rounded-square avatars and red unread badges, and a soft `#EDEDED` chat room with white incoming bubbles and `#95EC69` WeChat-green outgoing bubbles.
 
-![Unified Multi-Plane Chats Split-Pane View](screenshots/02-chats-multi-plane.png)
+![PC WeChat Split-Screen Chat Workspace](screenshots/02-chats-multi-plane.png)
 
-### Inbox Navigation & Filtering
+### Finding & Starting Chats
 
-- **Global Local Search (`全局检索本地已解密消息`)**: Searches across decrypted plaintext stored exclusively in your local encrypted SQLite database — zero search queries ever leave your device.
-- **Plane Filter Chips**: Filter conversations instantly by **All (`全部`)**, **Nostr**, **MLS Groups (`MLS群组`)**, **Nearby Mesh (`附近Mesh`)**, or **Archived (`归档`)**.
-- **Start a New Conversation (`+ 新建`)**:
-  1. Click **`+ 新建`** in the inbox header.
-  2. Choose a conversation preset:
-     - **Nostr NIP-17 Gift-Wrapped DM** (enter recipient `npub1...` or 64-char hex pubkey)
-     - **Marmot OpenMLS Group** (enter a group title and comma-separated member pubkeys)
-     - **Nostr NIP-28 Public Channel** (enter channel title or existing channel event ID)
-     - **RelayMesh Noise XX Offline DM** (enter a verified 64-char mesh peer fingerprint)
-  3. Click **Confirm** to open the conversation immediately.
+- **Local Instant Search (`搜索聊天记录或联系人`)**: Searches your chat history locally on your device — zero search terms are ever sent to any server.
+- **Quick Filters & Folded Chats**: Filter by **All (`全部`)**, **Friends (`好友`)**, **Groups (`群聊`)**, **Nearby (`附近`)**, or view **Folded Chats (`折叠的聊天`)**.
+- **New Chat (`+`)**: Tap `+` in the top-right of the chat list to message a friend, start a **Group Chat (`发起群聊`)**, join a **Public Channel (`公共频道`)**, or start a **Nearby Face-to-Face Chat (`附近面对面私聊`)**.
 
-### Rich Messaging Capabilities
+### Everyday Messaging Features
 
-- **Quoted Replies, Edits & Redactions**: Click the **`⋮`** menu on any message bubble to **Reply (`引用回复`)**, **Edit (`编辑消息`)**, **Redact/Delete (`撤回销毁`)**, **React (`👍 / ❤️ / 🔐 / 🚀`)**, or **Forward (`跨会话转发`)**.
-- **Cross-Plane & Public Broadcast Guardrails**:
-  - Forwarding a message from an encrypted room to another plane (or into a public NIP-28 / BitChat channel) opens a mandatory **Audience Confirmation Dialog** so confidential content is never accidentally leaked to a public broadcast plane.
-- **Client-Side Encrypted Attachments (`📎`)**:
-  - Clicking the paperclip icon encrypts your file locally with a random one-time **AES-256-GCM** key, verifies its ciphertext **SHA-256** digest, uploads only the opaque ciphertext blob to your configured **Blossom** server, and transmits the decryption key inside the encrypted chat message.
-  - Clicking the trash icon (`🗑`) on an attachment sends a signed Blossom deletion request to purge the remote ciphertext blob.
-- **Encrypted 16 kHz Voice Notes (`🎤`)**:
-  - Click the microphone button in the composer to record a voice memo, encrypt it via AES-256-GCM, and send it with an interactive **waveform scrubber** and duration badge.
-- **Disappearing Messages (Burn-After-Reading `⏱`)**:
-  - Click the timer icon in the composer to set a per-message expiration TTL (`Off`, `5 min`, `1 hour`, `24 hours`, `7 days`). Expired messages are cryptographically purged from local storage.
-
-### Delivery Status Indicators
-
-| Status | Meaning |
-| :--- | :--- |
-| `queued` | Saved in your encrypted local outbox while offline; will auto-flush when a relay or mesh peer becomes reachable. |
-| `sending` | Currently publishing to configured relays or nearby GATT/UDP radio peers. |
-| `accepted` | Confirmed (`OK`) by at least one Nostr relay or accepted by the local mesh transport. |
-| `delivered` | Cryptographically acknowledged by the recipient device. |
-| `read` | Opened and marked read by the recipient. |
-| `failed` | Relay/transport rejected delivery — click **Retry** directly on the message bubble. |
+- **Voice Messages (`🎤`)**: Tap the microphone button to send a voice note with an interactive waveform and duration label.
+- **Photos & Files (`+`)**: Tap `+` beside the input box to send encrypted PDFs, images, or documents; recipients tap **Download (`下载`)** inside the clean file card.
+- **Quote, React & Recall (`···`)**: Tap `···` on any bubble to **Quote (`引用`)**, **React (`👍` / `🔥`)**, **Edit**, **Forward**, or **Recall** a message.
+- **Auto-Delete Timer (`⏱`)**: Set messages to self-destruct automatically after 30 seconds, 5 minutes, 1 hour, or 24 hours.
 
 ---
 
-## 4. End-to-End Encrypted Audio & Video Calls
+## 3. Private Audio & Video Calls
 
-Every 1:1 NIP-17 DM, Marmot OpenMLS group, and Noise XX Mesh DM supports end-to-end encrypted real-time voice and video calls.
+Click the **Voice Call (`📞`)** or **Video Call (`📹`)** icon in any direct or group chat header to start an end-to-end encrypted call.
 
-![Active E2EE Video Call Overlay and Controls](screenshots/03-e2ee-video-call.png)
+![Active Video Call Banner in WeChat Chat Room](screenshots/03-e2ee-video-call.png)
 
-### Starting, Verifying & Managing a Call
-
-1. **Start Audio or Video Call**: Click the **Phone (`📞`)** or **Video Camera (`📹`)** icon in the conversation header.
-2. **Verify Call E2EE Fingerprint**:
-   - The active call banner displays **`E2EE 通话中 (connected)`**, the current **`Epoch #`**, and the **Safety Key Fingerprint** (e.g., `9f86d081884c...`).
-   - Media frames are encrypted end-to-end on your device using **AES-256-GCM SFrame** ratcheted frame keys before reaching any WebRTC / LiveKit SFU relay. Even the SFU server cannot decode your voice or video.
-   - Read the short hex fingerprint aloud to your peer on your first call to confirm zero man-in-the-middle tampering.
-3. **Live Call Controls**:
-   - **Mute / Unmute (`静音 / 取消静音`)** & **Camera On / Off (`开启视频 / 关闭视频`)**.
-   - **Rotate Media Keys (`轮换密钥`)**: Ratchets the live call `Key Epoch` forward immediately. Only the authorized call owner/initiator or membership transition can trigger a `rekey` epoch bump.
-   - **Manage Participants (`成员轮换`)**: Add or remove participants mid-call; removing a participant automatically ratchets the media key epoch so removed members cannot decrypt subsequent frames.
-   - **Copy Invitation Capability (`复制邀请凭据`)**: Copies a scoped capability token to invite an authorized participant.
-   - **Hang Up (`挂断结束`)**: Cleanly terminates the media session and wipes ephemeral frame keys from memory.
+- **Live Call Strip**: Toggle **Mute (`静音`)**, **Camera (`摄像头`)**, inspect or invite **Call Members (`通话成员`)**, or tap **Hang Up (`挂断`)**.
+- **Incoming Call Banner**: Incoming calls appear at the top of the app with one-tap **Answer (`接听`)** and **Decline (`挂断`)** actions.
 
 ---
 
-## 5. Marmot OpenMLS Group Security Inspector
+## 4. Group Chat Info (`群聊信息`): Member Grid & Quick Invites
 
-In any **Marmot OpenMLS** group conversation, click the **Group Security (`👤⚙`)** icon in the header to open the **OpenMLS Group Security Inspector**.
+Tap the **Group Info** icon in the top-right of any group chat to open the WeChat-style **Group Chat Info (`群聊信息`)** dialog:
 
-![Marmot OpenMLS Group Security Inspector Modal](screenshots/04-openmls-group-security.png)
+![WeChat-Style Group Chat Info Member Grid](screenshots/04-openmls-group-security.png)
 
-### What You Can Do Here
-
-- **Inspect Epoch & Hidden Routing ID**:
-  - View the current **MLS Epoch** (e.g., `Epoch #2`). Every member addition, removal, or leaf key update increments the epoch and derives completely new tree secrets.
-  - RelayChat publishes group ciphertexts under a **routing identifier** that hides your true internal OpenMLS `GroupID` from untrusted Nostr relays.
-- **Publish Fresh `KeyPackage` (`发布最新 KeyPackage`)**: Uploads fresh one-time OpenMLS `KeyPackage`s so contacts can invite you to encrypted groups asynchronously while you are offline.
-- **Self-Update Leaf Key (`自更新叶节点密钥`)**: Performs an RFC 9420 `SelfUpdate` commit, immediately healing group confidentiality (**Post-Compromise Security / PCS**) if temporary state was ever exposed.
-- **Add / Remove Members & Leave Group**: Invite members by `npub` / 64-hex pubkey, remove compromised members (advancing the epoch), or click **Leave Group (`退出群组`)**.
+- **Avatar Member Grid**: View every member's rounded-square avatar and nickname, tap the dashed **`+`** tile to invite friends, or remove members in one tap.
+- **Leave Group (`退出群聊`)**: Cleanly exit the group at any time.
+- **Collapsed Security Details**: Forward-secret group encryption runs automatically in the background; advanced key refresh options stay tucked inside `安全详情`.
 
 ---
 
-## 6. Offline Nearby Mesh (`RelayMesh`) & `BitChat` Compatibility
+## 5. Discover (`发现`): One-Switch Offline Nearby Chat & Face-to-Face QR Card
 
-Switch to the **Nearby (`附近`)** tab to communicate **with zero internet, cellular service, or Wi-Fi router** using Bluetooth Low Energy (BLE GATT), Wi-Fi Direct / MultipeerConnectivity, and local UDP multicast.
+Switch to **Discover (`发现`)** to chat with people around you **even on an airplane, on a mountain trail, or during a network outage** using Bluetooth and local Wi-Fi:
 
-![Nearby Offline BLE Mesh Radar, Signed QR Proof and BitChat Compatibility](screenshots/05-nearby-mesh-bitchat.png)
+![Discover Tab: One-Switch Offline Nearby Chat and My QR Card](screenshots/05-nearby-mesh-bitchat.png)
 
-### Step-by-Step Offline Mesh Workflow
-
-1. **Choose a Radio Duty-Cycle Mode**:
-   - **Off (`关闭`)**: Disables BLE advertising/scanning and local UDP sockets.
-   - **Power Saver (`省电低占空比`)**: Low-frequency background beacon scanning for multi-day battery life.
-   - **Balanced (`均衡`)**: Recommended everyday background discovery mode.
-   - **Foreground High-Frequency (`前台高频`)**: Minimum latency discovery and rapid chunk transfer when actively chatting nearby.
-2. **Enable Store-and-Forward Courier (`启用离线信使存储转发`)**:
-   - When enabled, your device temporarily caches up to **256 encrypted Noise XX frames (max 8 MiB)** for unreachable peers and automatically delivers them when encountering the recipient later ("data-mule / sneaker-net" routing) without ever being able to read the plaintext.
-3. **Face-to-Face QR Identity Verification (`生成我的签名二维码载荷`)**:
-   - Click **Generate My Signed QR Payload (`生成我的签名二维码载荷`)** to render an **ISO/IEC 18004 QR Code** containing your `relaychat.mesh.id.v1` Ed25519 proof (and optional Schnorr dual-signature binding your online Nostr `npub` to your offline Mesh fingerprint).
-   - Have your contact scan your QR code (or paste the signed JSON payload and click **Verify & Pin Key (`校验并固定密钥`)**). Once pinned, RelayChat permanently protects that contact against BLE impersonation.
-4. **Open Public Mesh & `BitChat` Channels**:
-   - **`#nearby-general` (`打开 #nearby-general 近场广播`)**: Multi-hop nearby public room over `RelayMesh v1`.
-   - **`BitChat Public Mesh` (`打开 BitChat v1 二进制兼容频道`)**: Wire-compatible with **BitChat v1** (`≤ 255-byte` BLE packets with automatic LZ4 compression and a live **138-byte / 460-byte UTF-8 composer counter**).
+1. **One-Switch Nearby Chat (`附近无网畅聊`)**: Flip the green switch on — your device automatically discovers nearby friends with zero technical setup.
+2. **Nearby Public Lounge (`附近大家聊`)**: Jump into the local offline group room with people around you.
+3. **My Face-to-Face QR Card & Scanner**:
+   - Tap **My Face-to-Face QR Code (`我的面对面二维码`)** to display your personal QR business card;
+   - Friends nearby can tap **Scan Nearby Friend (`扫一扫加身边好友`)** to add and verify you in person.
+4. **More Offline Options (Collapsed)**: Power modes, store-and-forward courier relay, and BitChat compatibility remain available inside `更多无网连接选项` when needed.
 
 ---
 
-## 7. Contacts, NIP-05 Verification & Key-Rotation Quarantine
+## 6. Contacts (`通讯录`): Add Friends, Handle Lookup & Device-Change Alerts
 
-Open the **Contacts (`联系人`)** tab to manage peers across Nostr and `RelayMesh`, verify human-readable domain identities, and respond to cryptographic key-change alerts.
+Open **Contacts (`通讯录`)** to manage friends and start conversations in one tap:
 
-![Contacts List, NIP-05 Verification and Key-Rotation Quarantine](screenshots/06-contacts-trust-quarantine.png)
+![WeChat-Style Contacts List and Device-Change Safety Prompt](screenshots/06-contacts-trust-quarantine.png)
 
-### Managing Cryptographic Trust
-
-- **Filter & Sync**: Switch between **All (`全部`)**, **Nostr**, **Mesh**, and **Blocked (`已屏蔽`)**, or click **Sync NIP-02 (`同步 NIP-02`)** / **Publish NIP-02 (`发布 NIP-02`)** to synchronize your Nostr follow list.
-- **NIP-05 Domain Verification**: Enter an address such as `alice@relaychat.io` and click **Verify NIP-05 (`核验 NIP-05`)**. RelayChat queries `https://<domain>/.well-known/nostr.json` over TLS, validates the hex public key mapping, and lets you add the verified contact in one click.
-- **Trust States & Automatic Key-Rotation Quarantine**:
-  - `已核验` (**Verified**): Cryptographically pinned via face-to-face QR scan or verified identity binding.
-  - `未核验` (**Unverified**): Known public key / TOFU (Trust-On-First-Use), not yet verified out-of-band.
-  - `隔离待核验` (**Quarantined — Key Rotated!**): **Automatic MITM Defense.** If a previously pinned nearby node or peer advertises a *different* static key, RelayChat immediately places the peer into **Quarantine**, displays a prominent red warning card on the Nearby tab, and **blocks all outbound encrypted DMs** to that peer until you either re-verify their new QR code in person or explicitly block them.
-  - `已屏蔽` (**Blocked**): Drops all inbound events/frames from this peer and prevents outbound sends.
+- **Add Friend (`添加朋友`)**: Enter a friend's ID or scan their QR card.
+- **Lookup by Verified Handle (`按账号查找`)**: Look up friends by human-readable `name@domain.com` addresses.
+- **Cloud Contact Sync (`云端通讯录同步`)**: Back up or restore your contact list with one click.
+- **Device-Change Safety Reminder**: If a previously verified friend switches to an unrecognized device key, RelayChat displays a clear yellow safety card at the top and pauses messages to them until you tap **Confirm It's Them (`确认是本人`)**.
 
 ---
 
-## 8. Settings, Relays, Multi-Device Pairing & Encrypted Backups
+## 7. Me (`我`): Personal Card, Multi-Device QR Sync & Account Backup
 
-Open the **Settings (`设置`)** tab to configure network endpoints, privacy protections, multi-device OpenMLS leaf nodes, and sovereign encrypted backups.
+Open **Me (`我`)** to view your profile card and manage security, devices, and backups:
 
-![Settings View — Profile, Paired Devices and Encrypted Backup](screenshots/07-settings-relays-devices-backup.png)
+![WeChat-Style Me Tab Profile Card and Clean Cell Groups](screenshots/07-settings-relays-devices-backup.png)
 
-### Key Configuration Sections
-
-1. **Multi-Account Switcher**: Switch instantly between multiple Nostr / NIP-46 / Offline Mesh accounts or add a new isolated vault session.
-2. **Relay & Service Endpoints (`中继与辅助服务端点`)**:
-   - Configure general Nostr relays, dedicated **NIP-17 DM inbox relays**, **Blossom** encrypted media server URL, optional **`relaychatd` auxiliary push/sync service**, and **LiveKit / WebRTC SFU** call URL.
-   - Publish your **NIP-65 (`kind 10002`)** read/write relay table so peers know which inbox relays accept your gift-wrapped DMs.
-3. **Screen Privacy & Auto-Lock (`防截屏与后台应用切换器模糊保护`)**:
-   - Enables Android `WindowManager.LayoutParams.FLAG_SECURE` screenshot blocking, iOS App-Switcher Gaussian privacy blur, and automatic database vault locking when backgrounded.
-4. **NIP-00 Public Profile (`kind 0`)**: Update and sign your `display_name`, `nip05` handle, and bio across connected relays.
-5. **Marmot Multi-Device OpenMLS Pairing & Push Awakening**:
-   - Click **Generate Device Pairing Code (`生成新设备扫码配对码`)** to display an ephemeral QR code for linking your phone or laptop as a separate OpenMLS leaf device.
-   - Click **Refresh Device List (`刷新设备列表`)** to inspect active devices and **Revoke** any lost device in a single click.
-6. **Encrypted Vault Backup & Session Destruction (`U15`)**:
-   - Enter a strong passphrase and click **Generate Encrypted Backup (`生成加密备份`)** to export:
-     - **Portable Full-Vault Bundle (`RCHATBK1:...`)**: Protected with **Argon2id** key derivation + **XChaCha20-Poly1305** AEAD.
-     - **Standard NIP-49 Key (`ncryptsec1...`)**: Compatible across third-party Nostr clients.
-   - **Sweep Expired Messages (`清理已到期阅后即焚消息`)**: Immediately purges expired disappearing messages and local attachment caches.
-   - **Logout vs Wipe Local Data**: **Logout** closes the active session generation; **Wipe Local Data (`彻底销毁本地数据`)** cryptographically erases the account's keys, conversations, and local vault records.
+- **Profile Header**: Shows your avatar, nickname, and copyable ID (`微联号`), plus quick profile editing.
+- **Account & Lock Security (`账号与锁屏安全`)**: Set a screen-lock PIN and enable screenshot/app-switcher privacy protection.
+- **Logged-in Devices (`登录设备管理`)**: Generate a QR code to sign in on your tablet or desktop, or sign out old devices remotely.
+- **Chat & Account Backup (`聊天与账号备份`)**: Export a password-protected backup code before switching phones.
+- **Network & Server Settings (`网络与服务器设置（高级）`)**: Collapsed by default with automatic connection enabled.
 
 ---
 
-## 9. Encrypted Local Vault Lock (PIN & Biometrics)
+## 8. Screen Lock PIN & Biometric Unlock
 
-RelayChat protects your local SQLite database master key with **Argon2id** PIN derivation and OS hardware keystores (**Android Keystore `BiometricPrompt`**, **iOS Keychain `LocalAuthentication`**, **Linux `libsecret`**).
+Once a screen-lock PIN is enabled under **Me → Account & Lock Security**, locking the app (or minimizing it to the background) presents a clean WeChat-style lock card:
 
-![Encrypted SQLite Vault PIN and Biometric Lock Screen](screenshots/08-vault-pin-lock.png)
+![Minimalist WeChat-Style Screen Lock and Biometric Unlock](screenshots/08-vault-pin-lock.png)
 
-- **Setting & Locking Your Vault**: In **Settings**, enter a PIN in the **App Lock PIN** card, click **Enable PIN (`启用 PIN`)**, and click **Lock Now (`立即锁定`)** (or let RelayChat auto-lock when minimized).
-- **Unlocking**: Enter your PIN and click **Unlock Vault (`解锁加密库`)**, or tap the **Fingerprint / Biometric button** next to it for hardware-backed biometric unlock.
-- **Brute-Force Cooldown Defense**: Repeated incorrect PIN attempts trigger an exponential cooldown timer (`pin-cooldown-banner`) and increment the engine's session generation so background isolates cannot access locked keys.
+- Enter your PIN and tap **Unlock (`解锁`)**, or tap the **Fingerprint / Face icon** for instant hardware biometric unlock.
 
 ---
 
-## 10. Mobile & Desktop Adaptive Experience
+## 9. Desktop & Mobile Adaptive WeChat Experience
 
-RelayChat shares 100% of its Rust cryptographic engine and Flutter Material 3 UI across **Android, iOS, Linux, macOS, and Windows**, adapting smoothly to every screen size:
+RelayChat runs natively across **Android, iOS, Linux, macOS, and Windows**, adapting automatically to both mobile portrait and desktop split-screen layouts:
 
 <p align="center">
-  <img src="screenshots/09-mobile-portrait-chat.png" width="380" alt="RelayChat Mobile Portrait Responsive Layout" />
+  <img src="screenshots/09-mobile-portrait-chat.png" width="380" alt="Mobile Portrait Immersive WeChat Chat Room" />
 </p>
 
-- **Mobile Portrait (`< 760 px`)**: Automatically switches to a single-pane navigation flow with a back button in the conversation header, touch-optimized voice/attachment composer controls, and a 4-tab Material 3 **Bottom Navigation Bar (`聊天 / 附近 / 联系人 / 设置`)**.
-- **Tablet & Desktop (`≥ 860 px`)**: Expands into a side **NavigationRail** plus a persistent two-column inbox + conversation split view.
+- **Mobile Portrait (`< 760 px`)**: Displays the 4-tab bottom bar (`消息 · 通讯录 · 发现 · 我`) on main lists and enters a **full-screen immersive chat room** (hiding the bottom bar with a top-left `<` back button) just like mobile WeChat.
+- **Desktop & Tablet (`≥ 860 px`)**: Displays the classic PC WeChat three-column layout (`#2E2E2E` dark left sidebar + conversation list + chat room).
 
 ---
 
-## 11. Troubleshooting & Security FAQ
+## 10. Frequently Asked Questions (FAQ)
 
-### Q1: Why is my message stuck in `queued`?
-- Your device is currently offline or none of your configured Nostr relays acknowledged the event yet. RelayChat stores `queued` ciphertexts safely in your local encrypted outbox and flushes them automatically on reconnect — or you can click the **Flush Outbox (`立即重发队列`)** icon in the inbox header.
+### Q1: What if a message shows "Pending" or "Retry"?
+- Your phone is temporarily offline. Messages are safely queued on your device and sent automatically as soon as internet or nearby Bluetooth connectivity returns, or you can tap **Retry (`重试`)** on the bubble.
 
-### Q2: Why can't I send a message to a contact marked `隔离待核验` (Quarantined)?
-- That contact's static cryptographic key changed since you last verified them. To protect you from a Man-in-the-Middle (MITM) attack, RelayChat hard-blocks outbound encrypted messages to quarantined peers. Meet or verify your contact out-of-band, scan their new signed QR code (or select **Re-Trust** in Contacts / Nearby once confirmed), and sending will resume immediately.
+### Q2: Why does RelayChat ask me to confirm a friend before sending?
+- That friend's device key changed since you last verified them in person. To prevent impersonation, confirm with your friend and tap **Confirm It's Them (`确认是本人`)** on the yellow banner in **Contacts** or **Discover**.
 
-### Q3: Why does `BitChat Public Mesh` cap messages at 138–460 UTF-8 bytes?
-- BitChat operates over raw **≤ 255-byte BLE GATT frames** so emergency messages can hop across low-power Bluetooth radios without IP fragmentation. RelayChat automatically applies **LZ4** compression for payloads that compress cleanly into a single BLE frame and displays a live byte counter in the composer. For longer messages up to 4 KiB offline, start a **RelayMesh Noise XX DM** or `#nearby-general` room, which uses authenticated chunking and reassembly.
+### Q3: Can customer support recover my account if I lose my phone without a backup?
+- **No.** RelayChat collects no phone numbers and stores zero account keys on central servers. Please create an encrypted backup under **Me → Chat & Account Backup** and keep your backup password safe.
 
-### Q4: If I lose my device and forgot my passphrase, can RelayChat servers recover my account?
-- **No.** RelayChat is zero-knowledge and self-sovereign: no server ever holds your `nsec`, OpenMLS leaf private keys, or SQLite master key. Always export an **`RCHATBK1` / `ncryptsec1`** backup in **Settings** and store your passphrase safely offline.
+> **For Developers & Security Auditors**: While the WeChat-inspired UI hides all protocol complexity from everyday users, every message and call is still powered underneath by **Nostr NIP-17/44/59 Gift-Wrap**, **IETF OpenMLS (RFC 9420)**, **Noise XX / BitChat v1 BLE Mesh**, and **AES-256-GCM SFrame media encryption**. See [System Architecture & Design](../architecture/system-architecture.md) for full cryptographic specifications.

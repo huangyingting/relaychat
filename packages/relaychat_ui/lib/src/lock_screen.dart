@@ -3,8 +3,9 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'store.dart';
+import 'wechat_theme.dart';
 
-/// Full-screen PIN & Biometric App Lock Gate protecting encrypted SQLite vaults.
+/// Minimalist WeChat-style lock screen with PIN & biometric unlock.
 class RelayChatLockScreen extends StatefulWidget {
   const RelayChatLockScreen({
     super.key,
@@ -125,124 +126,148 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
       _pinCtrl.clear();
     }
     final cooldownSec = _remainingCooldownSeconds();
-    final theme = Theme.of(context);
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          'RelayChat · 加密保险箱已锁定',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          IconButton(
-            tooltip: '切换 / 新增账户',
-            onPressed: widget.onAddAnotherAccount,
-            icon: const Icon(Icons.person_add_alt),
-          ),
-        ],
-      ),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: Card(
-            margin: const EdgeInsets.all(24),
-            child: Padding(
-              padding: const EdgeInsets.all(24),
+      backgroundColor: WeChatColors.canvasBg,
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 380),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  CircleAvatar(
-                    radius: 32,
-                    backgroundColor: theme.colorScheme.primaryContainer,
-                    child: Icon(
-                      Icons.lock_person_outlined,
-                      size: 34,
-                      color: theme.colorScheme.onPrimaryContainer,
-                    ),
+                  WeChatAvatar(
+                    label: acct?.title ?? '微联',
+                    seed: acct?.accountId,
+                    size: 72,
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    acct?.title ?? '本地加密账户',
-                    style: theme.textTheme.titleLarge,
+                    acct?.title ?? '我的账号',
+                    style: const TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w600,
+                      color: WeChatColors.textPrimary,
+                    ),
                   ),
                   const SizedBox(height: 6),
-                  Text(
-                    '本地 SQLite 数据库主密钥受 Argon2id PIN 保护，请输入应用锁口令解锁会话。',
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.bodySmall,
+                  const Text(
+                    '请输入锁屏密码',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: WeChatColors.textSecondary,
+                    ),
                   ),
-                  const SizedBox(height: 16),
-                  if (ctrl.accounts.length > 1) ...[
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
+                  const SizedBox(height: 24),
+                  Container(
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(
+                      color: WeChatColors.cellBg,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        for (final item in ctrl.accounts)
-                          ChoiceChip(
-                            selected: item.accountId == acct?.accountId,
-                            label: Text(item.title),
-                            onSelected: (_) =>
-                                ctrl.switchAccount(item.accountId),
+                        if (ctrl.accounts.length > 1) ...[
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final item in ctrl.accounts)
+                                ChoiceChip(
+                                  selected: item.accountId == acct?.accountId,
+                                  label: Text(item.title),
+                                  onSelected: (_) =>
+                                      ctrl.switchAccount(item.accountId),
+                                ),
+                            ],
                           ),
+                          const SizedBox(height: 14),
+                        ],
+                        if (cooldownSec > 0)
+                          Padding(
+                            key: const Key('pin-cooldown-banner'),
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text(
+                              '密码多次输入有误，请等待 ${cooldownSec}s 后再试',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: WeChatColors.unreadRed,
+                                fontSize: 13,
+                              ),
+                            ),
+                          )
+                        else if (ctrl.errorMessage != null)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text(
+                              ctrl.errorMessage!,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: WeChatColors.unreadRed,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                        TextField(
+                          key: const Key('pin-unlock-input'),
+                          controller: _pinCtrl,
+                          enabled: cooldownSec == 0 && !ctrl.busy,
+                          obscureText: true,
+                          enableSuggestions: false,
+                          autocorrect: false,
+                          onSubmitted: (_) => _unlockWithPin(),
+                          decoration: const InputDecoration(
+                            labelText: '锁屏密码',
+                            prefixIcon: Icon(Icons.lock_outline, size: 20),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          height: 44,
+                          child: FilledButton(
+                            key: const Key('pin-unlock-btn'),
+                            onPressed: ctrl.busy || cooldownSec > 0
+                                ? null
+                                : _unlockWithPin,
+                            child: Text(
+                              cooldownSec > 0
+                                  ? '请稍候 (${cooldownSec}s)'
+                                  : '进入微联',
+                            ),
+                          ),
+                        ),
                       ],
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-                  if (cooldownSec > 0)
-                    Padding(
-                      key: const Key('pin-cooldown-banner'),
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: Text(
-                        '多次输入错误，请等待 ${cooldownSec}s 后再试',
-                        style: TextStyle(color: theme.colorScheme.error),
-                      ),
-                    )
-                  else if (ctrl.errorMessage != null)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: Text(
-                        ctrl.errorMessage!,
-                        style: TextStyle(color: theme.colorScheme.error),
-                      ),
-                    ),
-                  TextField(
-                    key: const Key('pin-unlock-input'),
-                    controller: _pinCtrl,
-                    enabled: cooldownSec == 0 && !ctrl.busy,
-                    obscureText: true,
-                    enableSuggestions: false,
-                    autocorrect: false,
-                    onSubmitted: (_) => _unlockWithPin(),
-                    decoration: const InputDecoration(
-                      labelText: '应用锁 PIN / 口令',
-                      prefixIcon: Icon(Icons.password_outlined),
-                      border: OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 16),
                   Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Expanded(
-                        child: FilledButton.icon(
-                          key: const Key('pin-unlock-btn'),
-                          onPressed:
-                              ctrl.busy || cooldownSec > 0 ? null : _unlockWithPin,
-                          icon: const Icon(Icons.lock_open),
-                          label: Text(
-                            cooldownSec > 0
-                                ? '冷却中 (${cooldownSec}s)'
-                                : '解锁加密库',
-                          ),
+                      TextButton.icon(
+                        key: const Key('biometric-unlock-btn'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: WeChatColors.linkBlue,
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton.outlined(
-                        tooltip: '生物识别解锁 (FaceID / 指纹)',
                         onPressed: ctrl.busy || cooldownSec > 0
                             ? null
                             : _tryBiometricUnlock,
-                        icon: const Icon(Icons.fingerprint),
+                        icon: const Icon(Icons.fingerprint, size: 18),
+                        label: const Text('指纹 / 面容解锁'),
+                      ),
+                      const Text(
+                        '·',
+                        style: TextStyle(color: WeChatColors.textHint),
+                      ),
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          foregroundColor: WeChatColors.linkBlue,
+                        ),
+                        onPressed: widget.onAddAnotherAccount,
+                        child: const Text('切换账号'),
                       ),
                     ],
                   ),

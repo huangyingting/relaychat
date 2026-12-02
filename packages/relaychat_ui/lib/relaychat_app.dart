@@ -12,10 +12,12 @@ import 'src/nearby_view.dart';
 import 'src/onboarding_screen.dart';
 import 'src/settings_view.dart';
 import 'src/store.dart';
+import 'src/wechat_theme.dart';
 
 export 'src/lock_screen.dart';
 export 'src/qr_code_view.dart';
 export 'src/store.dart';
+export 'src/wechat_theme.dart';
 
 String _joinPath(String base, String leaf) {
   final sep = Platform.pathSeparator;
@@ -176,7 +178,6 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
 
   @override
   Widget build(BuildContext context) {
-    final seed = const Color(0xFF0F6B58);
     const cjkEmojiFallback = <String>[
       'Noto Sans CJK SC',
       'PingFang SC',
@@ -185,41 +186,35 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
       'DejaVu Sans',
       'Noto Color Emoji',
     ];
+    final wechatTheme = buildWeChatTheme(fontFallback: cjkEmojiFallback);
     return MaterialApp(
-      title: 'RelayChat',
+      title: '微联 RelayChat',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          brightness: Brightness.light,
-        ),
-        fontFamilyFallback: cjkEmojiFallback,
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          brightness: Brightness.dark,
-        ),
-        fontFamilyFallback: cjkEmojiFallback,
-        useMaterial3: true,
-      ),
+      theme: wechatTheme,
+      darkTheme: wechatTheme,
+      themeMode: ThemeMode.light,
       home: _bootError != null
           ? Scaffold(
-              appBar: AppBar(title: const Text('RelayChat 启动异常')),
+              appBar: AppBar(title: const Text('启动遇到问题')),
               body: Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      SelectableText('无法加载原生加密引擎：\n$_bootError'),
+                      const Icon(
+                        Icons.error_outline,
+                        size: 48,
+                        color: WeChatColors.unreadRed,
+                      ),
+                      const SizedBox(height: 12),
+                      SelectableText('服务暂时未能启动：\n$_bootError'),
                       const SizedBox(height: 16),
                       FilledButton.icon(
                         key: const Key('boot-retry-btn'),
                         onPressed: () => unawaited(_boot()),
                         icon: const Icon(Icons.refresh),
-                        label: const Text('重试加载引擎'),
+                        label: const Text('重新启动'),
                       ),
                     ],
                   ),
@@ -227,13 +222,21 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
               ),
             )
           : _store == null
-          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+          ? const Scaffold(
+              backgroundColor: WeChatColors.canvasBg,
+              body: Center(
+                child: CircularProgressIndicator(
+                  color: WeChatColors.brandGreen,
+                ),
+              ),
+            )
           : RelayChatAdaptiveShell(store: _store!),
     );
   }
 }
 
-/// Adaptive 4-tab Material 3 shell (`聊天 / 附近 / 联系人 / 设置`).
+/// Authentic WeChat 4-tab shell (`消息 · 通讯录 · 发现 · 我`) with a dark `#2E2E2E`
+/// left icon bar on desktop and classic bottom navigation bar on mobile.
 class RelayChatAdaptiveShell extends StatefulWidget {
   const RelayChatAdaptiveShell({super.key, required this.store});
 
@@ -274,6 +277,289 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     }
   }
 
+  Widget _buildDesktopSidebar(
+    BuildContext context,
+    RelayChatController ctrl,
+    AccountSummary acct,
+  ) {
+    final hasQuarantine = ctrl.quarantinedPeers.isNotEmpty;
+    final items = <(int, IconData, IconData, String, int, bool)>[
+      (
+        0,
+        Icons.chat_bubble_outline_rounded,
+        Icons.chat_bubble_rounded,
+        '消息',
+        ctrl.totalUnreadCount,
+        false,
+      ),
+      (
+        1,
+        Icons.contacts_outlined,
+        Icons.contacts_rounded,
+        '通讯录',
+        0,
+        hasQuarantine,
+      ),
+      (
+        2,
+        Icons.explore_outlined,
+        Icons.explore_rounded,
+        '发现',
+        0,
+        ctrl.mesh.enabled,
+      ),
+      (3, Icons.person_outline_rounded, Icons.person_rounded, '我', 0, false),
+    ];
+
+    return Container(
+      width: 68,
+      color: WeChatColors.desktopRailBg,
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Column(
+        children: [
+          GestureDetector(
+            onTap: () => setState(() => _tabIndex = 3),
+            child: Tooltip(
+              message: acct.title,
+              child: WeChatAvatar(
+                label: acct.title,
+                seed: acct.accountId,
+                size: 38,
+              ),
+            ),
+          ),
+          const SizedBox(height: 22),
+          for (final (idx, icon, activeIcon, label, unread, dot) in items)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: InkWell(
+                key: Key('nav-tab-$idx'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => setState(() => _tabIndex = idx),
+                child: SizedBox(
+                  width: 56,
+                  height: 50,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Icon(
+                            _tabIndex == idx ? activeIcon : icon,
+                            size: 23,
+                            color: _tabIndex == idx
+                                ? WeChatColors.brandGreen
+                                : WeChatColors.desktopRailIcon,
+                          ),
+                          if (unread > 0)
+                            Positioned(
+                              right: -8,
+                              top: -5,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: WeChatColors.unreadRed,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  unread > 99 ? '99+' : '$unread',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            )
+                          else if (dot)
+                            Positioned(
+                              right: -3,
+                              top: -2,
+                              child: Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: idx == 2
+                                      ? WeChatColors.brandGreen
+                                      : WeChatColors.unreadRed,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: _tabIndex == idx
+                              ? WeChatColors.brandGreen
+                              : WeChatColors.desktopRailIcon,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          const Spacer(),
+          if (acct.hasPin)
+            IconButton(
+              key: const Key('appbar-lock-vault-btn'),
+              tooltip: '锁定屏幕',
+              onPressed: ctrl.busy ? null : ctrl.lockCurrentAccount,
+              icon: const Icon(
+                Icons.lock_outline,
+                size: 20,
+                color: WeChatColors.desktopRailIcon,
+              ),
+            ),
+          IconButton(
+            tooltip: '刷新消息',
+            onPressed: ctrl.busy ? null : ctrl.refreshAll,
+            icon: const Icon(
+              Icons.sync,
+              size: 20,
+              color: WeChatColors.desktopRailIcon,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWeChatBottomBar(RelayChatController ctrl) {
+    final hasQuarantine = ctrl.quarantinedPeers.isNotEmpty;
+    final items = <(int, IconData, IconData, String, int, bool)>[
+      (
+        0,
+        Icons.chat_bubble_outline_rounded,
+        Icons.chat_bubble_rounded,
+        '消息',
+        ctrl.totalUnreadCount,
+        false,
+      ),
+      (
+        1,
+        Icons.contacts_outlined,
+        Icons.contacts_rounded,
+        '通讯录',
+        0,
+        hasQuarantine,
+      ),
+      (
+        2,
+        Icons.explore_outlined,
+        Icons.explore_rounded,
+        '发现',
+        0,
+        ctrl.mesh.enabled,
+      ),
+      (3, Icons.person_outline_rounded, Icons.person_rounded, '我', 0, false),
+    ];
+
+    return Material(
+      color: WeChatColors.chromeBg,
+      child: Container(
+        decoration: const BoxDecoration(
+          border: Border(
+            top: BorderSide(color: WeChatColors.divider, width: 0.6),
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SizedBox(
+            height: 56,
+            child: Row(
+              children: [
+                for (final (idx, icon, activeIcon, label, unread, dot) in items)
+                  Expanded(
+                    child: InkWell(
+                      key: Key('nav-tab-$idx'),
+                      onTap: () => setState(() => _tabIndex = idx),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Icon(
+                                _tabIndex == idx ? activeIcon : icon,
+                                size: 24,
+                                color: _tabIndex == idx
+                                    ? WeChatColors.brandGreen
+                                    : WeChatColors.textPrimary,
+                              ),
+                              if (unread > 0)
+                                Positioned(
+                                  right: -9,
+                                  top: -4,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: WeChatColors.unreadRed,
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      unread > 99 ? '99+' : '$unread',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              else if (dot)
+                                Positioned(
+                                  right: -3,
+                                  top: -2,
+                                  child: Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: BoxDecoration(
+                                      color: idx == 2
+                                          ? WeChatColors.brandGreen
+                                          : WeChatColors.unreadRed,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: _tabIndex == idx
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: _tabIndex == idx
+                                  ? WeChatColors.brandGreen
+                                  : WeChatColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.store,
@@ -298,11 +584,11 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
 
       final body = switch (_tabIndex) {
         0 => ChatsView(store: widget.store),
-        1 => NearbyView(
+        1 => ContactsView(
           store: widget.store,
           onJumpToChats: () => setState(() => _tabIndex = 0),
         ),
-        2 => ContactsView(
+        2 => NearbyView(
           store: widget.store,
           onJumpToChats: () => setState(() => _tabIndex = 0),
         ),
@@ -312,207 +598,184 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         ),
       };
 
-      final bannerText = ctrl.errorMessage ?? ctrl.statusMessage;
-      final isError = ctrl.errorMessage != null;
+      final bannerText = ctrl.errorMessage;
       final incomingCall = ctrl.incomingCall;
 
       return LayoutBuilder(
         builder: (context, constraints) {
           final useRail = constraints.maxWidth >= 860;
-          final compactBar = constraints.maxWidth < 520;
-          return Scaffold(
-            appBar: AppBar(
-              title: Text(
-                'RelayChat · ${acct.title}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              actions: [
-                if (acct.isRemoteSigner)
-                  compactBar
-                      ? const Tooltip(
-                          message: 'NIP-46 Bunker',
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 6),
-                            child: Icon(Icons.vpn_key_outlined, size: 18),
-                          ),
-                        )
-                      : const Padding(
-                          padding: EdgeInsets.only(right: 8),
-                          child: Chip(
-                            visualDensity: VisualDensity.compact,
-                            avatar: Icon(Icons.vpn_key_outlined, size: 16),
-                            label: Text('NIP-46 Bunker'),
-                          ),
-                        ),
-                if (ctrl.mesh.enabled)
-                  compactBar
-                      ? Tooltip(
-                          message: 'Mesh: ${ctrl.mesh.mode}',
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 6),
-                            child: Icon(Icons.radar, size: 18),
-                          ),
-                        )
-                      : Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: Chip(
-                            visualDensity: VisualDensity.compact,
-                            avatar: const Icon(Icons.radar, size: 16),
-                            label: Text('Mesh: ${ctrl.mesh.mode}'),
-                          ),
-                        ),
-                if (acct.hasPin)
-                  IconButton(
-                    key: const Key('appbar-lock-vault-btn'),
-                    tooltip: '立即锁定加密保险箱',
-                    onPressed: ctrl.busy ? null : ctrl.lockCurrentAccount,
-                    icon: const Icon(Icons.lock_outline),
+          final inMobileChatRoom =
+              !useRail && _tabIndex == 0 && ctrl.selectedConversation != null;
+
+          final mobileTitle = switch (_tabIndex) {
+            0 =>
+              ctrl.totalUnreadCount > 0
+                  ? '微联 (${ctrl.totalUnreadCount})'
+                  : '微联',
+            1 => '通讯录',
+            2 => '发现',
+            _ => '我',
+          };
+
+          final callerName = incomingCall == null
+              ? ''
+              : WeChatFormatters.peerDisplayName(
+                  incomingCall.callerPubkey,
+                  ctrl.peers,
+                  myExternalId: acct.primaryExternalId,
+                );
+
+          final contentStack = Column(
+            children: [
+              if (incomingCall != null)
+                Container(
+                  key: const Key('incoming-call-banner'),
+                  color: const Color(0xFF2E2E2E),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
                   ),
-                IconButton(
-                  tooltip: '同步最新快照',
-                  onPressed: ctrl.busy ? null : ctrl.refreshAll,
-                  icon: const Icon(Icons.sync),
-                ),
-              ],
-            ),
-            body: Column(
-              children: [
-                if (incomingCall != null)
-                  MaterialBanner(
-                    key: const Key('incoming-call-banner'),
-                    backgroundColor: Theme.of(context)
-                        .colorScheme
-                        .tertiaryContainer,
-                    leading: Icon(
-                      incomingCall.video
-                          ? Icons.videocam_outlined
-                          : Icons.ring_volume_outlined,
-                    ),
-                    content: Text(
-                      '收到端到端加密${incomingCall.video ? '视频' : '语音'}来电 · '
-                      '来自 ${incomingCall.callerPubkey.runes.length > 14 ? '${String.fromCharCodes(incomingCall.callerPubkey.runes.take(14))}…' : incomingCall.callerPubkey}',
-                    ),
-                    actions: [
+                  child: Row(
+                    children: [
+                      WeChatAvatar(
+                        label: callerName,
+                        seed: incomingCall.callerPubkey,
+                        size: 36,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              callerName,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 15,
+                              ),
+                            ),
+                            Text(
+                              '邀请你进行${incomingCall.video ? "视频" : "语音"}通话',
+                              style: const TextStyle(
+                                color: Color(0xFFB2B2B2),
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                       TextButton(
                         key: const Key('decline-incoming-call-btn'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: WeChatColors.unreadRed,
+                        ),
                         onPressed: () => ctrl.declineIncomingCall(),
-                        child: const Text('拒接'),
+                        child: const Text('挂断'),
                       ),
+                      const SizedBox(width: 6),
                       FilledButton.icon(
                         key: const Key('accept-incoming-call-btn'),
                         onPressed: () async {
                           await ctrl.acceptIncomingCall();
                           if (mounted) setState(() => _tabIndex = 0);
                         },
-                        icon: const Icon(Icons.call),
+                        icon: const Icon(Icons.call, size: 16),
                         label: const Text('接听'),
                       ),
                     ],
                   ),
-                if (bannerText != null)
-                  MaterialBanner(
-                    backgroundColor: isError
-                        ? Theme.of(context).colorScheme.errorContainer
-                        : Theme.of(context).colorScheme.secondaryContainer,
-                    content: Text(bannerText),
-                    actions: [
+                ),
+              if (bannerText != null)
+                Container(
+                  color: const Color(0xFFFFF1F0),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.info_outline,
+                        size: 17,
+                        color: WeChatColors.unreadRed,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          bannerText,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: WeChatColors.textPrimary,
+                          ),
+                        ),
+                      ),
                       TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          foregroundColor: WeChatColors.linkBlue,
+                        ),
                         onPressed: ctrl.clearNotifications,
                         child: const Text('知道了'),
                       ),
                     ],
                   ),
-                Expanded(
-                  child: useRail
-                      ? Row(
-                          children: [
-                            NavigationRail(
-                              selectedIndex: _tabIndex,
-                              onDestinationSelected: (i) =>
-                                  setState(() => _tabIndex = i),
-                              labelType: NavigationRailLabelType.all,
-                              destinations: [
-                                NavigationRailDestination(
-                                  icon: ctrl.totalUnreadCount > 0
-                                      ? Badge.count(
-                                          count: ctrl.totalUnreadCount,
-                                          child: const Icon(
-                                            Icons.chat_outlined,
-                                          ),
-                                        )
-                                      : const Icon(Icons.chat_outlined),
-                                  selectedIcon: ctrl.totalUnreadCount > 0
-                                      ? Badge.count(
-                                          count: ctrl.totalUnreadCount,
-                                          child: const Icon(Icons.chat),
-                                        )
-                                      : const Icon(Icons.chat),
-                                  label: const Text('聊天'),
-                                ),
-                                const NavigationRailDestination(
-                                  icon: Icon(Icons.radar_outlined),
-                                  selectedIcon: Icon(Icons.radar),
-                                  label: Text('附近'),
-                                ),
-                                const NavigationRailDestination(
-                                  icon: Icon(Icons.contacts_outlined),
-                                  selectedIcon: Icon(Icons.contacts),
-                                  label: Text('联系人'),
-                                ),
-                                const NavigationRailDestination(
-                                  icon: Icon(Icons.settings_outlined),
-                                  selectedIcon: Icon(Icons.settings),
-                                  label: Text('设置'),
-                                ),
-                              ],
-                            ),
-                            const VerticalDivider(width: 1),
-                            Expanded(child: body),
-                          ],
-                        )
-                      : body,
                 ),
-              ],
-            ),
-            bottomNavigationBar: useRail
+              Expanded(child: body),
+            ],
+          );
+
+          if (useRail) {
+            return Scaffold(
+              backgroundColor: WeChatColors.canvasBg,
+              body: Row(
+                children: [
+                  _buildDesktopSidebar(context, ctrl, acct),
+                  Expanded(child: contentStack),
+                ],
+              ),
+            );
+          }
+
+          return Scaffold(
+            backgroundColor: WeChatColors.canvasBg,
+            appBar: (inMobileChatRoom || _tabIndex == 3)
                 ? null
-                : NavigationBar(
-                    selectedIndex: _tabIndex,
-                    onDestinationSelected: (i) => setState(() => _tabIndex = i),
-                    destinations: [
-                      NavigationDestination(
-                        icon: ctrl.totalUnreadCount > 0
-                            ? Badge.count(
-                                count: ctrl.totalUnreadCount,
-                                child: const Icon(Icons.chat_outlined),
-                              )
-                            : const Icon(Icons.chat_outlined),
-                        selectedIcon: ctrl.totalUnreadCount > 0
-                            ? Badge.count(
-                                count: ctrl.totalUnreadCount,
-                                child: const Icon(Icons.chat),
-                              )
-                            : const Icon(Icons.chat),
-                        label: '聊天',
+                : AppBar(
+                    title: Text(mobileTitle),
+                    bottom: const PreferredSize(
+                      preferredSize: Size.fromHeight(0.6),
+                      child: Divider(
+                        height: 0.6,
+                        thickness: 0.6,
+                        color: WeChatColors.divider,
                       ),
-                      const NavigationDestination(
-                        icon: Icon(Icons.radar_outlined),
-                        selectedIcon: Icon(Icons.radar),
-                        label: '附近',
-                      ),
-                      const NavigationDestination(
-                        icon: Icon(Icons.contacts_outlined),
-                        selectedIcon: Icon(Icons.contacts),
-                        label: '联系人',
-                      ),
-                      const NavigationDestination(
-                        icon: Icon(Icons.settings_outlined),
-                        selectedIcon: Icon(Icons.settings),
-                        label: '设置',
+                    ),
+                    actions: [
+                      if (acct.hasPin)
+                        IconButton(
+                          key: const Key('appbar-lock-vault-btn'),
+                          tooltip: '锁定屏幕',
+                          onPressed: ctrl.busy ? null : ctrl.lockCurrentAccount,
+                          icon: const Icon(Icons.lock_outline, size: 21),
+                        ),
+                      IconButton(
+                        tooltip: '刷新',
+                        onPressed: ctrl.busy ? null : ctrl.refreshAll,
+                        icon: const Icon(Icons.sync, size: 21),
                       ),
                     ],
                   ),
+            body: SafeArea(
+              top: inMobileChatRoom || _tabIndex == 3,
+              bottom: false,
+              child: contentStack,
+            ),
+            bottomNavigationBar: inMobileChatRoom
+                ? null
+                : _buildWeChatBottomBar(ctrl),
           );
         },
       );

@@ -30,13 +30,13 @@ void main() {
 
       expect(find.textContaining('Alice Sovereign'), findsWidgets);
 
-      // 2. Chats (U04-U09): Create Marmot OpenMLS group, send message, inspect MLS epoch, start/end E2EE call
+      // 2. Chats (U04-U09): Create group chat, send message, inspect group info, start/end call
       await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
       await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('Marmot OpenMLS').last);
+      await tester.tap(find.textContaining('发起群聊').last);
       await tester.pumpAndSettle();
 
       await tester.enterText(
@@ -59,47 +59,67 @@ void main() {
       await tester.tap(find.byKey(const Key('composer-send-btn')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Hello from OpenMLS Epoch 0!'), findsOneWidget);
+      expect(find.text('Hello from OpenMLS Epoch 0!'), findsWidgets);
 
-      // Open Marmot MLS inspector dialog
+      // Open WeChat Group Info dialog
       await tester.tap(find.byKey(const Key('mls-inspector-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('Marmot OpenMLS 群组安全详情'), findsOneWidget);
+      expect(find.textContaining('群聊信息'), findsOneWidget);
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
 
-      // Start and hangup E2EE audio call
+      // Start and hangup audio call
       await tester.tap(find.byKey(const Key('start-audio-call-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('E2EE 通话中'), findsOneWidget);
-      await tester.tap(find.text('挂断结束'));
+      expect(find.textContaining('通话进行中'), findsOneWidget);
+      await tester.tap(find.text('挂断'));
       await tester.pumpAndSettle();
 
-      // 3. Nearby Mesh (U10-U11): Enable foreground mode, generate QR proof, open BitChat channel
-      await tester.tap(find.text('附近'));
+      // 3. Discover / Nearby (U10-U11): Enable nearby chat switch, generate QR card, expand advanced & open BitChat channel
+      await tester.tap(find.text('发现'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('前台高频'));
+      await tester.tap(find.byKey(const Key('mesh-quick-toggle-switch')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('运行中: foreground'), findsOneWidget);
+      expect(find.textContaining('已开启'), findsOneWidget);
 
       await tester.ensureVisible(find.byKey(const Key('generate-mesh-qr-btn')));
       await tester.tap(find.byKey(const Key('generate-mesh-qr-btn')));
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining('relaychat.mesh.id.v1', findRichText: true),
-        findsOneWidget,
-      );
+      expect(find.byKey(const Key('mesh-identity-qr-matrix')), findsOneWidget);
 
+      final nearbyScrollable = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('discover-advanced-toggle')),
+        200,
+        scrollable: nearbyScrollable,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('discover-advanced-toggle')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('discover-advanced-toggle')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('open-bitchat-compat-channel')),
+        200,
+        scrollable: nearbyScrollable,
+      );
       await tester.ensureVisible(
         find.byKey(const Key('open-bitchat-compat-channel')),
       );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('open-bitchat-compat-channel')));
       await tester.pumpAndSettle();
-      expect(find.text('BitChat Public Mesh'), findsWidgets);
+      expect(find.text('极简蓝牙广播'), findsWidgets);
 
-      // 4. Contacts (U12): Add Nostr contact
-      await tester.tap(find.text('联系人'));
+      // 4. Contacts (U12): Add friend
+      await tester.tap(find.text('通讯录'));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('open-add-contact-btn')));
@@ -116,15 +136,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Bob Peer'), findsOneWidget);
 
-      // 5. Settings (U13-U15): Export Argon2id + NIP-49 backup & logout
-      await tester.tap(find.text('设置'));
+      // 5. Me / Settings (U13-U15): Generate backup & logout
+      await tester.tap(find.text('我'));
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('settings-backup-passphrase')),
-        250,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await tester.tap(find.byKey(const Key('me-backup-cell')));
+      await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('settings-backup-passphrase')),
         'correct-horse-battery-staple',
@@ -134,10 +151,8 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('settings-export-backup-btn')));
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining('ncryptsec1', findRichText: true),
-        findsWidgets,
-      );
+      expect(find.byKey(const Key('copy-backup-bundle-btn')), findsOneWidget);
+      expect(find.byKey(const Key('copy-ncryptsec-btn')), findsOneWidget);
 
       await tester.scrollUntilVisible(
         find.byKey(const Key('settings-logout-btn')),
@@ -148,7 +163,7 @@ void main() {
       await tester.tap(find.byKey(const Key('settings-logout-btn')));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('RelayChat · 去中心化全栈加密通信'), findsOneWidget);
+      expect(find.textContaining('欢迎使用微联'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
     },
@@ -195,12 +210,18 @@ void main() {
 
       await tester.tap(find.byKey(const Key('delete-attachment-att-vn-1')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('远端密文附件已销毁'), findsOneWidget);
+      expect(find.textContaining('远端密文附件已销毁'), findsWidgets);
 
-      // 2. Nearby: Courier switch, ISO 18004 QR matrix CustomPaint, and BitChat public consent + byte counter
-      await tester.tap(find.text('附近'));
+      // 2. Discover / Nearby: Courier switch, ISO 18004 QR matrix CustomPaint, and BitChat public consent + byte counter
+      await tester.tap(find.text('发现'));
       await tester.pumpAndSettle();
 
+      await tester.ensureVisible(
+        find.byKey(const Key('discover-advanced-toggle')),
+      );
+      await tester.tap(find.byKey(const Key('discover-advanced-toggle')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('mesh-courier-switch')));
       await tester.tap(find.byKey(const Key('mesh-courier-switch')));
       await tester.pumpAndSettle();
 
@@ -210,9 +231,21 @@ void main() {
       expect(find.byKey(const Key('mesh-identity-qr-matrix')), findsOneWidget);
       expect(find.byKey(const Key('rendered-qr-custom-paint')), findsWidgets);
 
+      final nearbyScrollable = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('open-bitchat-compat-channel')),
+        200,
+        scrollable: nearbyScrollable,
+      );
       await tester.ensureVisible(
         find.byKey(const Key('open-bitchat-compat-channel')),
       );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('open-bitchat-compat-channel')));
       await tester.pumpAndSettle();
 
@@ -232,10 +265,12 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('confirm-public-broadcast-btn')));
       await tester.pumpAndSettle();
-      expect(find.text('Hello BitChat binary!'), findsOneWidget);
+      expect(find.text('Hello BitChat binary!'), findsWidgets);
 
-      // 3. Contacts: NIP-05 verification & save
-      await tester.tap(find.text('联系人'));
+      // 3. Contacts: Account verification & save
+      await tester.tap(find.text('通讯录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('toggle-account-lookup-cell')));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('nip05-input')),
@@ -248,7 +283,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('satoshi@relaychat.io'), findsWidgets);
 
-      // 4. Incoming Encrypted Call Ringing Banner
+      // 4. Incoming Call Ringing Banner
       final acct = (await gateway.listAccounts()).first;
       gateway.emitTestEvent(
         BridgeEvent(
@@ -270,39 +305,35 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('incoming-call-banner')), findsNothing);
 
-      // 5. Settings: MLS Device Pairing QR + PIN App Lock -> Unlock
-      await tester.tap(find.text('设置'));
+      // 5. Me / Settings: Device Pairing QR + PIN App Lock -> Unlock
+      await tester.tap(find.text('我'));
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('settings-export-device-pair-btn')),
-        220,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await tester.tap(find.byKey(const Key('me-devices-cell')));
+      await tester.pumpAndSettle();
       await tester.ensureVisible(
         find.byKey(const Key('settings-export-device-pair-btn')),
       );
-      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const Key('settings-export-device-pair-btn')),
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('device-pairing-qr-matrix')), findsOneWidget);
 
-      await tester.ensureVisible(find.byKey(const Key('settings-pin-input')));
+      await tester.tap(find.byKey(const Key('me-security-cell')));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('settings-pin-input')));
       await tester.enterText(
         find.byKey(const Key('settings-pin-input')),
         '2468',
       );
       await tester.ensureVisible(find.byKey(const Key('settings-set-pin-btn')));
-      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings-set-pin-btn')));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('appbar-lock-vault-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('加密保险箱已锁定'), findsOneWidget);
+      expect(find.textContaining('请输入锁屏密码'), findsOneWidget);
 
       await tester.enterText(find.byKey(const Key('pin-unlock-input')), '2468');
       await tester.tap(find.byKey(const Key('pin-unlock-btn')));
@@ -334,12 +365,12 @@ void main() {
       await tester.tap(find.byKey(const Key('onboarding-submit-button')));
       await tester.pumpAndSettle();
 
-      // Create Marmot MLS group on 360x800 mobile screen
+      // Create group chat on 360x800 mobile screen
       await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
       await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('Marmot OpenMLS').last);
+      await tester.tap(find.textContaining('发起群聊').last);
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('new-conv-title')),
@@ -365,8 +396,10 @@ void main() {
       expect(find.byKey(const Key('voice-duration-att-vn-2')), findsOneWidget);
       expect(find.text('1.8s'), findsOneWidget);
 
-      // Open MLS inspector -> trigger self_update ratchet -> close
+      // Open Group Info -> expand security fold -> trigger self_update ratchet -> close
       await tester.tap(find.byKey(const Key('mls-inspector-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('group-advanced-security-toggle')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('mls-self-update-btn')));
       await tester.pumpAndSettle();
@@ -374,7 +407,7 @@ void main() {
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
 
-      // Navigate back to mobile inbox -> test global encrypted search -> jump back to conversation
+      // Navigate back to mobile inbox -> test global search -> jump back to conversation
       await tester.tap(find.byKey(const Key('conv-back-btn')));
       await tester.pumpAndSettle();
 
@@ -387,21 +420,20 @@ void main() {
       await tester.tap(find.text('Quantum needle in haystack'));
       await tester.pumpAndSettle();
 
-      // Archive conversation from header menu -> show archived -> delete
+      // Fold/archive conversation from header menu -> show folded -> delete
       await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('conv-archive-item')));
       await tester.pumpAndSettle();
 
-      // Archiving when !showArchived automatically returns to inbox with archived conv hidden
       expect(find.textContaining('Mobile MLS Squad'), findsNothing);
 
       await tester.ensureVisible(find.byKey(const Key('toggle-archived-chip')));
       await tester.tap(find.byKey(const Key('toggle-archived-chip')));
       await tester.pumpAndSettle();
-      expect(find.text('[已归档] Mobile MLS Squad'), findsOneWidget);
+      expect(find.text('[已折叠] Mobile MLS Squad'), findsOneWidget);
 
-      await tester.tap(find.text('[已归档] Mobile MLS Squad'));
+      await tester.tap(find.text('[已折叠] Mobile MLS Squad'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
       await tester.pumpAndSettle();
@@ -409,15 +441,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('Mobile MLS Squad'), findsNothing);
 
-      // Nearby tab at 360x800 (enable mesh + generate QR)
-      await tester.tap(find.text('附近'));
+      // Discover tab at 360x800 (enable quick switch + generate QR)
+      await tester.tap(find.text('发现'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('前台高频'));
+      await tester.tap(find.byKey(const Key('mesh-quick-toggle-switch')));
       await tester.pumpAndSettle();
-      if (find.text('知道了').evaluate().isNotEmpty) {
-        await tester.tap(find.text('知道了'));
-        await tester.pumpAndSettle();
-      }
       final nearbyListScrollable = find
           .descendant(
             of: find.byType(ListView),
@@ -440,12 +468,14 @@ void main() {
       expect(find.byKey(const Key('mesh-identity-qr-matrix')), findsOneWidget);
 
       // Contacts tab at 360x800
-      await tester.tap(find.text('联系人'));
+      await tester.tap(find.text('通讯录'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('已屏蔽'), findsOneWidget);
+      expect(find.textContaining('黑名单'), findsOneWidget);
 
-      // Settings tab at 360x800: pair local MLS device & revoke it cleanly
-      await tester.tap(find.text('设置'));
+      // Me tab at 360x800: pair local device & sign it out cleanly
+      await tester.tap(find.text('我'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-devices-cell')));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byKey(const Key('settings-export-device-pair-btn')),
@@ -477,7 +507,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final revokeFinder = find.byIcon(Icons.link_off);
+      final revokeFinder = find.text('退出该设备');
       await tester.scrollUntilVisible(
         revokeFinder,
         150,
@@ -486,7 +516,7 @@ void main() {
       await tester.ensureVisible(revokeFinder);
       await tester.tap(revokeFinder);
       await tester.pumpAndSettle();
-      expect(find.text('已吊销'), findsOneWidget);
+      expect(find.text('已退出'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
     },
@@ -512,12 +542,12 @@ void main() {
       await tester.tap(find.byKey(const Key('onboarding-submit-button')));
       await tester.pumpAndSettle();
 
-      // 1. Join existing NIP-28 channel by 64-hex channel ID via dialog
+      // 1. Join existing public channel by 64-hex channel ID via dialog
       await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
       await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('NIP-28 公共频道').last);
+      await tester.tap(find.textContaining('公共频道').last);
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('new-conv-invitees')), findsOneWidget);
       await tester.enterText(
@@ -532,7 +562,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Global Relay Room'), findsWidgets);
 
-      // 2. Create NIP-17 DM, queue offline message, flush via retry chip, reply with quote, and verify live ✓✓ read receipt
+      // 2. Create DM, queue offline message, flush via red ! retry icon, reply with quote, and verify live 已读
       await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -567,12 +597,12 @@ void main() {
       await tester.tap(find.byKey(const Key('retry-outbox-msg-1')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('inbox-flush-outbox-btn')), findsNothing);
-      expect(find.textContaining('✓ 状态: accepted'), findsOneWidget);
+      expect(find.byKey(const Key('retry-outbox-msg-1')), findsNothing);
 
-      // Reply to root message and verify quoted text preview renders inside bubble
+      // Reply to root message and verify WeChat quoted preview renders below bubble
       await tester.tap(find.byKey(const Key('msg-menu-msg-1')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('回复').last);
+      await tester.tap(find.text('引用').last);
       await tester.pumpAndSettle();
 
       await tester.enterText(
@@ -582,9 +612,9 @@ void main() {
       await tester.tap(find.byKey(const Key('composer-send-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('reply-quote-msg-2')), findsOneWidget);
-      expect(find.textContaining('引用 我：First root message'), findsOneWidget);
+      expect(find.textContaining('我：First root message'), findsOneWidget);
 
-      // Live peer read receipt updates bubble badge to ✓✓ 已读
+      // Live peer read receipt updates WeChat bubble caption to 已读
       final acct = (await gateway.listAccounts()).first;
       gateway.simulatePeerReadReceipt(
         accountId: acct.accountId,
@@ -592,7 +622,7 @@ void main() {
         messageId: 'msg-1',
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('✓✓ 已读 · 状态: read'), findsOneWidget);
+      expect(find.text('已读'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
     },
@@ -811,7 +841,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
       await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('RelayMesh 离线私聊').last);
+      await tester.tap(find.textContaining('附近面对面私聊').last);
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('new-conv-title')),
@@ -837,16 +867,16 @@ void main() {
       await tester.tap(find.byKey(const Key('conv-mute-item')));
       await tester.pumpAndSettle();
       expect(find.byIcon(Icons.push_pin), findsOneWidget);
-      expect(find.byIcon(Icons.notifications_off_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.notifications_off_outlined), findsWidgets);
 
-      // 3. Send message -> verify protocol-honest delivery label ('中继已接收') -> controlled cross-plane share
+      // 3. Send message -> verify clean WeChat delivery (no retry icon) -> controlled cross-plane forward
       await tester.enterText(
         find.byKey(const Key('composer-input')),
         'Confidential cross-plane note',
       );
       await tester.tap(find.byKey(const Key('composer-send-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('中继已接收'), findsOneWidget);
+      expect(find.byKey(const Key('retry-outbox-msg-1')), findsNothing);
 
       await tester.tap(find.byKey(const Key('msg-menu-msg-1')));
       await tester.pumpAndSettle();
@@ -871,7 +901,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.textContaining('Confidential cross-plane note'),
-        findsOneWidget,
+        findsWidgets,
       );
 
       // 4. Start encrypted audio call -> manage participants & rotate key epoch
@@ -885,12 +915,12 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('call-add-member-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('Epoch #2'), findsWidgets);
+      expect(find.textContaining('轮次 #2'), findsWidgets);
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
 
-      // 5. Nearby tab: verify QR binding renders in Identity Bindings list and can be revoked
-      await tester.tap(find.text('附近'));
+      // 5. Discover tab: verify QR binding renders in verified friends list and can be revoked
+      await tester.tap(find.text('发现'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(const Key('generate-mesh-qr-btn')));
       await tester.tap(find.byKey(const Key('generate-mesh-qr-btn')));
@@ -921,24 +951,26 @@ void main() {
       await tester.tap(find.byKey(const Key('verify-mesh-qr-btn')));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
-        find.textContaining('已授权跨平面身份绑定'),
+        find.textContaining('已当面互认的好友'),
         150,
         scrollable: nearbyScrollable,
       );
-      expect(find.textContaining('已授权跨平面身份绑定'), findsOneWidget);
+      expect(find.textContaining('已当面互认的好友'), findsOneWidget);
 
       await tester.scrollUntilVisible(
-        find.text('撤销绑定'),
+        find.text('解除互认'),
         150,
         scrollable: nearbyScrollable,
       );
-      await tester.ensureVisible(find.text('撤销绑定'));
-      await tester.tap(find.text('撤销绑定'));
+      await tester.ensureVisible(find.text('解除互认'));
+      await tester.tap(find.text('解除互认'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('已授权跨平面身份绑定'), findsNothing);
+      expect(find.textContaining('已当面互认的好友'), findsNothing);
 
-      // 6. Settings: enable PIN -> simulate OS AppLifecycleState.paused -> verify automatic vault lock!
-      await tester.tap(find.text('设置'));
+      // 6. Me / Settings: enable PIN -> simulate OS AppLifecycleState.paused -> verify automatic lock!
+      await tester.tap(find.text('我'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-security-cell')));
       await tester.pumpAndSettle();
       final settingsScrollable = find
           .descendant(
@@ -974,7 +1006,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(find.textContaining('加密保险箱已锁定'), findsOneWidget);
+      expect(find.textContaining('请输入锁屏密码'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
     },
@@ -1070,12 +1102,14 @@ void main() {
       );
       expect(composerField.controller?.text, 'Unsent precious draft');
 
-      // 3. Settings: QR semantics + destructive wipe confirmation dialog (Cancel keeps account, Confirm wipes)
+      // 3. Me / Settings: QR semantics + destructive wipe confirmation dialog (Cancel keeps account, Confirm wipes)
       if (find.text('知道了').evaluate().isNotEmpty) {
         await tester.tap(find.text('知道了'));
         await tester.pumpAndSettle();
       }
-      await tester.tap(find.text('设置'));
+      await tester.tap(find.text('我'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-devices-cell')));
       await tester.pumpAndSettle();
       final settingsScrollable = find
           .descendant(
@@ -1114,7 +1148,8 @@ void main() {
 
       await tester.tap(find.byKey(const Key('cancel-wipe-account-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('Sovereign V6'), findsWidgets);
+      expect(await gateway.listAccounts(), isNotEmpty);
+      expect(find.byKey(const Key('settings-wipe-btn')), findsOneWidget);
 
       await tester.ensureVisible(find.byKey(const Key('settings-wipe-btn')));
       await tester.pumpAndSettle();
@@ -1122,7 +1157,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('confirm-wipe-account-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('RelayChat · 去中心化全栈加密通信'), findsOneWidget);
+      expect(find.textContaining('欢迎使用微联'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
     },
@@ -1327,7 +1362,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('msg-menu-msg-1')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('编辑消息').last);
+      await tester.tap(find.text('重新编辑').last);
       await tester.pumpAndSettle();
       expect(
         tester
@@ -1347,8 +1382,10 @@ void main() {
         isEmpty,
       );
 
-      // Settings: exporting backup clears passphrase TextEditingController immediately
-      await tester.tap(find.text('设置'));
+      // Me / Settings: exporting backup clears passphrase TextEditingController immediately
+      await tester.tap(find.text('我'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-backup-cell')));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byKey(const Key('settings-backup-passphrase')),
@@ -1420,8 +1457,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('onboarding-submit-button')), findsOneWidget);
 
-      // 4. Onboarding importKey clears sensitive secret input controller on mode switch / submit
-      await tester.tap(find.text('导入密钥'));
+      // 4. Onboarding existing-account login clears sensitive secret input controller on mode switch / submit
+      await tester.tap(find.byKey(const Key('onboarding-toggle-login-methods')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('已有账号登录'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('onboarding-secret-input')),
@@ -1432,10 +1471,12 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('onboarding-submit-button')));
       await tester.pumpAndSettle();
-      expect(find.text('聊天'), findsOneWidget);
+      expect(find.text('消息'), findsOneWidget);
 
       // 5. PIN Lock Screen enforces progressive cooldown after 3 consecutive wrong PIN attempts
-      await tester.tap(find.text('设置'));
+      await tester.tap(find.text('我'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-security-cell')));
       await tester.pumpAndSettle();
       final settingsScroll = find
           .descendant(
@@ -1462,7 +1503,7 @@ void main() {
 
       await tester.tap(find.byKey(const Key('appbar-lock-vault-btn')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('加密保险箱已锁定'), findsOneWidget);
+      expect(find.textContaining('请输入锁屏密码'), findsOneWidget);
 
       for (var attempt = 1; attempt <= 3; attempt++) {
         await tester.enterText(
@@ -1481,7 +1522,7 @@ void main() {
       await tester.tap(find.byKey(const Key('pin-unlock-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('pin-unlock-input')), findsNothing);
-      expect(find.text('设置'), findsWidgets);
+      expect(find.text('我'), findsWidgets);
 
       await tester.pumpWidget(const SizedBox());
     },
@@ -1626,6 +1667,111 @@ void main() {
       unawaited(ctrl.dispose());
       unawaited(gw.close());
       await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'WeChat consumer UX: default screens hide protocol/cryptographic jargon across Onboarding, Chats, Contacts, Discover, and Me',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      const forbiddenJargon = <String>[
+        'NIP-17',
+        'NIP-28',
+        'NIP-46',
+        'NIP-65',
+        'OpenMLS',
+        'Argon2id',
+        'AES-256-GCM',
+        'Noise XX',
+        'GATT MTU',
+        'SQLite',
+        'XChaCha20',
+      ];
+      void assertZeroJargon() {
+        for (final term in forbiddenJargon) {
+          expect(
+            find.textContaining(term),
+            findsNothing,
+            reason: 'Consumer screen must not expose raw technical term "$term"',
+          );
+        }
+      }
+
+      final gw = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gw));
+      await tester.pumpAndSettle();
+
+      // 1. Default Welcome screen: clean 1-step nickname entry, zero jargon, server inputs collapsed
+      expect(find.text('欢迎使用微联'), findsOneWidget);
+      expect(find.byKey(const Key('onboarding-relays')), findsNothing);
+      assertZeroJargon();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        '林小薇',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // 2. Mobile WeChat 4-tab bar: 消息 · 通讯录 · 发现 · 我
+      expect(find.text('消息'), findsWidgets);
+      expect(find.text('通讯录'), findsOneWidget);
+      expect(find.text('发现'), findsOneWidget);
+      expect(find.text('我'), findsOneWidget);
+      assertZeroJargon();
+
+      // 3. Create chat & send message -> full-screen immersive WeChat chat room (bottom bar hidden inside room)
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      assertZeroJargon();
+      await tester.enterText(find.byKey(const Key('new-conv-title')), '张伟');
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        '9' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      // Inside active mobile conversation, outer bottom bar is hidden like real WeChat
+      expect(find.byKey(const Key('nav-tab-1')), findsNothing);
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        '今晚一起吃饭吗？',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+      assertZeroJargon();
+
+      // Back to inbox -> bottom bar returns, last message preview visible
+      await tester.tap(find.byKey(const Key('conv-back-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('今晚一起吃饭吗？'), findsOneWidget);
+      assertZeroJargon();
+
+      // 4. Contacts, Discover, and Me default views all expose zero protocol jargon
+      await tester.tap(find.text('通讯录'));
+      await tester.pumpAndSettle();
+      assertZeroJargon();
+
+      await tester.tap(find.text('发现'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mesh-udp-peers-input')), findsNothing);
+      assertZeroJargon();
+
+      await tester.tap(find.text('我'));
+      await tester.pumpAndSettle();
+      expect(find.text('林小薇'), findsOneWidget);
+      expect(find.byKey(const Key('settings-relays')), findsNothing);
+      assertZeroJargon();
+
+      // Expanding advanced server settings still works cleanly for power users
+      await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings-relays')), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
     },
   );
 }

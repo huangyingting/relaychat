@@ -5,16 +5,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 import 'store.dart';
+import 'wechat_theme.dart';
 
-String _clipRunes(String value, int maxRunes, {bool ellipsis = false}) {
-  final runes = value.runes;
-  if (runes.length <= maxRunes) return value;
-  final prefix = String.fromCharCodes(runes.take(maxRunes));
-  return ellipsis ? '$prefix…' : prefix;
-}
-
-/// U04–U09 Unified Multi-Plane Inbox, Rich Timeline, Marmot MLS Inspector,
-/// Blossom E2EE Attachments, and E2EE Voice/Video Call Overlay.
+/// WeChat-style `消息` (Chats) inbox, `#EDEDED` conversation canvas, `#95EC69`
+/// outgoing / `#FFFFFF` incoming speech bubbles, voice/file cards, and calls.
 class ChatsView extends StatefulWidget {
   const ChatsView({super.key, required this.store});
 
@@ -81,6 +75,7 @@ class _ChatsViewState extends State<ChatsView> {
     if (targetAccountId == null) return;
     final hasNostr = ctrl.activeAccount?.isNostr ?? false;
     var preset = hasNostr ? 'nip17_dm' : 'mesh_dm';
+    var showCompatModes = false;
     final titleCtrl = TextEditingController();
     final targetCtrl = TextEditingController();
 
@@ -88,9 +83,9 @@ class _ChatsViewState extends State<ChatsView> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) => AlertDialog(
-          title: const Text('新建多平面会话'),
+          title: const Text('发起聊天'),
           content: SizedBox(
-            width: 480,
+            width: 440,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -100,41 +95,42 @@ class _ChatsViewState extends State<ChatsView> {
                     key: const Key('new-conv-preset-dropdown'),
                     isExpanded: true,
                     initialValue: preset,
-                    decoration: const InputDecoration(
-                      labelText: '通信平面与加密协议',
-                      border: OutlineInputBorder(),
-                    ),
+                    decoration: const InputDecoration(labelText: '聊天方式'),
                     items: [
                       if (hasNostr) ...const [
                         DropdownMenuItem(
                           value: 'nip17_dm',
-                          child: Text('NIP-17 礼物封装私聊（端到端加密 1:1）'),
+                          child: Text('发起私聊（好友一对一）'),
                         ),
                         DropdownMenuItem(
                           value: 'marmot_group',
-                          child: Text('Marmot OpenMLS 群组（RFC 9420 前向安全）'),
+                          child: Text('发起群聊（多人安全群）'),
                         ),
                         DropdownMenuItem(
                           value: 'nip28_channel',
-                          child: Text('NIP-28 公共频道（公开签名广播）'),
+                          child: Text('公共频道（公开讨论区）'),
                         ),
                       ],
                       const DropdownMenuItem(
                         value: 'mesh_dm',
-                        child: Text('RelayMesh 离线私聊（Noise XX 近场加密）'),
-                      ),
-                      const DropdownMenuItem(
-                        value: 'bitchat_dm',
-                        child: Text('BitChat 离线私聊（v1 Noise XX 二进制帧）'),
+                        child: Text('附近面对面私聊（无网可用）'),
                       ),
                       const DropdownMenuItem(
                         value: 'mesh_channel',
-                        child: Text('RelayMesh 近场公共频道（多跳中继广播）'),
+                        child: Text('附近广播群聊（无网群聊）'),
                       ),
-                      const DropdownMenuItem(
-                        value: 'bitchat_channel',
-                        child: Text('BitChat ≤255B 兼容频道（极简近场广播）'),
-                      ),
+                      if (showCompatModes ||
+                          preset == 'bitchat_dm' ||
+                          preset == 'bitchat_channel') ...const [
+                        DropdownMenuItem(
+                          value: 'bitchat_dm',
+                          child: Text('极简蓝牙私聊（兼容模式）'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'bitchat_channel',
+                          child: Text('极简蓝牙广播（兼容模式）'),
+                        ),
+                      ],
                     ],
                     onChanged: (v) {
                       if (v != null) setModalState(() => preset = v);
@@ -146,11 +142,11 @@ class _ChatsViewState extends State<ChatsView> {
                     controller: titleCtrl,
                     decoration: InputDecoration(
                       labelText: switch (preset) {
-                        'nip17_dm' || 'mesh_dm' || 'bitchat_dm' => '会话备注名称（可选）',
-                        'mesh_channel' => '近场频道名（如 nearby-general）',
-                        _ => '群组 / 频道名称',
+                        'nip17_dm' || 'mesh_dm' || 'bitchat_dm' =>
+                          '好友备注名称（选填）',
+                        'mesh_channel' => '附近群聊名称（如 户外小队）',
+                        _ => '群聊 / 频道名称',
                       },
-                      border: const OutlineInputBorder(),
                     ),
                   ),
                   if (preset == 'nip17_dm' ||
@@ -166,17 +162,28 @@ class _ChatsViewState extends State<ChatsView> {
                       maxLines: 3,
                       decoration: InputDecoration(
                         labelText: switch (preset) {
-                          'nip17_dm' => '对端 npub1... 或 64位公钥 Hex',
-                          'marmot_group' =>
-                            '初始成员（逗号分隔 npub/64位Hex 或 KeyPackage Base64，可留空先建群）',
-                          'nip28_channel' =>
-                            '已有频道 64位 Event ID Hex（留空则新建并发布 kind 40 频道）',
-                          _ => '对端 64位 Mesh 指纹（从“附近”二维码核验或发现列表获取）',
+                          'nip17_dm' => '对方微联号（可从通讯录复制）',
+                          'marmot_group' => '邀请好友微联号（多个用逗号分隔，也可先建群后拉人）',
+                          'nip28_channel' => '已有频道号（留空则创建新频道）',
+                          _ => '附近好友识别码（在「发现 → 附近无网畅聊」获取）',
                         },
-                        border: const OutlineInputBorder(),
                       ),
                     ),
                   ],
+                  if (!showCompatModes)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        key: const Key('new-conv-more-modes-btn'),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          foregroundColor: WeChatColors.textSecondary,
+                        ),
+                        onPressed: () =>
+                            setModalState(() => showCompatModes = true),
+                        child: const Text('更多兼容模式'),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -189,7 +196,7 @@ class _ChatsViewState extends State<ChatsView> {
             FilledButton(
               key: const Key('new-conv-confirm'),
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('创建'),
+              child: const Text('确定'),
             ),
           ],
         ),
@@ -243,37 +250,59 @@ class _ChatsViewState extends State<ChatsView> {
       return;
     }
     final pathCtrl = TextEditingController();
-    final mimeCtrl = TextEditingController(text: 'application/octet-stream');
-    final isOfflineMesh = conv.plane == 'relaymesh';
+    var detectedMime = 'application/octet-stream';
+
+    void inferMime(String p) {
+      final lower = p.toLowerCase();
+      if (lower.endsWith('.png')) {
+        detectedMime = 'image/png';
+      } else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+        detectedMime = 'image/jpeg';
+      } else if (lower.endsWith('.webp')) {
+        detectedMime = 'image/webp';
+      } else if (lower.endsWith('.gif')) {
+        detectedMime = 'image/gif';
+      } else if (lower.endsWith('.wav')) {
+        detectedMime = 'audio/wav';
+      } else if (lower.endsWith('.ogg') || lower.endsWith('.opus')) {
+        detectedMime = 'audio/ogg';
+      } else if (lower.endsWith('.m4a')) {
+        detectedMime = 'audio/mp4';
+      } else if (lower.endsWith('.mp4')) {
+        detectedMime = 'video/mp4';
+      } else if (lower.endsWith('.pdf')) {
+        detectedMime = 'application/pdf';
+      }
+    }
+
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(
-          isOfflineMesh
-              ? '发送 RelayMesh 离线分片 AES-256-GCM 密文附件'
-              : '发送 Blossom AES-256-GCM 端到端加密附件',
-        ),
+        title: const Text('发送图片或文件'),
         content: SizedBox(
-          width: 460,
+          width: 420,
           child: Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                isOfflineMesh
-                    ? '文件将在本地完成 AES-256-GCM 加密，并通过 RelayMesh v1 512 分片窗口无网直传对端。'
-                    : '文件将在本地使用随机 256-bit 密钥与 96-bit Nonce 完成 AES-256-GCM 加密，仅密文上传至 Blossom。',
+              const Text(
+                '照片和文件将自动进行隐私保护后发送给对方。',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: WeChatColors.textSecondary,
+                ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               Row(
                 children: [
                   Expanded(
                     child: TextField(
                       key: const Key('attachment-file-path'),
                       controller: pathCtrl,
+                      onChanged: inferMime,
                       decoration: const InputDecoration(
-                        labelText: '本地文件路径',
-                        hintText: '/path/to/photo.png',
-                        border: OutlineInputBorder(),
+                        labelText: '选择文件',
+                        hintText: '点击右侧选择照片或文档',
                       ),
                     ),
                   ),
@@ -284,42 +313,13 @@ class _ChatsViewState extends State<ChatsView> {
                           .pickAttachmentFile();
                       if (picked != null) {
                         pathCtrl.text = picked;
-                        final lower = picked.toLowerCase();
-                        if (lower.endsWith('.png')) {
-                          mimeCtrl.text = 'image/png';
-                        } else if (lower.endsWith('.jpg') ||
-                            lower.endsWith('.jpeg')) {
-                          mimeCtrl.text = 'image/jpeg';
-                        } else if (lower.endsWith('.webp')) {
-                          mimeCtrl.text = 'image/webp';
-                        } else if (lower.endsWith('.gif')) {
-                          mimeCtrl.text = 'image/gif';
-                        } else if (lower.endsWith('.wav')) {
-                          mimeCtrl.text = 'audio/wav';
-                        } else if (lower.endsWith('.ogg') ||
-                            lower.endsWith('.opus')) {
-                          mimeCtrl.text = 'audio/ogg';
-                        } else if (lower.endsWith('.m4a')) {
-                          mimeCtrl.text = 'audio/mp4';
-                        } else if (lower.endsWith('.mp4')) {
-                          mimeCtrl.text = 'video/mp4';
-                        } else if (lower.endsWith('.pdf')) {
-                          mimeCtrl.text = 'application/pdf';
-                        }
+                        inferMime(picked);
                       }
                     },
                     icon: const Icon(Icons.folder_open_outlined),
-                    label: const Text('浏览'),
+                    label: const Text('选择'),
                   ),
                 ],
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: mimeCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'MIME 类型',
-                  border: OutlineInputBorder(),
-                ),
               ),
             ],
           ),
@@ -331,16 +331,15 @@ class _ChatsViewState extends State<ChatsView> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('加密并发送'),
+            child: const Text('发送'),
           ),
         ],
       ),
     );
     final filePath = pathCtrl.text.trim();
-    final mime = mimeCtrl.text.trim();
+    inferMime(filePath);
     await Future<void>.delayed(const Duration(milliseconds: 200));
     pathCtrl.dispose();
-    mimeCtrl.dispose();
     if (ok == true &&
         filePath.isNotEmpty &&
         mounted &&
@@ -349,7 +348,7 @@ class _ChatsViewState extends State<ChatsView> {
         ctrl.selectedConversationId == conv.conversationId) {
       await ctrl.sendEncryptedAttachment(
         filePath: filePath,
-        mimeType: mime.isEmpty ? null : mime,
+        mimeType: detectedMime,
       );
     }
   }
@@ -391,10 +390,9 @@ class _ChatsViewState extends State<ChatsView> {
       context: context,
       builder: (ctx) => AlertDialog(
         key: const Key('public-broadcast-consent-dialog'),
-        title: const Text('公开广播可见性安全确认'),
-        content: Text(
-          '当前会话（${conv.protocolBadge}）属于未加密公开广播频道。\n\n'
-          '消息附带您的密码学签名以确保真实性，但中继节点或附近蓝牙接收者均可阅读明文内容。确定继续发送吗？',
+        title: const Text('公开频道发言提醒'),
+        content: const Text(
+          '当前是公开频道，你在频道里发送的内容所有人都可以看到，请注意保护个人隐私。确定继续发送吗？',
         ),
         actions: [
           TextButton(
@@ -404,7 +402,7 @@ class _ChatsViewState extends State<ChatsView> {
           FilledButton(
             key: const Key('confirm-public-broadcast-btn'),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('我已知晓并发送'),
+            child: const Text('继续发送'),
           ),
         ],
       ),
@@ -425,28 +423,22 @@ class _ChatsViewState extends State<ChatsView> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('加入端到端加密音视频通话'),
+        title: const Text('加入语音 / 视频通话'),
         content: SizedBox(
-          width: 420,
+          width: 400,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
                 controller: callIdCtrl,
-                decoration: const InputDecoration(
-                  labelText: '通话 ID (Call ID)',
-                  border: OutlineInputBorder(),
-                ),
+                decoration: const InputDecoration(labelText: '房间号'),
               ),
               const SizedBox(height: 12),
               TextField(
                 controller: capCtrl,
                 enableSuggestions: false,
                 autocorrect: false,
-                decoration: const InputDecoration(
-                  labelText: '邀请能力令牌 (Invitation Capability)',
-                  border: OutlineInputBorder(),
-                ),
+                decoration: const InputDecoration(labelText: '通话邀请码（选填）'),
               ),
             ],
           ),
@@ -494,9 +486,9 @@ class _ChatsViewState extends State<ChatsView> {
           final latest = ctrl.activeCall ?? call;
           return AlertDialog(
             key: const Key('call-members-dialog'),
-            title: Text('通话参与者与媒体密钥轮换 · Epoch #${latest.keyEpoch}'),
+            title: Text('通话成员 (${latest.participants.length})'),
             content: SizedBox(
-              width: 440,
+              width: 420,
               child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -506,16 +498,34 @@ class _ChatsViewState extends State<ChatsView> {
                       ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.person_outline),
+                        leading: WeChatAvatar(
+                          label: WeChatFormatters.peerDisplayName(
+                            p,
+                            ctrl.peers,
+                            myExternalId: ctrl.activeAccount?.primaryExternalId,
+                          ),
+                          seed: p,
+                          size: 34,
+                        ),
                         title: Text(
-                          p,
+                          WeChatFormatters.peerDisplayName(
+                            p,
+                            ctrl.peers,
+                            myExternalId: ctrl.activeAccount?.primaryExternalId,
+                          ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                         trailing: p == ctrl.activeAccount?.primaryExternalId
-                            ? const Chip(label: Text('本机'))
+                            ? const Text(
+                                '我',
+                                style: TextStyle(
+                                  color: WeChatColors.textSecondary,
+                                  fontSize: 12,
+                                ),
+                              )
                             : IconButton(
-                                tooltip: '移出通话并立即轮换媒体密钥',
+                                tooltip: '移出通话',
                                 icon: const Icon(Icons.person_remove_outlined),
                                 onPressed: ctrl.busy
                                     ? null
@@ -532,8 +542,7 @@ class _ChatsViewState extends State<ChatsView> {
                             key: const Key('call-add-member-input'),
                             controller: addPeerCtrl,
                             decoration: const InputDecoration(
-                              labelText: '邀请新参与者 (64位公钥/指纹)',
-                              border: OutlineInputBorder(),
+                              labelText: '邀请好友加入通话（输入微联号）',
                               isDense: true,
                             ),
                           ),
@@ -551,9 +560,17 @@ class _ChatsViewState extends State<ChatsView> {
                                     addParticipants: [v],
                                   );
                                 },
-                          child: const Text('添加并轮换'),
+                          child: const Text('邀请'),
                         ),
                       ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '通话安全保护中 · 轮次 #${latest.keyEpoch}',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: WeChatColors.textHint,
+                      ),
                     ),
                   ],
                 ),
@@ -597,13 +614,12 @@ class _ChatsViewState extends State<ChatsView> {
             (c) => c.conversationId == targetId,
             orElse: () => candidates.first,
           );
-          final isCrossPlane = targetConv.plane != msg.plane;
           final isPublicTarget = targetConv.isPublicBroadcast;
           return AlertDialog(
             key: const Key('cross-plane-share-dialog'),
-            title: const Text('受控跨会话 / 跨平面消息转发'),
+            title: const Text('转发给朋友'),
             content: SizedBox(
-              width: 460,
+              width: 420,
               child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -613,16 +629,13 @@ class _ChatsViewState extends State<ChatsView> {
                       key: const Key('share-target-dropdown'),
                       isExpanded: true,
                       initialValue: targetId,
-                      decoration: const InputDecoration(
-                        labelText: '目标会话',
-                        border: OutlineInputBorder(),
-                      ),
+                      decoration: const InputDecoration(labelText: '选择聊天'),
                       items: [
                         for (final c in candidates)
                           DropdownMenuItem(
                             value: c.conversationId,
                             child: Text(
-                              '${c.displayTitle} (${c.protocolBadge})',
+                              '${c.displayTitle}（${WeChatFormatters.conversationTypeLabel(c)}）',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
@@ -643,25 +656,29 @@ class _ChatsViewState extends State<ChatsView> {
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
                         color: isPublicTarget
-                            ? Theme.of(ctx).colorScheme.errorContainer
-                            : Theme.of(ctx).colorScheme.secondaryContainer,
+                            ? const Color(0xFFFFF1F0)
+                            : WeChatColors.chromeBg,
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
                         isPublicTarget
-                            ? '⚠️ 安全提醒：目标会话为公开未加密广播频道（${targetConv.protocolBadge}），转发后所有人均可阅读！'
-                            : isCrossPlane
-                            ? '提示：消息将跨平面从 ${msg.plane} 转发至 ${targetConv.protocolBadge}，请核验目标受众与加密策略。'
-                            : '提示：消息将转发至 ${targetConv.displayTitle}（${targetConv.protocolBadge}）。',
-                        style: Theme.of(ctx).textTheme.bodySmall,
+                            ? '提醒：「${targetConv.displayTitle}」是公开频道，转发后所有人都能看到这条消息。'
+                            : '即将把消息转发给「${targetConv.displayTitle}」。',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: WeChatColors.textSecondary,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
                     CheckboxListTile(
                       key: const Key('share-audience-confirm-checkbox'),
                       contentPadding: EdgeInsets.zero,
                       value: confirmedAudience,
-                      title: const Text('我已核实目标会话受众与隐私加密边界'),
+                      title: const Text(
+                        '确认转发到该聊天',
+                        style: TextStyle(fontSize: 14),
+                      ),
                       onChanged: (v) =>
                           setModalState(() => confirmedAudience = v ?? false),
                     ),
@@ -679,7 +696,7 @@ class _ChatsViewState extends State<ChatsView> {
                 onPressed: confirmedAudience
                     ? () => Navigator.pop(ctx, true)
                     : null,
-                child: const Text('确认转发'),
+                child: const Text('发送'),
               ),
             ],
           );
@@ -703,151 +720,255 @@ class _ChatsViewState extends State<ChatsView> {
   Future<void> _openMlsInspector(ConversationSummary conv) async {
     final ctrl = widget.store.controller;
     final addPeerCtrl = TextEditingController();
+    var showAdvancedSecurity = false;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => ListenableBuilder(
-        listenable: widget.store,
-        builder: (ctx, _) {
-          final latestConv =
-              ctrl.allConversations
-                  .where((c) => c.conversationId == conv.conversationId)
-                  .firstOrNull ??
-              conv;
-          final members = ctrl.membersFor(conv.conversationId);
-          return AlertDialog(
-            title: Text(
-              'Marmot OpenMLS 群组安全详情 · Epoch #${latestConv.mlsEpoch ?? 0}',
-            ),
-            content: SizedBox(
-              width: 480,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SelectableText(
-                      '路由标识 (隐匿真实 GroupID): ${latestConv.externalId}',
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        OutlinedButton.icon(
-                          onPressed: ctrl.busy
-                              ? null
-                              : ctrl.publishMlsKeyPackage,
-                          icon: const Icon(Icons.vpn_key_outlined),
-                          label: const Text('发布最新 KeyPackage'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => ListenableBuilder(
+          listenable: widget.store,
+          builder: (ctx, _) {
+            final latestConv =
+                ctrl.allConversations
+                    .where((c) => c.conversationId == conv.conversationId)
+                    .firstOrNull ??
+                conv;
+            final members = ctrl.membersFor(conv.conversationId);
+            return AlertDialog(
+              title: Text('群聊信息 (${members.length})'),
+              content: SizedBox(
+                width: 460,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 14,
+                        runSpacing: 12,
+                        children: [
+                          for (final m in members)
+                            SizedBox(
+                              width: 68,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Stack(
+                                    clipBehavior: Clip.none,
+                                    children: [
+                                      WeChatAvatar(
+                                        label: WeChatFormatters.peerDisplayName(
+                                          m.externalId,
+                                          ctrl.peers,
+                                          myExternalId: ctrl
+                                              .activeAccount
+                                              ?.primaryExternalId,
+                                        ),
+                                        seed: m.externalId,
+                                        size: 46,
+                                      ),
+                                      if (m.externalId !=
+                                          ctrl.activeAccount?.primaryExternalId)
+                                        Positioned(
+                                          right: -6,
+                                          top: -6,
+                                          child: InkWell(
+                                            onTap: ctrl.busy
+                                                ? null
+                                                : () =>
+                                                      ctrl.modifyGroupMembership(
+                                                        conversationId:
+                                                            conv.conversationId,
+                                                        action: 'remove',
+                                                        peer: m.externalId,
+                                                      ),
+                                            child: Container(
+                                              padding: const EdgeInsets.all(2),
+                                              decoration: const BoxDecoration(
+                                                color: WeChatColors.unreadRed,
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: const Icon(
+                                                Icons.remove,
+                                                size: 12,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    WeChatFormatters.peerDisplayName(
+                                      m.externalId,
+                                      ctrl.peers,
+                                      myExternalId:
+                                          ctrl.activeAccount?.primaryExternalId,
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: WeChatColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                      const Divider(height: 24),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              key: const Key('group-add-member-input'),
+                              controller: addPeerCtrl,
+                              decoration: const InputDecoration(
+                                labelText: '邀请好友入群（输入好友微联号）',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            key: const Key('group-add-member-btn'),
+                            onPressed: ctrl.busy
+                                ? null
+                                : () async {
+                                    final v = addPeerCtrl.text.trim();
+                                    if (v.isEmpty) return;
+                                    addPeerCtrl.clear();
+                                    await ctrl.modifyGroupMembership(
+                                      conversationId: conv.conversationId,
+                                      action: 'add',
+                                      peer: v,
+                                    );
+                                  },
+                            child: const Text('邀请'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      InkWell(
+                        key: const Key('group-advanced-security-toggle'),
+                        onTap: () => setModalState(
+                          () => showAdvancedSecurity = !showAdvancedSecurity,
                         ),
-                        FilledButton.tonalIcon(
-                          key: const Key('mls-self-update-btn'),
-                          onPressed: ctrl.busy
-                              ? null
-                              : () => ctrl.modifyGroupMembership(
-                                  conversationId: conv.conversationId,
-                                  action: 'self_update',
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.verified_user_outlined,
+                                size: 17,
+                                color: WeChatColors.brandGreen,
+                              ),
+                              const SizedBox(width: 6),
+                              const Expanded(
+                                child: Text(
+                                  '群聊隐私保护已开启',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: WeChatColors.textSecondary,
+                                  ),
                                 ),
-                          icon: const Icon(Icons.autorenew),
-                          label: const Text('自更新叶节点密钥'),
+                              ),
+                              Text(
+                                showAdvancedSecurity ? '收起详情' : '安全详情',
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  color: WeChatColors.linkBlue,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        OutlinedButton.icon(
+                      ),
+                      if (showAdvancedSecurity) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: WeChatColors.chromeBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '密钥保护轮次：Epoch #${latestConv.mlsEpoch ?? 0}',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: WeChatColors.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  OutlinedButton(
+                                    key: const Key('mls-self-update-btn'),
+                                    onPressed: ctrl.busy
+                                        ? null
+                                        : () => ctrl.modifyGroupMembership(
+                                            conversationId: conv.conversationId,
+                                            action: 'self_update',
+                                          ),
+                                    child: const Text('刷新本机安全密钥'),
+                                  ),
+                                  OutlinedButton(
+                                    onPressed: ctrl.busy
+                                        ? null
+                                        : ctrl.publishMlsKeyPackage,
+                                    child: const Text('更新入群名片'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      const Divider(height: 24),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton(
                           key: const Key('mls-leave-group-btn'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: WeChatColors.unreadRed,
+                          ),
                           onPressed: ctrl.busy
                               ? null
                               : () async {
+                                  final isNarrow =
+                                      MediaQuery.sizeOf(context).width < 760;
                                   Navigator.pop(ctx);
                                   await ctrl.modifyGroupMembership(
                                     conversationId: conv.conversationId,
                                     action: 'leave',
                                   );
+                                  if (isNarrow) {
+                                    await ctrl.selectConversation(null);
+                                  }
                                 },
-                          icon: Icon(
-                            Icons.exit_to_app,
-                            color: Theme.of(ctx).colorScheme.error,
-                          ),
-                          label: const Text('退出群组'),
+                          child: const Text('退出群聊'),
                         ),
-                      ],
-                    ),
-                    const Divider(height: 24),
-                    Text(
-                      '当前成员 (${members.length})',
-                      style: Theme.of(ctx).textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 8),
-                    for (final m in members)
-                      ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.verified_user_outlined),
-                        title: Text(
-                          m.externalId,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          '${m.role} · ${m.membership} · trust=${m.trust}',
-                        ),
-                        trailing:
-                            m.externalId ==
-                                ctrl.activeAccount?.primaryExternalId
-                            ? null
-                            : IconButton(
-                                tooltip: '移除并轮换群组密钥',
-                                icon: const Icon(Icons.person_remove_outlined),
-                                onPressed: ctrl.busy
-                                    ? null
-                                    : () => ctrl.modifyGroupMembership(
-                                        conversationId: conv.conversationId,
-                                        action: 'remove',
-                                        peer: m.externalId,
-                                      ),
-                              ),
                       ),
-                    const Divider(height: 24),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: addPeerCtrl,
-                            decoration: const InputDecoration(
-                              labelText: '添加成员（npub / 64位Hex / KeyPackage）',
-                              border: OutlineInputBorder(),
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton(
-                          onPressed: ctrl.busy
-                              ? null
-                              : () async {
-                                  final v = addPeerCtrl.text.trim();
-                                  if (v.isEmpty) return;
-                                  addPeerCtrl.clear();
-                                  await ctrl.modifyGroupMembership(
-                                    conversationId: conv.conversationId,
-                                    action: 'add',
-                                    peer: v,
-                                  );
-                                },
-                          child: const Text('添加'),
-                        ),
-                      ],
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('关闭'),
-              ),
-            ],
-          );
-        },
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('关闭'),
+                ),
+              ],
+            );
+          },
+        ),
       ),
     );
     await Future<void>.delayed(const Duration(milliseconds: 200));
@@ -885,27 +1006,41 @@ class _ChatsViewState extends State<ChatsView> {
     final ctrl = widget.store.controller;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 860;
+        final wide = constraints.maxWidth >= 760;
         final selected = ctrl.selectedConversation;
         if (wide) {
           return Row(
             children: [
-              SizedBox(width: 350, child: _buildInboxList(context, wide: true)),
-              const VerticalDivider(width: 1),
+              Container(
+                width: 310,
+                decoration: const BoxDecoration(
+                  color: WeChatColors.chromeBg,
+                  border: Border(
+                    right: BorderSide(color: WeChatColors.divider, width: 0.8),
+                  ),
+                ),
+                child: _buildInboxList(context, wide: true),
+              ),
               Expanded(
-                child: selected == null
-                    ? _buildEmptyConversationState(context)
-                    : _buildConversationPane(
-                        context,
-                        selected,
-                        showBack: false,
-                      ),
+                child: ColoredBox(
+                  color: WeChatColors.canvasBg,
+                  child: selected == null
+                      ? _buildEmptyConversationState(context)
+                      : _buildConversationPane(
+                          context,
+                          selected,
+                          showBack: false,
+                        ),
+                ),
               ),
             ],
           );
         }
         if (selected != null) {
-          return _buildConversationPane(context, selected, showBack: true);
+          return ColoredBox(
+            color: WeChatColors.canvasBg,
+            child: _buildConversationPane(context, selected, showBack: true),
+          );
         }
         return _buildInboxList(context, wide: false);
       },
@@ -917,220 +1052,377 @@ class _ChatsViewState extends State<ChatsView> {
     final convs = ctrl.filteredConversations;
     final filters = const [
       ('all', '全部'),
-      ('nostr', 'Nostr'),
-      ('marmot', 'MLS群组'),
-      ('relaymesh', '附近Mesh'),
-      ('bitchat', 'BitChat'),
+      ('nostr', '好友'),
+      ('marmot', '群聊'),
+      ('relaymesh', '附近'),
     ];
 
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  key: const Key('global-message-search'),
-                  controller: _searchCtrl,
-                  onChanged: ctrl.searchDecryptedMessages,
-                  decoration: InputDecoration(
-                    hintText: '全文检索本地已解密消息…',
-                    prefixIcon: const Icon(Icons.search),
-                    isDense: true,
-                    suffixIcon: _searchCtrl.text.isEmpty
-                        ? null
-                        : IconButton(
-                            icon: const Icon(Icons.clear),
-                            onPressed: () {
-                              _searchCtrl.clear();
-                              ctrl.searchDecryptedMessages('');
-                            },
-                          ),
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              if (ctrl.pendingOutboxCount > 0) ...[
-                const SizedBox(width: 8),
-                IconButton.filledTonal(
-                  key: const Key('inbox-flush-outbox-btn'),
-                  tooltip: '立即重发离线待发队列 (${ctrl.pendingOutboxCount})',
-                  onPressed: ctrl.busy ? null : ctrl.flushPendingOutbox,
-                  icon: const Icon(Icons.sync_problem_outlined),
-                ),
-              ],
-              const SizedBox(width: 8),
-              FilledButton.tonalIcon(
-                key: const Key('open-new-conv-dialog'),
-                onPressed: _openCreateDialog,
-                icon: const Icon(Icons.add_comment_outlined),
-                label: const Text('新建'),
-              ),
-            ],
-          ),
-        ),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(
-            children: [
-              for (final (id, label) in filters)
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: FilterChip(
-                    selected: ctrl.planeFilter == id,
-                    label: Text(label),
-                    onSelected: (_) => ctrl.setPlaneFilter(id),
-                  ),
-                ),
-              FilterChip(
-                key: const Key('toggle-archived-chip'),
-                selected: ctrl.showArchived,
-                avatar: const Icon(Icons.inventory_2_outlined, size: 16),
-                label: Text('已归档 (${ctrl.archivedConversationCount})'),
-                onSelected: (v) => ctrl.setShowArchived(v),
-              ),
-            ],
-          ),
-        ),
-        const Divider(height: 12),
-        if (ctrl.searchQuery.trim().isNotEmpty)
-          Expanded(
-            child: ctrl.searchResults.isEmpty
-                ? const Center(child: Text('未找到匹配的解密消息'))
-                : ListView.builder(
-                    itemCount: ctrl.searchResults.length,
-                    itemBuilder: (ctx, idx) {
-                      final hit = ctrl.searchResults[idx];
-                      return ListTile(
-                        leading: const Icon(Icons.manage_search),
-                        title: Text(
-                          hit.displayText,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
+    return Material(
+      color: wide ? WeChatColors.chromeBg : WeChatColors.cellBg,
+      child: Column(
+        children: [
+          Container(
+            color: WeChatColors.chromeBg,
+            padding: const EdgeInsets.fromLTRB(12, 10, 10, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 36,
+                    child: TextField(
+                      key: const Key('global-message-search'),
+                      controller: _searchCtrl,
+                      onChanged: ctrl.searchDecryptedMessages,
+                      style: const TextStyle(fontSize: 14),
+                      decoration: InputDecoration(
+                        hintText: '搜索聊天记录或联系人',
+                        hintStyle: const TextStyle(
+                          fontSize: 13.5,
+                          color: WeChatColors.textHint,
                         ),
-                        subtitle: Text('${hit.plane} · ${hit.conversationId}'),
-                        onTap: () {
-                          _searchCtrl.clear();
-                          ctrl.searchDecryptedMessages('');
-                          ctrl.selectConversation(hit.conversationId);
-                        },
-                      );
-                    },
-                  ),
-          )
-        else
-          Expanded(
-            child: convs.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.forum_outlined, size: 48),
-                          const SizedBox(height: 12),
-                          const Text('暂无会话，点击右上角“新建”创建私聊、MLS群组或离线频道'),
-                          const SizedBox(height: 12),
-                          FilledButton.icon(
-                            onPressed: _openCreateDialog,
-                            icon: const Icon(Icons.add),
-                            label: const Text('创建首个加密会话'),
-                          ),
-                        ],
+                        prefixIcon: const Icon(
+                          Icons.search,
+                          size: 18,
+                          color: WeChatColors.textHint,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                        suffixIcon: _searchCtrl.text.isEmpty
+                            ? null
+                            : IconButton(
+                                padding: EdgeInsets.zero,
+                                icon: const Icon(Icons.cancel, size: 17),
+                                onPressed: () {
+                                  _searchCtrl.clear();
+                                  ctrl.searchDecryptedMessages('');
+                                },
+                              ),
                       ),
                     ),
-                  )
-                : ListView.builder(
-                    itemCount: convs.length,
-                    itemBuilder: (ctx, idx) {
-                      final c = convs[idx];
-                      final selected =
-                          c.conversationId == ctrl.selectedConversationId;
-                      return Semantics(
-                        label:
-                            '会话 ${c.displayTitle}, ${c.protocolBadge}${c.pinned ? ", 已置顶" : ""}${c.muted ? ", 免打扰" : ""}${c.unreadCount > 0 ? ", 未读 ${c.unreadCount} 条" : ""}',
-                        child: ListTile(
-                          key: Key('conv-tile-${c.conversationId}'),
-                          selected: wide && selected,
-                          leading: CircleAvatar(
-                            child: Icon(switch (c.plane) {
-                              'marmot' => Icons.groups_2_outlined,
-                              'relaymesh' => Icons.radar,
-                              'bitchat' => Icons.bluetooth_audio,
-                              _ =>
-                                c.kind == 'channel'
-                                    ? Icons.tag
-                                    : Icons.lock_outline,
-                            }),
-                          ),
-                          title: Row(
-                            children: [
-                              if (c.pinned) ...[
-                                Icon(
-                                  Icons.push_pin,
-                                  key: Key('conv-pinned-icon-${c.conversationId}'),
-                                  size: 15,
-                                  color: Theme.of(ctx).colorScheme.primary,
-                                ),
-                                const SizedBox(width: 4),
-                              ],
-                              Expanded(
-                                child: Text(
-                                  c.archived
-                                      ? '[已归档] ${c.displayTitle}'
-                                      : c.displayTitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                              if (c.muted) ...[
-                                const SizedBox(width: 4),
-                                Icon(
-                                  Icons.notifications_off_outlined,
-                                  key: Key('conv-muted-icon-${c.conversationId}'),
-                                  size: 15,
-                                  color: Theme.of(ctx).colorScheme.outline,
-                                ),
-                              ],
-                            ],
-                          ),
-                          subtitle: Text(
-                            c.protocolBadge,
+                  ),
+                ),
+                if (ctrl.pendingOutboxCount > 0) ...[
+                  const SizedBox(width: 6),
+                  IconButton(
+                    key: const Key('inbox-flush-outbox-btn'),
+                    tooltip: '重发待发送消息 (${ctrl.pendingOutboxCount})',
+                    onPressed: ctrl.busy ? null : ctrl.flushPendingOutbox,
+                    icon: const Icon(
+                      Icons.sync_problem_outlined,
+                      color: WeChatColors.orangeAccent,
+                      size: 21,
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 4),
+                IconButton(
+                  key: const Key('open-new-conv-dialog'),
+                  tooltip: '发起聊天',
+                  style: IconButton.styleFrom(
+                    backgroundColor: const Color(0xFFE5E5E5),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    minimumSize: const Size(34, 34),
+                    padding: EdgeInsets.zero,
+                  ),
+                  onPressed: _openCreateDialog,
+                  icon: const Icon(
+                    Icons.add,
+                    size: 21,
+                    color: WeChatColors.textPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Container(
+            color: WeChatColors.chromeBg,
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final (id, label) in filters)
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    selected: ctrl.planeFilter == id,
+                    label: Text(label, style: const TextStyle(fontSize: 12)),
+                    onSelected: (_) => ctrl.setPlaneFilter(id),
+                  ),
+                FilterChip(
+                  key: const Key('toggle-archived-chip'),
+                  visualDensity: VisualDensity.compact,
+                  selected: ctrl.showArchived,
+                  label: Text(
+                    ctrl.archivedConversationCount > 0
+                        ? '折叠的聊天 (${ctrl.archivedConversationCount})'
+                        : '折叠的聊天',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onSelected: (v) => ctrl.setShowArchived(v),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 0.6, thickness: 0.6, color: WeChatColors.divider),
+          if (ctrl.searchQuery.trim().isNotEmpty)
+            Expanded(
+              child: ctrl.searchResults.isEmpty
+                  ? const Center(
+                      child: Text(
+                        '没有找到相关聊天记录',
+                        style: TextStyle(color: WeChatColors.textSecondary),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: ctrl.searchResults.length,
+                      separatorBuilder: (_, _) => const Divider(height: 0.6),
+                      itemBuilder: (ctx, idx) {
+                        final hit = ctrl.searchResults[idx];
+                        final matchConv = ctrl.allConversations
+                            .where(
+                              (c) => c.conversationId == hit.conversationId,
+                            )
+                            .firstOrNull;
+                        final convTitle =
+                            matchConv?.displayTitle ?? '聊天记录';
+                        return ListTile(
+                          tileColor: WeChatColors.cellBg,
+                          leading: WeChatAvatar(label: convTitle, size: 40),
+                          title: Text(
+                            convTitle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w500),
                           ),
-                          trailing: c.unreadCount > 0
-                              ? Badge.count(
-                                  key: Key('conv-unread-badge-${c.conversationId}'),
-                                  count: c.unreadCount,
-                                )
-                              : null,
-                          onTap: () => ctrl.selectConversation(c.conversationId),
+                          subtitle: Text(
+                            hit.displayText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          onTap: () {
+                            _searchCtrl.clear();
+                            ctrl.searchDecryptedMessages('');
+                            ctrl.selectConversation(hit.conversationId);
+                          },
+                        );
+                      },
+                    ),
+            )
+          else
+            Expanded(
+              child: convs.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.chat_bubble_outline_rounded,
+                              size: 46,
+                              color: WeChatColors.textHint,
+                            ),
+                            const SizedBox(height: 12),
+                            const Text(
+                              '还没有聊天消息',
+                              style: TextStyle(
+                                fontSize: 15,
+                                color: WeChatColors.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            FilledButton.icon(
+                              onPressed: _openCreateDialog,
+                              icon: const Icon(Icons.add, size: 18),
+                              label: const Text('发起聊天'),
+                            ),
+                          ],
                         ),
-                      );
-                    },
-                  ),
-          ),
-      ],
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: convs.length,
+                      itemBuilder: (ctx, idx) {
+                        final c = convs[idx];
+                        final selected =
+                            c.conversationId == ctrl.selectedConversationId;
+                        final timeline = ctrl.timelineFor(c.conversationId);
+                        final rowBg = (wide && selected)
+                            ? WeChatColors.listSelectedBg
+                            : c.pinned
+                            ? WeChatColors.pinnedRowBg
+                            : WeChatColors.cellBg;
+                        final avatarIcon = switch (c.kind) {
+                          'group' => Icons.groups_rounded,
+                          'channel' =>
+                            (c.plane == 'relaymesh' || c.plane == 'bitchat')
+                                ? Icons.wifi_tethering
+                                : Icons.campaign_rounded,
+                          _ => null,
+                        };
+                        return Semantics(
+                          label:
+                              '聊天 ${c.displayTitle}${c.pinned ? ", 已置顶" : ""}${c.muted ? ", 免打扰" : ""}${c.unreadCount > 0 ? ", 未读 ${c.unreadCount} 条" : ""}',
+                          child: Material(
+                            color: rowBg,
+                            child: InkWell(
+                              key: Key('conv-tile-${c.conversationId}'),
+                              onTap: () =>
+                                  ctrl.selectConversation(c.conversationId),
+                              child: Column(
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 11,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        WeChatAvatar(
+                                          label: c.displayTitle,
+                                          seed: c.conversationId,
+                                          icon: avatarIcon,
+                                          size: 46,
+                                          unreadCount: c.unreadCount,
+                                          showMutedRedDot: c.muted,
+                                          badgeKey: Key(
+                                            'conv-unread-badge-${c.conversationId}',
+                                          ),
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  if (c.pinned) ...[
+                                                    Icon(
+                                                      Icons.push_pin,
+                                                      key: Key(
+                                                        'conv-pinned-icon-${c.conversationId}',
+                                                      ),
+                                                      size: 13,
+                                                      color: WeChatColors
+                                                          .brandGreen,
+                                                    ),
+                                                    const SizedBox(width: 3),
+                                                  ],
+                                                  Expanded(
+                                                    child: Text(
+                                                      c.archived
+                                                          ? '[已折叠] ${c.displayTitle}'
+                                                          : c.displayTitle,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: const TextStyle(
+                                                        fontSize: 15.5,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                        color: WeChatColors
+                                                            .textPrimary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    WeChatFormatters.formatTimeShort(
+                                                      c.lastActivityMs,
+                                                    ),
+                                                    style: const TextStyle(
+                                                      fontSize: 11.5,
+                                                      color:
+                                                          WeChatColors.textHint,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 4),
+                                              Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      WeChatFormatters.conversationSubtitle(
+                                                        c,
+                                                        timeline,
+                                                      ),
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: const TextStyle(
+                                                        fontSize: 13,
+                                                        color: WeChatColors
+                                                            .textSecondary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  if (c.muted) ...[
+                                                    const SizedBox(width: 4),
+                                                    Icon(
+                                                      Icons
+                                                          .notifications_off_outlined,
+                                                      key: Key(
+                                                        'conv-muted-icon-${c.conversationId}',
+                                                      ),
+                                                      size: 14,
+                                                      color:
+                                                          WeChatColors.textHint,
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const Padding(
+                                    padding: EdgeInsets.only(left: 72),
+                                    child: Divider(
+                                      height: 0.6,
+                                      thickness: 0.6,
+                                      color: WeChatColors.divider,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+        ],
+      ),
     );
   }
 
-  Widget _buildEmptyConversationState(BuildContext context) => Center(
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(
-          Icons.enhanced_encryption_outlined,
-          size: 64,
-          color: Theme.of(context).colorScheme.outline,
-        ),
-        const SizedBox(height: 12),
-        const Text('选择左侧会话或新建 NIP-17 / Marmot MLS / RelayMesh 会话'),
-      ],
-    ),
-  );
+  Widget _buildEmptyConversationState(BuildContext context) {
+    final title = widget.store.controller.activeAccount?.title;
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.forum_rounded, size: 68, color: Color(0xFFD6D6D6)),
+          if (title != null && title.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Text(
+              title,
+              style: const TextStyle(
+                fontSize: 14,
+                color: WeChatColors.textHint,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 
   Widget _buildConversationPane(
     BuildContext context,
@@ -1138,69 +1430,86 @@ class _ChatsViewState extends State<ChatsView> {
     required bool showBack,
   }) {
     final ctrl = widget.store.controller;
-    final theme = Theme.of(context);
     final messages = ctrl.timelineFor(conv.conversationId);
     final myId = ctrl.activeAccount?.primaryExternalId ?? '';
+    final myName = ctrl.activeAccount?.title ?? '我';
     final activeCall = ctrl.activeCall;
+    final memberCount = conv.isMarmotGroup
+        ? ctrl.membersFor(conv.conversationId).length
+        : 0;
 
     final ttlOptions = const <(int?, String)>[
-      (null, '阅后即焚：关'),
-      (30000, '30秒后销毁'),
-      (300000, '5分钟后销毁'),
-      (3600000, '1小时后销毁'),
-      (86400000, '24小时后销毁'),
+      (null, '定时销毁：关闭'),
+      (30000, '30秒后自动销毁'),
+      (300000, '5分钟后自动销毁'),
+      (3600000, '1小时后自动销毁'),
+      (86400000, '24小时后自动销毁'),
     ];
 
-    return Column(
-      children: [
-        Material(
-          elevation: 1,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+    final headerSubtitle = (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
+        ? '无网近场直连'
+        : conv.isPublicBroadcast
+        ? '公开频道'
+        : null;
+
+    return ColoredBox(
+      color: WeChatColors.canvasBg,
+      child: Column(
+        children: [
+          Container(
+            height: 52,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: const BoxDecoration(
+              color: WeChatColors.canvasBg,
+              border: Border(
+                bottom: BorderSide(color: WeChatColors.divider, width: 0.8),
+              ),
+            ),
             child: Row(
               children: [
                 if (showBack)
                   IconButton(
                     key: const Key('conv-back-btn'),
                     visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.arrow_back),
+                    icon: const Icon(Icons.arrow_back_ios_new, size: 18),
                     onPressed: () => ctrl.selectConversation(null),
-                  ),
+                  )
+                else
+                  const SizedBox(width: 10),
                 Expanded(
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: showBack
+                        ? CrossAxisAlignment.center
+                        : CrossAxisAlignment.start,
                     children: [
                       Text(
-                        conv.archived
-                            ? '[已归档] ${conv.displayTitle}'
-                            : conv.displayTitle,
+                        '${conv.archived ? "[已折叠] " : ""}${conv.displayTitle}${memberCount > 0 ? " ($memberCount)" : ""}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium,
+                        style: const TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w600,
+                          color: WeChatColors.textPrimary,
+                        ),
                       ),
-                      Text(
-                        '${conv.protocolBadge} · ${conv.externalId}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall,
-                      ),
+                      if (headerSubtitle != null)
+                        Text(
+                          headerSubtitle,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: WeChatColors.textSecondary,
+                          ),
+                        ),
                     ],
                   ),
                 ),
-                if (conv.isMarmotGroup)
-                  IconButton(
-                    key: const Key('mls-inspector-btn'),
-                    visualDensity: VisualDensity.compact,
-                    tooltip: 'Marmot OpenMLS 群成员与前向棘轮',
-                    icon: const Icon(Icons.manage_accounts_outlined),
-                    onPressed: () => _openMlsInspector(conv),
-                  ),
                 if (conv.supportsCalls) ...[
                   IconButton(
                     key: const Key('start-audio-call-btn'),
                     visualDensity: VisualDensity.compact,
-                    tooltip: '发起端到端加密语音通话',
-                    icon: const Icon(Icons.call_outlined),
+                    tooltip: '语音通话',
+                    icon: const Icon(Icons.call_outlined, size: 21),
                     onPressed: ctrl.busy
                         ? null
                         : () => ctrl.startCall(
@@ -1211,8 +1520,8 @@ class _ChatsViewState extends State<ChatsView> {
                   if (!showBack)
                     IconButton(
                       visualDensity: VisualDensity.compact,
-                      tooltip: '发起端到端加密视频通话',
-                      icon: const Icon(Icons.videocam_outlined),
+                      tooltip: '视频通话',
+                      icon: const Icon(Icons.videocam_outlined, size: 22),
                       onPressed: ctrl.busy
                           ? null
                           : () => ctrl.startCall(
@@ -1221,9 +1530,18 @@ class _ChatsViewState extends State<ChatsView> {
                             ),
                     ),
                 ],
+                if (conv.isMarmotGroup)
+                  IconButton(
+                    key: const Key('mls-inspector-btn'),
+                    visualDensity: VisualDensity.compact,
+                    tooltip: '群聊信息',
+                    icon: const Icon(Icons.people_outline_rounded, size: 21),
+                    onPressed: () => _openMlsInspector(conv),
+                  ),
                 PopupMenuButton<String>(
                   key: const Key('conv-more-menu-btn'),
-                  tooltip: '会话管理操作',
+                  tooltip: '聊天设置',
+                  icon: const Icon(Icons.more_horiz, size: 22),
                   onSelected: (action) async {
                     switch (action) {
                       case 'video_call':
@@ -1246,541 +1564,715 @@ class _ChatsViewState extends State<ChatsView> {
                       case 'flush_outbox':
                         await ctrl.flushPendingOutbox();
                       case 'archive':
+                        final archiving = !conv.archived;
                         await ctrl.archiveConversation(
                           conv.conversationId,
-                          archived: !conv.archived,
+                          archived: archiving,
                         );
+                        if (showBack && archiving) {
+                          await ctrl.selectConversation(null);
+                        }
                       case 'delete':
                         await ctrl.deleteConversation(conv.conversationId);
+                        if (showBack) {
+                          await ctrl.selectConversation(null);
+                        }
                     }
                   },
                   itemBuilder: (_) => [
                     if (conv.supportsCalls && showBack)
                       const PopupMenuItem(
                         value: 'video_call',
-                        child: Text('发起端到端加密视频通话'),
+                        child: Text('视频通话'),
                       ),
                     if (conv.supportsCalls)
                       const PopupMenuItem(
                         value: 'join_call',
-                        child: Text('使用邀请令牌加入通话'),
+                        child: Text('加入多人通话房间'),
                       ),
                     PopupMenuItem(
                       key: const Key('conv-pin-item'),
                       value: 'pin',
-                      child: Text(conv.pinned ? '取消置顶会话' : '置顶此会话'),
+                      child: Text(conv.pinned ? '取消置顶' : '置顶聊天'),
                     ),
                     PopupMenuItem(
                       key: const Key('conv-mute-item'),
                       value: 'mute',
-                      child: Text(conv.muted ? '关闭免打扰' : '开启免打扰'),
+                      child: Text(conv.muted ? '关闭免打扰' : '消息免打扰'),
                     ),
                     const PopupMenuItem(
                       key: Key('conv-flush-outbox-item'),
                       value: 'flush_outbox',
-                      child: Text('立即重发离线队列'),
+                      child: Text('重发待发送消息'),
                     ),
                     PopupMenuItem(
                       key: const Key('conv-archive-item'),
                       value: 'archive',
-                      child: Text(conv.archived ? '取消归档会话' : '归档此会话'),
+                      child: Text(conv.archived ? '移出折叠聊天' : '折叠该聊天'),
                     ),
-                    PopupMenuItem(
-                      key: const Key('conv-delete-item'),
+                    const PopupMenuItem(
+                      key: Key('conv-delete-item'),
                       value: 'delete',
-                      child: const Text('删除本地会话'),
+                      child: Text('删除该聊天'),
                     ),
                   ],
                 ),
               ],
             ),
           ),
-        ),
-        if (activeCall != null) _buildActiveCallBar(context, activeCall),
-        Expanded(
-          child: messages.isEmpty
-              ? const Center(child: Text('连接已就绪，发送第一条消息吧'))
-              : Builder(
-                  builder: (context) {
-                    final byRef = <String, MessageItem>{};
-                    for (final m in messages) {
-                      byRef[m.messageId] = m;
-                      if (m.providerEventId != null &&
-                          m.providerEventId!.isNotEmpty) {
-                        byRef[m.providerEventId!] = m;
-                      }
-                    }
-                    return ListView.builder(
-                      padding: const EdgeInsets.all(12),
-                      itemCount:
-                          messages.length +
-                          (ctrl.hasMoreTimelineFor(conv.conversationId)
-                              ? 1
-                              : 0),
-                      itemBuilder: (ctx, idx) {
-                        final hasOlder = ctrl.hasMoreTimelineFor(
-                          conv.conversationId,
-                        );
-                        if (hasOlder && idx == 0) {
-                          return Center(
-                            child: Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: OutlinedButton.icon(
-                                key: const Key('load-older-messages-btn'),
-                                onPressed: ctrl.busy
-                                    ? null
-                                    : () => ctrl.loadOlderMessages(
-                                        conv.conversationId,
-                                      ),
-                                icon: const Icon(Icons.history, size: 16),
-                                label: const Text('加载更早历史消息'),
-                              ),
-                            ),
-                          );
-                        }
-                        final msg = messages[hasOlder ? idx - 1 : idx];
-                        final outgoing = msg.senderExternalId == myId;
-                        return _buildMessageBubble(
-                          context,
-                          msg,
-                          outgoing,
-                          myId: myId,
-                          byRef: byRef,
-                        );
-                      },
-                    );
-                  },
-                ),
-        ),
-        if (ctrl.replyingTo != null || ctrl.editingMessage != null)
-          Container(
-            color: theme.colorScheme.surfaceContainerHighest,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            child: Row(
-              children: [
-                Icon(
-                  ctrl.editingMessage != null ? Icons.edit : Icons.reply,
-                  size: 16,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    ctrl.editingMessage != null
-                        ? '正在编辑：${ctrl.editingMessage!.displayText}'
-                        : '回复：${ctrl.replyingTo!.displayText}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                IconButton(
-                  tooltip: '取消回复或编辑',
-                  icon: const Icon(Icons.close, size: 18),
-                  onPressed: () {
-                    final editingBody = ctrl.editingMessage?.decryptedBody;
-                    if (editingBody != null &&
-                        _composerCtrl.text == editingBody) {
-                      _composerCtrl.clear();
-                    }
-                    ctrl.setReplyingTo(null);
-                    ctrl.setEditingMessage(null);
-                  },
-                ),
-              ],
-            ),
-          ),
-        Padding(
-          padding: const EdgeInsets.all(10),
-          child: Builder(
-            builder: (context) {
-              final utf8Len = utf8.encode(_composerCtrl.text).length;
-              final overBitchatLimit = conv.isBitchatPublic && utf8Len > 138;
-              return Row(
-                children: [
-                  if (conv.supportsAttachments) ...[
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      tooltip: '发送 AES-256-GCM 加密文件',
-                      icon: const Icon(Icons.attach_file, size: 20),
-                      onPressed: ctrl.busy ? null : _openSendAttachmentDialog,
-                    ),
-                    IconButton(
-                      key: const Key('record-voice-note-btn'),
-                      visualDensity: VisualDensity.compact,
-                      tooltip: '录制并发送端到端加密语音消息',
-                      icon: const Icon(Icons.mic_none_outlined, size: 20),
-                      onPressed: ctrl.busy ? null : _recordAndSendVoiceNote,
-                    ),
-                  ],
-                  PopupMenuButton<int?>(
-                    tooltip: '阅后即焚定时销毁',
-                    padding: EdgeInsets.zero,
-                    icon: Icon(
-                      ctrl.disappearingTtlMs != null
-                          ? Icons.timer
-                          : Icons.timer_off_outlined,
-                      size: 20,
-                    ),
-                    onSelected: ctrl.setDisappearingTtlMs,
-                    itemBuilder: (_) => [
-                      for (final (ttl, label) in ttlOptions)
-                        PopupMenuItem<int?>(value: ttl, child: Text(label)),
-                    ],
-                  ),
-                  Expanded(
-                    child: TextField(
-                      key: const Key('composer-input'),
-                      controller: _composerCtrl,
-                      minLines: 1,
-                      maxLines: 4,
-                      onSubmitted: (_) => _sendText(),
-                      decoration: InputDecoration(
-                        hintText: conv.plane == 'bitchat'
-                            ? 'BitChat 消息 (≤138B)…'
-                            : '输入消息…',
-                        suffixText: conv.isBitchatPublic
-                            ? '$utf8Len / 138 B'
-                            : null,
-                        suffixStyle: TextStyle(
-                          color: overBitchatLimit
-                              ? theme.colorScheme.error
-                              : theme.colorScheme.outline,
-                        ),
-                        border: const OutlineInputBorder(),
-                        isDense: true,
+          if (activeCall != null) _buildActiveCallBar(context, activeCall),
+          Expanded(
+            child: messages.isEmpty
+                ? Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 6,
                       ),
-                    ),
-                  ),
-                  if (conv.isBitchatPublic)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE1E1E1),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
                       child: Text(
-                        '$utf8Len/138B',
-                        key: const Key('bitchat-byte-counter'),
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: overBitchatLimit
-                              ? theme.colorScheme.error
-                              : theme.colorScheme.outline,
+                        conv.isPublicBroadcast
+                            ? '已进入公开频道，发条消息打个招呼吧'
+                            : '消息已全程开启隐私保护，开始聊天吧',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: WeChatColors.textSecondary,
                         ),
                       ),
                     ),
-                  const SizedBox(width: 6),
-                  Semantics(
-                    button: true,
-                    label: '发送消息',
-                    child: FilledButton(
-                      key: const Key('composer-send-btn'),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(44, 40),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                  )
+                : Builder(
+                    builder: (context) {
+                      final byRef = <String, MessageItem>{};
+                      for (final m in messages) {
+                        byRef[m.messageId] = m;
+                        if (m.providerEventId != null &&
+                            m.providerEventId!.isNotEmpty) {
+                          byRef[m.providerEventId!] = m;
+                        }
+                      }
+                      return ListView.builder(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        itemCount:
+                            messages.length +
+                            (ctrl.hasMoreTimelineFor(conv.conversationId)
+                                ? 1
+                                : 0),
+                        itemBuilder: (ctx, idx) {
+                          final hasOlder = ctrl.hasMoreTimelineFor(
+                            conv.conversationId,
+                          );
+                          if (hasOlder && idx == 0) {
+                            return Center(
+                              child: Padding(
+                                padding: const EdgeInsets.only(bottom: 10),
+                                child: TextButton.icon(
+                                  key: const Key('load-older-messages-btn'),
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: WeChatColors.linkBlue,
+                                  ),
+                                  onPressed: ctrl.busy
+                                      ? null
+                                      : () => ctrl.loadOlderMessages(
+                                          conv.conversationId,
+                                        ),
+                                  icon: const Icon(Icons.history, size: 16),
+                                  label: const Text('查看更多历史消息'),
+                                ),
+                              ),
+                            );
+                          }
+                          final msg = messages[hasOlder ? idx - 1 : idx];
+                          final outgoing = msg.senderExternalId == myId;
+                          return _buildMessageBubble(
+                            context,
+                            conv,
+                            msg,
+                            outgoing,
+                            myId: myId,
+                            myName: myName,
+                            byRef: byRef,
+                          );
+                        },
+                      );
+                    },
+                  ),
+          ),
+          if (ctrl.replyingTo != null || ctrl.editingMessage != null)
+            Container(
+              color: const Color(0xFFEFEFEF),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              child: Row(
+                children: [
+                  Icon(
+                    ctrl.editingMessage != null ? Icons.edit : Icons.reply,
+                    size: 16,
+                    color: WeChatColors.textSecondary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      ctrl.editingMessage != null
+                          ? '重新编辑：${ctrl.editingMessage!.displayText}'
+                          : '引用：${ctrl.replyingTo!.displayText}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: WeChatColors.textSecondary,
                       ),
-                      onPressed:
-                          ctrl.busy || overBitchatLimit ? null : _sendText,
-                      child: const Icon(Icons.send, size: 18),
                     ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: '取消',
+                    icon: const Icon(Icons.close, size: 17),
+                    onPressed: () {
+                      final editingBody = ctrl.editingMessage?.decryptedBody;
+                      if (editingBody != null &&
+                          _composerCtrl.text == editingBody) {
+                        _composerCtrl.clear();
+                      }
+                      ctrl.setReplyingTo(null);
+                      ctrl.setEditingMessage(null);
+                    },
                   ),
                 ],
-              );
-            },
+              ),
+            ),
+          Container(
+            decoration: const BoxDecoration(
+              color: WeChatColors.chromeBg,
+              border: Border(
+                top: BorderSide(color: WeChatColors.divider, width: 0.8),
+              ),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+            child: SafeArea(
+              top: false,
+              child: Builder(
+                builder: (context) {
+                  final utf8Len = utf8.encode(_composerCtrl.text).length;
+                  final overBitchatLimit =
+                      conv.isBitchatPublic && utf8Len > 138;
+                  return Row(
+                    children: [
+                      if (conv.supportsAttachments)
+                        IconButton(
+                          key: const Key('record-voice-note-btn'),
+                          visualDensity: VisualDensity.compact,
+                          tooltip: '发送语音消息',
+                          icon: const Icon(
+                            Icons.keyboard_voice_outlined,
+                            size: 23,
+                            color: WeChatColors.textPrimary,
+                          ),
+                          onPressed: ctrl.busy ? null : _recordAndSendVoiceNote,
+                        ),
+                      Expanded(
+                        child: TextField(
+                          key: const Key('composer-input'),
+                          controller: _composerCtrl,
+                          minLines: 1,
+                          maxLines: 4,
+                          onSubmitted: (_) => _sendText(),
+                          style: const TextStyle(fontSize: 15),
+                          decoration: InputDecoration(
+                            hintText: conv.plane == 'bitchat'
+                                ? '输入简短消息…'
+                                : '发消息…',
+                            hintStyle: const TextStyle(
+                              color: WeChatColors.textHint,
+                              fontSize: 14.5,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(6),
+                              borderSide: BorderSide.none,
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(6),
+                              borderSide: BorderSide.none,
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(6),
+                              borderSide: BorderSide.none,
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 9,
+                            ),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      if (conv.isBitchatPublic)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 4),
+                          child: Text(
+                            '$utf8Len/138B',
+                            key: const Key('bitchat-byte-counter'),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: overBitchatLimit
+                                  ? WeChatColors.unreadRed
+                                  : WeChatColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                      PopupMenuButton<int?>(
+                        tooltip: '定时销毁',
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          ctrl.disappearingTtlMs != null
+                              ? Icons.timer
+                              : Icons.timer_outlined,
+                          size: 22,
+                          color: ctrl.disappearingTtlMs != null
+                              ? WeChatColors.brandGreen
+                              : WeChatColors.textPrimary,
+                        ),
+                        onSelected: ctrl.setDisappearingTtlMs,
+                        itemBuilder: (_) => [
+                          for (final (ttl, label) in ttlOptions)
+                            PopupMenuItem<int?>(value: ttl, child: Text(label)),
+                        ],
+                      ),
+                      if (conv.supportsAttachments)
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: '发送照片或文件',
+                          icon: const Icon(
+                            Icons.add_circle_outline,
+                            size: 24,
+                            color: WeChatColors.textPrimary,
+                          ),
+                          onPressed: ctrl.busy
+                              ? null
+                              : _openSendAttachmentDialog,
+                        ),
+                      const SizedBox(width: 4),
+                      Semantics(
+                        button: true,
+                        label: '发送消息',
+                        child: FilledButton(
+                          key: const Key('composer-send-btn'),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(56, 36),
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          onPressed:
+                              ctrl.busy || overBitchatLimit ? null : _sendText,
+                          child: const Text('发送'),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
   Widget _buildActiveCallBar(BuildContext context, CallSessionView call) {
     final ctrl = widget.store.controller;
-    final theme = Theme.of(context);
-    return Card(
-      margin: const EdgeInsets.all(8),
-      color: theme.colorScheme.secondaryContainer,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.lock_person_outlined, size: 18),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'E2EE 通话中 (${call.state}) · 密钥轮次 Epoch #${call.keyEpoch} · 指纹 ${_clipRunes(call.keyFingerprint, 12)}',
-                    style: theme.textTheme.labelLarge,
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF28322C),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: const BoxDecoration(
+                  color: WeChatColors.brandGreen,
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(Icons.call, color: Colors.white, size: 16),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '通话进行中 · 已开启隐私加密保护 (${call.participants.length}人)',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w500,
+                    fontSize: 14,
                   ),
                 ),
-                if (ctrl.selectedConversationId != null &&
-                    call.conversationId.isNotEmpty &&
-                    call.conversationId != ctrl.selectedConversationId)
-                  TextButton.icon(
-                    key: const Key('jump-to-active-call-conv-btn'),
-                    onPressed: () =>
-                        ctrl.selectConversation(call.conversationId),
-                    icon: const Icon(Icons.open_in_new, size: 16),
-                    label: const Text('跳转通话会话'),
+              ),
+              if (ctrl.selectedConversationId != null &&
+                  call.conversationId.isNotEmpty &&
+                  call.conversationId != ctrl.selectedConversationId)
+                TextButton(
+                  key: const Key('jump-to-active-call-conv-btn'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: WeChatColors.outgoingBubble,
                   ),
-                if (call.invitationCapability != null)
-                  TextButton.icon(
-                    onPressed: () => widget.store.mediaBridge
-                        .copySensitiveToClipboard(
-                          'call_id=${call.callId}\ncapability=${call.invitationCapability}',
-                        ),
-                    icon: const Icon(Icons.copy, size: 16),
-                    label: const Text('复制邀请凭据'),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                FilterChip(
-                  selected: call.muted,
-                  label: Text(call.muted ? '已静音' : '麦克风开启'),
-                  avatar: Icon(
-                    call.muted ? Icons.mic_off : Icons.mic,
-                    size: 16,
-                  ),
-                  onSelected: (_) => ctrl.toggleCallMute(call),
+                  onPressed: () => ctrl.selectConversation(call.conversationId),
+                  child: const Text('返回通话聊天'),
                 ),
-                FilterChip(
-                  selected: call.cameraEnabled,
-                  label: Text(call.cameraEnabled ? '摄像头开启' : '摄像头关闭'),
-                  avatar: Icon(
-                    call.cameraEnabled ? Icons.videocam : Icons.videocam_off,
-                    size: 16,
-                  ),
-                  onSelected: (_) => ctrl.toggleCallCamera(call),
+              if (call.invitationCapability != null)
+                TextButton.icon(
+                  style: TextButton.styleFrom(foregroundColor: Colors.white70),
+                  onPressed: () => widget.store.mediaBridge
+                      .copySensitiveToClipboard(
+                        'call_id=${call.callId}\ncapability=${call.invitationCapability}',
+                      ),
+                  icon: const Icon(Icons.person_add_outlined, size: 16),
+                  label: const Text('复制邀请码'),
                 ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilterChip(
+                selected: call.muted,
+                label: Text(call.muted ? '已静音' : '静音'),
+                avatar: Icon(call.muted ? Icons.mic_off : Icons.mic, size: 16),
+                onSelected: (_) => ctrl.toggleCallMute(call),
+              ),
+              FilterChip(
+                selected: call.cameraEnabled,
+                label: Text(call.cameraEnabled ? '摄像头已开' : '开启视频'),
+                avatar: Icon(
+                  call.cameraEnabled ? Icons.videocam : Icons.videocam_off,
+                  size: 16,
+                ),
+                onSelected: (_) => ctrl.toggleCallCamera(call),
+              ),
+              ActionChip(
+                key: const Key('call-manage-members-chip'),
+                avatar: const Icon(Icons.group_outlined, size: 16),
+                label: Text('通话成员 (${call.participants.length})'),
+                onPressed: () => _openCallMembersDialog(call),
+              ),
+              if (ctrl.selectedConversation?.plane == 'relaymesh')
                 ActionChip(
-                  avatar: const Icon(Icons.autorenew, size: 16),
-                  label: const Text('棘轮轮换媒体密钥'),
-                  onPressed: () => ctrl.rotateCallMediaKeys(call.callId),
+                  key: const Key('send-mesh-call-frame-btn'),
+                  avatar: const Icon(Icons.graphic_eq, size: 16),
+                  label: const Text('发送语音片段'),
+                  onPressed: () async {
+                    final captured = await widget.store.mediaBridge
+                        .captureVoiceNotePcm(durationMs: 120);
+                    await ctrl.sendMeshCallAudioFrame(
+                      call.callId,
+                      captured.pcmBase64,
+                    );
+                  },
                 ),
-                ActionChip(
-                  key: const Key('call-manage-members-chip'),
-                  avatar: const Icon(Icons.group_add_outlined, size: 16),
-                  label: Text('成员轮换 (${call.participants.length})'),
-                  onPressed: () => _openCallMembersDialog(call),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: WeChatColors.unreadRed,
+                  foregroundColor: Colors.white,
                 ),
-                if (ctrl.selectedConversation?.plane == 'relaymesh')
-                  ActionChip(
-                    key: const Key('send-mesh-call-frame-btn'),
-                    avatar: const Icon(Icons.graphic_eq, size: 16),
-                    label: const Text('发送 Mesh 加密音频帧'),
-                    onPressed: () async {
-                      final captured = await widget.store.mediaBridge
-                          .captureVoiceNotePcm(durationMs: 120);
-                      await ctrl.sendMeshCallAudioFrame(
-                        call.callId,
-                        captured.pcmBase64,
-                      );
-                    },
-                  ),
-                ActionChip(
-                  avatar: Icon(
-                    Icons.call_end,
-                    size: 16,
-                    color: theme.colorScheme.error,
-                  ),
-                  label: const Text('挂断结束'),
-                  onPressed: () => ctrl.endCall(call.callId),
-                ),
-              ],
-            ),
-          ],
-        ),
+                onPressed: () => ctrl.endCall(call.callId),
+                icon: const Icon(Icons.call_end, size: 16),
+                label: const Text('挂断'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildMessageBubble(
     BuildContext context,
+    ConversationSummary conv,
     MessageItem msg,
     bool outgoing, {
     required String myId,
+    required String myName,
     required Map<String, MessageItem> byRef,
   }) {
     final ctrl = widget.store.controller;
-    final theme = Theme.of(context);
     final quoted = msg.replyToId != null ? byRef[msg.replyToId!] : null;
+    final senderName = outgoing
+        ? myName
+        : WeChatFormatters.peerDisplayName(
+            msg.senderExternalId,
+            ctrl.peers,
+            myExternalId: myId,
+          );
+    final showSenderLabel = !outgoing && conv.kind != 'direct';
     final needsRetry =
         outgoing &&
         (msg.deliveryState == 'queued' ||
             msg.deliveryState == 'uncertain' ||
             msg.deliveryState == 'failed');
-    final statusBadge = outgoing
-        ? switch (msg.deliveryState) {
-            'read' => '✓✓ 已读 · 状态: read (${msg.honestDeliveryLabel})',
-            'delivered' || 'carried' =>
-              '✓✓ 已送达 · 状态: ${msg.deliveryState} (${msg.honestDeliveryLabel})',
-            'accepted' => '✓ 状态: accepted · ${msg.honestDeliveryLabel}',
-            _ => '状态: ${msg.deliveryState} · ${msg.honestDeliveryLabel}',
-          }
-        : '状态: ${msg.deliveryState}';
-    return Align(
-      alignment: outgoing ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
-        child: Card(
-          color: outgoing
-              ? theme.colorScheme.primaryContainer
-              : theme.colorScheme.surfaceContainerHigh,
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          child: Padding(
-            padding: const EdgeInsets.all(10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      outgoing
-                          ? '我'
-                          : _clipRunes(
-                              msg.senderExternalId,
-                              12,
-                              ellipsis: true,
-                            ),
-                      style: theme.textTheme.labelSmall,
+
+    final avatar = WeChatAvatar(
+      label: senderName,
+      seed: outgoing ? (ctrl.activeAccount?.accountId ?? myId) : msg.senderExternalId,
+      size: 38,
+    );
+
+    final bubble = ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 460),
+      child: Column(
+        crossAxisAlignment:
+            outgoing ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+        children: [
+          if (showSenderLabel)
+            Padding(
+              padding: const EdgeInsets.only(left: 2, bottom: 3),
+              child: Text(
+                senderName,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: WeChatColors.textSecondary,
+                ),
+              ),
+            ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              if (outgoing && needsRetry)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: InkWell(
+                    key: Key('retry-outbox-${msg.messageId}'),
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: ctrl.busy ? null : ctrl.flushPendingOutbox,
+                    child: const Tooltip(
+                      message: '未发出，点击重发',
+                      child: Icon(
+                        Icons.error_rounded,
+                        color: WeChatColors.unreadRed,
+                        size: 20,
+                      ),
                     ),
-                    if (msg.edited) ...[
-                      const SizedBox(width: 6),
-                      Text('· 已编辑', style: theme.textTheme.labelSmall),
-                    ],
-                    if (msg.expiresAtMs != null) ...[
-                      const SizedBox(width: 6),
-                      const Icon(Icons.timer_outlined, size: 13),
-                    ],
-                    const SizedBox(width: 6),
-                    if (!msg.isRedacted)
-                      PopupMenuButton<String>(
-                        key: Key('msg-menu-${msg.messageId}'),
-                        tooltip: '消息操作菜单',
-                        padding: EdgeInsets.zero,
-                        iconSize: 16,
-                        onSelected: (action) {
-                          switch (action) {
-                            case 'reply':
-                              ctrl.setReplyingTo(msg);
-                            case 'react_fire':
-                              ctrl.toggleReaction(msg.messageId, '🔥');
-                            case 'react_like':
-                              ctrl.toggleReaction(msg.messageId, '👍');
-                            case 'edit':
-                              ctrl.setEditingMessage(msg);
-                              final body = msg.decryptedBody ?? '';
-                              _composerEditingMessageBody = body;
-                              _composerCtrl.text = body;
-                            case 'share':
-                              _openShareCrossPlaneDialog(msg);
-                            case 'redact':
-                              ctrl.redactMessage(msg.messageId);
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          const PopupMenuItem(
-                            value: 'reply',
-                            child: Text('回复'),
+                  ),
+                )
+              else if (outgoing && msg.deliveryState == 'read')
+                const Padding(
+                  padding: EdgeInsets.only(right: 6),
+                  child: Text(
+                    '已读',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: WeChatColors.textSecondary,
+                    ),
+                  ),
+                ),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  decoration: BoxDecoration(
+                    color: outgoing
+                        ? WeChatColors.outgoingBubble
+                        : WeChatColors.incomingBubble,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (msg.displayText.isNotEmpty &&
+                          !(msg.attachments.isNotEmpty &&
+                              msg.attachments.first.isAudio &&
+                              msg.displayText.startsWith('[语音消息')))
+                        SelectableText(
+                          msg.displayText,
+                          style: TextStyle(
+                            fontSize: 15,
+                            height: 1.38,
+                            color: msg.isRedacted
+                                ? WeChatColors.textSecondary
+                                : WeChatColors.textPrimary,
                           ),
-                          const PopupMenuItem(
-                            value: 'react_like',
-                            child: Text('回应 👍'),
-                          ),
-                          const PopupMenuItem(
-                            value: 'react_fire',
-                            child: Text('回应 🔥'),
-                          ),
-                          PopupMenuItem(
-                            key: Key('msg-share-${msg.messageId}'),
-                            value: 'share',
-                            child: const Text('跨平面受控转发…'),
-                          ),
-                          if (outgoing) ...const [
-                            PopupMenuItem(value: 'edit', child: Text('编辑消息')),
-                            PopupMenuItem(
-                              value: 'redact',
-                              child: Text('撤回并销毁'),
+                        ),
+                      for (final att in msg.attachments)
+                        _buildAttachmentCard(context, att, outgoing),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (msg.edited)
+                            const Padding(
+                              padding: EdgeInsets.only(right: 6, top: 2),
+                              child: Text(
+                                '已编辑',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: WeChatColors.textSecondary,
+                                ),
+                              ),
                             ),
-                          ],
+                          if (msg.expiresAtMs != null)
+                            const Padding(
+                              padding: EdgeInsets.only(right: 6, top: 2),
+                              child: Icon(
+                                Icons.timer_outlined,
+                                size: 12,
+                                color: WeChatColors.textSecondary,
+                              ),
+                            ),
+                          if (!msg.isRedacted)
+                            SizedBox(
+                              width: 22,
+                              height: 20,
+                              child: PopupMenuButton<String>(
+                                key: Key('msg-menu-${msg.messageId}'),
+                                tooltip: '更多操作',
+                                padding: EdgeInsets.zero,
+                                iconSize: 15,
+                                icon: const Icon(
+                                  Icons.more_horiz,
+                                  size: 15,
+                                  color: Color(0xFF666666),
+                                ),
+                                onSelected: (action) {
+                                  switch (action) {
+                                    case 'reply':
+                                      ctrl.setReplyingTo(msg);
+                                    case 'react_fire':
+                                      ctrl.toggleReaction(msg.messageId, '🔥');
+                                    case 'react_like':
+                                      ctrl.toggleReaction(msg.messageId, '👍');
+                                    case 'edit':
+                                      ctrl.setEditingMessage(msg);
+                                      final body = msg.decryptedBody ?? '';
+                                      _composerEditingMessageBody = body;
+                                      _composerCtrl.text = body;
+                                    case 'share':
+                                      _openShareCrossPlaneDialog(msg);
+                                    case 'redact':
+                                      ctrl.redactMessage(msg.messageId);
+                                  }
+                                },
+                                itemBuilder: (_) => [
+                                  const PopupMenuItem(
+                                    value: 'reply',
+                                    child: Text('引用'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: 'react_like',
+                                    child: Text('赞 👍'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: 'react_fire',
+                                    child: Text('火 🔥'),
+                                  ),
+                                  PopupMenuItem(
+                                    key: Key('msg-share-${msg.messageId}'),
+                                    value: 'share',
+                                    child: const Text('转发给朋友…'),
+                                  ),
+                                  if (outgoing) ...const [
+                                    PopupMenuItem(
+                                      value: 'edit',
+                                      child: Text('重新编辑'),
+                                    ),
+                                    PopupMenuItem(
+                                      value: 'redact',
+                                      child: Text('撤回'),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
                         ],
                       ),
-                  ],
-                ),
-                if (msg.replyToId != null)
-                  Container(
-                    key: Key('reply-quote-${msg.messageId}'),
-                    margin: const EdgeInsets.only(bottom: 4),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      border: Border(
-                        left: BorderSide(
-                          color: theme.colorScheme.primary,
-                          width: 3,
-                        ),
-                      ),
-                    ),
-                    child: Text(
-                      quoted != null
-                          ? '引用 ${quoted.senderExternalId == myId ? "我" : _clipRunes(quoted.senderExternalId, 8)}：${quoted.displayText}'
-                          : '引用 #${_clipRunes(msg.replyToId!, 10)}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall,
-                    ),
-                  ),
-                SelectableText(msg.displayText),
-                for (final att in msg.attachments)
-                  _buildAttachmentCard(context, att, outgoing),
-                if (msg.reactions.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 4,
-                    children: [
-                      for (final entry in msg.reactions.entries)
-                        ActionChip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('${entry.key} ${entry.value.length}'),
-                          onPressed: () =>
-                              ctrl.toggleReaction(msg.messageId, entry.key),
-                        ),
                     ],
                   ),
-                ],
-                const SizedBox(height: 2),
-                Wrap(
-                  spacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      statusBadge,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: outgoing && msg.deliveryState == 'read'
-                            ? theme.colorScheme.primary
-                            : null,
-                        fontWeight: outgoing && msg.deliveryState == 'read'
-                            ? FontWeight.w600
-                            : null,
+                ),
+              ),
+            ],
+          ),
+          if (msg.replyToId != null)
+            Container(
+              key: Key('reply-quote-${msg.messageId}'),
+              margin: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFFE1E1E1),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                quoted != null
+                    ? '${WeChatFormatters.peerDisplayName(quoted.senderExternalId, ctrl.peers, myExternalId: myId)}：${quoted.displayText}'
+                    : '引用了一条消息',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: WeChatColors.textSecondary,
+                ),
+              ),
+            ),
+          if (msg.reactions.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Wrap(
+                spacing: 4,
+                children: [
+                  for (final entry in msg.reactions.entries)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () =>
+                          ctrl.toggleReaction(msg.messageId, entry.key),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.85),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '${entry.key} ${entry.value.length}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
                       ),
                     ),
-                    if (needsRetry)
-                      ActionChip(
-                        key: Key('retry-outbox-${msg.messageId}'),
-                        visualDensity: VisualDensity.compact,
-                        avatar: const Icon(Icons.refresh, size: 14),
-                        label: const Text('重试发送'),
-                        onPressed: ctrl.busy ? null : ctrl.flushPendingOutbox,
-                      ),
-                  ],
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ),
+        ],
+      ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        mainAxisAlignment:
+            outgoing ? MainAxisAlignment.end : MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: outgoing
+            ? [
+                Flexible(child: bubble),
+                const SizedBox(width: 10),
+                avatar,
+              ]
+            : [
+                avatar,
+                const SizedBox(width: 10),
+                Flexible(child: bubble),
+              ],
       ),
     );
   }
@@ -1791,7 +2283,6 @@ class _ChatsViewState extends State<ChatsView> {
     bool outgoing,
   ) {
     final ctrl = widget.store.controller;
-    final theme = Theme.of(context);
     final hasLocalFile =
         att.isDownloaded &&
         FileSystemEntity.typeSync(att.localCachePath!, followLinks: false) ==
@@ -1800,135 +2291,181 @@ class _ChatsViewState extends State<ChatsView> {
         ? att.waveform
         : const [24, 52, 81, 64, 38, 90, 72, 45, 60, 33];
 
-    return Card(
-      margin: const EdgeInsets.only(top: 8),
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    if (att.isAudio) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(
+          key: Key('voice-waveform-${att.attachmentId}'),
+          mainAxisSize: MainAxisSize.min,
           children: [
-            if (att.isImage && hasLocalFile)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 220),
-                    child: Image.file(
-                      File(att.localCachePath!),
-                      key: Key('inline-image-${att.attachmentId}'),
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) =>
-                          const Icon(Icons.broken_image_outlined),
-                    ),
-                  ),
-                ),
+            IconButton(
+              key: Key('play-voice-${att.attachmentId}'),
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(
+                Icons.volume_up_rounded,
+                size: 20,
+                color: WeChatColors.textPrimary,
               ),
-            if (att.isAudio)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Row(
-                  key: Key('voice-waveform-${att.attachmentId}'),
-                  children: [
-                    IconButton.filledTonal(
-                      key: Key('play-voice-${att.attachmentId}'),
-                      icon: const Icon(Icons.play_arrow, size: 18),
-                      onPressed: hasLocalFile
-                          ? () => widget.store.mediaBridge.playAudioFile(
-                              att.localCachePath!,
-                            )
-                          : () => ctrl.downloadAttachment(att.attachmentId),
-                    ),
-                    if (hasLocalFile)
-                      IconButton(
-                        key: Key('stop-voice-${att.attachmentId}'),
-                        visualDensity: VisualDensity.compact,
-                        tooltip: '停止语音播放',
-                        icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                        onPressed: widget.store.mediaBridge.stopAudioPlayback,
-                      ),
-                    const SizedBox(width: 8),
+              onPressed: hasLocalFile
+                  ? () => widget.store.mediaBridge.playAudioFile(
+                      att.localCachePath!,
+                    )
+                  : () => ctrl.downloadAttachment(att.attachmentId),
+            ),
+            if (hasLocalFile)
+              IconButton(
+                key: Key('stop-voice-${att.attachmentId}'),
+                visualDensity: VisualDensity.compact,
+                tooltip: '停止播放',
+                icon: const Icon(Icons.stop_rounded, size: 18),
+                onPressed: widget.store.mediaBridge.stopAudioPlayback,
+              ),
+            SizedBox(
+              width: 96,
+              height: 22,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  for (final amp in bars)
                     Expanded(
-                      child: SizedBox(
-                        height: 28,
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            for (final amp in bars)
-                              Expanded(
-                                child: Container(
-                                  margin: const EdgeInsets.symmetric(
-                                    horizontal: 1,
-                                  ),
-                                  height: (6 + (amp.clamp(5, 100) * 0.2)),
-                                  decoration: BoxDecoration(
-                                    color: theme.colorScheme.primary,
-                                    borderRadius: BorderRadius.circular(2),
-                                  ),
-                                ),
-                              ),
-                          ],
+                      child: Container(
+                        margin: const EdgeInsets.symmetric(horizontal: 1),
+                        height: 5 + (amp.clamp(5, 100) * 0.15),
+                        decoration: BoxDecoration(
+                          color: WeChatColors.textPrimary.withValues(
+                            alpha: 0.65,
+                          ),
+                          borderRadius: BorderRadius.circular(2),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      att.formattedDuration.isNotEmpty
-                          ? att.formattedDuration
-                          : '${att.bytes}B',
-                      key: Key('voice-duration-${att.attachmentId}'),
-                      style: theme.textTheme.labelSmall,
-                    ),
-                  ],
-                ),
-              ),
-            ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(
-                att.isRelayMeshInline
-                    ? Icons.bluetooth_connected
-                    : Icons.enhanced_encryption,
-              ),
-              title: Text(
-                '${att.fileName} (${att.bytes} B)',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: Text(
-                hasLocalFile
-                    ? '已解密缓存：${att.localCachePath}'
-                    : 'AES-256-GCM 密文 SHA-256: ${_clipRunes(att.ciphertextSha256, 16)}…',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              trailing: Wrap(
-                spacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (!hasLocalFile)
-                    OutlinedButton(
-                      onPressed: ctrl.busy
-                          ? null
-                          : () => ctrl.downloadAttachment(att.attachmentId),
-                      child: const Text('解密下载'),
-                    )
-                  else
-                    const Icon(Icons.check_circle_outline, size: 18),
-                  if (outgoing)
-                    IconButton(
-                      key: Key('delete-attachment-${att.attachmentId}'),
-                      tooltip: '销毁远端密文与本地缓存',
-                      icon: const Icon(Icons.delete_outline, size: 18),
-                      onPressed: ctrl.busy
-                          ? null
-                          : () => ctrl.deleteRemoteAttachment(att.attachmentId),
                     ),
                 ],
               ),
             ),
+            const SizedBox(width: 8),
+            Text(
+              att.formattedDuration.isNotEmpty
+                  ? att.formattedDuration
+                  : WeChatFormatters.formatBytes(att.bytes),
+              key: Key('voice-duration-${att.attachmentId}'),
+              style: const TextStyle(
+                fontSize: 13,
+                color: WeChatColors.textPrimary,
+              ),
+            ),
+            if (outgoing)
+              IconButton(
+                key: Key('delete-attachment-${att.attachmentId}'),
+                visualDensity: VisualDensity.compact,
+                tooltip: '删除语音文件',
+                icon: const Icon(Icons.delete_outline, size: 16),
+                onPressed: ctrl.busy
+                    ? null
+                    : () => ctrl.deleteRemoteAttachment(att.attachmentId),
+              ),
           ],
         ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: WeChatColors.divider, width: 0.6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (att.isImage && hasLocalFile)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 220),
+                  child: Image.file(
+                    File(att.localCachePath!),
+                    key: Key('inline-image-${att.attachmentId}'),
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) =>
+                        const Icon(Icons.broken_image_outlined),
+                  ),
+                ),
+              ),
+            ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: WeChatColors.orangeAccent,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Icon(
+                  att.isImage
+                      ? Icons.image_outlined
+                      : Icons.insert_drive_file_outlined,
+                  color: Colors.white,
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      att.fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: WeChatColors.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      '${WeChatFormatters.formatBytes(att.bytes)} · ${hasLocalFile ? "已保存到本地" : "点击下载查看"}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: WeChatColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (!hasLocalFile)
+                OutlinedButton(
+                  onPressed: ctrl.busy
+                      ? null
+                      : () => ctrl.downloadAttachment(att.attachmentId),
+                  child: const Text('下载'),
+                )
+              else
+                const Icon(
+                  Icons.check_circle_rounded,
+                  size: 18,
+                  color: WeChatColors.brandGreen,
+                ),
+              if (outgoing)
+                IconButton(
+                  key: Key('delete-attachment-${att.attachmentId}'),
+                  visualDensity: VisualDensity.compact,
+                  tooltip: '撤回并删除文件',
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  onPressed: ctrl.busy
+                      ? null
+                      : () => ctrl.deleteRemoteAttachment(att.attachmentId),
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }
