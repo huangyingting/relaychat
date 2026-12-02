@@ -137,156 +137,207 @@ class _SettingsViewState extends State<SettingsView> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 820),
           child: ListView(
-            padding: const EdgeInsets.only(bottom: 24),
+            padding: const EdgeInsets.only(top: 10, bottom: 28),
             children: [
-              // Authentic WeChat Top Profile Card
-              Material(
-                color: WeChatColors.cellBg,
-                child: InkWell(
-                  key: const Key('me-profile-header-card'),
-                  onTap: acct.isNostr
-                      ? () => setState(
-                          () => _showProfileEdit = !_showProfileEdit,
-                        )
-                      : null,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 26, 16, 24),
-                    child: Row(
-                      children: [
-                        WeChatAvatar(
-                          label: acct.title,
-                          seed: acct.accountId,
-                          size: 64,
-                        ),
-                        const SizedBox(width: 16),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                acct.title,
-                                style: const TextStyle(
-                                  fontSize: 21,
-                                  fontWeight: FontWeight.w600,
-                                  color: WeChatColors.textPrimary,
-                                ),
+              // Flagship Floating Hero Profile Card
+              Container(
+                margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFFF2FBF6), Colors.white],
+                  ),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: WeChatColors.cardBorder,
+                    width: 0.9,
+                  ),
+                  boxShadow: WeChatColors.elevatedShadow,
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    key: const Key('me-profile-header-card'),
+                    onTap: acct.isNostr
+                        ? () => setState(
+                            () => _showProfileEdit = !_showProfileEdit,
+                          )
+                        : null,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 22, 16, 20),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(2.5),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(
+                                color: const Color(0x3307C160),
+                                width: 1.5,
                               ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      '微联号：$displayId',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 13.5,
-                                        color: WeChatColors.textSecondary,
+                            ),
+                            child: WeChatAvatar(
+                              label: acct.title,
+                              seed: acct.accountId,
+                              size: 64,
+                            ),
+                          ),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  acct.title,
+                                  style: const TextStyle(
+                                    fontSize: 21,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.3,
+                                    color: WeChatColors.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 2.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFF3F5F8),
+                                          borderRadius: BorderRadius.circular(
+                                            8,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '微联号：$displayId',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12.5,
+                                            color: WeChatColors.textSecondary,
+                                          ),
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  InkWell(
-                                    key: const Key('me-copy-account-id-btn'),
-                                    onTap: () => Clipboard.setData(
-                                      ClipboardData(text: copyableId),
-                                    ),
-                                    child: const Padding(
-                                      padding: EdgeInsets.all(2),
-                                      child: Icon(
-                                        Icons.copy_rounded,
-                                        size: 15,
-                                        color: WeChatColors.linkBlue,
+                                    const SizedBox(width: 6),
+                                    InkWell(
+                                      key: const Key('me-copy-account-id-btn'),
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: () => Clipboard.setData(
+                                        ClipboardData(text: copyableId),
+                                      ),
+                                      child: const Padding(
+                                        padding: EdgeInsets.all(4),
+                                        child: Icon(
+                                          Icons.copy_rounded,
+                                          size: 15,
+                                          color: WeChatColors.linkBlue,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-                              PopupMenuButton<String>(
-                                key: const Key('me-status-pill'),
-                                tooltip: '设置我的状态',
-                                onSelected: (val) => setState(
-                                  () => _userStatus = val == '_clear' ? null : val,
+                                  ],
                                 ),
-                                itemBuilder: (_) => [
-                                  const PopupMenuItem(
-                                    value: '🟢 在线',
-                                    child: Text('🟢 在线'),
+                                const SizedBox(height: 9),
+                                PopupMenuButton<String>(
+                                  key: const Key('me-status-pill'),
+                                  tooltip: '设置我的状态',
+                                  onSelected: (val) => setState(
+                                    () => _userStatus = val == '_clear'
+                                        ? null
+                                        : val,
                                   ),
-                                  const PopupMenuItem(
-                                    value: '💻 工作中',
-                                    child: Text('💻 工作中'),
-                                  ),
-                                  const PopupMenuItem(
-                                    value: '☕ 休息一下',
-                                    child: Text('☕ 休息一下'),
-                                  ),
-                                  const PopupMenuItem(
-                                    value: '🏕 户外无网',
-                                    child: Text('🏕 户外无网'),
-                                  ),
-                                  if (_userStatus != null)
+                                  itemBuilder: (_) => [
                                     const PopupMenuItem(
-                                      value: '_clear',
-                                      child: Text('清除状态'),
+                                      value: '🟢 在线',
+                                      child: Text('🟢 在线'),
                                     ),
-                                ],
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: _userStatus != null
-                                        ? const Color(0xFFE6F8EE)
-                                        : Colors.white,
-                                    borderRadius: BorderRadius.circular(14),
-                                    border: Border.all(
-                                      color: _userStatus != null
-                                          ? const Color(0xFF95EC69)
-                                          : WeChatColors.divider,
+                                    const PopupMenuItem(
+                                      value: '💻 工作中',
+                                      child: Text('💻 工作中'),
                                     ),
-                                  ),
-                                  child: Text(
-                                    _userStatus ?? '+ 状态',
-                                    style: TextStyle(
-                                      fontSize: 12,
+                                    const PopupMenuItem(
+                                      value: '☕ 休息一下',
+                                      child: Text('☕ 休息一下'),
+                                    ),
+                                    const PopupMenuItem(
+                                      value: '🏕 户外无网',
+                                      child: Text('🏕 户外无网'),
+                                    ),
+                                    if (_userStatus != null)
+                                      const PopupMenuItem(
+                                        value: '_clear',
+                                        child: Text('清除状态'),
+                                      ),
+                                  ],
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 11,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
                                       color: _userStatus != null
-                                          ? WeChatColors.brandGreenDark
-                                          : WeChatColors.textSecondary,
+                                          ? const Color(0xFFE7F9EF)
+                                          : Colors.white,
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                        color: _userStatus != null
+                                            ? const Color(0x6607C160)
+                                            : WeChatColors.cardBorder,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      _userStatus ?? '+ 状态',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w500,
+                                        color: _userStatus != null
+                                            ? WeChatColors.brandGreenDark
+                                            : WeChatColors.textSecondary,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                        const Icon(
-                          Icons.qr_code_2_rounded,
-                          size: 22,
-                          color: WeChatColors.textSecondary,
-                        ),
-                        if (acct.isNostr)
-                          const Icon(
-                            Icons.chevron_right,
-                            size: 22,
-                            color: WeChatColors.textHint,
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF3F5F8),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(
+                              Icons.qr_code_2_rounded,
+                              size: 20,
+                              color: WeChatColors.textSecondary,
+                            ),
                           ),
-                      ],
+                          if (acct.isNostr) ...[
+                            const SizedBox(width: 4),
+                            const Icon(
+                              Icons.chevron_right_rounded,
+                              size: 22,
+                              color: WeChatColors.textHint,
+                            ),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
               if (_showProfileEdit && acct.isNostr)
-                Container(
-                  color: WeChatColors.cellBg,
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                WeChatPanel(
+                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                  padding: const EdgeInsets.all(16),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const Divider(height: 1),
-                      const SizedBox(height: 12),
                       Row(
                         children: [
                           Expanded(
@@ -343,13 +394,11 @@ class _SettingsViewState extends State<SettingsView> {
                     ],
                   ),
                 ),
-              const SizedBox(height: 8),
 
               // Account switching if multiple accounts exist
               if (ctrl.accounts.length > 1)
-                Container(
-                  color: WeChatColors.cellBg,
-                  margin: const EdgeInsets.only(bottom: 8),
+                WeChatPanel(
+                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
                   padding: const EdgeInsets.symmetric(
                     horizontal: 16,
                     vertical: 12,
@@ -1060,85 +1109,115 @@ class _SettingsViewState extends State<SettingsView> {
                   ),
                 ),
 
-              // Classic WeChat full-bleed Centered Logout Button
-              Material(
-                color: WeChatColors.cellBg,
-                child: InkWell(
-                  key: const Key('settings-logout-btn'),
-                  onTap: ctrl.busy
-                      ? null
-                      : () => ctrl.logoutCurrentAccount(eraseLocalData: false),
-                  child: const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 14),
-                    child: Center(
-                      child: Text(
-                        '退出登录',
-                        style: TextStyle(
-                          fontSize: 16,
-                          color: WeChatColors.textPrimary,
-                          fontWeight: FontWeight.w500,
+              // Floating Rounded Logout & Wipe Action Cards
+              Container(
+                margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: WeChatColors.cardBorder,
+                    width: 0.8,
+                  ),
+                  boxShadow: WeChatColors.cardShadow,
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    key: const Key('settings-logout-btn'),
+                    onTap: ctrl.busy
+                        ? null
+                        : () => ctrl.logoutCurrentAccount(
+                            eraseLocalData: false,
+                          ),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 15),
+                      child: Center(
+                        child: Text(
+                          '退出登录',
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            color: WeChatColors.textPrimary,
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
               ),
-              const SizedBox(height: 8),
-              Material(
-                color: WeChatColors.cellBg,
-                child: InkWell(
-                  key: const Key('settings-wipe-btn'),
-                  onTap: ctrl.busy
-                      ? null
-                      : () async {
-                          final targetAccountId = acct.accountId;
-                          final confirmed = await showDialog<bool>(
-                            context: context,
-                            builder: (ctx) => AlertDialog(
-                              key: const Key('confirm-wipe-account-dialog'),
-                              title: const Text('确认清空本机账号数据？'),
-                              content: Text(
-                                '清空后，本机保存的「${acct.title}」聊天记录与账号信息将被永久删除。建议先在「聊天与账号备份」中生成备份。',
-                              ),
-                              actions: [
-                                TextButton(
-                                  key: const Key('cancel-wipe-account-btn'),
-                                  onPressed: () => Navigator.pop(ctx, false),
-                                  child: const Text('取消'),
+              Container(
+                margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: WeChatColors.cardBorder,
+                    width: 0.8,
+                  ),
+                  boxShadow: WeChatColors.cardShadow,
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    key: const Key('settings-wipe-btn'),
+                    onTap: ctrl.busy
+                        ? null
+                        : () async {
+                            final targetAccountId = acct.accountId;
+                            final confirmed = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                key: const Key('confirm-wipe-account-dialog'),
+                                title: const Text('确认清空本机账号数据？'),
+                                content: Text(
+                                  '清空后，本机保存的「${acct.title}」聊天记录与账号信息将被永久删除。建议先在「聊天与账号备份」中生成备份。',
                                 ),
-                                FilledButton(
-                                  key: const Key('confirm-wipe-account-btn'),
-                                  style: FilledButton.styleFrom(
-                                    backgroundColor: WeChatColors.unreadRed,
-                                    foregroundColor: Colors.white,
+                                actions: [
+                                  TextButton(
+                                    key: const Key('cancel-wipe-account-btn'),
+                                    onPressed: () => Navigator.pop(ctx, false),
+                                    child: const Text('取消'),
                                   ),
-                                  onPressed: () => Navigator.pop(ctx, true),
-                                  child: const Text('确认清空'),
-                                ),
-                              ],
-                            ),
-                          );
-                          if (confirmed != true ||
-                              !mounted ||
-                              ctrl.activeAccount?.accountId !=
-                                  targetAccountId) {
-                            return;
-                          }
-                          unawaited(
-                            widget.store.mediaBridge.clearBiometricPin(
-                              accountId: targetAccountId,
-                            ),
-                          );
-                          await ctrl.logoutCurrentAccount(eraseLocalData: true);
-                        },
-                  child: const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 14),
-                    child: Center(
-                      child: Text(
-                        '清空本机账号与聊天记录',
-                        style: TextStyle(
-                          fontSize: 15,
-                          color: WeChatColors.unreadRed,
+                                  FilledButton(
+                                    key: const Key('confirm-wipe-account-btn'),
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: WeChatColors.unreadRed,
+                                      foregroundColor: Colors.white,
+                                    ),
+                                    onPressed: () => Navigator.pop(ctx, true),
+                                    child: const Text('确认清空'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirmed != true ||
+                                !mounted ||
+                                ctrl.activeAccount?.accountId !=
+                                    targetAccountId) {
+                              return;
+                            }
+                            unawaited(
+                              widget.store.mediaBridge.clearBiometricPin(
+                                accountId: targetAccountId,
+                              ),
+                            );
+                            await ctrl.logoutCurrentAccount(
+                              eraseLocalData: true,
+                            );
+                          },
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 15),
+                      child: Center(
+                        child: Text(
+                          '清空本机账号与聊天记录',
+                          style: TextStyle(
+                            fontSize: 15,
+                            color: WeChatColors.unreadRed,
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
                       ),
                     ),

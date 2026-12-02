@@ -175,6 +175,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       backgroundColor: WeChatColors.canvasBg,
       appBar: widget.onCancelAddAccount != null
           ? AppBar(
+              backgroundColor: Colors.transparent,
               title: const Text('添加或切换账号'),
               leading: IconButton(
                 icon: const Icon(Icons.arrow_back_ios_new, size: 18),
@@ -182,55 +183,97 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               ),
             )
           : null,
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 72,
-                    height: 72,
-                    decoration: BoxDecoration(
-                      color: WeChatColors.brandGreen,
-                      borderRadius: BorderRadius.circular(16),
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0xFFEAF7F0),
+              Color(0xFFF3F6FA),
+              Color(0xFFF9FAFC),
+            ],
+          ),
+        ),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 430),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 76,
+                      height: 76,
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            WeChatColors.brandGreenBright,
+                            WeChatColors.brandGreenDark,
+                          ],
+                        ),
+                        borderRadius: BorderRadius.circular(22),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.35),
+                          width: 1.2,
+                        ),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x3D07C160),
+                            blurRadius: 24,
+                            offset: Offset(0, 10),
+                          ),
+                        ],
+                      ),
+                      child: const Icon(
+                        Icons.forum_rounded,
+                        color: Colors.white,
+                        size: 38,
+                      ),
                     ),
-                    child: const Icon(
-                      Icons.forum_rounded,
-                      color: Colors.white,
-                      size: 40,
+                    const SizedBox(height: 18),
+                    const Text(
+                      '欢迎使用微联',
+                      style: TextStyle(
+                        fontSize: 26,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.4,
+                        color: WeChatColors.textPrimary,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    '欢迎使用微联',
-                    style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.w600,
-                      color: WeChatColors.textPrimary,
+                    const SizedBox(height: 6),
+                    const Text(
+                      '像微信一样简单 · 私密安全 · 没网也能聊',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: WeChatColors.textSecondary,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    '像微信一样简单 · 私密安全 · 没网也能聊',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: WeChatColors.textSecondary,
-                    ),
-                  ),
-                  const SizedBox(height: 28),
-                  Material(
-                    color: WeChatColors.cellBg,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Padding(
-                      padding: const EdgeInsets.all(22),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
+                    const SizedBox(height: 28),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: const Color(0xFFE6ECF2),
+                          width: 0.9,
+                        ),
+                        boxShadow: WeChatColors.elevatedShadow,
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        borderRadius: BorderRadius.circular(20),
+                        clipBehavior: Clip.antiAlias,
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
                           if (_showLoginMethods ||
                               _mode != _OnboardingMode.createNostr) ...[
                             Wrap(
@@ -555,7 +598,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   }),
                           ),
                         ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -595,11 +639,31 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                         ),
                     ],
                   ),
+                  const SizedBox(height: 14),
+                  const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        Icons.verified_user_outlined,
+                        size: 13.5,
+                        color: WeChatColors.textHint,
+                      ),
+                      SizedBox(width: 5),
+                      Text(
+                        '全程私密保护 · 聊天记录仅存于本机',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: WeChatColors.textHint,
+                        ),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
           ),
         ),
+      ),
       ),
     );
   }

@@ -129,46 +129,89 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
 
     return Scaffold(
       backgroundColor: WeChatColors.canvasBg,
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 380),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  WeChatAvatar(
-                    label: acct?.title ?? '微联',
-                    seed: acct?.accountId,
-                    size: 72,
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    acct?.title ?? '我的账号',
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w600,
-                      color: WeChatColors.textPrimary,
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0xFFEAF7F0),
+              Color(0xFFF3F6FA),
+              Color(0xFFF9FAFC),
+            ],
+          ),
+        ),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 396),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(24),
+                        boxShadow: WeChatColors.cardShadow,
+                      ),
+                      child: WeChatAvatar(
+                        label: acct?.title ?? '微联',
+                        seed: acct?.accountId,
+                        size: 74,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    '请输入锁屏密码',
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: WeChatColors.textSecondary,
+                    const SizedBox(height: 16),
+                    Text(
+                      acct?.title ?? '我的账号',
+                      style: const TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.3,
+                        color: WeChatColors.textPrimary,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 24),
-                  Material(
-                    color: WeChatColors.cellBg,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
+                    const SizedBox(height: 6),
+                    const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.lock_outline_rounded,
+                          size: 14,
+                          color: WeChatColors.textSecondary,
+                        ),
+                        SizedBox(width: 4),
+                        Text(
+                          '请输入锁屏密码',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            color: WeChatColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 24),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: const Color(0xFFE6ECF2),
+                          width: 0.9,
+                        ),
+                        boxShadow: WeChatColors.elevatedShadow,
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        borderRadius: BorderRadius.circular(20),
+                        clipBehavior: Clip.antiAlias,
+                        child: Padding(
+                          padding: const EdgeInsets.all(22),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
                           if (ctrl.accounts.length > 1) ...[
                             Wrap(
                               alignment: WrapAlignment.center,
@@ -265,7 +308,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                           ),
                           const SizedBox(height: 18),
                           SizedBox(
-                            height: 44,
+                            height: 46,
                             child: FilledButton(
                               key: const Key('pin-unlock-btn'),
                               onPressed: ctrl.busy || cooldownSec > 0
@@ -282,6 +325,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                       ),
                     ),
                   ),
+                ),
                   const SizedBox(height: 16),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -315,6 +359,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

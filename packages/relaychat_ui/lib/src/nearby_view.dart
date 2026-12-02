@@ -175,34 +175,53 @@ class _NearbyViewState extends State<NearbyView> {
               ),
               if (mesh.enabled)
                 Container(
-                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
                   padding: const EdgeInsets.symmetric(
                     horizontal: 14,
-                    vertical: 9,
+                    vertical: 11,
                   ),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFE6F8EE),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: const Color(0xFFB7EB8F)),
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFFE5F9EE), Color(0xFFF1FCF6)],
+                    ),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: const Color(0x5507C160),
+                      width: 0.9,
+                    ),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x1407C160),
+                        blurRadius: 10,
+                        offset: Offset(0, 3),
+                      ),
+                    ],
                   ),
                   child: Row(
                     children: [
                       Container(
-                        width: 8,
-                        height: 8,
-                        decoration: const BoxDecoration(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
                           color: WeChatColors.brandGreen,
                           shape: BoxShape.circle,
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Color(0x6607C160),
+                              blurRadius: 6,
+                              spreadRadius: 1,
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 10),
                       Expanded(
                         child: Text(
                           '附近无网雷达扫描中 · 身边发现 ${mesh.nearbyPeerCount} 位微联好友',
                           style: const TextStyle(
                             fontSize: 13,
                             color: WeChatColors.brandGreenDark,
-                            fontWeight: FontWeight.w500,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
@@ -250,13 +269,19 @@ class _NearbyViewState extends State<NearbyView> {
                       final qrCard = ctrl.lastMeshQr == null
                           ? const SizedBox.shrink()
                           : Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 18,
-                                vertical: 14,
-                              ),
+                              padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
                               decoration: BoxDecoration(
-                                color: WeChatColors.chromeBg,
-                                borderRadius: BorderRadius.circular(12),
+                                gradient: const LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [Color(0xFFF2FBF6), Colors.white],
+                                ),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: WeChatColors.cardBorder,
+                                  width: 0.9,
+                                ),
+                                boxShadow: WeChatColors.cardShadow,
                               ),
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
@@ -267,7 +292,7 @@ class _NearbyViewState extends State<NearbyView> {
                                       WeChatAvatar(
                                         label: acct?.title ?? '我',
                                         seed: acctId,
-                                        size: 36,
+                                        size: 38,
                                       ),
                                       const SizedBox(width: 10),
                                       Flexible(
@@ -282,6 +307,7 @@ class _NearbyViewState extends State<NearbyView> {
                                               style: const TextStyle(
                                                 fontSize: 15,
                                                 fontWeight: FontWeight.w600,
+                                                color: WeChatColors.textPrimary,
                                               ),
                                             ),
                                             const Text(
@@ -298,12 +324,23 @@ class _NearbyViewState extends State<NearbyView> {
                                     ],
                                   ),
                                   const SizedBox(height: 12),
-                                  QrCodeView(
-                                    key: const Key('mesh-identity-qr-matrix'),
-                                    data: ctrl.lastMeshQr!,
-                                    size: 168,
+                                  Container(
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: WeChatColors.cardBorder,
+                                        width: 0.7,
+                                      ),
+                                    ),
+                                    child: QrCodeView(
+                                      key: const Key('mesh-identity-qr-matrix'),
+                                      data: ctrl.lastMeshQr!,
+                                      size: 162,
+                                    ),
                                   ),
-                                  const SizedBox(height: 8),
+                                  const SizedBox(height: 10),
                                   OutlinedButton.icon(
                                     onPressed: () => widget.store.mediaBridge
                                         .copySensitiveToClipboard(
