@@ -51,8 +51,8 @@ jobs:
             fi
             echo "is_tag=true" >> "$GITHUB_OUTPUT"
           else
-            if [[ -n "${{ inputs.version }}" ]]; then
-              VERSION="${{ inputs.version }}"
+            if [[ -n "${INPUT_VERSION:-}" ]]; then
+              VERSION="${INPUT_VERSION}"
             else
               VERSION="v${PUBSPEC_VER}"
             fi
@@ -60,6 +60,8 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Resolved RelayChat release version: ${VERSION}"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
 
   android:
     name: Android (Universal APK, ARM64 APK, AAB)
@@ -87,12 +89,15 @@ jobs:
           channel: stable
           cache: true
       - name: Decode optional Android release keystore
-        if: ${{ secrets.RELAYCHAT_KEYSTORE_BASE64 != '' }}
         env:
           RELAYCHAT_KEYSTORE_BASE64: ${{ secrets.RELAYCHAT_KEYSTORE_BASE64 }}
         run: |
-          echo "$RELAYCHAT_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/relaychat-release.jks"
-          echo "RELAYCHAT_KEYSTORE_PATH=$RUNNER_TEMP/relaychat-release.jks" >> "$GITHUB_ENV"
+          if [[ -n "${RELAYCHAT_KEYSTORE_BASE64:-}" ]]; then
+            echo "$RELAYCHAT_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/relaychat-release.jks"
+            echo "RELAYCHAT_KEYSTORE_PATH=$RUNNER_TEMP/relaychat-release.jks" >> "$GITHUB_ENV"
+          else
+            echo "No RELAYCHAT_KEYSTORE_BASE64 configured; Android release build will use debug signing fallback."
+          fi
       - name: Build Android APK (universal + arm64-v8a) and AAB
         working-directory: apps/relaychat
         env:

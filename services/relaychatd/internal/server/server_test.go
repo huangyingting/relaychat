@@ -2143,4 +2143,3 @@ func TestV9Audit100PassesHardening(t *testing.T) {
 		t.Fatalf("expected 409 updating ended call, got %d", reopenResp.StatusCode)
 	}
 }
-
