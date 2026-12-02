@@ -3,6 +3,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
 import 'store.dart';
+import 'wechat_controls.dart';
 import 'wechat_theme.dart';
 
 enum _OnboardingMode {
@@ -278,11 +279,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   runSpacing: 8,
                                   children: [
                                     for (final (m, label, icon) in modeOptions)
-                                      ChoiceChip(
+                                      WeChatChoicePill(
                                         selected: _mode == m,
-                                        avatar: Icon(icon, size: 16),
-                                        label: Text(label),
-                                        onSelected: (_) {
+                                        icon: icon,
+                                        label: label,
+                                        onTap: () {
                                           if (m != _mode) {
                                             _clearSensitiveFields();
                                             setState(() => _mode = m);

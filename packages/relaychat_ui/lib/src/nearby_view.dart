@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import 'qr_code_view.dart';
 import 'store.dart';
+import 'wechat_controls.dart';
 import 'wechat_theme.dart';
 
 /// WeChat-style `发现` (Discover) screen: one-switch nearby offline chat,
@@ -141,7 +142,7 @@ class _NearbyViewState extends State<NearbyView> {
               ? '已开启 · 附近共有 $nearbyTotal 人'
               : '没网或没信号时，和身边的人直连',
           showChevron: false,
-          trailing: Switch(
+          trailing: WeChatSwitch(
             key: const Key('mesh-quick-toggle-switch'),
             value: mesh.enabled,
             onChanged: ctrl.busy
@@ -592,37 +593,56 @@ class _NearbyViewState extends State<NearbyView> {
           const SizedBox(height: 10),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
-            child: SegmentedButton<String>(
+            child: WeChatSegmentedControl<String>(
               key: const Key('mesh-mode-selector'),
-              segments: const [
-                ButtonSegment(value: 'off', label: Text('关闭')),
-                ButtonSegment(value: 'foreground', label: Text('极速直连')),
-                ButtonSegment(value: 'balanced', label: Text('日常省电')),
-                ButtonSegment(value: 'emergency', label: Text('户外应急')),
+              options: const [
+                WeChatSegmentOption(
+                  value: 'off',
+                  label: '关闭',
+                  icon: Icons.power_settings_new_rounded,
+                ),
+                WeChatSegmentOption(
+                  value: 'foreground',
+                  label: '极速直连',
+                  icon: Icons.bolt_rounded,
+                ),
+                WeChatSegmentOption(
+                  value: 'balanced',
+                  label: '日常省电',
+                  icon: Icons.eco_outlined,
+                ),
+                WeChatSegmentOption(
+                  value: 'emergency',
+                  label: '户外应急',
+                  icon: Icons.sos_rounded,
+                ),
               ],
-              selected: {mesh.enabled ? mesh.mode : 'off'},
-              onSelectionChanged: ctrl.busy
+              selected: mesh.enabled ? mesh.mode : 'off',
+              onChanged: ctrl.busy
                   ? null
-                  : (sel) => widget.store.setMeshMode(
-                      sel.first,
+                  : (mode) => widget.store.setMeshMode(
+                      mode,
                       peerUdpAddrs: _parsePeers(),
                     ),
             ),
           ),
-          const SizedBox(height: 10),
-          SwitchListTile(
+          const SizedBox(height: 12),
+          WeChatSwitchRow(
             key: const Key('mesh-courier-switch'),
-            contentPadding: EdgeInsets.zero,
-            title: const Text('顺路帮忙捎带离线消息'),
-            subtitle: Text('路过时自动帮断网好友转交加密消息（待转交 ${mesh.courierQueueLen} 条）'),
+            title: '顺路帮忙捎带离线消息',
+            subtitle: '路过时自动帮断网好友转交加密消息（待转交 ${mesh.courierQueueLen} 条）',
             value: mesh.courierEnabled,
             onChanged: ctrl.busy ? null : ctrl.setMeshCourierOptIn,
           ),
-          CheckboxListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('二维码名片同时关联我的互联网微联号'),
+          const Divider(
+            height: 12,
+            thickness: 0.6,
+            color: WeChatColors.divider,
+          ),
+          WeChatCheckRow(
+            title: '二维码名片同时关联我的互联网微联号',
             value: _bindNostrInQr,
-            onChanged: (v) => setState(() => _bindNostrInQr = v ?? true),
+            onChanged: (v) => setState(() => _bindNostrInQr = v),
           ),
           const SizedBox(height: 8),
           TextField(

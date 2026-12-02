@@ -1,5 +1,73 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
+
+/// Platform-tuned Chinese (Simplified) typography tokens & font stack.
+///
+/// Prioritizes each OS's crisp native Chinese UI typeface (PingFang SC on
+/// Apple, Microsoft YaHei UI on Windows, HarmonyOS/MiSans/Noto Sans CJK SC on
+/// Android, Noto Sans CJK SC / Source Han Sans SC on Linux) and applies
+/// `Locale('zh', 'CN')` plus `TextLeadingDistribution.even` so Chinese glyphs
+/// render with authentic Simplified Chinese forms and optical vertical
+/// centering inside buttons, pills, badges, and form fields.
+abstract final class WeChatTypography {
+  static const Locale zhCnLocale = Locale('zh', 'CN');
+
+  static const List<FontFeature> tabular = <FontFeature>[
+    FontFeature.tabularFigures(),
+  ];
+
+  static String primaryFontFamily([TargetPlatform? platform]) {
+    return switch (platform ?? defaultTargetPlatform) {
+      TargetPlatform.macOS || TargetPlatform.iOS => 'PingFang SC',
+      TargetPlatform.windows => 'Microsoft YaHei UI',
+      TargetPlatform.android => 'Noto Sans CJK SC',
+      TargetPlatform.linux || TargetPlatform.fuchsia => 'Noto Sans CJK SC',
+    };
+  }
+
+  static List<String> platformFontFallback([TargetPlatform? platform]) {
+    return switch (platform ?? defaultTargetPlatform) {
+      TargetPlatform.macOS || TargetPlatform.iOS => const <String>[
+        'PingFang SC',
+        'SF Pro Text',
+        'Hiragino Sans GB',
+        'Helvetica Neue',
+        'Noto Sans CJK SC',
+        'Apple Color Emoji',
+        'Noto Color Emoji',
+      ],
+      TargetPlatform.windows => const <String>[
+        'Microsoft YaHei UI',
+        'Microsoft YaHei',
+        'Segoe UI',
+        'Noto Sans CJK SC',
+        'DengXian',
+        'Segoe UI Emoji',
+        'Noto Color Emoji',
+      ],
+      TargetPlatform.android => const <String>[
+        'HarmonyOS Sans SC',
+        'MiSans',
+        'Noto Sans CJK SC',
+        'Noto Sans SC',
+        'Roboto',
+        'Droid Sans Fallback',
+        'Noto Color Emoji',
+      ],
+      TargetPlatform.linux || TargetPlatform.fuchsia => const <String>[
+        'Noto Sans CJK SC',
+        'Source Han Sans SC',
+        'HarmonyOS Sans SC',
+        'MiSans',
+        'WenQuanYi Micro Hei',
+        'WenQuanYi Zen Hei',
+        'DejaVu Sans',
+        'Noto Color Emoji',
+      ],
+    };
+  }
+}
 
 /// Refined flagship WeChat-inspired color palette, gradients, and elevation tokens.
 abstract final class WeChatColors {
@@ -104,8 +172,38 @@ abstract final class WeChatLayout {
   static const double chatReadingMaxWidth = 860;
 }
 
-/// Builds the WeChat-inspired Material theme with CJK/Emoji font fallback.
-ThemeData buildWeChatTheme({required List<String> fontFallback}) {
+/// Builds the WeChat-inspired Material theme with platform-native Simplified
+/// Chinese typography, balanced CJK line-heights, optical vertical centering,
+/// and Emoji fallback.
+ThemeData buildWeChatTheme({
+  List<String>? fontFallback,
+  TargetPlatform? targetPlatform,
+}) {
+  final primaryFont = WeChatTypography.primaryFontFamily(targetPlatform);
+  final effectiveFallback = <String>[
+    ...?fontFallback,
+    for (final f in WeChatTypography.platformFontFallback(targetPlatform))
+      if (fontFallback == null || !fontFallback.contains(f)) f,
+  ];
+
+  TextStyle cjkStyle({
+    required double fontSize,
+    FontWeight fontWeight = FontWeight.w400,
+    double height = 1.42,
+    double letterSpacing = 0.05,
+    Color color = WeChatColors.textPrimary,
+  }) => TextStyle(
+    fontFamily: primaryFont,
+    fontFamilyFallback: effectiveFallback,
+    locale: WeChatTypography.zhCnLocale,
+    fontSize: fontSize,
+    fontWeight: fontWeight,
+    height: height,
+    letterSpacing: letterSpacing,
+    color: color,
+    leadingDistribution: TextLeadingDistribution.even,
+  );
+
   final scheme =
       ColorScheme.fromSeed(
         seedColor: WeChatColors.brandGreen,
@@ -129,13 +227,88 @@ ThemeData buildWeChatTheme({required List<String> fontFallback}) {
   final base = ThemeData(
     useMaterial3: true,
     colorScheme: scheme,
-    fontFamily: 'Roboto',
-    fontFamilyFallback: fontFallback,
+    fontFamily: primaryFont,
+    fontFamilyFallback: effectiveFallback,
     scaffoldBackgroundColor: WeChatColors.canvasBg,
     dividerColor: WeChatColors.divider,
   );
 
+  final cjkTextTheme = base.textTheme
+      .apply(
+        fontFamily: primaryFont,
+        fontFamilyFallback: effectiveFallback,
+        bodyColor: WeChatColors.textPrimary,
+        displayColor: WeChatColors.textPrimary,
+      )
+      .copyWith(
+        headlineSmall: cjkStyle(
+          fontSize: 21,
+          fontWeight: FontWeight.w600,
+          height: 1.32,
+          letterSpacing: -0.2,
+        ),
+        titleLarge: cjkStyle(
+          fontSize: 18,
+          fontWeight: FontWeight.w600,
+          height: 1.34,
+          letterSpacing: -0.1,
+        ),
+        titleMedium: cjkStyle(
+          fontSize: 15.5,
+          fontWeight: FontWeight.w600,
+          height: 1.36,
+          letterSpacing: 0.0,
+        ),
+        titleSmall: cjkStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+          height: 1.36,
+          letterSpacing: 0.05,
+        ),
+        bodyLarge: cjkStyle(
+          fontSize: 15,
+          fontWeight: FontWeight.w400,
+          height: 1.48,
+          letterSpacing: 0.08,
+        ),
+        bodyMedium: cjkStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w400,
+          height: 1.46,
+          letterSpacing: 0.06,
+        ),
+        bodySmall: cjkStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w400,
+          height: 1.42,
+          letterSpacing: 0.05,
+          color: WeChatColors.textSecondary,
+        ),
+        labelLarge: cjkStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
+          height: 1.28,
+          letterSpacing: 0.08,
+        ),
+        labelMedium: cjkStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w500,
+          height: 1.25,
+          letterSpacing: 0.06,
+          color: WeChatColors.textSecondary,
+        ),
+        labelSmall: cjkStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w500,
+          height: 1.22,
+          letterSpacing: 0.05,
+          color: WeChatColors.textHint,
+        ),
+      );
+
   return base.copyWith(
+    textTheme: cjkTextTheme,
+    primaryTextTheme: cjkTextTheme,
     iconTheme: const IconThemeData(color: WeChatColors.textPrimary, size: 22),
     appBarTheme: AppBarTheme(
       backgroundColor: WeChatColors.canvasBg,
@@ -148,12 +321,11 @@ ThemeData buildWeChatTheme({required List<String> fontFallback}) {
       elevation: 0,
       scrolledUnderElevation: 0,
       centerTitle: true,
-      titleTextStyle: TextStyle(
-        color: WeChatColors.textPrimary,
+      titleTextStyle: cjkStyle(
         fontSize: 17,
         fontWeight: FontWeight.w600,
-        fontFamily: 'Roboto',
-        fontFamilyFallback: fontFallback,
+        height: 1.3,
+        letterSpacing: 0.0,
       ),
     ),
     cardTheme: CardThemeData(
@@ -167,13 +339,14 @@ ThemeData buildWeChatTheme({required List<String> fontFallback}) {
         backgroundColor: WeChatColors.brandGreen,
         foregroundColor: Colors.white,
         elevation: 0,
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        textStyle: TextStyle(
+        textStyle: cjkStyle(
           fontSize: 14.5,
           fontWeight: FontWeight.w600,
-          letterSpacing: 0.1,
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fontFallback,
+          height: 1.25,
+          letterSpacing: 0.12,
+          color: Colors.white,
         ),
       ),
     ),
@@ -182,40 +355,55 @@ ThemeData buildWeChatTheme({required List<String> fontFallback}) {
         foregroundColor: WeChatColors.textPrimary,
         backgroundColor: Colors.white,
         side: const BorderSide(color: Color(0xFFDCE2EA)),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        textStyle: TextStyle(
+        textStyle: cjkStyle(
           fontSize: 14,
           fontWeight: FontWeight.w500,
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fontFallback,
+          height: 1.25,
+          letterSpacing: 0.08,
         ),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        textStyle: TextStyle(
+        foregroundColor: WeChatColors.textSecondary,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+        textStyle: cjkStyle(
           fontSize: 14,
           fontWeight: FontWeight.w500,
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fontFallback,
+          height: 1.25,
+          letterSpacing: 0.06,
         ),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: const Color(0xFFF6F8FA),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      hoverColor: const Color(0xFFF1F4F8),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      labelStyle: cjkStyle(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w500,
+        height: 1.3,
+        color: WeChatColors.textSecondary,
+      ),
+      hintStyle: cjkStyle(
+        fontSize: 13.5,
+        height: 1.35,
+        color: WeChatColors.textHint,
+      ),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(11),
         borderSide: const BorderSide(color: WeChatColors.cardBorder),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(11),
         borderSide: const BorderSide(color: WeChatColors.cardBorder),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(11),
         borderSide: const BorderSide(
           color: WeChatColors.brandGreen,
           width: 1.5,
@@ -234,39 +422,59 @@ ThemeData buildWeChatTheme({required List<String> fontFallback}) {
       ),
       trackOutlineWidth: const WidgetStatePropertyAll<double>(0),
     ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+        color: const Color(0xFF1F242D),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      textStyle: cjkStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w500,
+        height: 1.25,
+        color: Colors.white,
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    ),
     dialogTheme: DialogThemeData(
       backgroundColor: WeChatColors.cellBg,
       surfaceTintColor: Colors.transparent,
       elevation: 18,
       shadowColor: const Color(0x220F172A),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      titleTextStyle: cjkStyle(
+        fontSize: 16.5,
+        fontWeight: FontWeight.w600,
+        height: 1.32,
+      ),
+      contentTextStyle: cjkStyle(
+        fontSize: 14,
+        height: 1.48,
+        color: WeChatColors.textSecondary,
+      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
     ),
     popupMenuTheme: PopupMenuThemeData(
-      color: const Color(0xFF2B2F36),
+      color: Colors.white,
       surfaceTintColor: Colors.transparent,
-      elevation: 12,
-      shadowColor: const Color(0x380F172A),
-      textStyle: TextStyle(
-        color: Colors.white,
-        fontSize: 13.5,
-        fontFamily: 'Roboto',
-        fontFamilyFallback: fontFallback,
-      ),
+      elevation: 14,
+      shadowColor: const Color(0x240F172A),
+      textStyle: cjkStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
       labelTextStyle: WidgetStatePropertyAll(
-        TextStyle(
-          color: Colors.white,
-          fontSize: 13.5,
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fontFallback,
-        ),
+        cjkStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
       ),
       iconColor: WeChatColors.textPrimary,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: Color(0xFFE3E8EF), width: 0.9),
+      ),
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       backgroundColor: const Color(0xFF1F242D),
-      contentTextStyle: const TextStyle(color: Colors.white, fontSize: 13.5),
+      contentTextStyle: cjkStyle(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w500,
+        color: Colors.white,
+      ),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
     ),
   );
@@ -397,6 +605,8 @@ class WeChatAvatar extends StatelessWidget {
                 fontSize: 11,
                 fontWeight: FontWeight.w600,
                 height: 1.1,
+                leadingDistribution: TextLeadingDistribution.even,
+                fontFeatures: WeChatTypography.tabular,
               ),
             ),
           ),
@@ -483,8 +693,7 @@ class WeChatCellGroup extends StatelessWidget {
 }
 
 /// Elevated rounded white expansion panel backed by a real [Material] surface
-/// so nested [ListTile], [SwitchListTile], and [CheckboxListTile] widgets render
-/// ink splashes cleanly.
+/// so nested interactive rows and custom controls render ink splashes cleanly.
 class WeChatPanel extends StatelessWidget {
   const WeChatPanel({
     super.key,
@@ -592,8 +801,10 @@ class WeChatCell extends StatelessWidget {
                     Text(
                       title,
                       style: const TextStyle(
-                        fontSize: 15.5,
+                        fontSize: 15,
                         fontWeight: FontWeight.w500,
+                        height: 1.35,
+                        leadingDistribution: TextLeadingDistribution.even,
                         color: WeChatColors.textPrimary,
                       ),
                     ),
@@ -603,6 +814,8 @@ class WeChatCell extends StatelessWidget {
                         subtitle!,
                         style: const TextStyle(
                           fontSize: 12.5,
+                          height: 1.38,
+                          leadingDistribution: TextLeadingDistribution.even,
                           color: WeChatColors.textSecondary,
                         ),
                       ),
@@ -622,6 +835,8 @@ class WeChatCell extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         fontSize: 13.5,
+                        height: 1.35,
+                        leadingDistribution: TextLeadingDistribution.even,
                         color: WeChatColors.textSecondary,
                       ),
                     ),
@@ -1120,6 +1335,8 @@ class WeChatGroupMosaicAvatar extends StatelessWidget {
                 fontSize: 11,
                 fontWeight: FontWeight.w600,
                 height: 1.1,
+                leadingDistribution: TextLeadingDistribution.even,
+                fontFeatures: WeChatTypography.tabular,
               ),
             ),
           ),

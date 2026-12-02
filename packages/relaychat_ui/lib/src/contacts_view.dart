@@ -3,6 +3,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
 import 'store.dart';
+import 'wechat_controls.dart';
 import 'wechat_theme.dart';
 
 /// WeChat-style `通讯录` (Contacts) directory hiding raw cryptographic jargon.
@@ -47,76 +48,85 @@ class _ContactsViewState extends State<ContactsView> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => AlertDialog(
-          title: const Text('添加朋友'),
-          content: SizedBox(
-            width: 400,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  key: const Key('contact-external-id'),
-                  controller: idCtrl,
-                  decoration: InputDecoration(
-                    labelText: plane == 'nostr' ? '对方微联号' : '附近好友识别码',
-                    hintText: '粘贴好友发来的微联号或扫码填入',
-                    suffixIcon: IconButton(
-                      tooltip: '扫一扫名片',
-                      icon: const Icon(Icons.qr_code_scanner, size: 20),
-                      onPressed: () async {
-                        final raw = await showQrScannerOrPasteDialog(
-                          context: ctx,
-                          store: widget.store,
-                          title: '扫描好友二维码名片',
-                        );
-                        if (raw != null && raw.isNotEmpty) {
-                          idCtrl.text = raw;
-                        }
-                      },
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  key: const Key('contact-alias'),
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '设置备注名（选填）',
-                    hintText: '例如：张伟 / 同事小李',
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton(
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      foregroundColor: WeChatColors.linkBlue,
-                    ),
-                    onPressed: () =>
-                        setModalState(() => showModeChoice = !showModeChoice),
-                    child: Text(showModeChoice ? '收起连接方式' : '切换为无网面对面添加'),
-                  ),
-                ),
-                if (showModeChoice)
-                  DropdownButtonFormField<String>(
-                    isExpanded: true,
-                    initialValue: plane,
-                    decoration: const InputDecoration(labelText: '连接方式'),
-                    items: const [
-                      DropdownMenuItem(value: 'nostr', child: Text('普通互联网好友')),
-                      DropdownMenuItem(
-                        value: 'relaymesh',
-                        child: Text('附近无网面对面好友'),
-                      ),
-                    ],
-                    onChanged: (v) {
-                      if (v != null) setModalState(() => plane = v);
+        builder: (ctx, setModalState) => WeChatDialog(
+          title: '添加朋友',
+          subtitle: '输入微联号或扫码添加通讯录好友',
+          icon: Icons.person_add_alt_1_rounded,
+          iconColor: WeChatColors.brandGreen,
+          maxWidth: 420,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                key: const Key('contact-external-id'),
+                controller: idCtrl,
+                decoration: InputDecoration(
+                  labelText: plane == 'nostr' ? '对方微联号' : '附近好友识别码',
+                  hintText: '粘贴好友发来的微联号或扫码填入',
+                  suffixIcon: IconButton(
+                    tooltip: '扫一扫名片',
+                    icon: const Icon(Icons.qr_code_scanner, size: 20),
+                    onPressed: () async {
+                      final raw = await showQrScannerOrPasteDialog(
+                        context: ctx,
+                        store: widget.store,
+                        title: '扫描好友二维码名片',
+                      );
+                      if (raw != null && raw.isNotEmpty) {
+                        idCtrl.text = raw;
+                      }
                     },
                   ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('contact-alias'),
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: '设置备注名（选填）',
+                  hintText: '例如：张伟 / 同事小李',
+                ),
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: WeChatColors.linkBlue,
+                  ),
+                  onPressed: () =>
+                      setModalState(() => showModeChoice = !showModeChoice),
+                  child: Text(showModeChoice ? '收起连接方式' : '切换为无网面对面添加'),
+                ),
+              ),
+              if (showModeChoice) ...[
+                const SizedBox(height: 4),
+                WeChatSelectField<String>(
+                  label: '连接方式',
+                  value: plane,
+                  options: const [
+                    WeChatSelectOption(
+                      value: 'nostr',
+                      label: '普通互联网好友',
+                      subtitle: '通过互联网随时收发端到端加密消息',
+                      icon: Icons.public_rounded,
+                      iconColor: WeChatColors.brandGreen,
+                    ),
+                    WeChatSelectOption(
+                      value: 'relaymesh',
+                      label: '附近无网面对面好友',
+                      subtitle: '无网络环境下蓝牙 / 局域网直连',
+                      icon: Icons.wifi_tethering_rounded,
+                      iconColor: WeChatColors.orangeAccent,
+                    ),
+                  ],
+                  onChanged: (v) => setModalState(() => plane = v),
+                ),
               ],
-            ),
+            ],
           ),
           actions: [
             TextButton(
@@ -939,7 +949,7 @@ class _ContactsViewState extends State<ContactsView> {
                                           onPressed: () =>
                                               _startChatWithPeer(p),
                                         ),
-                                      PopupMenuButton<String>(
+                                      WeChatPopupMenu<String>(
                                         key: Key('peer-more-menu-${p.peerId}'),
                                         tooltip: '好友设置',
                                         icon: const Icon(
@@ -949,18 +959,26 @@ class _ContactsViewState extends State<ContactsView> {
                                         ),
                                         onSelected: (v) =>
                                             ctrl.updatePeerTrust(p.peerId, v),
-                                        itemBuilder: (_) => const [
-                                          PopupMenuItem(
+                                        itemsBuilder: (_) => [
+                                          WeChatMenuAction(
                                             value: 'verified',
-                                            child: Text('标记为已当面核实'),
+                                            label: '标记为已当面核实',
+                                            icon: Icons.verified_outlined,
+                                            selected: p.trust == 'verified',
                                           ),
-                                          PopupMenuItem(
+                                          WeChatMenuAction(
                                             value: 'unverified',
-                                            child: Text('取消当面核实标记'),
+                                            label: '取消当面核实标记',
+                                            icon:
+                                                Icons.remove_moderator_outlined,
+                                            selected: p.trust == 'unverified',
                                           ),
-                                          PopupMenuItem(
+                                          const WeChatMenuAction(
                                             value: 'blocked',
-                                            child: Text('加入黑名单'),
+                                            label: '加入黑名单',
+                                            icon: Icons.block_rounded,
+                                            isDestructive: true,
+                                            dividerBefore: true,
                                           ),
                                         ],
                                       ),

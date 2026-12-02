@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 import 'store.dart';
+import 'wechat_controls.dart';
+import 'wechat_theme.dart';
 
 /// Pure-Dart ISO/IEC 18004 QR Code widget rendered via [CustomPaint].
 class QrCodeView extends StatelessWidget {
@@ -125,28 +127,33 @@ Future<String?> showQrScannerOrPasteDialog({
   final textCtrl = TextEditingController();
   final ok = await showDialog<bool>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(title),
-      content: SizedBox(
-        width: 440,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('当前桌面环境未接入摄像头扫码器，可直接粘贴二维码数据：'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: textCtrl,
-              enableSuggestions: false,
-              autocorrect: false,
-              minLines: 2,
-              maxLines: 5,
-              decoration: InputDecoration(
-                hintText: hintText,
-                border: const OutlineInputBorder(),
-              ),
+    builder: (ctx) => WeChatDialog(
+      title: title,
+      icon: Icons.qr_code_scanner_rounded,
+      iconColor: WeChatColors.brandGreen,
+      maxWidth: 440,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            '当前桌面环境未接入摄像头扫码器，可直接粘贴二维码数据：',
+            style: TextStyle(
+              fontSize: 13.5,
+              color: WeChatColors.textSecondary,
+              height: 1.45,
             ),
-          ],
-        ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: textCtrl,
+            enableSuggestions: false,
+            autocorrect: false,
+            minLines: 2,
+            maxLines: 5,
+            decoration: InputDecoration(hintText: hintText),
+          ),
+        ],
       ),
       actions: [
         TextButton(

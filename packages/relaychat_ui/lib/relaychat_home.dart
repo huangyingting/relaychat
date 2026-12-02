@@ -5,6 +5,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'src/wechat_controls.dart';
+import 'src/wechat_theme.dart';
+
 class RelayChatHome extends StatefulWidget {
   const RelayChatHome({
     super.key,
@@ -91,8 +94,11 @@ class _RelayChatHomeState extends State<RelayChatHome> {
     final controller = TextEditingController();
     final peer = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('New direct chat'),
+      builder: (context) => WeChatDialog(
+        title: '发起私聊',
+        icon: Icons.chat_bubble_outline_rounded,
+        iconColor: WeChatColors.brandGreen,
+        maxWidth: 400,
         content: TextField(
           controller: controller,
           autofocus: true,

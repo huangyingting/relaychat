@@ -7,6 +7,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
 import 'store.dart';
+import 'wechat_controls.dart';
 import 'wechat_theme.dart';
 
 /// Authentic WeChat `我` (Me) profile header and grouped consumer cells with
@@ -248,39 +249,48 @@ class _SettingsViewState extends State<SettingsView> {
                           ],
                         ),
                         const SizedBox(height: 8),
-                        PopupMenuButton<String>(
+                        WeChatPopupMenu<String>(
                           key: const Key('me-status-pill'),
                           tooltip: '设置我的状态',
+                          alignRight: false,
+                          minWidth: 164,
                           onSelected: (val) => setState(
                             () => _userStatus = val == '_clear' ? null : val,
                           ),
-                          itemBuilder: (_) => [
-                            const PopupMenuItem(
+                          itemsBuilder: (_) => [
+                            WeChatMenuAction(
                               value: '🟢 在线',
-                              child: Text('🟢 在线'),
+                              label: '🟢 在线',
+                              selected: _userStatus == '🟢 在线',
                             ),
-                            const PopupMenuItem(
+                            WeChatMenuAction(
                               value: '💻 工作中',
-                              child: Text('💻 工作中'),
+                              label: '💻 工作中',
+                              selected: _userStatus == '💻 工作中',
                             ),
-                            const PopupMenuItem(
+                            WeChatMenuAction(
                               value: '☕ 休息一下',
-                              child: Text('☕ 休息一下'),
+                              label: '☕ 休息一下',
+                              selected: _userStatus == '☕ 休息一下',
                             ),
-                            const PopupMenuItem(
+                            WeChatMenuAction(
                               value: '🏕 户外无网',
-                              child: Text('🏕 户外无网'),
+                              label: '🏕 户外无网',
+                              selected: _userStatus == '🏕 户外无网',
                             ),
                             if (_userStatus != null)
-                              const PopupMenuItem(
+                              const WeChatMenuAction(
                                 value: '_clear',
-                                child: Text('清除状态'),
+                                label: '清除状态',
+                                icon: Icons.close_rounded,
+                                isDestructive: true,
+                                dividerBefore: true,
                               ),
                           ],
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 11,
-                              vertical: 4,
+                              vertical: 4.5,
                             ),
                             decoration: BoxDecoration(
                               color: _userStatus != null
@@ -293,15 +303,31 @@ class _SettingsViewState extends State<SettingsView> {
                                     : WeChatColors.cardBorder,
                               ),
                             ),
-                            child: Text(
-                              _userStatus ?? '+ 状态',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: _userStatus != null
-                                    ? WeChatColors.brandGreenDark
-                                    : WeChatColors.textSecondary,
-                              ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _userStatus ?? '+ 状态',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    height: 1.25,
+                                    leadingDistribution:
+                                        TextLeadingDistribution.even,
+                                    color: _userStatus != null
+                                        ? WeChatColors.brandGreenDark
+                                        : WeChatColors.textSecondary,
+                                  ),
+                                ),
+                                const SizedBox(width: 2),
+                                Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  size: 14,
+                                  color: _userStatus != null
+                                      ? WeChatColors.brandGreenDark
+                                      : WeChatColors.textHint,
+                                ),
+                              ],
                             ),
                           ),
                         ),
@@ -419,10 +445,11 @@ class _SettingsViewState extends State<SettingsView> {
                   ),
                 ),
                 for (final item in ctrl.accounts)
-                  ChoiceChip(
+                  WeChatChoicePill(
                     selected: item.accountId == acct.accountId,
-                    label: Text(item.title),
-                    onSelected: (_) => ctrl.switchAccount(item.accountId),
+                    label: item.title,
+                    icon: Icons.person_outline_rounded,
+                    onTap: () => ctrl.switchAccount(item.accountId),
                   ),
               ],
             ),
@@ -566,12 +593,11 @@ class _SettingsViewState extends State<SettingsView> {
               ],
             ],
           ),
-          const SizedBox(height: 6),
-          SwitchListTile(
+          const SizedBox(height: 10),
+          WeChatSwitchRow(
             key: const Key('settings-screen-privacy-switch'),
-            contentPadding: EdgeInsets.zero,
-            title: const Text('防截屏隐私保护'),
-            subtitle: const Text('开启后防止他人截屏或在后台预览聊天画面'),
+            title: '防截屏隐私保护',
+            subtitle: '开启后防止他人截屏或在后台预览聊天画面',
             value: _screenPrivacyEnabled,
             onChanged: (val) {
               setState(() => _screenPrivacyEnabled = val);
@@ -1114,11 +1140,19 @@ class _SettingsViewState extends State<SettingsView> {
                   final targetAccountId = acct.accountId;
                   final confirmed = await showDialog<bool>(
                     context: context,
-                    builder: (ctx) => AlertDialog(
+                    builder: (ctx) => WeChatDialog(
                       key: const Key('confirm-wipe-account-dialog'),
-                      title: const Text('确认清空本机账号数据？'),
+                      title: '确认清空本机账号数据？',
+                      icon: Icons.warning_amber_rounded,
+                      iconColor: WeChatColors.unreadRed,
+                      maxWidth: 410,
                       content: Text(
                         '清空后，本机保存的「${acct.title}」聊天记录与账号信息将被永久删除。建议先在「聊天与账号备份」中生成备份。',
+                        style: const TextStyle(
+                          fontSize: 14,
+                          height: 1.5,
+                          color: WeChatColors.textSecondary,
+                        ),
                       ),
                       actions: [
                         TextButton(

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'store.dart';
+import 'wechat_controls.dart';
 import 'wechat_theme.dart';
 
 /// Minimalist WeChat-style lock screen with PIN & biometric unlock.
@@ -215,11 +216,12 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                   runSpacing: 6,
                                   children: [
                                     for (final item in ctrl.accounts)
-                                      ChoiceChip(
+                                      WeChatChoicePill(
                                         selected:
                                             item.accountId == acct?.accountId,
-                                        label: Text(item.title),
-                                        onSelected: (_) =>
+                                        label: item.title,
+                                        icon: Icons.person_outline_rounded,
+                                        onTap: () =>
                                             ctrl.switchAccount(item.accountId),
                                       ),
                                   ],

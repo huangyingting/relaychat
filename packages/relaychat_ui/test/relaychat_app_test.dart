@@ -1882,6 +1882,195 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'Custom Chinese typography & WeChatControls kit: CJK theme metrics, WeChatSelectField, WeChatSwitch, WeChatCheckbox, WeChatSegmentedControl, WeChatPopupMenu (including nullable values), WeChatChoicePill, and WeChatDialog',
+    (tester) async {
+      // 1. Platform-aware Chinese font stacks and CJK vertical alignment
+      expect(
+        WeChatTypography.primaryFontFamily(TargetPlatform.macOS),
+        'PingFang SC',
+      );
+      expect(
+        WeChatTypography.primaryFontFamily(TargetPlatform.windows),
+        'Microsoft YaHei UI',
+      );
+      expect(
+        WeChatTypography.primaryFontFamily(TargetPlatform.linux),
+        'Noto Sans CJK SC',
+      );
+
+      final macTheme = buildWeChatTheme(targetPlatform: TargetPlatform.macOS);
+      expect(macTheme.textTheme.bodyMedium?.fontFamily, 'PingFang SC');
+      expect(macTheme.textTheme.bodyMedium?.locale, const Locale('zh', 'CN'));
+      expect(
+        macTheme.textTheme.bodyMedium?.leadingDistribution,
+        TextLeadingDistribution.even,
+      );
+
+      // 2. Interactive custom widgets harness
+      var selectedMode = 'a';
+      var toggled = false;
+      var checked = false;
+      var segment = 'fast';
+      var chosenPill = 'p1';
+      int? selectedTtl = 60;
+      var ttlCallbackFired = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildWeChatTheme(targetPlatform: TargetPlatform.linux),
+          home: StatefulBuilder(
+            builder: (context, setState) => Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    WeChatSelectField<String>(
+                      key: const Key('test-select'),
+                      label: '连接模式',
+                      value: selectedMode,
+                      options: const [
+                        WeChatSelectOption(
+                          value: 'a',
+                          label: '互联网加密',
+                          subtitle: '端到端安全传输',
+                          icon: Icons.public_rounded,
+                        ),
+                        WeChatSelectOption(
+                          value: 'b',
+                          label: '附近无网直连',
+                          subtitle: '蓝牙与局域网互通',
+                          icon: Icons.wifi_tethering_rounded,
+                        ),
+                      ],
+                      onChanged: (v) => setState(() => selectedMode = v),
+                    ),
+                    const SizedBox(height: 12),
+                    WeChatSwitchRow(
+                      key: const Key('test-switch'),
+                      title: '消息免打扰',
+                      value: toggled,
+                      onChanged: (v) => setState(() => toggled = v),
+                    ),
+                    WeChatCheckRow(
+                      key: const Key('test-check'),
+                      title: '同意公开频道规则',
+                      value: checked,
+                      highlightedCard: true,
+                      onChanged: (v) => setState(() => checked = v),
+                    ),
+                    const SizedBox(height: 12),
+                    WeChatSegmentedControl<String>(
+                      key: const Key('test-segment'),
+                      selected: segment,
+                      options: const [
+                        WeChatSegmentOption(value: 'fast', label: '极速'),
+                        WeChatSegmentOption(value: 'eco', label: '省电'),
+                      ],
+                      onChanged: (v) => setState(() => segment = v),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        WeChatChoicePill(
+                          key: const Key('test-pill-1'),
+                          label: '账号一',
+                          selected: chosenPill == 'p1',
+                          onTap: () => setState(() => chosenPill = 'p1'),
+                        ),
+                        WeChatChoicePill(
+                          key: const Key('test-pill-2'),
+                          label: '账号二',
+                          selected: chosenPill == 'p2',
+                          onTap: () => setState(() => chosenPill = 'p2'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    WeChatPopupMenu<int?>(
+                      key: const Key('test-nullable-menu'),
+                      icon: const Icon(Icons.timer_outlined),
+                      onSelected: (v) => setState(() {
+                        ttlCallbackFired = true;
+                        selectedTtl = v;
+                      }),
+                      itemsBuilder: (_) => const [
+                        WeChatMenuAction<int?>(value: null, label: '关闭定时销毁'),
+                        WeChatMenuAction<int?>(value: 60, label: '60 秒后销毁'),
+                      ],
+                    ),
+                    TextButton(
+                      key: const Key('open-test-dialog'),
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (ctx) => WeChatDialog(
+                          title: '自定义弹窗',
+                          subtitle: '统一中文字体与圆角阴影',
+                          icon: Icons.verified_rounded,
+                          content: const Text('弹窗正文内容'),
+                          actions: [
+                            FilledButton(
+                              key: const Key('close-test-dialog'),
+                              onPressed: () => Navigator.pop(ctx),
+                              child: const Text('知道了'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      child: const Text('打开弹窗'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Custom select dropdown opens popover and picks option 'b'
+      await tester.tap(find.byKey(const Key('test-select')));
+      await tester.pumpAndSettle();
+      expect(find.text('蓝牙与局域网互通'), findsOneWidget);
+      await tester.tap(find.text('附近无网直连').last);
+      await tester.pumpAndSettle();
+      expect(selectedMode, 'b');
+
+      // Custom switch & checkbox
+      await tester.tap(find.byKey(const Key('test-switch')));
+      await tester.tap(find.byKey(const Key('test-check')));
+      await tester.pumpAndSettle();
+      expect(toggled, isTrue);
+      expect(checked, isTrue);
+
+      // Custom segmented control & choice pill
+      await tester.tap(find.text('省电'));
+      await tester.tap(find.byKey(const Key('test-pill-2')));
+      await tester.pumpAndSettle();
+      expect(segment, 'eco');
+      expect(chosenPill, 'p2');
+
+      // Custom popup menu handles nullable value selection (`null` != barrier dismiss)
+      await tester.tap(find.byKey(const Key('test-nullable-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('关闭定时销毁').last);
+      await tester.pumpAndSettle();
+      expect(ttlCallbackFired, isTrue);
+      expect(selectedTtl, isNull);
+
+      // Custom dialog
+      await tester.tap(find.byKey(const Key('open-test-dialog')));
+      await tester.pumpAndSettle();
+      expect(find.text('自定义弹窗'), findsOneWidget);
+      expect(find.text('弹窗正文内容'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('close-test-dialog')));
+      await tester.pumpAndSettle();
+      expect(find.text('自定义弹窗'), findsNothing);
+    },
+  );
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

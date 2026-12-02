@@ -17,6 +17,7 @@ import 'src/wechat_theme.dart';
 export 'src/lock_screen.dart';
 export 'src/qr_code_view.dart';
 export 'src/store.dart';
+export 'src/wechat_controls.dart';
 export 'src/wechat_theme.dart';
 
 String _joinPath(String base, String leaf) {
@@ -181,15 +182,7 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
 
   @override
   Widget build(BuildContext context) {
-    const cjkEmojiFallback = <String>[
-      'Noto Sans CJK SC',
-      'PingFang SC',
-      'Microsoft YaHei',
-      'Droid Sans Fallback',
-      'DejaVu Sans',
-      'Noto Color Emoji',
-    ];
-    final wechatTheme = buildWeChatTheme(fontFallback: cjkEmojiFallback);
+    final wechatTheme = buildWeChatTheme();
     return MaterialApp(
       title: '微联 RelayChat',
       debugShowCheckedModeBanner: false,
