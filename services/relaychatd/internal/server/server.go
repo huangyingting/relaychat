@@ -700,11 +700,14 @@ func (s *Server) handleIssueChallenge(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	nowSQL := formatSQLTime(now)
 	var pendingCount int
-	_ = s.store.QueryRow(`
+	if err := s.store.QueryRow(`
 		SELECT COUNT(*) FROM service_auth_challenges
 		WHERE claimed_nostr_public_key = ? AND consumed_at IS NULL AND expires_at > ?`,
 		req.NostrPublicKey, nowSQL,
-	).Scan(&pendingCount)
+	).Scan(&pendingCount); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "query challenges failed", true)
+		return
+	}
 	if pendingCount >= maxActiveChallenges {
 		w.Header().Set("Retry-After", "5")
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many pending auth challenges for identity", true)
@@ -902,7 +905,10 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	err = tx.QueryRow(`SELECT device_id, revoked_at FROM service_devices WHERE user_id = ? AND public_key = ?`, userID, []byte(devPub)).Scan(&deviceID, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		var activeDevices int
-		_ = tx.QueryRow(`SELECT COUNT(*) FROM service_devices WHERE user_id = ? AND revoked_at IS NULL`, userID).Scan(&activeDevices)
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM service_devices WHERE user_id = ? AND revoked_at IS NULL`, userID).Scan(&activeDevices); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "count devices failed", true)
+			return
+		}
 		if activeDevices >= maxDevicesPerUser {
 			writeError(w, http.StatusConflict, "capacity_exceeded", "maximum active devices per user reached", false)
 			return
@@ -1818,6 +1824,7 @@ func (s *Server) dispatchWakePushForPubKeys(pubKeys []string, wakeReason string)
 					}
 				}
 				cancel()
+				clear(body)
 			}
 		}
 	}
@@ -1840,10 +1847,13 @@ func (s *Server) handleWakePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var disabledCount int
-	_ = s.store.QueryRow(
+	if err := s.store.QueryRow(
 		`SELECT COUNT(*) FROM service_users WHERE nostr_public_key = ? AND disabled_at IS NOT NULL`,
 		strings.ToLower(ev.PubKey),
-	).Scan(&disabledCount)
+	).Scan(&disabledCount); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "check account status failed", true)
+		return
+	}
 	if disabledCount > 0 {
 		writeError(w, http.StatusForbidden, "forbidden", "account is disabled", false)
 		return
@@ -2201,8 +2211,11 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback() }()
 
 	var activeCalls int
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM call_sessions WHERE owner_public_key = ? AND state <> 'ended' AND expires_at > ?`,
-		ev.PubKey, formatSQLTime(now)).Scan(&activeCalls)
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM call_sessions WHERE owner_public_key = ? AND state <> 'ended' AND expires_at > ?`,
+		ev.PubKey, formatSQLTime(now)).Scan(&activeCalls); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "count active calls failed", true)
+		return
+	}
 	if activeCalls >= maxActiveCallsPerOwner {
 		writeError(w, http.StatusConflict, "capacity_exceeded", "maximum active calls per owner reached", false)
 		return
@@ -2570,7 +2583,10 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var activeCount int
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM call_participants WHERE call_id = ? AND disconnected_at IS NULL AND participant_id <> ?`, callID, req.ParticipantID).Scan(&activeCount)
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM call_participants WHERE call_id = ? AND disconnected_at IS NULL AND participant_id <> ?`, callID, req.ParticipantID).Scan(&activeCount); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "count call participants failed", true)
+		return
+	}
 	if activeCount >= 32 {
 		writeError(w, http.StatusConflict, "capacity_exceeded", "maximum 32 active call participants", false)
 		return
@@ -3024,7 +3040,10 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var remainingOwners int
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM blossom_blob_owners WHERE sha256 = ?`, shaParam).Scan(&remainingOwners)
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM blossom_blob_owners WHERE sha256 = ?`, shaParam).Scan(&remainingOwners); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "count blob owners failed", true)
+		return
+	}
 	if remainingOwners == 0 {
 		if _, err := tx.Exec(`DELETE FROM blossom_blobs WHERE sha256 = ?`, shaParam); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "delete blob metadata failed", true)

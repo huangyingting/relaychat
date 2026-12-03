@@ -60,7 +60,10 @@ class RelayMeshBlePlugin(private val context: Context) :
     private var bitchatCharacteristic: BluetoothGattCharacteristic? = null
     private val connectedCentrals = ConcurrentHashMap.newKeySet<BluetoothDevice>()
     private val clientGatts = ConcurrentHashMap<String, BluetoothGatt>()
-    private val pendingCccdWrites = ConcurrentHashMap<String, ArrayDeque<BluetoothGattDescriptor>>()
+    private val cccdLock = Any()
+    private val pendingCccdWrites = HashMap<String, ArrayDeque<BluetoothGattDescriptor>>()
+    private val serverServiceLock = Any()
+    private val pendingServerServices = ArrayDeque<BluetoothGattService>()
     private val deviceRssiMap = ConcurrentHashMap<String, Int>()
     private val sessionSalt = ByteArray(16).also { SecureRandom().nextBytes(it) }
     private var scanning = false
@@ -176,7 +179,6 @@ class RelayMeshBlePlugin(private val context: Context) :
         tx.addDescriptor(cccd)
         service.addCharacteristic(rx)
         service.addCharacteristic(tx)
-        server.addService(service)
 
         // Expose official permissionlesstech/bitchat primary GATT service so native BitChat peers
         // can discover, subscribe, and write v1 binary frames directly to RelayChat peripherals.
@@ -195,11 +197,31 @@ class RelayMeshBlePlugin(private val context: Context) :
         )
         bcChar.addDescriptor(bcCccd)
         bcService.addCharacteristic(bcChar)
-        server.addService(bcService)
 
         txCharacteristic = tx
         bitchatCharacteristic = bcChar
         gattServer = server
+        // Android's BluetoothGattServer requires waiting for onServiceAdded() before adding the
+        // next service; enqueue both and pump sequentially so neither service is silently dropped.
+        val firstService = synchronized(serverServiceLock) {
+            pendingServerServices.clear()
+            pendingServerServices.addLast(bcService)
+            service
+        }
+        if (!server.addService(firstService)) {
+            addNextPendingServerService(server)
+        }
+    }
+
+    private fun addNextPendingServerService(server: BluetoothGattServer) {
+        while (true) {
+            val next = synchronized(serverServiceLock) {
+                pendingServerServices.removeFirstOrNull()
+            } ?: return
+            if (server.addService(next)) {
+                return
+            }
+        }
     }
 
     private fun startAdvertising(mode: String) {
@@ -322,7 +344,8 @@ class RelayMeshBlePlugin(private val context: Context) :
             }
         }
         clientGatts.clear()
-        pendingCccdWrites.clear()
+        synchronized(cccdLock) { pendingCccdWrites.clear() }
+        synchronized(serverServiceLock) { pendingServerServices.clear() }
         deviceRssiMap.clear()
         connectedCentrals.clear()
         try {
@@ -366,7 +389,7 @@ class RelayMeshBlePlugin(private val context: Context) :
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 clientGatts.remove(gatt.device.address)
-                pendingCccdWrites.remove(gatt.device.address)
+                synchronized(cccdLock) { pendingCccdWrites.remove(gatt.device.address) }
                 deviceRssiMap.remove(gatt.device.address)
                 gatt.close()
             }
@@ -375,7 +398,7 @@ class RelayMeshBlePlugin(private val context: Context) :
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             if (!gatt.discoverServices()) {
                 clientGatts.remove(gatt.device.address)
-                pendingCccdWrites.remove(gatt.device.address)
+                synchronized(cccdLock) { pendingCccdWrites.remove(gatt.device.address) }
                 gatt.disconnect()
                 gatt.close()
             }
@@ -383,12 +406,14 @@ class RelayMeshBlePlugin(private val context: Context) :
 
         @Suppress("DEPRECATION")
         private fun writeNextCccd(gatt: BluetoothGatt) {
-            val queue = pendingCccdWrites[gatt.device.address] ?: return
-            val next = queue.removeFirstOrNull()
-            if (next == null) {
-                pendingCccdWrites.remove(gatt.device.address)
-                return
-            }
+            val next = synchronized(cccdLock) {
+                val queue = pendingCccdWrites[gatt.device.address] ?: return
+                val item = queue.removeFirstOrNull()
+                if (item == null) {
+                    pendingCccdWrites.remove(gatt.device.address)
+                }
+                item
+            } ?: return
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                 gatt.writeDescriptor(next, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
             } else {
@@ -400,7 +425,7 @@ class RelayMeshBlePlugin(private val context: Context) :
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 clientGatts.remove(gatt.device.address)
-                pendingCccdWrites.remove(gatt.device.address)
+                synchronized(cccdLock) { pendingCccdWrites.remove(gatt.device.address) }
                 gatt.disconnect()
                 gatt.close()
                 return
@@ -421,7 +446,7 @@ class RelayMeshBlePlugin(private val context: Context) :
                 ch.getDescriptor(CCCD_UUID)?.let { descriptors.addLast(it) }
             }
             if (descriptors.isNotEmpty()) {
-                pendingCccdWrites[gatt.device.address] = descriptors
+                synchronized(cccdLock) { pendingCccdWrites[gatt.device.address] = descriptors }
                 writeNextCccd(gatt)
             }
         }
@@ -467,6 +492,11 @@ class RelayMeshBlePlugin(private val context: Context) :
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            val server = gattServer ?: return
+            addNextPendingServerService(server)
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 if (connectedCentrals.size < 16) {
