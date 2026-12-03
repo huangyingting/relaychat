@@ -1548,3 +1548,35 @@ class _WeChatAnchoredPopoverRoute<T> extends PopupRoute<T> {
     );
   }
 }
+
+/// Owns ephemeral dialog resources (such as [TextEditingController] and
+/// [FocusNode]) for the full route lifetime—including exit animations—so
+/// dialogs dispose deterministically without `Future.delayed` timers.
+class DialogResourceScope<T> extends StatefulWidget {
+  const DialogResourceScope({
+    super.key,
+    required this.create,
+    required this.dispose,
+    required this.builder,
+  });
+
+  final T Function() create;
+  final void Function(T resource) dispose;
+  final Widget Function(BuildContext context, T resource) builder;
+
+  @override
+  State<DialogResourceScope<T>> createState() => _DialogResourceScopeState<T>();
+}
+
+class _DialogResourceScopeState<T> extends State<DialogResourceScope<T>> {
+  late final T _resource = widget.create();
+
+  @override
+  void dispose() {
+    widget.dispose(_resource);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _resource);
+}

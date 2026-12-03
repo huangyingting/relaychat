@@ -119,166 +119,176 @@ class _ChatsViewState extends State<ChatsView> {
     final hasNostr = ctrl.activeAccount?.isNostr ?? false;
     var preset = hasNostr ? 'nip17_dm' : 'mesh_dm';
     var showCompatModes = false;
-    final titleCtrl = TextEditingController();
-    final targetCtrl = TextEditingController();
 
-    final confirmed = await showDialog<bool>(
+    final submitted = await showDialog<(String, List<String>, String)?>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => WeChatDialog(
-          title: '发起聊天',
-          subtitle: '选择聊天方式并填写好友或群聊信息',
-          icon: Icons.maps_ugc_rounded,
-          iconColor: WeChatColors.brandGreen,
-          maxWidth: 456,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              WeChatSelectField<String>(
-                key: const Key('new-conv-preset-dropdown'),
-                label: '聊天方式',
-                value: preset,
-                options: [
-                  if (hasNostr) ...const [
-                    WeChatSelectOption(
-                      value: 'nip17_dm',
-                      label: '发起私聊（好友一对一）',
-                      subtitle: '端到端加密好友私聊',
-                      icon: Icons.chat_bubble_outline_rounded,
-                      iconColor: WeChatColors.brandGreen,
+      builder: (ctx) =>
+          DialogResourceScope<(TextEditingController, TextEditingController)>(
+            create: () => (TextEditingController(), TextEditingController()),
+            dispose: (r) {
+              r.$1.dispose();
+              r.$2.dispose();
+            },
+            builder: (ctx, ctrls) {
+              final (titleCtrl, targetCtrl) = ctrls;
+              return StatefulBuilder(
+                builder: (ctx, setModalState) => WeChatDialog(
+                  title: '发起聊天',
+                  subtitle: '选择聊天方式并填写好友或群聊信息',
+                  icon: Icons.maps_ugc_rounded,
+                  iconColor: WeChatColors.brandGreen,
+                  maxWidth: 456,
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      WeChatSelectField<String>(
+                        key: const Key('new-conv-preset-dropdown'),
+                        label: '聊天方式',
+                        value: preset,
+                        options: [
+                          if (hasNostr) ...const [
+                            WeChatSelectOption(
+                              value: 'nip17_dm',
+                              label: '发起私聊（好友一对一）',
+                              subtitle: '端到端加密好友私聊',
+                              icon: Icons.chat_bubble_outline_rounded,
+                              iconColor: WeChatColors.brandGreen,
+                            ),
+                            WeChatSelectOption(
+                              value: 'marmot_group',
+                              label: '发起群聊（多人安全群）',
+                              subtitle: '多人端到端加密安全群组',
+                              icon: Icons.groups_rounded,
+                              iconColor: WeChatColors.blueAccent,
+                            ),
+                            WeChatSelectOption(
+                              value: 'nip28_channel',
+                              label: '公共频道（公开讨论区）',
+                              subtitle: '公开可见的主题讨论广场',
+                              icon: Icons.tag_rounded,
+                              iconColor: WeChatColors.indigoAccent,
+                            ),
+                          ],
+                          const WeChatSelectOption(
+                            value: 'mesh_dm',
+                            label: '附近面对面私聊（无网可用）',
+                            subtitle: '无需网络，蓝牙 / 局域网直连加密',
+                            icon: Icons.wifi_tethering_rounded,
+                            iconColor: WeChatColors.orangeAccent,
+                          ),
+                          const WeChatSelectOption(
+                            value: 'mesh_channel',
+                            label: '附近广播群聊（无网群聊）',
+                            subtitle: '与身边打开微联的朋友群聊',
+                            icon: Icons.podcasts_rounded,
+                            iconColor: WeChatColors.orangeAccent,
+                          ),
+                          if (showCompatModes ||
+                              preset == 'bitchat_dm' ||
+                              preset == 'bitchat_channel') ...const [
+                            WeChatSelectOption(
+                              value: 'bitchat_dm',
+                              label: '极简蓝牙私聊（兼容模式）',
+                              subtitle: '轻量蓝牙兼容协议点对点私聊',
+                              icon: Icons.bluetooth_connected_rounded,
+                              iconColor: WeChatColors.linkBlue,
+                            ),
+                            WeChatSelectOption(
+                              value: 'bitchat_channel',
+                              label: '极简蓝牙广播（兼容模式）',
+                              subtitle: '轻量蓝牙兼容协议附近广播',
+                              icon: Icons.bluetooth_searching_rounded,
+                              iconColor: WeChatColors.linkBlue,
+                            ),
+                          ],
+                        ],
+                        onChanged: (v) => setModalState(() => preset = v),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        key: const Key('new-conv-title'),
+                        controller: titleCtrl,
+                        decoration: InputDecoration(
+                          labelText: switch (preset) {
+                            'nip17_dm' ||
+                            'mesh_dm' ||
+                            'bitchat_dm' => '好友备注名称（选填）',
+                            'mesh_channel' => '附近群聊名称（如 户外小队）',
+                            _ => '群聊 / 频道名称',
+                          },
+                        ),
+                      ),
+                      if (preset == 'nip17_dm' ||
+                          preset == 'marmot_group' ||
+                          preset == 'nip28_channel' ||
+                          preset == 'mesh_dm' ||
+                          preset == 'bitchat_dm') ...[
+                        const SizedBox(height: 12),
+                        TextField(
+                          key: const Key('new-conv-invitees'),
+                          controller: targetCtrl,
+                          minLines: 1,
+                          maxLines: 3,
+                          decoration: InputDecoration(
+                            labelText: switch (preset) {
+                              'nip17_dm' => '对方微联号（可从通讯录复制）',
+                              'marmot_group' => '邀请好友微联号（多个用逗号分隔，也可先建群后拉人）',
+                              'nip28_channel' => '已有频道号（留空则创建新频道）',
+                              _ => '附近好友识别码（在「发现 → 附近无网畅聊」获取）',
+                            },
+                          ),
+                        ),
+                      ],
+                      if (!showCompatModes)
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton(
+                            key: const Key('new-conv-more-modes-btn'),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              foregroundColor: WeChatColors.textSecondary,
+                            ),
+                            onPressed: () =>
+                                setModalState(() => showCompatModes = true),
+                            child: const Text('更多兼容模式'),
+                          ),
+                        ),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('取消'),
                     ),
-                    WeChatSelectOption(
-                      value: 'marmot_group',
-                      label: '发起群聊（多人安全群）',
-                      subtitle: '多人端到端加密安全群组',
-                      icon: Icons.groups_rounded,
-                      iconColor: WeChatColors.blueAccent,
-                    ),
-                    WeChatSelectOption(
-                      value: 'nip28_channel',
-                      label: '公共频道（公开讨论区）',
-                      subtitle: '公开可见的主题讨论广场',
-                      icon: Icons.tag_rounded,
-                      iconColor: WeChatColors.indigoAccent,
+                    FilledButton(
+                      key: const Key('new-conv-confirm'),
+                      onPressed: () => Navigator.pop(ctx, (
+                        titleCtrl.text.trim(),
+                        targetCtrl.text
+                            .split(RegExp(r'[\s,]+'))
+                            .map((s) => s.trim())
+                            .where((s) => s.isNotEmpty)
+                            .toList(growable: false),
+                        preset,
+                      )),
+                      child: const Text('确定'),
                     ),
                   ],
-                  const WeChatSelectOption(
-                    value: 'mesh_dm',
-                    label: '附近面对面私聊（无网可用）',
-                    subtitle: '无需网络，蓝牙 / 局域网直连加密',
-                    icon: Icons.wifi_tethering_rounded,
-                    iconColor: WeChatColors.orangeAccent,
-                  ),
-                  const WeChatSelectOption(
-                    value: 'mesh_channel',
-                    label: '附近广播群聊（无网群聊）',
-                    subtitle: '与身边打开微联的朋友群聊',
-                    icon: Icons.podcasts_rounded,
-                    iconColor: WeChatColors.orangeAccent,
-                  ),
-                  if (showCompatModes ||
-                      preset == 'bitchat_dm' ||
-                      preset == 'bitchat_channel') ...const [
-                    WeChatSelectOption(
-                      value: 'bitchat_dm',
-                      label: '极简蓝牙私聊（兼容模式）',
-                      subtitle: '轻量蓝牙兼容协议点对点私聊',
-                      icon: Icons.bluetooth_connected_rounded,
-                      iconColor: WeChatColors.linkBlue,
-                    ),
-                    WeChatSelectOption(
-                      value: 'bitchat_channel',
-                      label: '极简蓝牙广播（兼容模式）',
-                      subtitle: '轻量蓝牙兼容协议附近广播',
-                      icon: Icons.bluetooth_searching_rounded,
-                      iconColor: WeChatColors.linkBlue,
-                    ),
-                  ],
-                ],
-                onChanged: (v) => setModalState(() => preset = v),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                key: const Key('new-conv-title'),
-                controller: titleCtrl,
-                decoration: InputDecoration(
-                  labelText: switch (preset) {
-                    'nip17_dm' || 'mesh_dm' || 'bitchat_dm' => '好友备注名称（选填）',
-                    'mesh_channel' => '附近群聊名称（如 户外小队）',
-                    _ => '群聊 / 频道名称',
-                  },
                 ),
-              ),
-              if (preset == 'nip17_dm' ||
-                  preset == 'marmot_group' ||
-                  preset == 'nip28_channel' ||
-                  preset == 'mesh_dm' ||
-                  preset == 'bitchat_dm') ...[
-                const SizedBox(height: 12),
-                TextField(
-                  key: const Key('new-conv-invitees'),
-                  controller: targetCtrl,
-                  minLines: 1,
-                  maxLines: 3,
-                  decoration: InputDecoration(
-                    labelText: switch (preset) {
-                      'nip17_dm' => '对方微联号（可从通讯录复制）',
-                      'marmot_group' => '邀请好友微联号（多个用逗号分隔，也可先建群后拉人）',
-                      'nip28_channel' => '已有频道号（留空则创建新频道）',
-                      _ => '附近好友识别码（在「发现 → 附近无网畅聊」获取）',
-                    },
-                  ),
-                ),
-              ],
-              if (!showCompatModes)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    key: const Key('new-conv-more-modes-btn'),
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      foregroundColor: WeChatColors.textSecondary,
-                    ),
-                    onPressed: () =>
-                        setModalState(() => showCompatModes = true),
-                    child: const Text('更多兼容模式'),
-                  ),
-                ),
-            ],
+              );
+            },
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const Key('new-conv-confirm'),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('确定'),
-            ),
-          ],
-        ),
-      ),
     );
 
-    final title = titleCtrl.text.trim();
-    final invitees = targetCtrl.text
-        .split(RegExp(r'[\s,]+'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList(growable: false);
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    titleCtrl.dispose();
-    targetCtrl.dispose();
-
-    if (confirmed != true ||
+    if (submitted == null ||
         !mounted ||
         ctrl.activeAccount?.accountId != targetAccountId ||
         ctrl.isAccountLocked) {
       return;
     }
-    final (plane, suite, kind) = switch (preset) {
+    final (title, invitees, selectedPreset) = submitted;
+    final (plane, suite, kind) = switch (selectedPreset) {
       'nip17_dm' => ('nostr', 'nip17', 'direct'),
       'marmot_group' => ('marmot', 'marmot', 'group'),
       'nip28_channel' => ('nostr', 'public', 'channel'),
@@ -308,7 +318,6 @@ class _ChatsViewState extends State<ChatsView> {
         ctrl.selectedConversationId != conv.conversationId) {
       return;
     }
-    final pathCtrl = TextEditingController();
     var detectedMime = 'application/octet-stream';
 
     void inferMime(String p) {
@@ -334,64 +343,65 @@ class _ChatsViewState extends State<ChatsView> {
       }
     }
 
-    final ok = await showDialog<bool>(
+    final filePath = await showDialog<String?>(
       context: context,
-      builder: (ctx) => WeChatDialog(
-        title: '发送图片或文件',
-        subtitle: '照片和文件将自动端到端加密后发送',
-        icon: Icons.attach_file_rounded,
-        iconColor: WeChatColors.blueAccent,
-        maxWidth: 430,
-        content: Row(
-          children: [
-            Expanded(
-              child: TextField(
-                key: const Key('attachment-file-path'),
-                controller: pathCtrl,
-                onChanged: inferMime,
-                decoration: const InputDecoration(
-                  labelText: '选择文件',
-                  hintText: '点击右侧选择照片或文档',
+      builder: (ctx) => DialogResourceScope<TextEditingController>(
+        create: TextEditingController.new,
+        dispose: (c) => c.dispose(),
+        builder: (ctx, pathCtrl) => WeChatDialog(
+          title: '发送图片或文件',
+          subtitle: '照片和文件将自动端到端加密后发送',
+          icon: Icons.attach_file_rounded,
+          iconColor: WeChatColors.blueAccent,
+          maxWidth: 430,
+          content: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('attachment-file-path'),
+                  controller: pathCtrl,
+                  onChanged: inferMime,
+                  decoration: const InputDecoration(
+                    labelText: '选择文件',
+                    hintText: '点击右侧选择照片或文档',
+                  ),
                 ),
               ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final picked = await widget.store.mediaBridge
+                      .pickAttachmentFile();
+                  if (ctx.mounted && picked != null) {
+                    pathCtrl.text = picked;
+                    inferMime(picked);
+                  }
+                },
+                icon: const Icon(Icons.folder_open_outlined, size: 17),
+                label: const Text('选择'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
             ),
-            const SizedBox(width: 8),
-            OutlinedButton.icon(
-              onPressed: () async {
-                final picked = await widget.store.mediaBridge
-                    .pickAttachmentFile();
-                if (ctx.mounted && picked != null) {
-                  pathCtrl.text = picked;
-                  inferMime(picked);
-                }
-              },
-              icon: const Icon(Icons.folder_open_outlined, size: 17),
-              label: const Text('选择'),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, pathCtrl.text.trim()),
+              child: const Text('发送'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('发送'),
-          ),
-        ],
       ),
     );
-    final filePath = pathCtrl.text.trim();
-    inferMime(filePath);
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    pathCtrl.dispose();
-    if (ok == true &&
+    if (filePath != null &&
         filePath.isNotEmpty &&
         mounted &&
         ctrl.activeAccount?.accountId == targetAccountId &&
         !ctrl.isAccountLocked &&
         ctrl.selectedConversationId == conv.conversationId) {
+      inferMime(filePath);
       await ctrl.sendEncryptedAttachment(
         filePath: filePath,
         mimeType: detectedMime,
@@ -472,168 +482,176 @@ class _ChatsViewState extends State<ChatsView> {
     final ctrl = widget.store.controller;
     final targetAccountId = ctrl.activeAccount?.accountId;
     if (targetAccountId == null) return;
-    final callIdCtrl = TextEditingController();
-    final capCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
+    final submitted = await showDialog<(String, String)?>(
       context: context,
-      builder: (ctx) => WeChatDialog(
-        title: '加入语音 / 视频通话',
-        subtitle: '输入房间号快速加入加密多人通话',
-        icon: Icons.video_call_rounded,
-        iconColor: WeChatColors.brandGreen,
-        maxWidth: 410,
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: callIdCtrl,
-              decoration: const InputDecoration(labelText: '房间号'),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: capCtrl,
-              enableSuggestions: false,
-              autocorrect: false,
-              decoration: const InputDecoration(labelText: '通话邀请码（选填）'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (ctx) =>
+          DialogResourceScope<(TextEditingController, TextEditingController)>(
+            create: () => (TextEditingController(), TextEditingController()),
+            dispose: (r) {
+              r.$1.clear();
+              r.$2.clear();
+              r.$1.dispose();
+              r.$2.dispose();
+            },
+            builder: (ctx, ctrls) {
+              final (callIdCtrl, capCtrl) = ctrls;
+              return WeChatDialog(
+                title: '加入语音 / 视频通话',
+                subtitle: '输入房间号快速加入加密多人通话',
+                icon: Icons.video_call_rounded,
+                iconColor: WeChatColors.brandGreen,
+                maxWidth: 410,
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: callIdCtrl,
+                      decoration: const InputDecoration(labelText: '房间号'),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: capCtrl,
+                      enableSuggestions: false,
+                      autocorrect: false,
+                      decoration: const InputDecoration(labelText: '通话邀请码（选填）'),
+                    ),
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, (
+                      callIdCtrl.text.trim(),
+                      capCtrl.text.trim(),
+                    )),
+                    child: const Text('加入通话'),
+                  ),
+                ],
+              );
+            },
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('加入通话'),
-          ),
-        ],
-      ),
     );
-    final callId = callIdCtrl.text.trim();
-    final cap = capCtrl.text.trim();
-    callIdCtrl.clear();
-    capCtrl.clear();
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    callIdCtrl.dispose();
-    capCtrl.dispose();
-    if (ok == true &&
-        callId.isNotEmpty &&
+    if (submitted != null &&
+        submitted.$1.isNotEmpty &&
         mounted &&
         ctrl.activeAccount?.accountId == targetAccountId &&
         !ctrl.isAccountLocked) {
       await ctrl.joinCall(
-        callId: callId,
+        callId: submitted.$1,
         conversationId: conversationId,
-        invitationCapability: cap.isEmpty ? null : cap,
+        invitationCapability: submitted.$2.isEmpty ? null : submitted.$2,
       );
     }
   }
 
   Future<void> _openCallMembersDialog(CallSessionView call) async {
     final ctrl = widget.store.controller;
-    final addPeerCtrl = TextEditingController();
     await showDialog<void>(
       context: context,
-      builder: (ctx) => ListenableBuilder(
-        listenable: widget.store,
-        builder: (ctx, _) {
-          final latest = ctrl.activeCall ?? call;
-          return WeChatDialog(
-            key: const Key('call-members-dialog'),
-            title: '通话成员 (${latest.participants.length})',
-            subtitle: '通话安全保护中 · 轮次 #${latest.keyEpoch}',
-            icon: Icons.groups_rounded,
-            iconColor: WeChatColors.brandGreen,
-            maxWidth: 430,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                for (final p in latest.participants)
-                  ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: WeChatAvatar(
-                      label: WeChatFormatters.peerDisplayName(
-                        p,
-                        ctrl.peers,
-                        myExternalId: ctrl.activeAccount?.primaryExternalId,
+      builder: (ctx) => DialogResourceScope<TextEditingController>(
+        create: TextEditingController.new,
+        dispose: (c) => c.dispose(),
+        builder: (ctx, addPeerCtrl) => ListenableBuilder(
+          listenable: widget.store,
+          builder: (ctx, _) {
+            final latest = ctrl.activeCall ?? call;
+            return WeChatDialog(
+              key: const Key('call-members-dialog'),
+              title: '通话成员 (${latest.participants.length})',
+              subtitle: '通话安全保护中 · 轮次 #${latest.keyEpoch}',
+              icon: Icons.groups_rounded,
+              iconColor: WeChatColors.brandGreen,
+              maxWidth: 430,
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final p in latest.participants)
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: WeChatAvatar(
+                        label: WeChatFormatters.peerDisplayName(
+                          p,
+                          ctrl.peers,
+                          myExternalId: ctrl.activeAccount?.primaryExternalId,
+                        ),
+                        seed: p,
+                        size: 34,
                       ),
-                      seed: p,
-                      size: 34,
-                    ),
-                    title: Text(
-                      WeChatFormatters.peerDisplayName(
-                        p,
-                        ctrl.peers,
-                        myExternalId: ctrl.activeAccount?.primaryExternalId,
+                      title: Text(
+                        WeChatFormatters.peerDisplayName(
+                          p,
+                          ctrl.peers,
+                          myExternalId: ctrl.activeAccount?.primaryExternalId,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: p == ctrl.activeAccount?.primaryExternalId
-                        ? const Text(
-                            '我',
-                            style: TextStyle(
-                              color: WeChatColors.textSecondary,
-                              fontSize: 12,
+                      trailing: p == ctrl.activeAccount?.primaryExternalId
+                          ? const Text(
+                              '我',
+                              style: TextStyle(
+                                color: WeChatColors.textSecondary,
+                                fontSize: 12,
+                              ),
+                            )
+                          : IconButton(
+                              tooltip: '移出通话',
+                              icon: const Icon(Icons.person_remove_outlined),
+                              onPressed: ctrl.busy
+                                  ? null
+                                  : () => ctrl.updateActiveCallParticipants(
+                                      removeParticipants: [p],
+                                    ),
                             ),
-                          )
-                        : IconButton(
-                            tooltip: '移出通话',
-                            icon: const Icon(Icons.person_remove_outlined),
-                            onPressed: ctrl.busy
-                                ? null
-                                : () => ctrl.updateActiveCallParticipants(
-                                    removeParticipants: [p],
-                                  ),
+                    ),
+                  const Divider(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          key: const Key('call-add-member-input'),
+                          controller: addPeerCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '邀请好友加入通话（输入微联号）',
+                            isDense: true,
                           ),
-                  ),
-                const Divider(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        key: const Key('call-add-member-input'),
-                        controller: addPeerCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '邀请好友加入通话（输入微联号）',
-                          isDense: true,
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      key: const Key('call-add-member-btn'),
-                      onPressed: ctrl.busy
-                          ? null
-                          : () async {
-                              final v = addPeerCtrl.text.trim();
-                              if (v.isEmpty) return;
-                              addPeerCtrl.clear();
-                              await ctrl.updateActiveCallParticipants(
-                                addParticipants: [v],
-                              );
-                            },
-                      child: const Text('邀请'),
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        key: const Key('call-add-member-btn'),
+                        onPressed: ctrl.busy
+                            ? null
+                            : () async {
+                                final v = addPeerCtrl.text.trim();
+                                if (v.isEmpty) return;
+                                addPeerCtrl.clear();
+                                await ctrl.updateActiveCallParticipants(
+                                  addParticipants: [v],
+                                );
+                              },
+                        child: const Text('邀请'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('关闭'),
                 ),
               ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('关闭'),
-              ),
-            ],
-          );
-        },
+            );
+          },
+        ),
       ),
     );
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    addPeerCtrl.dispose();
   }
 
   Future<void> _openShareCrossPlaneDialog(MessageItem msg) async {
@@ -1147,49 +1165,54 @@ class _ChatsViewState extends State<ChatsView> {
       return;
     }
     final ctrl = widget.store.controller;
-    final addPeerCtrl = TextEditingController();
-    final addPeerFocus = FocusNode();
     var showAdvancedSecurity = false;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => ListenableBuilder(
-          listenable: widget.store,
-          builder: (ctx, _) {
-            final members = ctrl.membersFor(conv.conversationId);
-            return WeChatDialog(
-              title: '群聊信息 (${members.length})',
-              icon: Icons.groups_rounded,
-              iconColor: WeChatColors.blueAccent,
-              maxWidth: 456,
-              content: _buildGroupInfoContent(
-                context: ctx,
-                conv: conv,
-                addPeerCtrl: addPeerCtrl,
-                addPeerFocus: addPeerFocus,
-                showAdvancedSecurity: showAdvancedSecurity,
-                onToggleAdvancedSecurity: () => setModalState(
-                  () => showAdvancedSecurity = !showAdvancedSecurity,
-                ),
-                onAfterLeave: () {
-                  Navigator.pop(ctx);
-                  ctrl.selectConversation(null);
-                },
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('关闭'),
-                ),
-              ],
-            );
-          },
-        ),
+      builder: (ctx) => DialogResourceScope<(TextEditingController, FocusNode)>(
+        create: () => (TextEditingController(), FocusNode()),
+        dispose: (r) {
+          r.$2.dispose();
+          r.$1.dispose();
+        },
+        builder: (ctx, res) {
+          final (addPeerCtrl, addPeerFocus) = res;
+          return StatefulBuilder(
+            builder: (ctx, setModalState) => ListenableBuilder(
+              listenable: widget.store,
+              builder: (ctx, _) {
+                final members = ctrl.membersFor(conv.conversationId);
+                return WeChatDialog(
+                  title: '群聊信息 (${members.length})',
+                  icon: Icons.groups_rounded,
+                  iconColor: WeChatColors.blueAccent,
+                  maxWidth: 456,
+                  content: _buildGroupInfoContent(
+                    context: ctx,
+                    conv: conv,
+                    addPeerCtrl: addPeerCtrl,
+                    addPeerFocus: addPeerFocus,
+                    showAdvancedSecurity: showAdvancedSecurity,
+                    onToggleAdvancedSecurity: () => setModalState(
+                      () => showAdvancedSecurity = !showAdvancedSecurity,
+                    ),
+                    onAfterLeave: () {
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      ctrl.selectConversation(null);
+                    },
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('关闭'),
+                    ),
+                  ],
+                );
+              },
+            ),
+          );
+        },
       ),
     );
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    addPeerFocus.dispose();
-    addPeerCtrl.dispose();
   }
 
   Future<void> _sendText() async {

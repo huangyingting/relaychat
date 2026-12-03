@@ -42,120 +42,132 @@ class _ContactsViewState extends State<ContactsView> {
     if (targetAccountId == null) return;
     var plane = (ctrl.activeAccount?.isNostr ?? false) ? 'nostr' : 'relaymesh';
     var showModeChoice = false;
-    final idCtrl = TextEditingController();
-    final nameCtrl = TextEditingController();
 
-    final ok = await showDialog<bool>(
+    final submitted = await showDialog<(String, String, String)?>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => WeChatDialog(
-          title: '添加朋友',
-          subtitle: '输入微联号或扫码添加通讯录好友',
-          icon: Icons.person_add_alt_1_rounded,
-          iconColor: WeChatColors.brandGreen,
-          maxWidth: 420,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                key: const Key('contact-external-id'),
-                controller: idCtrl,
-                decoration: InputDecoration(
-                  labelText: plane == 'nostr' ? '对方微联号' : '附近好友识别码',
-                  hintText: '粘贴好友发来的微联号或扫码填入',
-                  suffixIcon: IconButton(
-                    tooltip: '扫一扫名片',
-                    icon: const Icon(Icons.qr_code_scanner, size: 20),
-                    onPressed: () async {
-                      final raw = await showQrScannerOrPasteDialog(
-                        context: ctx,
-                        store: widget.store,
-                        title: '扫描好友二维码名片',
-                      );
-                      if (ctx.mounted && raw != null && raw.isNotEmpty) {
-                        idCtrl.text = raw;
-                      }
-                    },
+      builder: (ctx) =>
+          DialogResourceScope<(TextEditingController, TextEditingController)>(
+            create: () => (TextEditingController(), TextEditingController()),
+            dispose: (r) {
+              r.$1.dispose();
+              r.$2.dispose();
+            },
+            builder: (ctx, ctrls) {
+              final (idCtrl, nameCtrl) = ctrls;
+              return StatefulBuilder(
+                builder: (ctx, setModalState) => WeChatDialog(
+                  title: '添加朋友',
+                  subtitle: '输入微联号或扫码添加通讯录好友',
+                  icon: Icons.person_add_alt_1_rounded,
+                  iconColor: WeChatColors.brandGreen,
+                  maxWidth: 420,
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        key: const Key('contact-external-id'),
+                        controller: idCtrl,
+                        decoration: InputDecoration(
+                          labelText: plane == 'nostr' ? '对方微联号' : '附近好友识别码',
+                          hintText: '粘贴好友发来的微联号或扫码填入',
+                          suffixIcon: IconButton(
+                            tooltip: '扫一扫名片',
+                            icon: const Icon(Icons.qr_code_scanner, size: 20),
+                            onPressed: () async {
+                              final raw = await showQrScannerOrPasteDialog(
+                                context: ctx,
+                                store: widget.store,
+                                title: '扫描好友二维码名片',
+                              );
+                              if (ctx.mounted &&
+                                  raw != null &&
+                                  raw.isNotEmpty) {
+                                idCtrl.text = raw;
+                              }
+                            },
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        key: const Key('contact-alias'),
+                        controller: nameCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '设置备注名（选填）',
+                          hintText: '例如：张伟 / 同事小李',
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            foregroundColor: WeChatColors.linkBlue,
+                          ),
+                          onPressed: () => setModalState(
+                            () => showModeChoice = !showModeChoice,
+                          ),
+                          child: Text(showModeChoice ? '收起连接方式' : '切换为无网面对面添加'),
+                        ),
+                      ),
+                      if (showModeChoice) ...[
+                        const SizedBox(height: 4),
+                        WeChatSelectField<String>(
+                          label: '连接方式',
+                          value: plane,
+                          options: const [
+                            WeChatSelectOption(
+                              value: 'nostr',
+                              label: '普通互联网好友',
+                              subtitle: '通过互联网随时收发端到端加密消息',
+                              icon: Icons.public_rounded,
+                              iconColor: WeChatColors.brandGreen,
+                            ),
+                            WeChatSelectOption(
+                              value: 'relaymesh',
+                              label: '附近无网面对面好友',
+                              subtitle: '无网络环境下蓝牙 / 局域网直连',
+                              icon: Icons.wifi_tethering_rounded,
+                              iconColor: WeChatColors.orangeAccent,
+                            ),
+                          ],
+                          onChanged: (v) => setModalState(() => plane = v),
+                        ),
+                      ],
+                    ],
                   ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                key: const Key('contact-alias'),
-                controller: nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: '设置备注名（选填）',
-                  hintText: '例如：张伟 / 同事小李',
-                ),
-              ),
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    foregroundColor: WeChatColors.linkBlue,
-                  ),
-                  onPressed: () =>
-                      setModalState(() => showModeChoice = !showModeChoice),
-                  child: Text(showModeChoice ? '收起连接方式' : '切换为无网面对面添加'),
-                ),
-              ),
-              if (showModeChoice) ...[
-                const SizedBox(height: 4),
-                WeChatSelectField<String>(
-                  label: '连接方式',
-                  value: plane,
-                  options: const [
-                    WeChatSelectOption(
-                      value: 'nostr',
-                      label: '普通互联网好友',
-                      subtitle: '通过互联网随时收发端到端加密消息',
-                      icon: Icons.public_rounded,
-                      iconColor: WeChatColors.brandGreen,
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('取消'),
                     ),
-                    WeChatSelectOption(
-                      value: 'relaymesh',
-                      label: '附近无网面对面好友',
-                      subtitle: '无网络环境下蓝牙 / 局域网直连',
-                      icon: Icons.wifi_tethering_rounded,
-                      iconColor: WeChatColors.orangeAccent,
+                    FilledButton(
+                      key: const Key('contact-save-btn'),
+                      onPressed: () => Navigator.pop(ctx, (
+                        idCtrl.text.trim(),
+                        nameCtrl.text.trim(),
+                        plane,
+                      )),
+                      child: const Text('添加到通讯录'),
                     ),
                   ],
-                  onChanged: (v) => setModalState(() => plane = v),
                 ),
-              ],
-            ],
+              );
+            },
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const Key('contact-save-btn'),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('添加到通讯录'),
-            ),
-          ],
-        ),
-      ),
     );
-    final extId = idCtrl.text.trim();
-    final alias = nameCtrl.text.trim();
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    idCtrl.dispose();
-    nameCtrl.dispose();
 
-    if (ok == true &&
-        extId.isNotEmpty &&
+    if (submitted != null &&
+        submitted.$1.isNotEmpty &&
         mounted &&
-        ctrl.activeAccount?.accountId == targetAccountId) {
+        ctrl.activeAccount?.accountId == targetAccountId &&
+        !ctrl.isAccountLocked) {
       await ctrl.addOrUpdateContact(
-        plane: plane,
-        externalId: extId,
-        name: alias.isEmpty ? null : alias,
+        plane: submitted.$3,
+        externalId: submitted.$1,
+        name: submitted.$2.isEmpty ? null : submitted.$2,
       );
     }
   }
