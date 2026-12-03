@@ -156,11 +156,13 @@ impl EventBus {
                 .collect()
         };
 
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let immediate = collect();
         if !immediate.is_empty() || timeout_ms == 0 {
             return immediate;
         }
-        let notified = self.notify.notified();
         let _ = tokio::time::timeout(Duration::from_millis(timeout_ms.min(30_000)), notified).await;
         collect()
     }

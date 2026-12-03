@@ -62,6 +62,10 @@ jobs:
             fi
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
           fi
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Invalid release version '${VERSION}'. Expected semantic tag like v0.2.0."
+            exit 1
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Resolved RelayChat release version: ${VERSION}"
         env:
@@ -105,6 +109,7 @@ jobs:
       - name: Build Android APK (universal + arm64-v8a) and AAB
         working-directory: apps/relaychat
         env:
+          VERSION: ${{ needs.meta.outputs.version }}
           RELAYCHAT_KEYSTORE_PASSWORD: ${{ secrets.RELAYCHAT_KEYSTORE_PASSWORD }}
           RELAYCHAT_KEY_ALIAS: ${{ secrets.RELAYCHAT_KEY_ALIAS }}
           RELAYCHAT_KEY_PASSWORD: ${{ secrets.RELAYCHAT_KEY_PASSWORD }}
@@ -115,7 +120,6 @@ jobs:
           flutter build appbundle --release
 
           mkdir -p dist
-          VERSION="${{ needs.meta.outputs.version }}"
           cp build/app/outputs/flutter-apk/app-release.apk "dist/relaychat-${VERSION}-android-universal.apk"
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/relaychat-${VERSION}-android-arm64-v8a.apk"
           cp build/app/outputs/bundle/release/app-release.aab "dist/relaychat-${VERSION}-android.aab"
@@ -148,13 +152,14 @@ jobs:
         run: ./scripts/build_mobile_native.sh --linux
       - name: Build and package Linux x64 client
         working-directory: apps/relaychat
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           flutter pub get
           flutter build linux --release
           test -x build/linux/x64/release/bundle/relaychat
           test -f build/linux/x64/release/bundle/lib/librelaychat_nostr.so
 
-          VERSION="${{ needs.meta.outputs.version }}"
           STAGE="relaychat-${VERSION}-linux-x64"
           mkdir -p "dist/${STAGE}"
           cp -a build/linux/x64/release/bundle/. "dist/${STAGE}/"
@@ -188,6 +193,8 @@ jobs:
       - name: Build and package Windows x64 client
         working-directory: apps/relaychat
         shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           flutter pub get
           flutter build windows --release
@@ -195,7 +202,7 @@ jobs:
           if (-not (Test-Path "$releaseDir/relaychat.exe")) { throw "relaychat.exe missing" }
           if (-not (Test-Path "$releaseDir/relaychat_nostr.dll")) { throw "relaychat_nostr.dll missing" }
 
-          $version = "${{ needs.meta.outputs.version }}"
+          $version = $env:VERSION
           $stage = "relaychat-$version-windows-x64"
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
           Copy-Item -Recurse -Force "$releaseDir/*" "dist/$stage/"
@@ -223,6 +230,8 @@ jobs:
         run: ./scripts/build_mobile_native.sh --macos
       - name: Build and package macOS app bundle
         working-directory: apps/relaychat
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           flutter pub get
           flutter build macos --release
@@ -237,7 +246,6 @@ jobs:
           codesign --force --deep --sign - "${APP_BUNDLE}"
           test -f "${APP_BUNDLE}/Contents/Frameworks/librelaychat_nostr.dylib"
 
-          VERSION="${{ needs.meta.outputs.version }}"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "dist/relaychat-${VERSION}-macos-arm64.zip"
       - uses: actions/upload-artifact@v7
@@ -264,6 +272,8 @@ jobs:
         run: ./scripts/build_mobile_native.sh --ios
       - name: Build and package unsigned iOS IPA
         working-directory: apps/relaychat
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           flutter pub get
           (cd ios && pod install --repo-update)
@@ -274,7 +284,6 @@ jobs:
             exit 1
           fi
 
-          VERSION="${{ needs.meta.outputs.version }}"
           mkdir -p dist/Payload
           cp -R build/ios/iphoneos/Runner.app dist/Payload/RelayChat.app
           (cd dist && zip -qry "relaychat-${VERSION}-ios-arm64-unsigned.ipa" Payload)

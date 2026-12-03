@@ -790,11 +790,14 @@ pub async fn verify_nip05_identifier(
     {
         return Err(EngineError::InvalidRequest);
     }
-    let is_loopback = domain_part.starts_with("127.0.0.1")
-        || domain_part.eq_ignore_ascii_case("localhost")
-        || domain_part.starts_with("localhost:")
-        || domain_part.starts_with("[::1]");
-    let scheme = if is_loopback && allow_loopback_http {
+    let lower_domain = domain_part.to_ascii_lowercase();
+    let is_loopback_domain = lower_domain == "localhost"
+        || lower_domain.starts_with("localhost:")
+        || lower_domain == "127.0.0.1"
+        || lower_domain.starts_with("127.0.0.1:")
+        || lower_domain == "[::1]"
+        || lower_domain.starts_with("[::1]:");
+    let scheme = if is_loopback_domain && allow_loopback_http {
         "http"
     } else {
         "https"
@@ -802,9 +805,6 @@ pub async fn verify_nip05_identifier(
     let endpoint = format!("{scheme}://{domain_part}/.well-known/nostr.json?name={lower_local}");
     let parsed_url = Url::parse(&endpoint).map_err(|_| EngineError::InvalidRequest)?;
     if parsed_url.path() != "/.well-known/nostr.json" || !parsed_url.username().is_empty() {
-        return Err(EngineError::InvalidRequest);
-    }
-    if parsed_url.scheme() != "https" && !(allow_loopback_http && is_loopback) {
         return Err(EngineError::InvalidRequest);
     }
     let bare_host = if let Some(host) = parsed_url.host_str() {
@@ -821,6 +821,13 @@ pub async fn verify_nip05_identifier(
     } else {
         return Err(EngineError::InvalidRequest);
     };
+    let is_loopback = bare_host.eq_ignore_ascii_case("localhost")
+        || bare_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if parsed_url.scheme() != "https" && !(allow_loopback_http && is_loopback) {
+        return Err(EngineError::InvalidRequest);
+    }
 
     let port = parsed_url.port_or_known_default().unwrap_or(443);
     let resolved_addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
