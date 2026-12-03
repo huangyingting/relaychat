@@ -540,11 +540,9 @@ class RelayChatStore extends ChangeNotifier {
             (callId.isEmpty || controller.incomingCall!.callId == callId)) {
           unawaited(controller.declineIncomingCall());
         } else {
-          final targetId = callId.isNotEmpty
-              ? callId
-              : controller.activeCall?.callId;
-          if (targetId != null && targetId.isNotEmpty) {
-            unawaited(controller.endCall(targetId));
+          final active = controller.activeCall;
+          if (active != null && (callId.isEmpty || active.callId == callId)) {
+            unawaited(controller.endCall(active.callId));
           }
         }
       case 'mute':
@@ -552,11 +550,9 @@ class RelayChatStore extends ChangeNotifier {
           return;
         }
         final muted = event['muted'] == true;
-        final targetId = callId.isNotEmpty
-            ? callId
-            : controller.activeCall?.callId;
-        if (targetId != null && targetId.isNotEmpty) {
-          unawaited(controller.setCallMuteExplicit(targetId, muted));
+        final active = controller.activeCall;
+        if (active != null && (callId.isEmpty || active.callId == callId)) {
+          unawaited(controller.setCallMuteExplicit(active.callId, muted));
         }
     }
   }

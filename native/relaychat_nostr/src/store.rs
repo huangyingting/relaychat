@@ -699,7 +699,7 @@ impl ClientStore {
         self.locked_accounts
             .lock()
             .map(|set| set.contains(account_id))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     pub fn ensure_unlocked(&self, account_id: &str) -> Result<(), EngineError> {
@@ -1103,9 +1103,10 @@ impl ClientStore {
                 return Err(EngineError::SessionClosed);
             }
         }
-        if let Ok(mut guard) = self.locked_accounts.lock() {
-            guard.insert(account_id.to_owned());
-        }
+        self.locked_accounts
+            .lock()
+            .map_err(|_| EngineError::SessionClosed)?
+            .insert(account_id.to_owned());
         self.get_account(account_id)
     }
 
@@ -1115,9 +1116,10 @@ impl ClientStore {
         pin: Option<&str>,
     ) -> Result<AccountView, EngineError> {
         self.verify_account_pin(account_id, pin)?;
-        if let Ok(mut guard) = self.locked_accounts.lock() {
-            guard.remove(account_id);
-        }
+        self.locked_accounts
+            .lock()
+            .map_err(|_| EngineError::SessionClosed)?
+            .remove(account_id);
         self.bump_session_generation(account_id)
     }
 
