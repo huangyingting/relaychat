@@ -48,6 +48,8 @@ build/
 **/*.jks
 **/android/**/GeneratedPluginRegistrant.java
 **/android/app/.cxx/
+apps/relaychat/android/app/src/main/jniLibs/
+apps/relaychat/dist/
 
 # iOS/XCode related
 **/ios/**/*.mode1v3

@@ -1,7 +1,7 @@
 name: relaychat_ui
 description: Full multi-plane Material 3 Flutter UI (U01-U15) and BLE host bridge for RelayChat.
 publish_to: none
-version: 0.2.0
+version: 0.2.1
 
 environment:
   sdk: ^3.14.0

@@ -214,21 +214,21 @@ packages:
       path: "../../packages/relaychat_core"
       relative: true
     source: path
-    version: "0.2.0"
+    version: "0.2.1"
   relaychat_native:
     dependency: "direct dev"
     description:
       path: "../../packages/relaychat_native"
       relative: true
     source: path
-    version: "0.2.0"
+    version: "0.2.1"
   relaychat_ui:
     dependency: "direct main"
     description:
       path: "../../packages/relaychat_ui"
       relative: true
     source: path
-    version: "0.2.0"
+    version: "0.2.1"
   sky_engine:
     dependency: transitive
     description: flutter

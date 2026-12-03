@@ -1,6 +1,6 @@
 name: relaychat_core
 description: Multi-plane reactive domain models, gateway contracts, and state store for RelayChat.
-version: 0.2.0
+version: 0.2.1
 publish_to: none
 
 environment:

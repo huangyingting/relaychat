@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'RelayChatNostr'
-  s.version          = '0.2.0'
+  s.version          = '0.2.1'
   s.summary          = 'RelayChat Rust sovereign multi-plane native engine'
   s.homepage         = 'https://relaychat.io'
   s.license          = { :type => 'MIT' }
