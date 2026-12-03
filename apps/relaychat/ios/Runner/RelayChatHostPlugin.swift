@@ -38,6 +38,7 @@ final class RelayChatHostPlugin: NSObject,
     private var audioPlayer: AVAudioPlayer?
     private var audioRecorder: AVAudioRecorder?
     private var activeVoiceTempUrl: URL?
+    private var isRecordingVoice: Bool = false
     private var pendingPickResult: FlutterResult?
     private var pendingScanResult: FlutterResult?
     private var isEvaluatingBiometrics: Bool = false
@@ -51,6 +52,13 @@ final class RelayChatHostPlugin: NSObject,
         captureSession = nil
         scannerController?.dismiss(animated: false)
         scannerController = nil
+        let pickCb = pendingPickResult
+        pendingPickResult = nil
+        pickCb?(nil)
+        let scanCb = pendingScanResult
+        pendingScanResult = nil
+        scanCb?(nil)
+        isRecordingVoice = false
         audioRecorder?.stop()
         audioRecorder = nil
         if let tempUrl = activeVoiceTempUrl {
@@ -171,10 +179,11 @@ final class RelayChatHostPlugin: NSObject,
             presenter.present(picker, animated: true)
 
         case "recordVoicePcm":
-            if audioRecorder != nil {
+            if isRecordingVoice || audioRecorder != nil {
                 result(FlutterError(code: "busy", message: "Voice recording already active", details: nil))
                 return
             }
+            isRecordingVoice = true
             let durationMs = min(max((args?["duration_ms"] as? Int) ?? 1800, 300), 60_000)
             let rawRate = (args?["sample_rate_hz"] as? Int) ?? 16000
             let sampleRate = Double(min(max(rawRate, 8_000), 48_000))
@@ -226,64 +235,74 @@ final class RelayChatHostPlugin: NSObject,
 
     private func captureVoicePcm(durationMs: Int, sampleRate: Double, result: @escaping FlutterResult) {
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-            guard granted, let self = self else {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                guard let self = self else {
                     result(FlutterError(code: "mic_denied", message: "Microphone permission denied", details: nil))
+                    return
                 }
-                return
-            }
-            let tempUrl = FileManager.default.temporaryDirectory
-                .appendingPathComponent("relaychat_rec_\(UUID().uuidString).wav")
-            let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatLinearPCM),
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsFloatKey: false,
-            ]
-            do {
-                try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
-                try AVAudioSession.sharedInstance().setActive(true)
-                let recorder = try AVAudioRecorder(url: tempUrl, settings: settings)
-                self.audioRecorder = recorder
-                self.activeVoiceTempUrl = tempUrl
-                guard recorder.record() else {
+                guard granted else {
+                    self.isRecordingVoice = false
+                    result(FlutterError(code: "mic_denied", message: "Microphone permission denied", details: nil))
+                    return
+                }
+                let tempUrl = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("relaychat_rec_\(UUID().uuidString).wav")
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                    AVSampleRateKey: sampleRate,
+                    AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsFloatKey: false,
+                ]
+                do {
+                    try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    let recorder = try AVAudioRecorder(url: tempUrl, settings: settings)
+                    self.audioRecorder = recorder
+                    self.activeVoiceTempUrl = tempUrl
+                    guard recorder.record() else {
+                        self.isRecordingVoice = false
+                        self.audioRecorder = nil
+                        self.activeVoiceTempUrl = nil
+                        Self.secureRemoveFile(at: tempUrl)
+                        result(FlutterError(code: "record_failed", message: "Recorder failed to start", details: nil))
+                        return
+                    }
+                    try? FileManager.default.setAttributes(
+                        [
+                            .posixPermissions: NSNumber(value: Int16(0o600)),
+                            .protectionKey: FileProtectionType.complete,
+                        ],
+                        ofItemAtPath: tempUrl.path
+                    )
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(durationMs)) { [weak self] in
+                        guard let self = self, self.audioRecorder === recorder else {
+                            recorder.stop()
+                            Self.secureRemoveFile(at: tempUrl)
+                            result(FlutterError(code: "record_cancelled", message: "Recording interrupted", details: nil))
+                            return
+                        }
+                        recorder.stop()
+                        self.isRecordingVoice = false
+                        self.audioRecorder = nil
+                        self.activeVoiceTempUrl = nil
+                        defer { Self.secureRemoveFile(at: tempUrl) }
+                        if let wavData = try? Data(contentsOf: tempUrl) {
+                            let rawPcm = Self.extractWavDataChunk(from: wavData)
+                            result([
+                                "pcm_base64": rawPcm.base64EncodedString(),
+                                "duration_ms": durationMs,
+                            ])
+                        } else {
+                            result(FlutterError(code: "record_failed", message: "Empty capture", details: nil))
+                        }
+                    }
+                } catch {
+                    self.isRecordingVoice = false
                     self.audioRecorder = nil
                     self.activeVoiceTempUrl = nil
                     Self.secureRemoveFile(at: tempUrl)
-                    DispatchQueue.main.async {
-                        result(FlutterError(code: "record_failed", message: "Recorder failed to start", details: nil))
-                    }
-                    return
-                }
-                try? FileManager.default.setAttributes(
-                    [
-                        .posixPermissions: NSNumber(value: Int16(0o600)),
-                        .protectionKey: FileProtectionType.complete,
-                    ],
-                    ofItemAtPath: tempUrl.path
-                )
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(durationMs)) {
-                    recorder.stop()
-                    self.audioRecorder = nil
-                    self.activeVoiceTempUrl = nil
-                    defer { Self.secureRemoveFile(at: tempUrl) }
-                    if let wavData = try? Data(contentsOf: tempUrl) {
-                        let rawPcm = Self.extractWavDataChunk(from: wavData)
-                        result([
-                            "pcm_base64": rawPcm.base64EncodedString(),
-                            "duration_ms": durationMs,
-                        ])
-                    } else {
-                        result(FlutterError(code: "record_failed", message: "Empty capture", details: nil))
-                    }
-                }
-            } catch {
-                self.audioRecorder = nil
-                self.activeVoiceTempUrl = nil
-                Self.secureRemoveFile(at: tempUrl)
-                DispatchQueue.main.async {
                     result(FlutterError(code: "record_failed", message: error.localizedDescription, details: nil))
                 }
             }
@@ -570,12 +589,14 @@ final class RelayChatHostPlugin: NSObject,
             update.localizedCallerName = "RelayChat (\(safeCaller.prefix(12))…)"
             update.hasVideo = hasVideo
             callProvider.reportNewIncomingCall(with: uuid, update: update) { [weak self] err in
-                if err != nil, self?.activeCallUUID == uuid {
-                    self?.activeCallUUID = nil
-                    self?.activeCallId = nil
-                    self?.callIdByUUID.removeValue(forKey: uuid)
+                DispatchQueue.main.async {
+                    if err != nil, self?.activeCallUUID == uuid {
+                        self?.activeCallUUID = nil
+                        self?.activeCallId = nil
+                        self?.callIdByUUID.removeValue(forKey: uuid)
+                    }
+                    result(err == nil)
                 }
-                result(err == nil)
             }
 
         case "dismissIncomingCall":

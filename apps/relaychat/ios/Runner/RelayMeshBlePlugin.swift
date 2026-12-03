@@ -67,7 +67,7 @@ final class RelayMeshBlePlugin: NSObject,
             let mode = (args?["mode"] as? String) ?? "foreground"
             result(applyMode(mode))
         case "stopMesh":
-            stopRadio()
+            stopAll()
             result("off")
         case "getStatus":
             let connectedCount = discoveredPeripherals.values.filter { $0.state == .connected }.count

@@ -173,8 +173,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
             }
             "stopAudio" -> {
-                mediaPlayer?.stop()
-                mediaPlayer?.release()
+                runCatching { mediaPlayer?.stop() }
+                runCatching { mediaPlayer?.release() }
                 mediaPlayer = null
                 result.success(true)
             }
@@ -211,7 +211,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     }
                     return@execute
                 }
-                val totalBytes = (sampleRate * 2 * durationMs) / 1000
+                val totalBytes = ((sampleRate.toLong() * 2L * durationMs.toLong()) / 1000L).toInt()
                 val out = ByteArrayOutputStream(totalBytes)
                 val chunk = ByteArray(minBuf)
                 var rawPcm: ByteArray? = null
