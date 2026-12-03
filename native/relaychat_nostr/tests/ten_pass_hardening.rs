@@ -114,7 +114,9 @@ async fn start_mock_blossom() -> String {
                 match method {
                     "HEAD" => {
                         let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
                             .await;
                     }
                     "PUT" => {
@@ -127,7 +129,7 @@ async fn start_mock_blossom() -> String {
                         })
                         .to_string();
                         let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             resp_json.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
@@ -137,25 +139,28 @@ async fn start_mock_blossom() -> String {
                         let maybe = store.lock().unwrap().get(path).cloned();
                         if let Some(data) = maybe {
                             let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 data.len()
                             );
                             let _ = stream.write_all(hdr.as_bytes()).await;
                             let _ = stream.write_all(&data).await;
                         } else {
                             let _ = stream
-                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
                         }
                     }
                     "DELETE" => {
                         store.lock().unwrap().remove(path);
                         let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
                             .await;
                     }
                     _ => {}
                 }
+                let _ = stream.shutdown().await;
             });
         }
     });

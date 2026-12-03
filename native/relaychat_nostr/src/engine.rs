@@ -5402,7 +5402,12 @@ impl RelayChatEngine {
             .relays
             .iter()
             .chain(endpoints.dm_relays.iter())
-            .any(|r| r.contains("127.0.0.1") || r.contains("localhost") || r.contains("[::1]"));
+            .any(|r| {
+                ::url::Url::parse(r.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(crate::calls::is_loopback_http_host))
+                    .unwrap_or(false)
+            });
 
         let mut discovered = Vec::new();
         if let Ok(events) = client

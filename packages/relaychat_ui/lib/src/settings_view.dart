@@ -88,6 +88,13 @@ class _SettingsViewState extends State<SettingsView> {
     final acctId = acct?.accountId;
     if (_loadedForAccountId == acctId) return;
     _loadedForAccountId = acctId;
+    _userStatus = null;
+    _desktopSection = 'overview';
+    _showProfileEdit = false;
+    _showSecuritySection = false;
+    _showDevicesSection = false;
+    _showBackupSection = false;
+    _showAdvancedNetwork = false;
     final ep = ctrl.endpoints;
     _relaysCtrl.text = ep.relays.join(', ');
     _dmRelaysCtrl.text = ep.dmRelays.join(', ');

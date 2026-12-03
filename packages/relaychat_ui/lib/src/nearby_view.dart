@@ -52,6 +52,9 @@ class _NearbyViewState extends State<NearbyView> {
     if (_loadedAccountId != acctId) {
       _loadedAccountId = acctId;
       _verifyQrInputCtrl.clear();
+      _peerUdpCtrl.clear();
+      _showQrPanel = false;
+      _showAdvancedMesh = false;
     }
     final mesh = ctrl.mesh;
     final meshPeers = ctrl.peers

@@ -438,9 +438,10 @@ pub async fn encrypt_and_upload_attachment(
                         continue;
                     }
                 };
-            let allow_loopback_http = origin.contains("127.0.0.1")
-                || origin.contains("localhost")
-                || origin.contains("[::1]");
+            let allow_loopback_http = Url::parse(&origin)
+                .ok()
+                .and_then(|u| u.host_str().map(crate::calls::is_loopback_http_host))
+                .unwrap_or(false);
             let auth = match build_bud11_authorization_for_signer(
                 signer,
                 &origin,
