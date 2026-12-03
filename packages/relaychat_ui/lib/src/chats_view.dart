@@ -25,6 +25,7 @@ class _ChatsViewState extends State<ChatsView> {
   final _composerCtrl = TextEditingController();
   final _groupAddPeerCtrl = TextEditingController();
   final _groupAddPeerFocus = FocusNode();
+  String? _lastAccountId;
   String? _lastSelectedConversationId;
   String? _composerEditingMessageBody;
   bool _showEmojiPanel = false;
@@ -62,6 +63,7 @@ class _ChatsViewState extends State<ChatsView> {
   @override
   void initState() {
     super.initState();
+    _lastAccountId = widget.store.controller.activeAccount?.accountId;
     _lastSelectedConversationId =
         widget.store.controller.selectedConversationId;
     _composerCtrl.addListener(_onComposerChanged);
@@ -73,6 +75,7 @@ class _ChatsViewState extends State<ChatsView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.store != widget.store) {
       oldWidget.store.removeListener(_onStoreChanged);
+      _lastAccountId = widget.store.controller.activeAccount?.accountId;
       _lastSelectedConversationId =
           widget.store.controller.selectedConversationId;
       widget.store.addListener(_onStoreChanged);
@@ -80,7 +83,21 @@ class _ChatsViewState extends State<ChatsView> {
   }
 
   void _onStoreChanged() {
+    final activeAcctId = widget.store.controller.activeAccount?.accountId;
     final selectedId = widget.store.controller.selectedConversationId;
+    if (activeAcctId != _lastAccountId) {
+      _lastAccountId = activeAcctId;
+      _lastSelectedConversationId = selectedId;
+      _composerEditingMessageBody = null;
+      _showEmojiPanel = false;
+      _showPlusPanel = false;
+      _showGroupDrawer = false;
+      _showGroupAdvancedSecurity = false;
+      _searchCtrl.clear();
+      _composerCtrl.clear();
+      _groupAddPeerCtrl.clear();
+      return;
+    }
     if (selectedId != _lastSelectedConversationId) {
       final shouldClearEdit =
           _composerEditingMessageBody != null &&

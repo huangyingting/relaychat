@@ -949,3 +949,78 @@ async fn pass4_and_pass5_bitchat_lz4_fragment_courier_flush_and_offline_mesh_cal
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass15_cross_account_call_join_cannot_steal_stored_capability() {
+    let dir = temp_test_dir("p15_call_iso");
+    let eng = ffi_ok(json!({"command": "engine_open", "data_dir": dir.to_string_lossy()}))
+        .await["engine_handle"]
+        .as_u64()
+        .unwrap();
+
+    let alice = ffi_ok(json!({
+        "command": "accounts_create_local",
+        "engine_handle": eng,
+        "display_name": "Alice",
+    }))
+    .await;
+    let aid = alice["account_id"].as_str().unwrap().to_owned();
+
+    let mallory = ffi_ok(json!({
+        "command": "accounts_create_local",
+        "engine_handle": eng,
+        "display_name": "Mallory",
+    }))
+    .await;
+    let mid = mallory["account_id"].as_str().unwrap().to_owned();
+
+    let a_dm = ffi_ok(json!({
+        "command": "conversations_create",
+        "engine_handle": eng,
+        "account_id": aid,
+        "plane": "relaymesh",
+        "crypto_suite": "noise",
+        "kind": "direct",
+        "title": "Peer",
+        "invitees": ["a".repeat(64)],
+    }))
+    .await;
+    let a_cid = a_dm["conversation_id"].as_str().unwrap().to_owned();
+
+    let call = ffi_ok(json!({
+        "command": "calls_start",
+        "engine_handle": eng,
+        "account_id": aid,
+        "conversation_id": a_cid,
+        "video": false,
+    }))
+    .await;
+    let call_id = call["call_id"].as_str().unwrap().to_owned();
+
+    let m_dm = ffi_ok(json!({
+        "command": "conversations_create",
+        "engine_handle": eng,
+        "account_id": mid,
+        "plane": "relaymesh",
+        "crypto_suite": "noise",
+        "kind": "direct",
+        "title": "Peer",
+        "invitees": ["b".repeat(64)],
+    }))
+    .await;
+    let m_cid = m_dm["conversation_id"].as_str().unwrap().to_owned();
+
+    // Mallory on the same engine must be rejected before touching Alice's call or capability.
+    let err = ffi_err(json!({
+        "command": "calls_join",
+        "engine_handle": eng,
+        "account_id": mid,
+        "call_id": call_id,
+        "conversation_id": m_cid,
+    }))
+    .await;
+    assert_eq!(err, "invalid_request");
+
+    let _ = ffi_ok(json!({"command": "engine_close", "engine_handle": eng})).await;
+    let _ = fs::remove_dir_all(&dir);
+}

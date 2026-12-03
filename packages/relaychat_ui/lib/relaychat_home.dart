@@ -91,35 +91,35 @@ class _RelayChatHomeState extends State<RelayChatHome> {
   }
 
   Future<void> _newChat() async {
-    final controller = TextEditingController();
     final peer = await showDialog<String>(
       context: context,
-      builder: (context) => WeChatDialog(
-        title: '发起私聊',
-        icon: Icons.chat_bubble_outline_rounded,
-        iconColor: WeChatColors.brandGreen,
-        maxWidth: 400,
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: 'npub or public key'),
-          onSubmitted: (value) => Navigator.pop(context, value),
+      builder: (context) => DialogResourceScope<TextEditingController>(
+        create: TextEditingController.new,
+        dispose: (c) => c.dispose(),
+        builder: (context, controller) => WeChatDialog(
+          title: '发起私聊',
+          icon: Icons.chat_bubble_outline_rounded,
+          iconColor: WeChatColors.brandGreen,
+          maxWidth: 400,
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: 'npub or public key'),
+            onSubmitted: (value) => Navigator.pop(context, value),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, controller.text),
+              child: const Text('Open'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text),
-            child: const Text('Open'),
-          ),
-        ],
       ),
     );
-    // Let the dialog's reverse transition finish before disposing its field.
-    await Future<void>.delayed(const Duration(milliseconds: 300));
-    controller.dispose();
     if (mounted && peer != null && peer.trim().isNotEmpty) _open(peer.trim());
   }
 

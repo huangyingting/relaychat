@@ -4278,7 +4278,9 @@ impl RelayChatEngine {
                     self.broadcast_mesh_udp(account_id, &pkt).await;
                 }
                 drop(tx_guard);
-                if let Ok(plain) = self.calls.decrypt_media_frame(&call_id, &cipher_b64) {
+                if self.calls.call_belongs_to_account(&call_id, account_id)
+                    && let Ok(plain) = self.calls.decrypt_media_frame(&call_id, &cipher_b64)
+                {
                     let plain_z = zeroize::Zeroizing::new(plain);
                     self.events.emit(
                         account_id,

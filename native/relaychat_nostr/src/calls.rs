@@ -544,10 +544,19 @@ impl CallSubsystem {
         let mut join_token = None;
         let mut revision = 1u64;
         let mut key_epoch = 1u64;
-        let stored_cap = self.calls.lock().ok().and_then(|g| {
-            g.get(call_id)
-                .and_then(|s| s.view.invitation_capability.clone())
-        });
+        let stored_cap = {
+            let guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+            if let Some(existing) = guard.get(call_id) {
+                if let Some(ref existing_aid) = existing.account_id
+                    && existing_aid != account_id
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
+                existing.view.invitation_capability.clone()
+            } else {
+                None
+            }
+        };
         let resolved_capability = invitation_capability
             .map(str::trim)
             .filter(|s| !s.is_empty())

@@ -26,6 +26,7 @@ class _ContactsViewState extends State<ContactsView> {
   bool _showLookupBar = false;
   String? _selectedPeerId;
   String? _letterFilter;
+  String? _lastAccountId;
   final _nip05Ctrl = TextEditingController();
   final _searchCtrl = TextEditingController();
 
@@ -467,6 +468,16 @@ class _ContactsViewState extends State<ContactsView> {
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.store.controller;
+    final activeAcctId = ctrl.activeAccount?.accountId;
+    if (activeAcctId != _lastAccountId) {
+      _lastAccountId = activeAcctId;
+      _planeFilter = 'all';
+      _showLookupBar = false;
+      _selectedPeerId = null;
+      _letterFilter = null;
+      _nip05Ctrl.clear();
+      _searchCtrl.clear();
+    }
     final basePeers = switch (_planeFilter) {
       'all' => ctrl.peers,
       'blocked' => ctrl.blockedPeers,
