@@ -143,7 +143,8 @@ pub async fn aux_refresh_session(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
-    let resp = http_client_for(&base)?
+    let resp = http_client_for(&base)
+        .await?
         .post(format!("{base}/v1/sessions/refresh"))
         .header("Idempotency-Key", Uuid::new_v4().to_string())
         .json(&json!({ "refresh_token": refresh_token.as_str() }))
@@ -204,7 +205,8 @@ pub async fn aux_revoke_current_session(
         let _ = store.put_setting(account_id, "aux.session", "");
         return Ok(());
     };
-    let resp = http_client_for(&base)?
+    let resp = http_client_for(&base)
+        .await?
         .delete(format!("{base}/v1/sessions/current"))
         .bearer_auth(token.as_str())
         .send()
@@ -219,7 +221,7 @@ pub async fn aux_revoke_current_session(
 
 pub async fn aux_list_devices(store: &ClientStore, account_id: &str) -> Result<Value, EngineError> {
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut token, _) = bearer_access_token(store, account_id).await?;
     let mut resp = client
         .get(format!("{base}/v1/devices"))
@@ -257,7 +259,7 @@ pub async fn aux_rename_device(
         return Err(EngineError::InvalidRequest);
     }
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut token, _) = bearer_access_token(store, account_id).await?;
     let url = format!("{base}/v1/devices/{}", device_id.trim());
     let body = json!({ "label": label.trim() });
@@ -298,7 +300,7 @@ pub async fn aux_revoke_device(
         return Err(EngineError::InvalidRequest);
     }
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut token, _) = bearer_access_token(store, account_id).await?;
     let url = format!("{base}/v1/devices/{}", device_id.trim());
     let mut resp = client
@@ -348,7 +350,7 @@ pub async fn aux_upsert_push_registration(
         _ => return Err(EngineError::InvalidRequest),
     };
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut bearer, mut current_dev_id) = bearer_access_token(store, account_id).await?;
     let mut target_dev = device_id
         .map(str::trim)
@@ -399,7 +401,7 @@ pub async fn aux_delete_push_registration(
     device_id: Option<&str>,
 ) -> Result<(), EngineError> {
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut bearer, mut current_dev_id) = bearer_access_token(store, account_id).await?;
     let mut target_dev = device_id
         .map(str::trim)
@@ -440,7 +442,7 @@ pub async fn aux_get_preferences(
     account_id: &str,
 ) -> Result<Value, EngineError> {
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut bearer, _) = bearer_access_token(store, account_id).await?;
     let mut resp = client
         .get(format!("{base}/v1/preferences"))
@@ -507,7 +509,7 @@ pub async fn aux_put_preferences(
         return Err(EngineError::PayloadTooLarge);
     }
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut bearer, _) = bearer_access_token(store, account_id).await?;
     // Persist local AEAD-encrypted extended preference keys only AFTER server CAS succeeds!
     let secrets = store.load_account_secrets(account_id)?;
@@ -649,7 +651,7 @@ pub async fn aux_submit_diagnostics(
     let counters_src = metrics.get("counters").unwrap_or(metrics);
     let u64_field = |name: &str| counters_src.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
     let base = service_base(store, account_id)?;
-    let client = http_client_for(&base)?;
+    let client = http_client_for(&base).await?;
     let (mut bearer, _) = bearer_access_token(store, account_id).await?;
     let idem = Uuid::new_v4().to_string();
     let body = json!({
@@ -723,7 +725,8 @@ pub async fn aux_trigger_wake_push(
     }))
     .map_err(|_| EngineError::CryptoFailure)?;
     let auth = build_nip98_authorization_for_signer(&signer, &url, "POST", &body).await?;
-    let resp = http_client_for(&base)?
+    let resp = http_client_for(&base)
+        .await?
         .post(&url)
         .header("Authorization", auth)
         .header("Content-Type", "application/json")

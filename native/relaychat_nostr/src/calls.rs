@@ -100,7 +100,7 @@ pub(crate) fn is_loopback_http_host(host: &str) -> bool {
     h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
 }
 
-pub(crate) fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError> {
+pub(crate) async fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError> {
     let trimmed = base.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
         return Err(EngineError::InvalidRelay);
@@ -110,15 +110,9 @@ pub(crate) fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError
         return Err(EngineError::InvalidRelay);
     }
     let host = parsed.host_str().ok_or(EngineError::InvalidRelay)?;
-    let ip_host = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_ascii_lowercase();
+    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+    let ip_host = clean_host.to_ascii_lowercase();
     if ip_host.ends_with(".local") || ip_host.ends_with(".internal") {
-        return Err(EngineError::InvalidRelay);
-    }
-    if let Ok(ip) = ip_host.parse::<std::net::IpAddr>()
-        && crate::nostr_ext::is_ssrf_blocked_ip(ip, true)
-    {
         return Err(EngineError::InvalidRelay);
     }
     let is_loopback = is_loopback_http_host(host);
@@ -127,12 +121,44 @@ pub(crate) fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError
         "http" if is_loopback => {}
         _ => return Err(EngineError::InvalidRelay),
     }
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+
+    let mut safe_addrs: Vec<std::net::SocketAddr> = Vec::new();
+    let is_ip_literal = clean_host.parse::<std::net::IpAddr>().is_ok();
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if crate::nostr_ext::is_ssrf_blocked_ip(ip, is_loopback) {
+            return Err(EngineError::InvalidRelay);
+        }
+        safe_addrs.push(std::net::SocketAddr::new(ip, port));
+    } else {
+        let addrs = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::net::lookup_host((clean_host, port)),
+        )
+        .await
+        .map_err(|_| EngineError::RelayRejected)?
+        .map_err(|_| EngineError::RelayRejected)?;
+        for sock in addrs {
+            if crate::nostr_ext::is_ssrf_blocked_ip(sock.ip(), is_loopback) {
+                return Err(EngineError::InvalidRelay);
+            }
+            safe_addrs.push(sock);
+        }
+        if safe_addrs.is_empty() {
+            return Err(EngineError::RelayRejected);
+        }
+    }
+
     let mut b = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20));
     if is_loopback {
         b = b.no_proxy();
+    }
+    if !is_ip_literal {
+        b = b.resolve_to_addrs(clean_host, &safe_addrs);
     }
     b.build().map_err(|_| EngineError::RelayRejected)
 }
@@ -405,7 +431,7 @@ impl CallSubsystem {
             let create_auth =
                 build_nip98_authorization_for_signer(&signer, &create_url, "POST", &create_body)
                     .await?;
-            let http = http_client_for(base)?;
+            let http = http_client_for(base).await?;
             let create_resp = http
                 .post(&create_url)
                 .header("Authorization", create_auth)
@@ -536,7 +562,7 @@ impl CallSubsystem {
                 .as_deref()
                 .ok_or(EngineError::InvalidRequest)?;
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = http_client_for(base)?;
+            let http = http_client_for(base).await?;
 
             // Fetch current call state/revision first.
             let get_url = format!("{base}/v1/calls/{call_id}");
@@ -805,7 +831,7 @@ impl CallSubsystem {
             && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = http_client_for(base)?;
+            let http = http_client_for(base).await?;
             if end_for_all {
                 let url = format!("{base}/v1/calls/{call_id}");
                 let auth =
@@ -1294,7 +1320,7 @@ impl CallSubsystem {
             && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = http_client_for(base)?;
+            let http = http_client_for(base).await?;
 
             // Fetch current call state (`invitees`, `revision`) first.
             let get_url = format!("{base}/v1/calls/{call_id}");
@@ -1437,7 +1463,7 @@ pub async fn register_device_with_auxiliary(
     let nostr_pk_hex = signer.public_key().to_hex();
     let device_pub_b64 = store.device_public_b64(account_id)?;
     let device_sk = secrets.device_ed25519_secret()?;
-    let http = http_client_for(base)?;
+    let http = http_client_for(base).await?;
 
     // Step 1: Anonymous rate-limited challenge (`POST /v1/sessions/challenges`)
     let challenge_url = format!("{base}/v1/sessions/challenges");
@@ -1536,7 +1562,7 @@ pub async fn fetch_bootstrap_relays(service_url: &str) -> Result<serde_json::Val
     if base.is_empty() {
         return Err(EngineError::InvalidRelay);
     }
-    let http = http_client_for(base)?;
+    let http = http_client_for(base).await?;
     let primary = http
         .get(format!("{base}/v1/relays/bootstrap"))
         .send()

@@ -687,7 +687,9 @@ impl MeshSubsystem {
             slot.accumulated_bytes = next_acc;
             slot.chunks.insert(idx, chunk.to_vec());
             if slot.chunks.len() == usize::from(total) {
-                let completed = guard.reassembly.remove(&(source_tag, stream_id)).unwrap();
+                let Some(completed) = guard.reassembly.remove(&(source_tag, stream_id)) else {
+                    return Err(EngineError::InvalidRequest);
+                };
                 let mut joined = Vec::new();
                 for i in 0..total {
                     if let Some(part) = completed.chunks.get(&i) {
@@ -3434,7 +3436,9 @@ impl MeshSubsystem {
                 slot.accumulated_bytes = next_acc;
                 slot.chunks.insert(frag.index, frag.chunk);
                 if slot.chunks.len() == usize::from(frag.total) {
-                    let done = guard.bitchat_fragments.remove(&frag_key).unwrap();
+                    let Some(done) = guard.bitchat_fragments.remove(&frag_key) else {
+                        return Err(EngineError::InvalidRequest);
+                    };
                     let mut joined = Vec::new();
                     for idx in 0..frag.total {
                         let part = done.chunks.get(&idx).ok_or(EngineError::InvalidRequest)?;

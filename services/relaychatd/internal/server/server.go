@@ -873,8 +873,11 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	_, _ = tx.Exec(`INSERT INTO service_auth_replays(event_id, public_key, operation, applied_at, expires_at) VALUES (?, ?, 'establishSession', ?, ?)`,
-		ev.ID, ev.PubKey, formatSQLTime(now), formatSQLTime(now.Add(5*time.Minute)))
+	if _, err := tx.Exec(`INSERT INTO service_auth_replays(event_id, public_key, operation, applied_at, expires_at) VALUES (?, ?, 'establishSession', ?, ?)`,
+		ev.ID, ev.PubKey, formatSQLTime(now), formatSQLTime(now.Add(5*time.Minute))); err != nil {
+		writeError(w, http.StatusConflict, "replay_detected", "NIP-98 proof already used", false)
+		return
+	}
 
 	userID := uuid.NewString()
 	var userDisabled sql.NullString
@@ -1076,8 +1079,16 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	newSessID := uuid.NewString()
-	accessToken, accessDigest, _ := nostrauth.RandomTokenBase64URL(32)
-	newRefresh, newRefreshDigest, _ := nostrauth.RandomTokenBase64URL(32)
+	accessToken, accessDigest, err := nostrauth.RandomTokenBase64URL(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "token gen failed", true)
+		return
+	}
+	newRefresh, newRefreshDigest, err := nostrauth.RandomTokenBase64URL(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "token gen failed", true)
+		return
+	}
 	accessExp := now.Add(AccessTokenTTL)
 	if accessExp.After(famExp) {
 		accessExp = famExp
@@ -2420,7 +2431,11 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 		s.dispatchWakePushForPubKeys(newlyInvited, "call")
 	}
 
-	respObj, _, _, _, _, _ := s.loadCallResponse(callID)
+	respObj, _, _, _, _, err := s.loadCallResponse(callID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "load call failed", true)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("ETag", fmt.Sprintf(`"%d"`, newRev))
 	writeJSON(w, http.StatusOK, respObj)
