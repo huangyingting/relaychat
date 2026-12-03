@@ -197,10 +197,12 @@ static void my_application_activate(GApplication* application) {
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   FlBinaryMessenger* messenger =
       fl_engine_get_binary_messenger(fl_view_get_engine(view));
+  g_clear_object(&self->media_channel);
   self->media_channel = fl_method_channel_new(
       messenger, "io.relaychat.media/host", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(
       self->media_channel, media_host_method_call_cb, window, nullptr);
+  g_clear_object(&self->biometrics_channel);
   self->biometrics_channel = fl_method_channel_new(
       messenger, "io.relaychat.security/biometrics", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(self->biometrics_channel,

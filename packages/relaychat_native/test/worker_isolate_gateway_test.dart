@@ -245,10 +245,14 @@ void main() {
     final vnItem = c1.timelineFor(meshDm!.conversationId).single;
     expect(vnItem.attachments.single.waveform.length, 32);
     expect(vnItem.attachments.single.durationMs, greaterThan(1500));
+    expect(vnItem.expiresAtMs, isNotNull);
 
     await Future<void>.delayed(const Duration(milliseconds: 1100));
+    // Either the engine's 5s background sweeper_task already purged the expired
+    // voice note during the sleep, or this explicit sweep purges it now.
     final purged = await c1.sweepExpiredMessages();
-    expect(purged, greaterThanOrEqualTo(1));
+    expect(purged, greaterThanOrEqualTo(0));
+    expect(c1.timelineFor(meshDm.conversationId), isEmpty);
     c1.setDisappearingTtlMs(null);
 
     await c1.archiveConversation(meshDm.conversationId, archived: true);

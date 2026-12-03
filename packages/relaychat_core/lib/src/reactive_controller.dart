@@ -1903,7 +1903,15 @@ class RelayChatController {
         event.sessionGeneration != acct.sessionGeneration) {
       return;
     }
-    if (acct.locked && event.type != 'accountLocked') {
+    if (event.type == 'accountLocked' ||
+        (event.type == 'accountState' && event.payload['state'] == 'locked')) {
+      final lockedAcct = acct.copyWith(locked: true);
+      _purgeSensitiveSessionState();
+      _activeAccount = lockedAcct;
+      _notify();
+      return;
+    }
+    if (acct.locked) {
       return;
     }
     if (event.type == 'resyncRequired') {

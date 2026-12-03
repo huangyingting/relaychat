@@ -909,6 +909,30 @@ void main() {
     await ctrl.logoutCurrentAccount(eraseLocalData: true);
     expect(ctrl.accounts.any((a) => a.accountId == acct1Id), isFalse);
 
+    // External accountState(locked) bridge event immediately locks account & purges RAM
+    await ctrl.createNostrAccount(displayName: 'Acct3LockEvent');
+    final conv3 = await ctrl.createConversation(
+      plane: 'nostr',
+      cryptoSuite: 'nip17',
+      kind: 'direct',
+      title: 'Peer3',
+      invitees: ['d' * 64],
+    );
+    await ctrl.sendComposerText('Sensitive draft before lock event');
+    expect(ctrl.timelineFor(conv3!.conversationId), isNotEmpty);
+
+    gw.emitTestEvent(BridgeEvent(
+      accountId: ctrl.activeAccount!.accountId,
+      sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+      sequence: 904,
+      type: 'accountState',
+      payload: const {'state': 'locked'},
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.activeAccount?.locked, isTrue);
+    expect(ctrl.timelineFor(conv3.conversationId), isEmpty);
+    expect(ctrl.allConversations, isEmpty);
+
     await ctrl.dispose();
     await gw.close();
   });

@@ -20,7 +20,7 @@ String get nativeTestLibrary {
   final dbg = File('$repositoryRoot/native/relaychat_nostr/target/debug/$ext');
   if (rel.existsSync() && dbg.existsSync()) {
     final diff = rel.lastModifiedSync().difference(dbg.lastModifiedSync());
-    if (diff.inSeconds >= -30) return rel.path;
+    return diff.inSeconds >= -30 ? rel.path : dbg.path;
   }
   if (rel.existsSync()) return rel.path;
   return dbg.path;
