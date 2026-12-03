@@ -1030,7 +1030,7 @@ impl MeshSubsystem {
         let sig = BASE64_STD
             .decode(&proof.signature_b64)
             .map_err(|_| EngineError::InvalidRequest)?;
-        if noise_pub.len() != 32 || sign_pub.len() != 32 {
+        if noise_pub.len() != 32 || sign_pub.len() != 32 || noise_pub.iter().all(|&b| b == 0) {
             return Err(EngineError::InvalidRequest);
         }
         if sha256_hex(&noise_pub) != proof.mesh_fingerprint {
@@ -1712,13 +1712,12 @@ impl MeshSubsystem {
                 && let Some(ref peer) = peer_record
                 && let Some(peer_noise_pub) = parse_peer_noise_pub(&peer.external_id)
             {
-                let sealed = seal_courier_box(
-                    &noise_sk,
-                    &peer_noise_pub,
-                    peer_fingerprint,
-                    &serde_json::to_vec(&(mut_id.clone(), cleartext))
+                let courier_plain = Zeroizing::new(
+                    serde_json::to_vec(&(mut_id.clone(), cleartext))
                         .map_err(|_| EngineError::CryptoFailure)?,
-                )?;
+                );
+                let sealed =
+                    seal_courier_box(&noise_sk, &peer_noise_pub, peer_fingerprint, &courier_plain)?;
                 let courier_env = MeshWireEnvelope {
                     magic: "RCM1".into(),
                     version: 1,
@@ -2247,7 +2246,10 @@ impl MeshSubsystem {
         let sender_noise_pub = BASE64_STD
             .decode(&env.sender_noise_pub_b64)
             .map_err(|_| EngineError::InvalidRequest)?;
-        if sender_noise_pub.len() != 32 || sha256_hex(&sender_noise_pub) != env.sender_fingerprint {
+        if sender_noise_pub.len() != 32
+            || sender_noise_pub.iter().all(|&b| b == 0)
+            || sha256_hex(&sender_noise_pub) != env.sender_fingerprint
+        {
             return Err(EngineError::CryptoFailure);
         }
         let sender_sign_pub = BASE64_STD
@@ -2605,6 +2607,9 @@ impl MeshSubsystem {
                 let msg2 = BASE64_STD
                     .decode(&env.payload_b64)
                     .map_err(|_| EngineError::InvalidRequest)?;
+                if !(96..=256).contains(&msg2.len()) {
+                    return Err(EngineError::InvalidRequest);
+                }
                 let session_key = (account_id.to_owned(), env.sender_fingerprint.clone());
                 let mut outbound = Vec::new();
                 let queued: Vec<(String, MeshApplicationCleartext)>;
@@ -2648,13 +2653,19 @@ impl MeshSubsystem {
                     &env.envelope_id,
                     600_000,
                 );
-                let _ = store.upsert_mesh_peer_checked(
+                let (_, identity_changed) = store.upsert_mesh_peer_checked(
                     account_id,
                     "relaymesh",
                     &peer_ext,
                     &env.sender_fingerprint,
                     env.sender_name.as_deref(),
                 )?;
+                if identity_changed {
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.sessions.remove(&session_key);
+                    }
+                    return Err(EngineError::IdentityChanged);
+                }
                 let hs3_env = MeshWireEnvelope {
                     magic: "RCM1".into(),
                     version: 1,
@@ -2682,8 +2693,10 @@ impl MeshSubsystem {
                         if let Some(PeerNoiseState::Transport { tp, msg_count }) =
                             guard.sessions.get_mut(&session_key)
                         {
-                            let plain = serde_json::to_vec(&(mid.clone(), clear))
-                                .map_err(|_| EngineError::CryptoFailure)?;
+                            let plain = Zeroizing::new(
+                                serde_json::to_vec(&(mid.clone(), clear))
+                                    .map_err(|_| EngineError::CryptoFailure)?,
+                            );
                             let mut buf = vec![0u8; plain.len() + 64];
                             let n = tp
                                 .write_message(&plain, &mut buf)
@@ -2723,9 +2736,16 @@ impl MeshSubsystem {
                 })
             }
             "noise_xx_3" => {
+                if store.is_peer_identity_changed(account_id, "relaymesh", &env.sender_fingerprint)
+                {
+                    return Err(EngineError::IdentityChanged);
+                }
                 let msg3 = BASE64_STD
                     .decode(&env.payload_b64)
                     .map_err(|_| EngineError::InvalidRequest)?;
+                if !(64..=256).contains(&msg3.len()) {
+                    return Err(EngineError::InvalidRequest);
+                }
                 let session_key = (account_id.to_owned(), env.sender_fingerprint.clone());
                 let mut outbound = Vec::new();
                 let queued: Vec<(String, MeshApplicationCleartext)>;
@@ -2770,13 +2790,19 @@ impl MeshSubsystem {
                     &env.envelope_id,
                     600_000,
                 );
-                let _ = store.upsert_mesh_peer_checked(
+                let (_, identity_changed) = store.upsert_mesh_peer_checked(
                     account_id,
                     "relaymesh",
                     &peer_ext,
                     &env.sender_fingerprint,
                     env.sender_name.as_deref(),
                 )?;
+                if identity_changed {
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.sessions.remove(&session_key);
+                    }
+                    return Err(EngineError::IdentityChanged);
+                }
                 for (mid, clear) in queued {
                     let cipher = {
                         let mut guard =
@@ -2784,8 +2810,10 @@ impl MeshSubsystem {
                         if let Some(PeerNoiseState::Transport { tp, msg_count }) =
                             guard.sessions.get_mut(&session_key)
                         {
-                            let plain = serde_json::to_vec(&(mid.clone(), clear))
-                                .map_err(|_| EngineError::CryptoFailure)?;
+                            let plain = Zeroizing::new(
+                                serde_json::to_vec(&(mid.clone(), clear))
+                                    .map_err(|_| EngineError::CryptoFailure)?,
+                            );
                             let mut buf = vec![0u8; plain.len() + 64];
                             let n = tp
                                 .write_message(&plain, &mut buf)
@@ -3030,6 +3058,10 @@ impl MeshSubsystem {
                 })
             }
             "noise_ack" | "noise_read" => {
+                if store.is_peer_identity_changed(account_id, "relaymesh", &env.sender_fingerprint)
+                {
+                    return Err(EngineError::IdentityChanged);
+                }
                 let receipt_kind = if env.kind == "noise_read" {
                     "read"
                 } else {

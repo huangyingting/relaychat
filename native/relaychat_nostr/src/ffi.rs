@@ -9,7 +9,7 @@ use nostr_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::engine::RelayChatEngine;
 use crate::nostr_ext::{ProfileMetadataDto, RelayPolicyEntryDto, verify_nip05_identifier};
@@ -905,12 +905,26 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 return Err(EngineError::ResourceLimit);
             }
             let inst = RelayChatEngine::open_at_path(data_dir.as_deref())?;
-            let handle = allocate_handle()?;
-            let mut all = engines().lock().map_err(|_| EngineError::SessionClosed)?;
-            if all.len() >= MAX_ENGINES {
+            let handle = match allocate_handle() {
+                Ok(handle) => handle,
+                Err(_) => {
+                    inst.shutdown().await;
+                    return Err(EngineError::ResourceLimit);
+                }
+            };
+            let inserted = {
+                let mut all = engines().lock().map_err(|_| EngineError::SessionClosed)?;
+                if all.len() >= MAX_ENGINES {
+                    false
+                } else {
+                    all.insert(handle, inst.clone());
+                    true
+                }
+            };
+            if !inserted {
+                inst.shutdown().await;
                 return Err(EngineError::ResourceLimit);
             }
-            all.insert(handle, inst.clone());
             Ok(json!({
                 "engine_handle": handle,
                 "accounts": inst.store.list_accounts()?,
@@ -943,23 +957,20 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         }
         Request::AccountsImportNostr {
             engine_handle,
-            mut secret_input,
-            mut password,
+            secret_input,
+            password,
             display_name,
             endpoints,
         } => {
+            let secret_input = Zeroizing::new(secret_input);
+            let password = password.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
-            let acct_res = inst.store.import_nostr_account(
+            let acct = inst.store.import_nostr_account(
                 &secret_input,
-                password.as_deref(),
+                password.as_deref().map(String::as_str),
                 display_name.as_deref(),
                 endpoints,
-            );
-            secret_input.zeroize();
-            if let Some(ref mut pw) = password {
-                pw.zeroize();
-            }
-            let acct = acct_res?;
+            )?;
             let activated = inst.activate_account(&acct.account_id).await?;
             Ok(json!(activated))
         }
@@ -1005,32 +1016,27 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             engine_handle,
             account_id,
             session_generation,
-            mut passphrase,
+            passphrase,
         } => {
+            let passphrase = Zeroizing::new(passphrase);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let res = inst.store.export_backup(&account_id, &passphrase);
-            passphrase.zeroize();
-            let (bundle, mut ncryptsec) = res?;
-            let out = json!({
+            let (bundle, ncryptsec) = inst.store.export_backup(&account_id, &passphrase)?;
+            let ncryptsec = ncryptsec.map(Zeroizing::new);
+            Ok(json!({
                 "encrypted_bundle": bundle,
-                "ncryptsec": ncryptsec,
-            });
-            if let Some(ref mut nc) = ncryptsec {
-                nc.zeroize();
-            }
-            Ok(out)
+                "ncryptsec": ncryptsec.as_deref(),
+            }))
         }
         Request::AccountsRestore {
             engine_handle,
-            mut passphrase,
-            mut encrypted_bundle,
+            passphrase,
+            encrypted_bundle,
         } => {
+            let passphrase = Zeroizing::new(passphrase);
+            let encrypted_bundle = Zeroizing::new(encrypted_bundle);
             let inst = engine(engine_handle)?;
-            let acct_res = inst.store.restore_backup(&passphrase, &encrypted_bundle);
-            passphrase.zeroize();
-            encrypted_bundle.zeroize();
-            let acct = acct_res?;
+            let acct = inst.store.restore_backup(&passphrase, &encrypted_bundle)?;
             let activated = inst.activate_account(&acct.account_id).await?;
             Ok(json!(activated))
         }
@@ -1526,8 +1532,9 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             session_generation,
             call_id,
             conversation_id,
-            mut invitation_capability,
+            invitation_capability,
         } => {
+            let invitation_capability = invitation_capability.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             let res = inst
@@ -1535,13 +1542,10 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                     &account_id,
                     &call_id,
                     &conversation_id,
-                    invitation_capability.as_deref(),
+                    invitation_capability.as_deref().map(String::as_str),
                 )
-                .await;
-            if let Some(ref mut cap) = invitation_capability {
-                cap.zeroize();
-            }
-            Ok(json!(res?))
+                .await?;
+            Ok(json!(res))
         }
         Request::CallsEnd {
             engine_handle,
@@ -1602,12 +1606,12 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             call_id,
-            mut frame_b64,
+            frame_b64,
         } => {
+            let frame_b64 = Zeroizing::new(frame_b64);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
-                frame_b64.zeroize();
                 return Err(EngineError::InvalidRequest);
             }
             let raw = Zeroizing::new(
@@ -1615,7 +1619,6 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                     .decode(frame_b64.trim())
                     .map_err(|_| EngineError::InvalidRequest)?,
             );
-            frame_b64.zeroize();
             if raw.is_empty() || raw.len() > 262_144 {
                 return Err(EngineError::PayloadTooLarge);
             }
@@ -1663,40 +1666,38 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         }
         Request::AccountsConnectNip46 {
             engine_handle,
-            mut bunker_uri,
+            bunker_uri,
             display_name,
             endpoints,
         } => {
+            let bunker_uri = Zeroizing::new(bunker_uri);
             let inst = engine(engine_handle)?;
             let res = inst
                 .connect_nip46_account(&bunker_uri, display_name.as_deref(), endpoints)
-                .await;
-            bunker_uri.zeroize();
-            Ok(json!(res?))
+                .await?;
+            Ok(json!(res))
         }
         Request::AccountsSetPin {
             engine_handle,
             account_id,
             session_generation,
-            mut pin,
+            pin,
         } => {
+            let pin = Zeroizing::new(pin);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let res = inst.set_account_pin(&account_id, &pin);
-            pin.zeroize();
-            Ok(json!(res?))
+            Ok(json!(inst.set_account_pin(&account_id, &pin)?))
         }
         Request::AccountsClearPin {
             engine_handle,
             account_id,
             session_generation,
-            mut current_pin,
+            current_pin,
         } => {
+            let current_pin = Zeroizing::new(current_pin);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let res = inst.clear_account_pin(&account_id, &current_pin);
-            current_pin.zeroize();
-            Ok(json!(res?))
+            Ok(json!(inst.clear_account_pin(&account_id, &current_pin)?))
         }
         Request::AccountsLock {
             engine_handle,
@@ -1711,16 +1712,14 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::AccountsUnlock {
             engine_handle,
             account_id,
-            mut pin,
+            pin,
         } => {
+            let pin = Zeroizing::new(pin);
             if account_id.trim().is_empty() || account_id.len() > 128 {
-                pin.zeroize();
                 return Err(EngineError::InvalidRequest);
             }
             let inst = engine(engine_handle)?;
-            let res = inst.unlock_account(&account_id, &pin).await;
-            pin.zeroize();
-            Ok(json!(res?))
+            Ok(json!(inst.unlock_account(&account_id, &pin).await?))
         }
         Request::ProfilePublish {
             engine_handle,
@@ -1822,24 +1821,18 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::DevicesPairAccept {
             engine_handle,
             account_id,
-            mut pairing_token,
+            pairing_token,
         } => {
+            let pairing_token = Zeroizing::new(pairing_token);
             let inst = engine(engine_handle)?;
             if let Some(ref aid) = account_id {
                 if aid.trim().is_empty() || aid.len() > 128 {
-                    pairing_token.zeroize();
                     return Err(EngineError::InvalidRequest);
                 }
-                if let Err(err) = inst.verify_generation(aid, None) {
-                    pairing_token.zeroize();
-                    return Err(err);
-                }
+                inst.verify_generation(aid, None)?;
             }
-            let res = inst
-                .accept_device_pairing(account_id.as_deref(), &pairing_token)
-                .await;
-            pairing_token.zeroize();
-            res
+            inst.accept_device_pairing(account_id.as_deref(), &pairing_token)
+                .await
         }
         Request::AttachmentsDelete {
             engine_handle,
@@ -1876,14 +1869,14 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                     return Err(EngineError::PayloadTooLarge);
                 }
                 Some(std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?)
-            } else if let Some(mut b64) = pcm_b64.filter(|s| !s.trim().is_empty()) {
+            } else if let Some(b64) = pcm_b64.filter(|s| !s.trim().is_empty()) {
+                let b64 = Zeroizing::new(b64);
                 if b64.trim().len() > MAX_MEDIA_ENGINE_REQUEST_BYTES {
-                    b64.zeroize();
                     return Err(EngineError::PayloadTooLarge);
                 }
-                let decoded_res = BASE64_STD.decode(b64.trim());
-                b64.zeroize();
-                let decoded = decoded_res.map_err(|_| EngineError::InvalidRequest)?;
+                let decoded = BASE64_STD
+                    .decode(b64.trim())
+                    .map_err(|_| EngineError::InvalidRequest)?;
                 if decoded.is_empty() || decoded.len() > MAX_MEDIA_ENGINE_REQUEST_BYTES {
                     return Err(EngineError::PayloadTooLarge);
                 }
@@ -1970,12 +1963,12 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             call_id,
-            mut frame_b64,
+            frame_b64,
         } => {
+            let frame_b64 = Zeroizing::new(frame_b64);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             if !inst.calls.call_belongs_to_account(&call_id, &account_id) {
-                frame_b64.zeroize();
                 return Err(EngineError::InvalidRequest);
             }
             let raw = Zeroizing::new(
@@ -1983,7 +1976,6 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                     .decode(frame_b64.trim())
                     .map_err(|_| EngineError::InvalidRequest)?,
             );
-            frame_b64.zeroize();
             if raw.is_empty() || raw.len() > 262_144 {
                 return Err(EngineError::PayloadTooLarge);
             }
@@ -2048,15 +2040,13 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             session_generation,
             device_id,
             platform,
-            mut token,
+            token,
         } => {
+            let token = Zeroizing::new(token);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let res = inst
-                .aux_upsert_push(&account_id, &device_id, &platform, &token)
-                .await;
-            token.zeroize();
-            res
+            inst.aux_upsert_push(&account_id, &device_id, &platform, &token)
+                .await
         }
         Request::ServicesDeletePush {
             engine_handle,

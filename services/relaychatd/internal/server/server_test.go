@@ -2142,4 +2142,39 @@ func TestV9Audit100PassesHardening(t *testing.T) {
 	if reopenResp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 updating ended call, got %d", reopenResp.StatusCode)
 	}
+
+	// 5. Pass 22: Disabled user is rejected (403 Forbidden) on call creation and Blossom upload
+	disabledCallBody, _ := json.Marshal(map[string]any{
+		"client_call_id":         uuid.NewString(),
+		"invitees":               []string{bob.pubHex},
+		"join_capability_digest": hex.EncodeToString(capDigest[:]),
+		"video":                  false,
+		"media_e2ee_required":    true,
+	})
+	disabledCallReq, _ := http.NewRequest(http.MethodPost, callsURL, bytes.NewReader(disabledCallBody))
+	disabledCallReq.Header.Set("Authorization", disabledCaller.nip98HeaderAt(t, callsURL, http.MethodPost, disabledCallBody, now))
+	disabledCallReq.Header.Set("Idempotency-Key", uuid.NewString())
+	disabledCallResp, _ := client.Do(disabledCallReq)
+	_ = disabledCallResp.Body.Close()
+	if disabledCallResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for disabled caller creating call, got %d", disabledCallResp.StatusCode)
+	}
+
+	blobBytes := []byte("disabled-user-upload-ciphertext")
+	blobSHA := nostrauth.SHA256Hex(blobBytes)
+	uploadURL := ts.URL + "/upload"
+	bud11Evt := disabledCaller.signEventAt(t, 24242, [][]string{
+		{"t", "upload"},
+		{"x", blobSHA},
+		{"server", ts.URL},
+		{"expiration", fmt.Sprintf("%d", now.Add(5*time.Minute).Unix())},
+	}, "upload", now)
+	disabledUploadReq, _ := http.NewRequest(http.MethodPut, uploadURL, bytes.NewReader(blobBytes))
+	disabledUploadReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString([]byte(bud11Evt)))
+	disabledUploadReq.Header.Set("X-SHA-256", blobSHA)
+	disabledUploadResp, _ := client.Do(disabledUploadReq)
+	_ = disabledUploadResp.Body.Close()
+	if disabledUploadResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for disabled user uploading Blossom blob, got %d", disabledUploadResp.StatusCode)
+	}
 }

@@ -630,16 +630,16 @@ impl BitchatAnnouncement {
                     }
                     nickname = Some(s.to_owned());
                 }
-                0x02 if len == 32 => {
-                    if noise_pk.is_some() || val.iter().all(|&b| b == 0) {
+                0x02 => {
+                    if len != 32 || noise_pk.is_some() || val.iter().all(|&b| b == 0) {
                         return Err(EngineError::InvalidRequest);
                     }
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(val);
                     noise_pk = Some(arr);
                 }
-                0x03 if len == 32 => {
-                    if sign_pk.is_some() {
+                0x03 => {
+                    if len != 32 || sign_pk.is_some() {
                         return Err(EngineError::InvalidRequest);
                     }
                     let mut arr = [0u8; 32];
@@ -648,8 +648,8 @@ impl BitchatAnnouncement {
                         VerifyingKey::from_bytes(&arr).map_err(|_| EngineError::CryptoFailure)?;
                     sign_pk = Some(arr);
                 }
-                0x04 if len % 8 == 0 => {
-                    if seen_neighbors {
+                0x04 => {
+                    if len % 8 != 0 || seen_neighbors {
                         return Err(EngineError::InvalidRequest);
                     }
                     seen_neighbors = true;
@@ -862,4 +862,55 @@ pub fn build_signed_bitchat_announcement(
     };
     pkt.sign(ed25519_secret)?;
     Ok(pkt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announcement_rejects_malformed_known_tlv_lengths() {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let sign_pub = signing.verifying_key().to_bytes();
+        let valid = BitchatAnnouncement {
+            nickname: "alice".to_owned(),
+            noise_public_key: [3u8; 32],
+            signing_public_key: sign_pub,
+            direct_neighbors: vec![[1u8; 8]],
+        }
+        .encode_tlv()
+        .expect("encode valid");
+        assert!(BitchatAnnouncement::decode_tlv(&valid).is_ok());
+
+        // Malformed tag 0x02 (short noise pubkey) followed by a valid announcement must fail.
+        let mut bad_noise = vec![0x02, 4, 1, 2, 3, 4];
+        bad_noise.extend_from_slice(&valid);
+        assert_eq!(
+            BitchatAnnouncement::decode_tlv(&bad_noise),
+            Err(EngineError::InvalidRequest)
+        );
+
+        // Malformed tag 0x03 (short signing pubkey) followed by a valid announcement must fail.
+        let mut bad_sign = vec![0x03, 4, 1, 2, 3, 4];
+        bad_sign.extend_from_slice(&valid);
+        assert_eq!(
+            BitchatAnnouncement::decode_tlv(&bad_sign),
+            Err(EngineError::InvalidRequest)
+        );
+
+        // Malformed tag 0x04 (non-multiple-of-8 neighbor list) must fail instead of being ignored.
+        let mut bad_neighbors = BitchatAnnouncement {
+            nickname: "alice".to_owned(),
+            noise_public_key: [3u8; 32],
+            signing_public_key: sign_pub,
+            direct_neighbors: Vec::new(),
+        }
+        .encode_tlv()
+        .expect("encode base");
+        bad_neighbors.extend_from_slice(&[0x04, 3, 1, 2, 3]);
+        assert_eq!(
+            BitchatAnnouncement::decode_tlv(&bad_neighbors),
+            Err(EngineError::InvalidRequest)
+        );
+    }
 }

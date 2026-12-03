@@ -1024,3 +1024,137 @@ async fn pass15_cross_account_call_join_cannot_steal_stored_capability() {
     let _ = ffi_ok(json!({"command": "engine_close", "engine_handle": eng})).await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pass20_mesh_peer_block_and_key_swap_quarantine_by_fingerprint() {
+    let dir = temp_test_dir("p20_mesh_fp");
+    let store = relaychat_nostr::store::ClientStore::open_in_dir(&dir).unwrap();
+    let acct = store.create_local_account(Some("Alice")).unwrap();
+    let noise_pub = [0x11u8; 32];
+    let sign_pub_1 = [0x22u8; 32];
+    let sign_pub_2 = [0x33u8; 32];
+    let fp = relaychat_nostr::crypto::sha256_hex(&noise_pub);
+    let ext_1 = format!(
+        "mesh:{}:{}",
+        BASE64_STD.encode(noise_pub),
+        BASE64_STD.encode(sign_pub_1)
+    );
+    let ext_2 = format!(
+        "mesh:{}:{}",
+        BASE64_STD.encode(noise_pub),
+        BASE64_STD.encode(sign_pub_2)
+    );
+
+    let (peer_1, changed_1) = store
+        .upsert_mesh_peer_checked(&acct.account_id, "relaymesh", &ext_1, &fp, Some("Bob"))
+        .unwrap();
+    assert!(!changed_1);
+    assert!(!store.is_peer_blocked(&acct.account_id, "relaymesh", &fp));
+    assert!(!store.is_peer_identity_changed(&acct.account_id, "relaymesh", &fp));
+
+    // Blocking by peer_id must match lookups by mesh fingerprint (not only `mesh:<noise>:<sign>`).
+    store
+        .set_peer_trust(&acct.account_id, &peer_1.peer_id, "blocked")
+        .unwrap();
+    assert!(store.is_peer_blocked(&acct.account_id, "relaymesh", &fp));
+
+    // Unblock and verify swapping the Ed25519 signing key under the same Noise fingerprint triggers quarantine.
+    store
+        .set_peer_trust(&acct.account_id, &peer_1.peer_id, "pinned")
+        .unwrap();
+    let (_, changed_2) = store
+        .upsert_mesh_peer_checked(&acct.account_id, "relaymesh", &ext_2, &fp, Some("Bob"))
+        .unwrap();
+    assert!(
+        changed_2,
+        "swapping signing key under same Noise fingerprint must quarantine peer"
+    );
+    assert!(store.is_peer_identity_changed(&acct.account_id, "relaymesh", &fp));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass21_blocked_peer_cannot_start_call_and_edit_enforces_length_bounds() {
+    let eng = relaychat_nostr::engine::RelayChatEngine::open(None).unwrap();
+    let alice = eng.store.create_local_account(Some("Alice")).unwrap();
+    let noise_pub = [0x44u8; 32];
+    let fp = relaychat_nostr::crypto::sha256_hex(&noise_pub);
+    let ext = format!(
+        "mesh:{}:{}",
+        BASE64_STD.encode(noise_pub),
+        BASE64_STD.encode([0x55u8; 32])
+    );
+    let (peer, _) = eng
+        .store
+        .upsert_mesh_peer_checked(&alice.account_id, "relaymesh", &ext, &fp, Some("Peer"))
+        .unwrap();
+    let dm = eng
+        .create_conversation(
+            &alice.account_id,
+            "relaymesh",
+            "noise",
+            "direct",
+            "Peer",
+            std::slice::from_ref(&fp),
+        )
+        .await
+        .unwrap();
+
+    // Oversized edit (> 4096B on relaymesh) must be rejected.
+    let sent = eng
+        .send_text_in_conversation(
+            &alice.account_id,
+            &dm.conversation_id,
+            "p21-c1",
+            "hello",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mid = sent.message_id.unwrap();
+    let edit_err = eng
+        .edit_or_redact_message(
+            &alice.account_id,
+            &dm.conversation_id,
+            &mid,
+            Some(&"x".repeat(4097)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        edit_err,
+        relaychat_nostr::session::EngineError::PayloadTooLarge
+    );
+
+    // Block peer and verify start_call and send_encrypted_attachment are rejected.
+    eng.store
+        .set_peer_trust(&alice.account_id, &peer.peer_id, "blocked")
+        .unwrap();
+    let call_err = eng
+        .start_call(&alice.account_id, &dm.conversation_id, false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        call_err,
+        relaychat_nostr::session::EngineError::InvalidRecipient
+    );
+
+    let att_err = eng
+        .send_encrypted_attachment(
+            &alice.account_id,
+            &dm.conversation_id,
+            "p21-att",
+            "/nonexistent",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        att_err,
+        relaychat_nostr::session::EngineError::InvalidRecipient
+    );
+
+    eng.shutdown().await;
+}

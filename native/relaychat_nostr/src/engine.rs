@@ -180,6 +180,7 @@ struct ActiveMeshUdpRuntime {
     local_addr: SocketAddr,
     peers: Arc<RwLock<Vec<SocketAddr>>>,
     listener_task: JoinHandle<()>,
+    ingest_worker: JoinHandle<()>,
 }
 
 pub struct RelayChatEngine {
@@ -229,6 +230,7 @@ impl RelayChatEngine {
         let mut mesh_map = self.mesh_udp_runtimes.write().await;
         for (_, rt) in mesh_map.drain() {
             rt.listener_task.abort();
+            rt.ingest_worker.abort();
         }
         if let Ok(mut pending) = self.pending_marmot_frames.lock() {
             pending.clear();
@@ -1216,10 +1218,10 @@ impl RelayChatEngine {
                 return Ok(());
             };
             let owner_key = format!("chan_owner:{channel_root}");
-            if let Ok(Some(known_owner)) = self.store.get_setting(account_id, &owner_key)
-                && !known_owner.is_empty()
-                && known_owner != sender_hex
-            {
+            let Ok(Some(known_owner)) = self.store.get_setting(account_id, &owner_key) else {
+                return Ok(());
+            };
+            if known_owner.is_empty() || known_owner != sender_hex {
                 return Ok(());
             }
             let meta_ts_key = format!("chan_meta_ts:{channel_root}");
@@ -1761,6 +1763,9 @@ impl RelayChatEngine {
                 if payload.kind == "edit"
                     && let Some(ref target) = payload.target_id
                 {
+                    if payload.text.len() > ONLINE_MAX_TEXT_BYTES {
+                        return Ok(());
+                    }
                     if let Ok(updated) = self.store.edit_message(
                         account_id,
                         &conversation_id,
@@ -1858,6 +1863,9 @@ impl RelayChatEngine {
                 if payload.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
                     return Ok(());
                 }
+                if payload.text.len() > ONLINE_MAX_TEXT_BYTES {
+                    return Ok(());
+                }
 
                 let msg = self.store.insert_or_get_message(
                     account_id,
@@ -1912,6 +1920,8 @@ impl RelayChatEngine {
                     for cid in self
                         .calls
                         .active_call_ids_for_conversation(&conversation_id)
+                        .into_iter()
+                        .filter(|cid| self.calls.call_belongs_to_account(cid, account_id))
                     {
                         if let Ok(ended) = self
                             .calls
@@ -2033,7 +2043,12 @@ impl RelayChatEngine {
                         }
                     }
                 }
-                for cid in self.calls.active_call_ids_for_conversation(conversation_id) {
+                for cid in self
+                    .calls
+                    .active_call_ids_for_conversation(conversation_id)
+                    .into_iter()
+                    .filter(|cid| self.calls.call_belongs_to_account(cid, account_id))
+                {
                     let _ = self
                         .update_call_membership(account_id, &cid, &added_pks, &[])
                         .await;
@@ -2059,7 +2074,12 @@ impl RelayChatEngine {
                     let _ =
                         publish_marmot_group_frame(&client, &conv.external_id, commit_b64).await;
                 }
-                for cid in self.calls.active_call_ids_for_conversation(conversation_id) {
+                for cid in self
+                    .calls
+                    .active_call_ids_for_conversation(conversation_id)
+                    .into_iter()
+                    .filter(|cid| self.calls.call_belongs_to_account(cid, account_id))
+                {
                     let _ = self
                         .update_call_membership(
                             account_id,
@@ -2093,7 +2113,12 @@ impl RelayChatEngine {
                 );
             }
             "leave" => {
-                for cid in self.calls.active_call_ids_for_conversation(conversation_id) {
+                for cid in self
+                    .calls
+                    .active_call_ids_for_conversation(conversation_id)
+                    .into_iter()
+                    .filter(|cid| self.calls.call_belongs_to_account(cid, account_id))
+                {
                     let _ = self.end_call(account_id, &cid, false).await;
                 }
                 let (routing_id, leave_b64) =
@@ -3079,13 +3104,23 @@ impl RelayChatEngine {
                 .unwrap_or_else(|| acct.mesh_fingerprint.clone())
         };
         let updated = match replacement_text {
-            Some(new_text) => self.store.edit_message(
-                account_id,
-                conversation_id,
-                target_id,
-                &sender_id,
-                new_text,
-            )?,
+            Some(new_text) => {
+                let max_bytes = match conv.plane.as_str() {
+                    "relaymesh" => RELAYMESH_MAX_TEXT_BYTES,
+                    "bitchat" => BITCHAT_MAX_CONTENT_UTF8_BYTES,
+                    _ => ONLINE_MAX_TEXT_BYTES,
+                };
+                if new_text.trim().len() > max_bytes {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                self.store.edit_message(
+                    account_id,
+                    conversation_id,
+                    target_id,
+                    &sender_id,
+                    new_text,
+                )?
+            }
             None => {
                 self.store
                     .redact_message(account_id, conversation_id, target_id, &sender_id)?
@@ -3261,6 +3296,13 @@ impl RelayChatEngine {
     ) -> Result<(OperationDto, AttachmentView), EngineError> {
         let acct = self.store.get_account(account_id)?;
         let conv = self.store.get_conversation(account_id, conversation_id)?;
+        if conv.kind == "direct"
+            && self
+                .store
+                .is_peer_blocked(account_id, &conv.plane, &conv.external_id)
+        {
+            return Err(EngineError::InvalidRecipient);
+        }
         let expires_at_ms = expires_in_ms.map(|ttl| now_ms().saturating_add(ttl.max(1000)));
         if conv.plane == "relaymesh" && conv.crypto_suite == "noise" {
             let p = Path::new(file_path);
@@ -4014,7 +4056,6 @@ impl RelayChatEngine {
                             break;
                         }
                     }
-                    ingest_worker.abort();
                 });
                 map.insert(
                     account_id.to_owned(),
@@ -4023,6 +4064,7 @@ impl RelayChatEngine {
                         local_addr,
                         peers,
                         listener_task,
+                        ingest_worker,
                     },
                 );
                 local_addr
@@ -4057,6 +4099,7 @@ impl RelayChatEngine {
             let mut map = self.mesh_udp_runtimes.write().await;
             if let Some(rt) = map.remove(account_id) {
                 rt.listener_task.abort();
+                rt.ingest_worker.abort();
             }
         }
         let status = self.mesh.status(&self.store, account_id, None)?;
@@ -4615,6 +4658,14 @@ impl RelayChatEngine {
         video: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
         let acct = self.store.get_account(account_id)?;
+        let conv = self.store.get_conversation(account_id, conversation_id)?;
+        if conv.kind == "direct"
+            && self
+                .store
+                .is_peer_blocked(account_id, &conv.plane, &conv.external_id)
+        {
+            return Err(EngineError::InvalidRecipient);
+        }
         self.prewarm_nostr_for_conversation(account_id, conversation_id)
             .await;
         let view = self
@@ -4776,6 +4827,9 @@ impl RelayChatEngine {
         end_for_all: bool,
     ) -> Result<CallSessionViewDto, EngineError> {
         let acct = self.store.get_account(account_id)?;
+        if !self.calls.call_belongs_to_account(call_id, account_id) {
+            return Err(EngineError::InvalidRequest);
+        }
         let sender = acct
             .nostr_public_key
             .clone()
@@ -4872,9 +4926,16 @@ impl RelayChatEngine {
             .timeout(Duration::from_secs(4))
             .await
             .map_err(|_| EngineError::RelayRejected)?;
+        let max_ts = Timestamp::now().as_secs().saturating_add(600);
         let latest = events
             .into_iter()
-            .max_by_key(|e| e.created_at)
+            .filter(|e| {
+                e.pubkey == target_pk
+                    && e.kind == Kind::Metadata
+                    && e.created_at.as_secs() <= max_ts
+                    && e.verify().is_ok()
+            })
+            .max_by_key(|e| (e.created_at, e.id))
             .ok_or(EngineError::InvalidRecipient)?;
         let profile = parse_kind0_metadata_event(&latest)?;
         let display = profile.display_name.as_deref().or(profile.name.as_deref());
@@ -4948,7 +5009,17 @@ impl RelayChatEngine {
             .timeout(Duration::from_secs(4))
             .await
             .map_err(|_| EngineError::RelayRejected)?;
-        if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+        let max_ts = Timestamp::now().as_secs().saturating_add(600);
+        if let Some(latest) = events
+            .into_iter()
+            .filter(|e| {
+                e.pubkey == my_pk
+                    && e.kind == Kind::ContactList
+                    && e.created_at.as_secs() <= max_ts
+                    && e.verify().is_ok()
+            })
+            .max_by_key(|e| (e.created_at, e.id))
+        {
             for entry in parse_kind3_contacts_event(&latest) {
                 let _ = self.store.upsert_peer(
                     account_id,
@@ -5015,9 +5086,16 @@ impl RelayChatEngine {
             .timeout(Duration::from_secs(4))
             .await
             .map_err(|_| EngineError::RelayRejected)?;
+        let max_ts = Timestamp::now().as_secs().saturating_add(600);
         let latest = events
             .into_iter()
-            .max_by_key(|e| e.created_at)
+            .filter(|e| {
+                e.pubkey == pk
+                    && e.kind == Kind::Custom(10002)
+                    && e.created_at.as_secs() <= max_ts
+                    && e.verify().is_ok()
+            })
+            .max_by_key(|e| (e.created_at, e.id))
             .ok_or(EngineError::InvalidRecipient)?;
         Ok(parse_kind10002_relay_list_event(&latest))
     }

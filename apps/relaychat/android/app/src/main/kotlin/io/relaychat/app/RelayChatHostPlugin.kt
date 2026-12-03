@@ -85,6 +85,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
     }
 
     private val audioExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var mediaPlayer: MediaPlayer? = null
     private var callEventSink: EventChannel.EventSink? = null
     private var pendingFileResult: MethodChannel.Result? = null
@@ -118,12 +119,17 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     result.error("busy", "File picker already open", null)
                     return
                 }
-                pendingFileResult = result
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
                 }
-                activity.startActivityForResult(intent, REQ_PICK_FILE)
+                pendingFileResult = result
+                try {
+                    activity.startActivityForResult(intent, REQ_PICK_FILE)
+                } catch (e: Exception) {
+                    pendingFileResult = null
+                    result.error("picker_unavailable", e.message, null)
+                }
             }
             "recordVoicePcm" -> {
                 val durationMs = (call.argument<Number>("duration_ms")?.toInt() ?: 1800).coerceIn(300, 60_000)
@@ -260,7 +266,12 @@ class RelayChatHostPlugin(private val activity: Activity) {
             return
         }
         pendingScanResult = result
-        activity.startActivityForResult(intent, REQ_SCAN_QR)
+        try {
+            activity.startActivityForResult(intent, REQ_SCAN_QR)
+        } catch (_: Exception) {
+            pendingScanResult = null
+            result.success(null)
+        }
     }
 
     private fun isValidAccountKey(accountId: String?): Boolean {
@@ -328,7 +339,13 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
                 pendingBiometricAccountId = accountId
                 pendingBiometricResult = result
-                activity.startActivityForResult(confirm, REQ_CONFIRM_CREDENTIAL)
+                try {
+                    activity.startActivityForResult(confirm, REQ_CONFIRM_CREDENTIAL)
+                } catch (_: Exception) {
+                    pendingBiometricResult = null
+                    pendingBiometricAccountId = null
+                    result.success(null)
+                }
             }
             else -> result.notImplemented()
         }
@@ -412,11 +429,15 @@ class RelayChatHostPlugin(private val activity: Activity) {
             REQ_PICK_FILE -> {
                 val cb = pendingFileResult ?: return false
                 pendingFileResult = null
-                if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                val pickedUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (pickedUri == null) {
                     cb.success(null)
                     return true
                 }
-                cb.success(copyUriToCache(data.data!!))
+                ioExecutor.execute {
+                    val cachedPath = copyUriToCache(pickedUri)
+                    activity.runOnUiThread { cb.success(cachedPath) }
+                }
                 return true
             }
             REQ_SCAN_QR -> {
@@ -591,5 +612,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
         mediaPlayer = null
         sweepStalePickedFiles(0L)
         audioExecutor.shutdownNow()
+        ioExecutor.shutdownNow()
     }
 }

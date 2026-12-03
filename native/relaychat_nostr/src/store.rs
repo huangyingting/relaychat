@@ -1802,17 +1802,19 @@ impl ClientStore {
 
     pub fn is_peer_blocked(&self, account_id: &str, plane: &str, external_id: &str) -> bool {
         let Ok(conn) = self.conn.lock() else {
-            return false;
+            return true;
         };
         conn.query_row(
-            "SELECT trust FROM peers WHERE account_id = ?1 AND plane = ?2 AND external_id = ?3",
+            "SELECT EXISTS(
+                 SELECT 1 FROM peers
+                 WHERE account_id = ?1 AND plane = ?2
+                   AND (external_id = ?3 OR fingerprint = ?3)
+                   AND trust = 'blocked'
+             )",
             params![account_id, plane, external_id],
-            |r| r.get::<_, String>(0),
+            |r| r.get::<_, bool>(0),
         )
-        .optional()
-        .ok()
-        .flatten()
-        .is_some_and(|t| t == "blocked")
+        .unwrap_or(true)
     }
 
     pub fn is_peer_identity_changed(
@@ -1822,17 +1824,19 @@ impl ClientStore {
         external_id: &str,
     ) -> bool {
         let Ok(conn) = self.conn.lock() else {
-            return false;
+            return true;
         };
         conn.query_row(
-            "SELECT trust FROM peers WHERE account_id = ?1 AND plane = ?2 AND external_id = ?3",
+            "SELECT EXISTS(
+                 SELECT 1 FROM peers
+                 WHERE account_id = ?1 AND plane = ?2
+                   AND (external_id = ?3 OR fingerprint = ?3)
+                   AND trust = 'changed'
+             )",
             params![account_id, plane, external_id],
-            |r| r.get::<_, String>(0),
+            |r| r.get::<_, bool>(0),
         )
-        .optional()
-        .ok()
-        .flatten()
-        .is_some_and(|t| t == "changed")
+        .unwrap_or(true)
     }
 
     pub fn upsert_mesh_peer_checked(
@@ -1844,7 +1848,8 @@ impl ClientStore {
         name: Option<&str>,
     ) -> Result<(PeerView, bool), EngineError> {
         // Also detect if an existing non-blocked peer on this plane shares the 8-byte route prefix
-        // (16 hex chars) with a different full key fingerprint, or already has trust = 'changed'.
+        // (16 hex chars) with a different full key fingerprint, or swaps its signing key for the
+        // same Noise fingerprint, or already has trust = 'changed'.
         let route_prefix = &fingerprint[..fingerprint.len().min(16)];
         let conflicting_peers: Vec<String> = {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
@@ -1872,7 +1877,10 @@ impl ClientStore {
                     let same_route_diff_fp = route_prefix.len() == 16
                         && prev_fp.starts_with(route_prefix)
                         && prev_fp != fingerprint;
-                    if same_ext_diff_fp || same_route_diff_fp {
+                    let same_fp_diff_keys = prev_fp == fingerprint
+                        && ext != external_id
+                        && (ext.starts_with("mesh:") || ext.starts_with("bitchat:"));
+                    if same_ext_diff_fp || same_route_diff_fp || same_fp_diff_keys {
                         conflicts.push(pid);
                     }
                 }
@@ -2631,7 +2639,13 @@ impl ClientStore {
         let Some((message_id, Some(blob))) = target else {
             return Ok(None);
         };
-        let plain = decrypt_field(&pk, account_id, "messages", &message_id, &blob)?;
+        let plain = Zeroizing::new(decrypt_field(
+            &pk,
+            account_id,
+            "messages",
+            &message_id,
+            &blob,
+        )?);
         let mut env: MessageBodyEnvelope =
             serde_json::from_slice(&plain).map_err(|_| EngineError::CryptoFailure)?;
         if !env.reactions.contains_key(clean_emoji) && env.reactions.len() >= 32 {
@@ -2644,13 +2658,9 @@ impl ClientStore {
             }
             senders.push(sender_external_id.to_owned());
         }
-        let updated_blob = encrypt_field(
-            &pk,
-            account_id,
-            "messages",
-            &message_id,
-            &serde_json::to_vec(&env).map_err(|_| EngineError::CryptoFailure)?,
-        )?;
+        let encoded =
+            Zeroizing::new(serde_json::to_vec(&env).map_err(|_| EngineError::CryptoFailure)?);
+        let updated_blob = encrypt_field(&pk, account_id, "messages", &message_id, &encoded)?;
         {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
             conn.execute(
@@ -2698,18 +2708,20 @@ impl ClientStore {
             .map_err(|_| EngineError::CryptoFailure)?
             .ok_or(EngineError::InvalidRequest)?
         };
-        let plain = decrypt_field(&pk, account_id, "messages", &message_id, &blob)?;
-        let mut env: MessageBodyEnvelope =
-            serde_json::from_slice(&plain).map_err(|_| EngineError::CryptoFailure)?;
-        env.text = replacement_text.to_owned();
-        env.edited = true;
-        let updated_blob = encrypt_field(
+        let plain = Zeroizing::new(decrypt_field(
             &pk,
             account_id,
             "messages",
             &message_id,
-            &serde_json::to_vec(&env).map_err(|_| EngineError::CryptoFailure)?,
-        )?;
+            &blob,
+        )?);
+        let mut env: MessageBodyEnvelope =
+            serde_json::from_slice(&plain).map_err(|_| EngineError::CryptoFailure)?;
+        env.text = replacement_text.to_owned();
+        env.edited = true;
+        let encoded =
+            Zeroizing::new(serde_json::to_vec(&env).map_err(|_| EngineError::CryptoFailure)?);
+        let updated_blob = encrypt_field(&pk, account_id, "messages", &message_id, &encoded)?;
         {
             let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
             conn.execute(

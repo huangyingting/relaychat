@@ -357,12 +357,12 @@ final class RelayChatHostPlugin: NSObject,
         }
         let maxBytes = 20 * 1024 * 1024
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
-        if values?.isSymbolicLink == true || values?.isRegularFile == false {
-            try? FileManager.default.removeItem(at: url)
-            cb?(nil)
-            return
-        }
-        if let size = values?.fileSize, (size <= 0 || size > maxBytes) {
+        guard values?.isSymbolicLink != true,
+              values?.isRegularFile == true,
+              let size = values?.fileSize,
+              size > 0,
+              size <= maxBytes
+        else {
             try? FileManager.default.removeItem(at: url)
             cb?(nil)
             return
@@ -570,10 +570,18 @@ final class RelayChatHostPlugin: NSObject,
         switch call.method {
         case "reportIncomingCall":
             let rawCallId = ((args?["call_id"] as? String) ?? "call").trimmingCharacters(in: .whitespacesAndNewlines)
-            let callId = String(rawCallId.filter { !$0.isNewline }.prefix(128))
+            let callId = String(
+                String.UnicodeScalarView(
+                    rawCallId.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+                ).prefix(128)
+            )
             let safeCallId = callId.isEmpty ? "call" : callId
             let rawCaller = ((args?["caller_pubkey"] as? String) ?? "RelayChat Peer").trimmingCharacters(in: .whitespacesAndNewlines)
-            let caller = String(rawCaller.filter { !$0.isNewline }.prefix(128))
+            let caller = String(
+                String.UnicodeScalarView(
+                    rawCaller.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+                ).prefix(128)
+            )
             let safeCaller = caller.isEmpty ? "RelayChat Peer" : caller
             let hasVideo = (args?["video"] as? Bool) ?? false
             if let staleUUID = activeCallUUID {

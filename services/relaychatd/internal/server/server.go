@@ -240,12 +240,17 @@ func New(store *db.Store, cfg Config) (*Server, error) {
 	}
 	if cfg.LiveKitSecret == "" {
 		var rnd [32]byte
-		_, _ = rand.Read(rnd[:])
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, fmt.Errorf("generate LiveKitSecret: %w", err)
+		}
 		cfg.LiveKitSecret = hex.EncodeToString(rnd[:])
+		clear(rnd[:])
 	}
 	var zero [32]byte
 	if cfg.AtRestMasterKey == zero {
-		_, _ = rand.Read(cfg.AtRestMasterKey[:])
+		if _, err := rand.Read(cfg.AtRestMasterKey[:]); err != nil {
+			return nil, fmt.Errorf("generate AtRestMasterKey: %w", err)
+		}
 	}
 	if cfg.NowFunc == nil {
 		cfg.NowFunc = func() time.Time { return time.Now().UTC() }
@@ -1339,6 +1344,10 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	}
+	if err := rows.Err(); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "iterate devices failed", true)
+		return
+	}
 	var nextCursor any = nil
 	if len(entries) > limit {
 		last := entries[limit-1]
@@ -1831,6 +1840,17 @@ func (s *Server) dispatchWakePushForPubKeys(pubKeys []string, wakeReason string)
 	return dispatched
 }
 
+func (s *Server) isUserDisabled(pubKey string) (bool, error) {
+	var disabledCount int
+	if err := s.store.QueryRow(
+		`SELECT COUNT(*) FROM service_users WHERE nostr_public_key = ? AND disabled_at IS NOT NULL`,
+		strings.ToLower(strings.TrimSpace(pubKey)),
+	).Scan(&disabledCount); err != nil {
+		return true, err
+	}
+	return disabledCount > 0, nil
+}
+
 func (s *Server) handleWakePush(w http.ResponseWriter, r *http.Request) {
 	raw, codeStatus, codeName, err := readBoundedBody(r, MaxJSONBodyBytes)
 	if err != nil {
@@ -1846,15 +1866,12 @@ func (s *Server) handleWakePush(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "replay_detected", "replayed NIP-98 event", false)
 		return
 	}
-	var disabledCount int
-	if err := s.store.QueryRow(
-		`SELECT COUNT(*) FROM service_users WHERE nostr_public_key = ? AND disabled_at IS NOT NULL`,
-		strings.ToLower(ev.PubKey),
-	).Scan(&disabledCount); err != nil {
+	disabled, err := s.isUserDisabled(ev.PubKey)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "check account status failed", true)
 		return
 	}
-	if disabledCount > 0 {
+	if disabled {
 		writeError(w, http.StatusForbidden, "forbidden", "account is disabled", false)
 		return
 	}
@@ -1956,7 +1973,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	_, err = s.store.Exec(`
 		INSERT INTO service_diagnostics(diagnostic_id, user_id, device_id, platform, app_version, counters_json, consented_at, received_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		diagID, sess.UserID, sess.DeviceID, req.Platform, req.AppVersion, string(countersJSON),
+		diagID, sess.UserID, sess.DeviceID, req.Platform, strings.TrimSpace(req.AppVersion), string(countersJSON),
 		req.ConsentedAt, formatSQLTime(now), formatSQLTime(now.Add(7*24*time.Hour)))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "persist diagnostics failed", true)
@@ -2145,6 +2162,15 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "replay_detected", "replayed NIP-98 event", false)
 		return
 	}
+	disabled, err := s.isUserDisabled(ev.PubKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "check account status failed", true)
+		return
+	}
+	if disabled {
+		writeError(w, http.StatusForbidden, "forbidden", "account is disabled", false)
+		return
+	}
 
 	var req struct {
 		ClientCallID         string   `json:"client_call_id"`
@@ -2233,9 +2259,15 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Owner + invitees in allowlist so FK on call_participants(call_id, public_key) succeeds cleanly
-	_, _ = tx.Exec(`INSERT INTO call_allowlist(call_id, public_key) VALUES (?, ?) ON CONFLICT(call_id, public_key) DO NOTHING`, callID, ev.PubKey)
+	if _, err := tx.Exec(`INSERT INTO call_allowlist(call_id, public_key) VALUES (?, ?) ON CONFLICT(call_id, public_key) DO NOTHING`, callID, ev.PubKey); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "insert call allowlist owner failed", true)
+		return
+	}
 	for _, inv := range cleanInvitees {
-		_, _ = tx.Exec(`INSERT INTO call_allowlist(call_id, public_key) VALUES (?, ?) ON CONFLICT(call_id, public_key) DO NOTHING`, callID, inv)
+		if _, err := tx.Exec(`INSERT INTO call_allowlist(call_id, public_key) VALUES (?, ?) ON CONFLICT(call_id, public_key) DO NOTHING`, callID, inv); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "insert call allowlist invitee failed", true)
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "commit failed", true)
@@ -2422,16 +2454,25 @@ func (s *Server) handleUpdateCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Revoke all non-owner first, then un-revoke / insert current invitees, and disconnect removed participants
-	_, _ = tx.Exec(`UPDATE call_allowlist SET revoked_at = ? WHERE call_id = ? AND public_key <> ?`, nowStr, callID, owner)
-	for pk := range newSet {
-		_, _ = tx.Exec(`
-			INSERT INTO call_allowlist(call_id, public_key, revoked_at) VALUES (?, ?, NULL)
-			ON CONFLICT(call_id, public_key) DO UPDATE SET revoked_at = NULL`, callID, pk)
+	if _, err := tx.Exec(`UPDATE call_allowlist SET revoked_at = ? WHERE call_id = ? AND public_key <> ?`, nowStr, callID, owner); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "revoke allowlist failed", true)
+		return
 	}
-	_, _ = tx.Exec(`
+	for pk := range newSet {
+		if _, err := tx.Exec(`
+			INSERT INTO call_allowlist(call_id, public_key, revoked_at) VALUES (?, ?, NULL)
+			ON CONFLICT(call_id, public_key) DO UPDATE SET revoked_at = NULL`, callID, pk); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "update allowlist failed", true)
+			return
+		}
+	}
+	if _, err := tx.Exec(`
 		UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?)
 		WHERE call_id = ? AND public_key IN (SELECT public_key FROM call_allowlist WHERE call_id = ? AND revoked_at IS NOT NULL)`,
-		nowStr, callID, callID)
+		nowStr, callID, callID); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "disconnect removed participants failed", true)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "commit failed", true)
 		return
@@ -2479,8 +2520,24 @@ func (s *Server) handleEndCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowStr := formatSQLTime(s.now())
-	_, _ = s.store.Exec(`UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ? AND state <> 'ended'`, callID)
-	_, _ = s.store.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ?`, nowStr, callID)
+	tx, err := s.store.Begin()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "tx failed", true)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ? AND state <> 'ended'`, callID); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "end call failed", true)
+		return
+	}
+	if _, err := tx.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ?`, nowStr, callID); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "disconnect call participants failed", true)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "commit end call failed", true)
+		return
+	}
 	s.deleteLiveKitRoom(callID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2542,6 +2599,15 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "replay_detected", "replayed NIP-98 event", false)
 		return
 	}
+	disabled, err := s.isUserDisabled(ev.PubKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "check account status failed", true)
+		return
+	}
+	if disabled {
+		writeError(w, http.StatusForbidden, "forbidden", "account is disabled", false)
+		return
+	}
 
 	var req struct {
 		ParticipantID        string `json:"participant_id"`
@@ -2579,6 +2645,9 @@ func (s *Server) handleJoinCall(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRow(`SELECT public_key FROM call_participants WHERE call_id = ? AND participant_id = ?`, callID, req.ParticipantID).Scan(&existingPub)
 	if err == nil && existingPub != ev.PubKey {
 		writeError(w, http.StatusForbidden, "forbidden", "participant_id already bound to another identity", false)
+		return
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, "internal_error", "lookup participant failed", true)
 		return
 	}
 
@@ -2749,6 +2818,15 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 	ev, err := nostrauth.VerifyBUD11(r.Header.Get("Authorization"), "upload", s.serverOrigin(r), expectedHeaderSHA, s.now())
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid BUD-11 upload authorization", false)
+		return
+	}
+	disabled, err := s.isUserDisabled(ev.PubKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "check account status failed", true)
+		return
+	}
+	if disabled {
+		writeError(w, http.StatusForbidden, "forbidden", "account is disabled", false)
 		return
 	}
 	raw, codeStatus, codeName, err := readBoundedBody(r, MaxBlossomBlobBytes)
@@ -2981,6 +3059,10 @@ func (s *Server) handleBlossomList(w http.ResponseWriter, r *http.Request) {
 			"uploaded": uploadedUnix,
 		})
 	}
+	if err := rows.Err(); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "iterate blobs failed", true)
+		return
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -2997,6 +3079,15 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 	ev, err := nostrauth.VerifyBUD11(r.Header.Get("Authorization"), "delete", s.serverOrigin(r), shaParam, now)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid BUD-11 delete proof", false)
+		return
+	}
+	disabled, err := s.isUserDisabled(ev.PubKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "check account status failed", true)
+		return
+	}
+	if disabled {
+		writeError(w, http.StatusForbidden, "forbidden", "account is disabled", false)
 		return
 	}
 	var replayExists int

@@ -378,6 +378,9 @@ pub async fn aux_upsert_push_registration(
     if resp.status().as_u16() == 401 {
         (bearer, current_dev_id) = recover_bearer_token_after_401(store, account_id).await?;
         if device_id.map(str::trim).unwrap_or("").is_empty() && !current_dev_id.is_empty() {
+            if !is_safe_path_segment(&current_dev_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             target_dev = current_dev_id;
         }
         resp = client
@@ -420,6 +423,9 @@ pub async fn aux_delete_push_registration(
     if resp.status().as_u16() == 401 {
         (bearer, current_dev_id) = recover_bearer_token_after_401(store, account_id).await?;
         if device_id.map(str::trim).unwrap_or("").is_empty() && !current_dev_id.is_empty() {
+            if !is_safe_path_segment(&current_dev_id) {
+                return Err(EngineError::InvalidRequest);
+            }
             target_dev = current_dev_id;
         }
         resp = client

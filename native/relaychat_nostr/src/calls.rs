@@ -286,6 +286,12 @@ impl Drop for ActiveCallState {
         if let Some((_, ref mut prev)) = self.prev_media_secret {
             prev.zeroize();
         }
+        if let Some(ref mut cap) = self.view.invitation_capability {
+            cap.zeroize();
+        }
+        if let Some(ref mut tok) = self.view.join_token {
+            tok.zeroize();
+        }
     }
 }
 
@@ -872,6 +878,13 @@ impl CallSubsystem {
             }
         }
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        if guard
+            .get(call_id)
+            .and_then(|st| st.account_id.as_deref())
+            .is_some_and(|aid| aid != account_id)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
         let st = guard.remove(call_id).ok_or(EngineError::InvalidRequest)?;
         drop(guard);
         self.record_ended_tombstone(call_id);
@@ -1421,6 +1434,13 @@ impl CallSubsystem {
 
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
         let st = guard.get_mut(call_id).ok_or(EngineError::InvalidRequest)?;
+        if st
+            .account_id
+            .as_deref()
+            .is_some_and(|aid| aid != account_id)
+        {
+            return Err(EngineError::InvalidRequest);
+        }
         let next = ratchet_media_secret(&st.media_secret)?;
         if !remove_participants.is_empty() {
             if let Some((_, ref mut prev)) = st.prev_media_secret {

@@ -225,6 +225,10 @@ final class RelayMeshBlePlugin: NSObject,
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state == .poweredOn {
             syncRadioIfPoweredOn()
+        } else {
+            discoveredPeripherals.removeAll()
+            rxCharacteristics.removeAll()
+            lastRssi.removeAll()
         }
     }
 
@@ -294,7 +298,9 @@ final class RelayMeshBlePlugin: NSObject,
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard let chars = service.characteristics else { return }
         for ch in chars {
-            if ch.uuid == Self.rxCharUUID || ch.uuid == Self.bitchatCharUUID {
+            if ch.uuid == Self.rxCharUUID ||
+                (ch.uuid == Self.bitchatCharUUID && rxCharacteristics[peripheral.identifier] == nil)
+            {
                 rxCharacteristics[peripheral.identifier] = ch
             }
             if ch.uuid == Self.txCharUUID || ch.uuid == Self.bitchatCharUUID {
