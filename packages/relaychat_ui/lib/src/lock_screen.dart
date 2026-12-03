@@ -221,8 +221,11 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                             item.accountId == acct?.accountId,
                                         label: item.title,
                                         icon: Icons.person_outline_rounded,
-                                        onTap: () =>
-                                            ctrl.switchAccount(item.accountId),
+                                        onTap: ctrl.busy
+                                            ? null
+                                            : () => ctrl.switchAccount(
+                                                item.accountId,
+                                              ),
                                       ),
                                   ],
                                 ),
@@ -350,7 +353,9 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                           style: TextButton.styleFrom(
                             foregroundColor: WeChatColors.linkBlue,
                           ),
-                          onPressed: widget.onAddAnotherAccount,
+                          onPressed: ctrl.busy
+                              ? null
+                              : widget.onAddAnotherAccount,
                           child: const Text('切换账号'),
                         ),
                       ],

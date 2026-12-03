@@ -1563,16 +1563,23 @@ class RelayChatController {
     required String peerId,
     required bool reverifyAndTrust,
   }) async {
+    final acct = _activeAccount;
+    if (acct == null) return;
     await updatePeerTrust(peerId, reverifyAndTrust ? 'verified' : 'blocked');
-    _statusMessage = reverifyAndTrust ? '已确认对端新身份指纹并恢复加密通信' : '已屏蔽密钥异常变更的可疑节点';
-    _notify();
+    if (_isCurrentSession(acct) && _errorMessage == null) {
+      _statusMessage =
+          reverifyAndTrust ? '已确认对端新身份指纹并恢复加密通信' : '已屏蔽密钥异常变更的可疑节点';
+      _notify();
+    }
   }
 
   Future<void> acceptIncomingCall() async {
+    final acct = _activeAccount;
     final invite = _incomingCall;
-    if (invite == null) return;
+    if (acct == null || acct.locked || invite == null) return;
     _incomingCall = null;
     await selectConversation(invite.conversationId);
+    if (!_isCurrentSession(acct)) return;
     await joinCall(
       callId: invite.callId,
       conversationId: invite.conversationId,
@@ -1815,10 +1822,12 @@ class RelayChatController {
     _peers = snap.peers;
     _mesh = snap.mesh;
     _calls = snap.calls;
-    _identityBindings = await gateway.listIdentityBindings(
+    final bindings = await gateway.listIdentityBindings(
       accountId: acct.accountId,
       sessionGeneration: acct.sessionGeneration,
     );
+    if (!_isCurrentSession(acct)) return;
+    _identityBindings = bindings;
     for (final c in allConvs) {
       if (c.kind == 'group' && !_members.containsKey(c.conversationId)) {
         try {

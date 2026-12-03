@@ -681,12 +681,17 @@ class _SettingsViewState extends State<SettingsView> {
                 onPressed: ctrl.busy
                     ? null
                     : () async {
+                        final targetAccountId = acct.accountId;
                         final raw = await showQrScannerOrPasteDialog(
                           context: context,
                           store: widget.store,
                           title: '扫描登录二维码',
                         );
-                        if (raw != null && raw.isNotEmpty) {
+                        if (mounted &&
+                            raw != null &&
+                            raw.isNotEmpty &&
+                            !ctrl.isAccountLocked &&
+                            ctrl.activeAccount?.accountId == targetAccountId) {
                           await ctrl.acceptMlsDevicePairing(raw);
                         }
                       },

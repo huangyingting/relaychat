@@ -1985,17 +1985,19 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     final handle = _engineHandle;
     _engineHandle = null;
     if (handle != null) {
+      const closeReqId = -1;
       try {
-        final reqId = _allocateReqId();
         final completer = Completer<String>();
-        _pending[reqId] = completer;
+        _pending[closeReqId] = completer;
         _commandSendPort.send([
-          reqId,
+          closeReqId,
           _commandReplyPort.sendPort,
           jsonEncode({'command': 'engine_close', 'engine_handle': handle}),
         ]);
         await completer.future.timeout(const Duration(seconds: 3));
-      } catch (_) {}
+      } catch (_) {
+        _pending.remove(closeReqId);
+      }
     }
     _realtimeSendPort.send('shutdown');
     _commandSendPort.send('shutdown');

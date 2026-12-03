@@ -73,7 +73,7 @@ class _ContactsViewState extends State<ContactsView> {
                         store: widget.store,
                         title: '扫描好友二维码名片',
                       );
-                      if (raw != null && raw.isNotEmpty) {
+                      if (ctx.mounted && raw != null && raw.isNotEmpty) {
                         idCtrl.text = raw;
                       }
                     },
@@ -531,19 +531,24 @@ class _ContactsViewState extends State<ContactsView> {
       'B',
       'C',
       'D',
+      'E',
       'F',
       'G',
       'H',
+      'I',
       'J',
       'K',
       'L',
       'M',
       'N',
+      'O',
       'P',
       'Q',
       'R',
       'S',
       'T',
+      'U',
+      'V',
       'W',
       'X',
       'Y',

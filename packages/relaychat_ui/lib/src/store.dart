@@ -25,6 +25,7 @@ class RelayMeshBleHostBridge {
   Timer? _outboundPump;
   bool _active = false;
   bool _draining = false;
+  int _generation = 0;
   final Map<String, int> _peerRssi = <String, int>{};
 
   Map<String, int> get peerRssi => Map<String, int>.unmodifiable(_peerRssi);
@@ -52,10 +53,19 @@ class RelayMeshBleHostBridge {
       await stop();
       return;
     }
+    final gen = ++_generation;
     try {
       await _control.invokeMethod<void>('startMesh', {'mode': mode});
+      if (gen != _generation) {
+        return;
+      }
       if (!_active) {
         _active = true;
+        _outboundPump?.cancel();
+        await _frameSub?.cancel();
+        if (gen != _generation || !_active) {
+          return;
+        }
         _frameSub = _incomingFrames.receiveBroadcastStream().listen((event) {
           final acct = controller.activeAccount;
           if (acct == null || acct.locked || event is! Map) return;
@@ -108,14 +118,16 @@ class RelayMeshBleHostBridge {
   }
 
   Future<void> stop() async {
+    final wasPendingOrActive = _active || _generation > 0;
+    _generation++;
+    _active = false;
     _outboundPump?.cancel();
     _outboundPump = null;
     _draining = false;
     await _frameSub?.cancel();
     _frameSub = null;
     _peerRssi.clear();
-    if (_active && isSupportedMobilePlatform) {
-      _active = false;
+    if (wasPendingOrActive && isSupportedMobilePlatform) {
       try {
         await _control.invokeMethod<void>('stopMesh');
       } on MissingPluginException {
@@ -123,8 +135,6 @@ class RelayMeshBleHostBridge {
       } on PlatformException {
         // Ignore transient adapter errors while stopping radio.
       }
-    } else {
-      _active = false;
     }
   }
 }
@@ -154,6 +164,7 @@ class RelayChatMediaHostBridge {
   late final bool? _mobileHostOverride;
   Process? _linuxAudioProcess;
   Timer? _clipboardClearTimer;
+  int _clipboardSeq = 0;
 
   bool get _hasMobileHostPlugin =>
       _mobileHostOverride ??
@@ -187,8 +198,11 @@ class RelayChatMediaHostBridge {
     Duration clearAfter = const Duration(seconds: 45),
   }) async {
     if (secret.isEmpty) return;
+    final seq = ++_clipboardSeq;
     _clipboardClearTimer?.cancel();
+    _clipboardClearTimer = null;
     await Clipboard.setData(ClipboardData(text: secret));
+    if (seq != _clipboardSeq) return;
     _clipboardClearTimer = Timer(clearAfter, () async {
       try {
         final current = await Clipboard.getData(Clipboard.kTextPlain);
@@ -200,6 +214,7 @@ class RelayChatMediaHostBridge {
   }
 
   void cancelClipboardTimer() {
+    _clipboardSeq++;
     _clipboardClearTimer?.cancel();
     _clipboardClearTimer = null;
   }
@@ -557,8 +572,10 @@ class RelayChatStore extends ChangeNotifier {
             controller.mesh.enabled)
         ? controller.mesh.mode
         : 'off';
-    _lastSyncedBleMode = effectiveMode;
-    await bleBridge.syncWithMode(effectiveMode);
+    if (effectiveMode != _lastSyncedBleMode) {
+      _lastSyncedBleMode = effectiveMode;
+      await bleBridge.syncWithMode(effectiveMode);
+    }
   }
 
   @override

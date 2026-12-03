@@ -110,19 +110,23 @@ class _NearbyViewState extends State<NearbyView> {
                         Expanded(child: Text(qp.displayName)),
                         OutlinedButton(
                           key: Key('quarantine-block-${qp.peerId}'),
-                          onPressed: () => ctrl.resolveQuarantinedPeer(
-                            peerId: qp.peerId,
-                            reverifyAndTrust: false,
-                          ),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () => ctrl.resolveQuarantinedPeer(
+                                  peerId: qp.peerId,
+                                  reverifyAndTrust: false,
+                                ),
                           child: const Text('拉黑'),
                         ),
                         const SizedBox(width: 6),
                         FilledButton(
                           key: Key('quarantine-trust-${qp.peerId}'),
-                          onPressed: () => ctrl.resolveQuarantinedPeer(
-                            peerId: qp.peerId,
-                            reverifyAndTrust: true,
-                          ),
+                          onPressed: ctrl.busy
+                              ? null
+                              : () => ctrl.resolveQuarantinedPeer(
+                                  peerId: qp.peerId,
+                                  reverifyAndTrust: true,
+                                ),
                           child: const Text('确认是本人'),
                         ),
                       ],
@@ -159,17 +163,22 @@ class _NearbyViewState extends State<NearbyView> {
           iconColor: WeChatColors.orangeAccent,
           title: '附近大家聊',
           subtitle: '进入身边的公开群聊广场',
-          onTap: () async {
-            final conv = await ctrl.createConversation(
-              plane: 'relaymesh',
-              cryptoSuite: 'public',
-              kind: 'channel',
-              title: '附近大家聊',
-            );
-            if (mounted && conv != null) {
-              widget.onJumpToChats();
-            }
-          },
+          onTap: ctrl.busy
+              ? null
+              : () async {
+                  final targetAccountId = ctrl.activeAccount?.accountId;
+                  final conv = await ctrl.createConversation(
+                    plane: 'relaymesh',
+                    cryptoSuite: 'public',
+                    kind: 'channel',
+                    title: '附近大家聊',
+                  );
+                  if (mounted &&
+                      conv != null &&
+                      ctrl.activeAccount?.accountId == targetAccountId) {
+                    widget.onJumpToChats();
+                  }
+                },
         ),
       ],
     );
@@ -371,6 +380,8 @@ class _NearbyViewState extends State<NearbyView> {
                     child: TextField(
                       key: const Key('verify-mesh-qr-input'),
                       controller: _verifyQrInputCtrl,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       decoration: const InputDecoration(
                         labelText: '粘贴朋友的名片口令',
                         isDense: true,
@@ -546,18 +557,25 @@ class _NearbyViewState extends State<NearbyView> {
                     ),
                   ),
                   FilledButton(
-                    onPressed: () async {
-                      final conv = await ctrl.createConversation(
-                        plane: 'relaymesh',
-                        cryptoSuite: 'noise',
-                        kind: 'direct',
-                        title: peer.displayName,
-                        invitees: [peer.externalId],
-                      );
-                      if (mounted && conv != null) {
-                        widget.onJumpToChats();
-                      }
-                    },
+                    onPressed: ctrl.busy
+                        ? null
+                        : () async {
+                            final targetAccountId =
+                                ctrl.activeAccount?.accountId;
+                            final conv = await ctrl.createConversation(
+                              plane: 'relaymesh',
+                              cryptoSuite: 'noise',
+                              kind: 'direct',
+                              title: peer.displayName,
+                              invitees: [peer.externalId],
+                            );
+                            if (mounted &&
+                                conv != null &&
+                                ctrl.activeAccount?.accountId ==
+                                    targetAccountId) {
+                              widget.onJumpToChats();
+                            }
+                          },
                     child: const Text('发消息'),
                   ),
                 ],

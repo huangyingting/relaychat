@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -359,7 +360,7 @@ class _ChatsViewState extends State<ChatsView> {
               onPressed: () async {
                 final picked = await widget.store.mediaBridge
                     .pickAttachmentFile();
-                if (picked != null) {
+                if (ctx.mounted && picked != null) {
                   pathCtrl.text = picked;
                   inferMime(picked);
                 }
@@ -1195,6 +1196,7 @@ class _ChatsViewState extends State<ChatsView> {
     final text = _composerCtrl.text;
     if (text.trim().isEmpty) return;
     final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
     final conv = ctrl.selectedConversation;
     final targetConvId = conv?.conversationId;
     if (conv != null) {
@@ -1203,14 +1205,19 @@ class _ChatsViewState extends State<ChatsView> {
       }
       final ok = await _ensurePublicBroadcastConsent(conv);
       if (!ok) return;
-      if (!mounted || ctrl.selectedConversationId != targetConvId) {
+      if (!mounted ||
+          ctrl.activeAccount?.accountId != targetAccountId ||
+          ctrl.isAccountLocked ||
+          ctrl.selectedConversationId != targetConvId) {
         return;
       }
     }
     _composerCtrl.clear();
     await ctrl.sendComposerText(text);
-    if (mounted &&
-        ctrl.errorMessage != null &&
+    if (!mounted) return;
+    if (ctrl.errorMessage == null) {
+      _composerEditingMessageBody = null;
+    } else if (ctrl.activeAccount?.accountId == targetAccountId &&
         ctrl.selectedConversationId == targetConvId &&
         _composerCtrl.text.isEmpty) {
       _composerCtrl.text = text;
@@ -1875,6 +1882,7 @@ class _ChatsViewState extends State<ChatsView> {
                     color: WeChatColors.textPrimary,
                   ),
                   onSelected: (action) async {
+                    if (ctrl.busy && action != 'join_call') return;
                     switch (action) {
                       case 'video_call':
                         await ctrl.startCall(
@@ -2430,15 +2438,21 @@ class _ChatsViewState extends State<ChatsView> {
                                   final sel = _composerCtrl.selection;
                                   final text = _composerCtrl.text;
                                   if (sel.isValid && sel.start >= 0) {
+                                    final start = math
+                                        .min(sel.start, sel.end)
+                                        .clamp(0, text.length);
+                                    final end = math
+                                        .max(sel.start, sel.end)
+                                        .clamp(start, text.length);
                                     final next = text.replaceRange(
-                                      sel.start,
-                                      sel.end,
+                                      start,
+                                      end,
                                       emoji,
                                     );
                                     _composerCtrl.value = TextEditingValue(
                                       text: next,
                                       selection: TextSelection.collapsed(
-                                        offset: sel.start + emoji.length,
+                                        offset: start + emoji.length,
                                       ),
                                     );
                                   } else {

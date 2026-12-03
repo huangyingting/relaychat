@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import 'wechat_theme.dart';
@@ -63,7 +65,10 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
   }
 
   Future<void> _openPopover() async {
-    if (!widget.enabled || widget.onChanged == null || widget.options.isEmpty) {
+    if (_open ||
+        !widget.enabled ||
+        widget.onChanged == null ||
+        widget.options.isEmpty) {
       return;
     }
     final triggerBox =
@@ -75,6 +80,10 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
     final topLeft = triggerBox.localToGlobal(Offset.zero, ancestor: overlayBox);
     final triggerRect = topLeft & triggerBox.size;
     final screenSize = overlayBox.size;
+    final desiredMaxWidth = math.max(
+      triggerRect.width,
+      math.min(520.0, math.max(240.0, triggerRect.width)),
+    );
 
     setState(() => _open = true);
     final selection = await Navigator.of(context, rootNavigator: false)
@@ -83,7 +92,7 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
             anchorRect: triggerRect,
             screenSize: screenSize,
             minWidth: triggerRect.width,
-            maxWidth: triggerRect.width.clamp(240.0, 520.0),
+            maxWidth: math.min(520.0, desiredMaxWidth),
             maxHeight: 340,
             childBuilder: (ctx) => _WeChatSelectPopoverCard<T>(
               options: widget.options,
@@ -601,51 +610,54 @@ class WeChatCheckbox extends StatelessWidget {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: enabled ? () => onChanged!(!value) : null,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            curve: Curves.easeOutCubic,
-            width: 20,
-            height: 20,
-            decoration: BoxDecoration(
-              gradient: value
-                  ? const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [
-                        WeChatColors.brandGreenBright,
-                        WeChatColors.brandGreen,
-                      ],
-                    )
-                  : null,
-              color: value ? null : Colors.white,
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(
-                color: value
-                    ? WeChatColors.brandGreen
-                    : const Color(0xFFC5CFD9),
-                width: value ? 1.2 : 1.4,
+          child: Opacity(
+            opacity: enabled ? 1.0 : 0.48,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                gradient: value
+                    ? const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          WeChatColors.brandGreenBright,
+                          WeChatColors.brandGreen,
+                        ],
+                      )
+                    : null,
+                color: value ? null : Colors.white,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: value
+                      ? WeChatColors.brandGreen
+                      : const Color(0xFFC5CFD9),
+                  width: value ? 1.2 : 1.4,
+                ),
+                boxShadow: value
+                    ? const [
+                        BoxShadow(
+                          color: Color(0x2B07C160),
+                          blurRadius: 5,
+                          offset: Offset(0, 1.5),
+                        ),
+                      ]
+                    : null,
               ),
-              boxShadow: value
-                  ? const [
-                      BoxShadow(
-                        color: Color(0x2B07C160),
-                        blurRadius: 5,
-                        offset: Offset(0, 1.5),
-                      ),
-                    ]
-                  : null,
-            ),
-            child: AnimatedScale(
-              scale: value ? 1.0 : 0.4,
-              duration: const Duration(milliseconds: 150),
-              curve: Curves.easeOutBack,
-              child: AnimatedOpacity(
-                opacity: value ? 1.0 : 0.0,
-                duration: const Duration(milliseconds: 120),
-                child: const Icon(
-                  Icons.check_rounded,
-                  size: 14,
-                  color: Colors.white,
+              child: AnimatedScale(
+                scale: value ? 1.0 : 0.4,
+                duration: const Duration(milliseconds: 150),
+                curve: Curves.easeOutBack,
+                child: AnimatedOpacity(
+                  opacity: value ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 120),
+                  child: const Icon(
+                    Icons.check_rounded,
+                    size: 14,
+                    color: Colors.white,
+                  ),
                 ),
               ),
             ),
@@ -772,24 +784,27 @@ class WeChatSegmentedControl<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onChanged != null;
-    return Container(
-      padding: const EdgeInsets.all(3.5),
-      decoration: BoxDecoration(
-        color: const Color(0xFFECEFF4),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE1E6EE), width: 0.7),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (final opt in options)
-            _WeChatSegmentPill<T>(
-              option: opt,
-              selected: opt.value == selected,
-              enabled: enabled,
-              onTap: enabled ? () => onChanged!(opt.value) : null,
-            ),
-        ],
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.55,
+      child: Container(
+        padding: const EdgeInsets.all(3.5),
+        decoration: BoxDecoration(
+          color: const Color(0xFFECEFF4),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE1E6EE), width: 0.7),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final opt in options)
+              _WeChatSegmentPill<T>(
+                option: opt,
+                selected: opt.value == selected,
+                enabled: enabled,
+                onTap: enabled ? () => onChanged!(opt.value) : null,
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -902,63 +917,69 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            curve: Curves.easeOutCubic,
-            padding: const EdgeInsets.symmetric(horizontal: 12.5, vertical: 7),
-            decoration: BoxDecoration(
-              color: widget.selected
-                  ? const Color(0xFFE8F9F0)
-                  : _hovered
-                  ? const Color(0xFFEDF1F6)
-                  : const Color(0xFFF4F6F9),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: widget.selected
-                    ? const Color(0x8807C160)
-                    : _hovered
-                    ? const Color(0xFFD0D8E2)
-                    : const Color(0xFFE3E8EF),
-                width: widget.selected ? 1.15 : 0.9,
+          child: Opacity(
+            opacity: enabled ? 1.0 : 0.52,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12.5,
+                vertical: 7,
               ),
-              boxShadow: widget.selected
-                  ? const [
-                      BoxShadow(
-                        color: Color(0x1407C160),
-                        blurRadius: 6,
-                        offset: Offset(0, 2),
-                      ),
-                    ]
-                  : null,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.icon != null) ...[
-                  Icon(
-                    widget.icon,
-                    size: 15,
-                    color: widget.selected
-                        ? WeChatColors.brandGreenDark
-                        : WeChatColors.textSecondary,
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                Text(
-                  widget.label,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: widget.selected
-                        ? FontWeight.w600
-                        : FontWeight.w500,
-                    color: widget.selected
-                        ? WeChatColors.brandGreenDark
-                        : WeChatColors.textPrimary,
-                    height: 1.25,
-                    leadingDistribution: TextLeadingDistribution.even,
-                  ),
+              decoration: BoxDecoration(
+                color: widget.selected
+                    ? const Color(0xFFE8F9F0)
+                    : _hovered
+                    ? const Color(0xFFEDF1F6)
+                    : const Color(0xFFF4F6F9),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: widget.selected
+                      ? const Color(0x8807C160)
+                      : _hovered
+                      ? const Color(0xFFD0D8E2)
+                      : const Color(0xFFE3E8EF),
+                  width: widget.selected ? 1.15 : 0.9,
                 ),
-              ],
+                boxShadow: widget.selected
+                    ? const [
+                        BoxShadow(
+                          color: Color(0x1407C160),
+                          blurRadius: 6,
+                          offset: Offset(0, 2),
+                        ),
+                      ]
+                    : null,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (widget.icon != null) ...[
+                    Icon(
+                      widget.icon,
+                      size: 15,
+                      color: widget.selected
+                          ? WeChatColors.brandGreenDark
+                          : WeChatColors.textSecondary,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Text(
+                    widget.label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: widget.selected
+                          ? FontWeight.w600
+                          : FontWeight.w500,
+                      color: widget.selected
+                          ? WeChatColors.brandGreenDark
+                          : WeChatColors.textPrimary,
+                      height: 1.25,
+                      leadingDistribution: TextLeadingDistribution.even,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -1019,8 +1040,10 @@ class WeChatPopupMenu<T> extends StatefulWidget {
 class _WeChatPopupMenuState<T> extends State<WeChatPopupMenu<T>> {
   final GlobalKey _anchorKey = GlobalKey();
   bool _hovered = false;
+  bool _open = false;
 
   Future<void> _showMenu() async {
+    if (_open) return;
     final items = widget.itemsBuilder(context);
     if (items.isEmpty) return;
 
@@ -1033,24 +1056,29 @@ class _WeChatPopupMenuState<T> extends State<WeChatPopupMenu<T>> {
     final topLeft = anchorBox.localToGlobal(Offset.zero, ancestor: overlayBox);
     final anchorRect = topLeft & anchorBox.size;
 
-    final selection = await Navigator.of(context, rootNavigator: false)
-        .push<_WeChatPopoverSelection<T>>(
-          _WeChatAnchoredPopoverRoute<_WeChatPopoverSelection<T>>(
-            anchorRect: anchorRect,
-            screenSize: overlayBox.size,
-            minWidth: widget.minWidth,
-            maxWidth: 248,
-            maxHeight: 380,
-            alignRight: widget.alignRight,
-            childBuilder: (ctx) => _WeChatMenuPopoverCard<T>(
-              items: items,
-              onSelect: (val) =>
-                  Navigator.of(ctx).pop(_WeChatPopoverSelection<T>(val)),
+    _open = true;
+    try {
+      final selection = await Navigator.of(context, rootNavigator: false)
+          .push<_WeChatPopoverSelection<T>>(
+            _WeChatAnchoredPopoverRoute<_WeChatPopoverSelection<T>>(
+              anchorRect: anchorRect,
+              screenSize: overlayBox.size,
+              minWidth: widget.minWidth,
+              maxWidth: 248,
+              maxHeight: 380,
+              alignRight: widget.alignRight,
+              childBuilder: (ctx) => _WeChatMenuPopoverCard<T>(
+                items: items,
+                onSelect: (val) =>
+                    Navigator.of(ctx).pop(_WeChatPopoverSelection<T>(val)),
+              ),
             ),
-          ),
-        );
-    if (selection != null && mounted) {
-      widget.onSelected(selection.value);
+          );
+      if (selection != null && mounted) {
+        widget.onSelected(selection.value);
+      }
+    } finally {
+      _open = false;
     }
   }
 
@@ -1385,14 +1413,11 @@ class WeChatDialog extends StatelessWidget {
                       top: BorderSide(color: WeChatColors.divider, width: 0.8),
                     ),
                   ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      for (var i = 0; i < actions.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 8),
-                        actions[i],
-                      ],
-                    ],
+                  child: Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: actions,
                   ),
                 ),
               ],
@@ -1450,9 +1475,12 @@ class _WeChatAnchoredPopoverRoute<T> extends PopupRoute<T> {
     const margin = 12.0;
     const gap = 6.0;
 
-    final usableWidth = (screenSize.width - margin * 2).clamp(160.0, maxWidth);
-    final effectiveMinWidth = minWidth.clamp(140.0, usableWidth);
-    final effectiveMaxWidth = maxWidth.clamp(effectiveMinWidth, usableWidth);
+    final viewportWidth = math.max(80.0, screenSize.width - margin * 2);
+    final effectiveMaxWidth = math.min(maxWidth, viewportWidth);
+    final effectiveMinWidth = math.min(
+      math.max(math.min(140.0, effectiveMaxWidth), minWidth),
+      effectiveMaxWidth,
+    );
 
     final spaceBelow =
         screenSize.height -
@@ -1463,21 +1491,27 @@ class _WeChatAnchoredPopoverRoute<T> extends PopupRoute<T> {
     final spaceAbove = anchorRect.top - safePadding.top - margin - gap;
     final openAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
 
-    final availableHeight = (openAbove ? spaceAbove : spaceBelow).clamp(
-      120.0,
-      maxHeight,
-    );
+    final rawAvailHeight = openAbove ? spaceAbove : spaceBelow;
+    final availableHeight = math.min(maxHeight, math.max(96.0, rawAvailHeight));
 
-    final preferredLeft = alignRight
-        ? anchorRect.right - effectiveMinWidth
-        : anchorRect.left;
-    final left = preferredLeft.clamp(
-      margin,
-      (screenSize.width - margin - effectiveMinWidth).clamp(
+    double? left;
+    double? right;
+    if (alignRight) {
+      final maxRight = math.max(
         margin,
-        screenSize.width,
-      ),
-    );
+        screenSize.width - margin - effectiveMinWidth,
+      );
+      right = math.min(
+        maxRight,
+        math.max(margin, screenSize.width - anchorRect.right),
+      );
+    } else {
+      final maxLeft = math.max(
+        margin,
+        screenSize.width - margin - effectiveMinWidth,
+      );
+      left = math.min(maxLeft, math.max(margin, anchorRect.left));
+    }
 
     final curved = CurvedAnimation(
       parent: animation,
@@ -1489,6 +1523,7 @@ class _WeChatAnchoredPopoverRoute<T> extends PopupRoute<T> {
       children: [
         Positioned(
           left: left,
+          right: right,
           top: openAbove ? null : anchorRect.bottom + gap,
           bottom: openAbove ? screenSize.height - anchorRect.top + gap : null,
           child: FadeTransition(

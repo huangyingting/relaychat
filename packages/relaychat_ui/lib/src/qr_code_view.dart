@@ -43,7 +43,10 @@ class QrCodeView extends StatelessWidget {
           color: Theme.of(context).colorScheme.surfaceContainerHighest,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: const Text('载荷超过单张 QR 容量，请复制文本传输', textAlign: TextAlign.center),
+        child: Text(
+          data.isEmpty ? '暂无可生成的二维码数据' : '载荷超过单张 QR 容量，请复制文本传输',
+          textAlign: TextAlign.center,
+        ),
       );
     }
 
@@ -124,52 +127,72 @@ Future<String?> showQrScannerOrPasteDialog({
   }
   if (!context.mounted) return null;
 
-  final textCtrl = TextEditingController();
-  final ok = await showDialog<bool>(
+  final value = await showDialog<String>(
     context: context,
-    builder: (ctx) => WeChatDialog(
-      title: title,
-      icon: Icons.qr_code_scanner_rounded,
-      iconColor: WeChatColors.brandGreen,
-      maxWidth: 440,
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const Text(
-            '当前桌面环境未接入摄像头扫码器，可直接粘贴二维码数据：',
-            style: TextStyle(
-              fontSize: 13.5,
-              color: WeChatColors.textSecondary,
-              height: 1.45,
-            ),
+    builder: (_) => _QrPasteDialog(title: title, hintText: hintText),
+  );
+  if (value != null && value.trim().isNotEmpty) return value.trim();
+  return null;
+}
+
+class _QrPasteDialog extends StatefulWidget {
+  const _QrPasteDialog({required this.title, required this.hintText});
+
+  final String title;
+  final String hintText;
+
+  @override
+  State<_QrPasteDialog> createState() => _QrPasteDialogState();
+}
+
+class _QrPasteDialogState extends State<_QrPasteDialog> {
+  final _textCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _textCtrl.clear();
+    _textCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => WeChatDialog(
+    title: widget.title,
+    icon: Icons.qr_code_scanner_rounded,
+    iconColor: WeChatColors.brandGreen,
+    maxWidth: 440,
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          '当前桌面环境未接入摄像头扫码器，可直接粘贴二维码数据：',
+          style: TextStyle(
+            fontSize: 13.5,
+            color: WeChatColors.textSecondary,
+            height: 1.45,
           ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: textCtrl,
-            enableSuggestions: false,
-            autocorrect: false,
-            minLines: 2,
-            maxLines: 5,
-            decoration: InputDecoration(hintText: hintText),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
         ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('确认导入'),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _textCtrl,
+          enableSuggestions: false,
+          autocorrect: false,
+          minLines: 2,
+          maxLines: 5,
+          decoration: InputDecoration(hintText: widget.hintText),
         ),
       ],
     ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        onPressed: () => Navigator.pop(context, _textCtrl.text.trim()),
+        child: const Text('确认导入'),
+      ),
+    ],
   );
-  final value = textCtrl.text.trim();
-  await Future<void>.delayed(const Duration(milliseconds: 150));
-  textCtrl.dispose();
-  if (ok == true && value.isNotEmpty) return value;
-  return null;
 }

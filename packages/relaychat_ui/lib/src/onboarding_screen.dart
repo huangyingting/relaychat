@@ -470,7 +470,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                               store: widget.store,
                                               title: '扫描登录二维码',
                                             );
-                                        if (scanned != null) {
+                                        if (mounted && scanned != null) {
                                           _pairTokenCtrl.text = scanned;
                                         }
                                       },

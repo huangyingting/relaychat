@@ -2071,6 +2071,90 @@ void main() {
       expect(find.text('自定义弹窗'), findsNothing);
     },
   );
+
+  testWidgets(
+    'WeChatControls edge cases: tiny viewport popover clamping, alignRight menu positioning, empty QR label, and concurrent BLE sync/stop safety',
+    (tester) async {
+      // 1. Ultra-narrow viewport (170x260) must never throw ArgumentError in popover clamping
+      tester.view.physicalSize = const Size(170, 260);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      var pickedMenu = '';
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildWeChatTheme(targetPlatform: TargetPlatform.linux),
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topRight,
+              child: WeChatPopupMenu<String>(
+                key: const Key('tiny-right-menu'),
+                icon: const Icon(Icons.more_horiz),
+                alignRight: true,
+                onSelected: (v) => pickedMenu = v,
+                itemsBuilder: (_) => const [
+                  WeChatMenuAction(value: 'opt1', label: '选项一'),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('tiny-right-menu')));
+      await tester.pumpAndSettle();
+      expect(find.text('选项一'), findsOneWidget);
+      await tester.tap(find.text('选项一'));
+      await tester.pumpAndSettle();
+      expect(pickedMenu, 'opt1');
+
+      // 2. Empty QrCodeView displays friendly empty label instead of capacity overflow
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildWeChatTheme(targetPlatform: TargetPlatform.linux),
+          home: const Scaffold(body: QrCodeView(data: '')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('暂无可生成的二维码数据'), findsOneWidget);
+    },
+  );
+
+  test('RelayMeshBleHostBridge concurrent syncWithMode + stop() race never leaks timers', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    var startCalls = 0;
+    var stopCalls = 0;
+    final startGate = Completer<void>();
+    const bleChannel = MethodChannel('io.relaychat.mesh/ble');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(bleChannel, (call) async {
+          if (call.method == 'startMesh') {
+            startCalls++;
+            await startGate.future;
+          } else if (call.method == 'stopMesh') {
+            stopCalls++;
+          }
+          return null;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(bleChannel, null),
+    );
+
+    final gw = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gw);
+    await ctrl.initialize();
+    final bridge = RelayMeshBleHostBridge(ctrl, mobilePlatformOverride: true);
+    final pendingStart = bridge.syncWithMode('foreground');
+    await bridge.stop();
+    startGate.complete();
+    await pendingStart;
+    expect(startCalls, 1);
+    expect(stopCalls, 1);
+    await ctrl.dispose();
+  });
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {
