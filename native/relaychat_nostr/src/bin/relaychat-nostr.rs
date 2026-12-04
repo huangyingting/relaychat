@@ -57,13 +57,15 @@ fn main() -> io::Result<()> {
             if input.last() == Some(&b'\r') {
                 input.pop();
             }
-            let response = if input.len() as u64 > MAX_STDIO_JSON_BYTES {
+            let mut response = if input.len() as u64 > MAX_STDIO_JSON_BYTES {
                 "{\"ok\":false,\"error\":\"payload_too_large\"}".to_owned()
             } else {
                 relaychat_nostr::ffi::request_json(&input)
             };
             input.zeroize();
-            if !write_line_handling_broken_pipe(&mut stdout, &response)? {
+            let write_result = write_line_handling_broken_pipe(&mut stdout, &response);
+            response.zeroize();
+            if !write_result? {
                 break;
             }
         }

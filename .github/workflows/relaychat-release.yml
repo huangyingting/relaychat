@@ -101,7 +101,10 @@ jobs:
           RELAYCHAT_KEYSTORE_BASE64: ${{ secrets.RELAYCHAT_KEYSTORE_BASE64 }}
         run: |
           if [[ -n "${RELAYCHAT_KEYSTORE_BASE64:-}" ]]; then
-            echo "$RELAYCHAT_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/relaychat-release.jks"
+            (
+              umask 077
+              printf '%s' "$RELAYCHAT_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/relaychat-release.jks"
+            )
             echo "RELAYCHAT_KEYSTORE_PATH=$RUNNER_TEMP/relaychat-release.jks" >> "$GITHUB_ENV"
           else
             echo "No RELAYCHAT_KEYSTORE_BASE64 configured; Android release build will use debug signing fallback."
@@ -124,8 +127,11 @@ jobs:
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/relaychat-${VERSION}-android-arm64-v8a.apk"
           cp build/app/outputs/bundle/release/app-release.aab "dist/relaychat-${VERSION}-android.aab"
 
-          # Verify Rust native library is packaged in the APK
-          unzip -l "dist/relaychat-${VERSION}-android-universal.apk" | grep -q "lib/arm64-v8a/librelaychat_nostr.so"
+          # Verify Rust native library is packaged across all ABIs
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -l "dist/relaychat-${VERSION}-android-universal.apk" | grep -q "lib/${abi}/librelaychat_nostr.so"
+          done
+          unzip -l "dist/relaychat-${VERSION}-android-arm64-v8a.apk" | grep -q "lib/arm64-v8a/librelaychat_nostr.so"
       - uses: actions/upload-artifact@v7
         with:
           name: release-android

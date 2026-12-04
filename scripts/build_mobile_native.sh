@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-umask 077
+umask 022
 export LC_ALL=C
 
 # Cross-builds the Rust sovereign multi-plane engine (`native/relaychat_nostr`)
