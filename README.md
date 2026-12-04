@@ -41,6 +41,7 @@ All documentation is organized systematically under [**`docs/README.md`**](docs/
 | **Self-Hosting & Ops** | [Deployment & Operations (`docs/operations/deployment.md`)](docs/operations/deployment.md) | Current |
 | **System Architecture** | [English (`docs/architecture/system-architecture.md`)](docs/architecture/system-architecture.md) · [简体中文 (`docs/architecture/system-architecture.zh-CN.md`)](docs/architecture/system-architecture.zh-CN.md) | Current |
 | **Security & Audits** | [Security Model & Audit Summary (`docs/security/audit-summary.md`)](docs/security/audit-summary.md) | Current |
+| **Research & RE Tools** | [Mosavi Technical Dossier (`docs/mosavi-reverse-engineering.md`)](docs/mosavi-reverse-engineering.md) · `research/` · `tools/apk_inspector.py` | Reference |
 
 ---
 

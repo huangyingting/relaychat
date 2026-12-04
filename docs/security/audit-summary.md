@@ -66,4 +66,4 @@ This document summarizes RelayChat's threat model, enforced security invariants 
 | **Dart Native FFI** | `dart format`, `dart analyze --fatal-infos`, `dart test` | **2 / 2 PASS** |
 | **Flutter UI** | `dart format`, `flutter analyze --fatal-infos`, `flutter test` | **16 / 16 PASS** |
 | **Client App** | `dart format`, `flutter analyze --fatal-infos`, `flutter test` | **2 / 2 PASS** |
-| **Design Contracts & Scripts** | `python3 -m unittest discover -s tools/tests`, `tools/validate_design.py`, `bash -n scripts/build_mobile_native.sh` | **13 / 13 PASS** |
+| **Design Contracts & RE Tools** | `python3 -m unittest discover -s tools/tests`, `tools/validate_design.py`, `bash -n scripts/build_mobile_native.sh` | **21 / 21 PASS** |

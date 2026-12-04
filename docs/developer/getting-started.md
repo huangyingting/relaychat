@@ -39,7 +39,8 @@ This guide covers everything needed to set up a local development environment, u
 ├── api/                           # OpenAPI 3.1 & JSON Schema machine-validated contracts
 ├── schema/                        # Canonical SQLite (client.sql) & PostgreSQL (services/calls.sql)
 ├── scripts/                       # Cross-platform native build script (build_mobile_native.sh)
-├── tools/                         # Design contract & OpenAPI/SQL schema validator
+├── research/                      # Clean-room reverse-engineering & protocol research datasets
+├── tools/                         # Design contract validator & clean-room APK/JADX/ELF inspectors
 └── docs/                          # Systematic documentation hub (see docs/README.md)
 ```
 

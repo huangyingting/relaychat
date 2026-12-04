@@ -53,3 +53,7 @@ Use the role-based map below to jump straight to the guide you need. Every local
 
 ### 5. Security & Verification (`docs/security/`) — **Current**
 - [Security Model & Hardening Audit Summary](security/audit-summary.md) — Threat model, cross-layer security invariants, hardening milestones, and verification baseline.
+
+### 6. Reverse-Engineering Research & Analysis Tools (`research/`, `tools/`) — **Reference**
+- [Mosavi Android Technical Dossier](mosavi-reverse-engineering.md) — Clean-room static APK, DEX/JADX, ELF/JNI, API contract, and environment analysis.
+- Static analysis datasets in `research/` (`research/mosavi-1.9.4.json`, `research/mosavi-api-contracts.json`, `research/mosavi-architecture.json`, `research/mosavi-model-contracts.json`, `research/mosavi-native.json`, `research/mosavi-environment.json`, `research/decentralized-offline-evaluation.json`, `research/upstream.json`) and Python inspection tools (`tools/apk_inspector.py`, `tools/jadx_inventory.py`, `tools/native_inventory.py`, `tools/environment_inspector.py`, `tools/requirements-apk.txt`).
