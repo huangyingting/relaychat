@@ -953,8 +953,14 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 		}
 		_ = famRows.Close()
 		for _, fid := range excessFamilies {
-			_, _ = tx.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, nowSQL, fid)
-			_, _ = tx.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, nowSQL, fid)
+			if _, err := tx.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, nowSQL, fid); err != nil {
+				writeError(w, http.StatusInternalServerError, "internal_error", "revoke excess family failed", true)
+				return
+			}
+			if _, err := tx.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, nowSQL, fid); err != nil {
+				writeError(w, http.StatusInternalServerError, "internal_error", "revoke excess sessions failed", true)
+				return
+			}
 		}
 	}
 
@@ -1011,6 +1017,22 @@ func (s *Server) handleEstablishSession(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_, _ = w.Write(respBytes)
+}
+
+func (s *Server) revokeSessionFamily(now time.Time, familyID string) error {
+	tx, err := s.store.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	nowSQL := formatSQLTime(now)
+	if _, err := tx.Exec(`UPDATE service_session_families SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?`, nowSQL, familyID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE service_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?`, nowSQL, familyID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
@@ -1072,8 +1094,10 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 
 	// Replay under another key revokes the ENTIRE session family!
 	if replacedBy.Valid || sessRevoked.Valid || famRevoked.Valid {
-		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
-		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
+		if err := s.revokeSessionFamily(now, familyID); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "revoke session family failed", true)
+			return
+		}
 		writeError(w, http.StatusConflict, "replay_detected", "refresh token replay revoked session family", false)
 		return
 	}
@@ -1133,8 +1157,10 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		_ = tx.Rollback()
-		_, _ = s.store.Exec(`UPDATE service_session_families SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
-		_, _ = s.store.Exec(`UPDATE service_sessions SET revoked_at = ? WHERE family_id = ?`, formatSQLTime(now), familyID)
+		if err := s.revokeSessionFamily(now, familyID); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "revoke session family failed", true)
+			return
+		}
 		writeError(w, http.StatusConflict, "replay_detected", "refresh token replay revoked session family", false)
 		return
 	}
@@ -1703,7 +1729,10 @@ func (s *Server) handleDeletePush(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "device mismatch", false)
 		return
 	}
-	_, _ = s.store.Exec(`DELETE FROM service_push_subscriptions WHERE user_id = ? AND device_id = ?`, sess.UserID, targetDevice)
+	if _, err := s.store.Exec(`DELETE FROM service_push_subscriptions WHERE user_id = ? AND device_id = ?`, sess.UserID, targetDevice); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "delete push failed", true)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -2733,8 +2762,11 @@ func (s *Server) handleLeaveCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "identity mismatch", false)
 		return
 	}
-	_, _ = s.store.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ? AND participant_id = ?`,
-		formatSQLTime(s.now()), callID, partID)
+	if _, err := s.store.Exec(`UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?) WHERE call_id = ? AND participant_id = ?`,
+		formatSQLTime(s.now()), callID, partID); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "leave call update failed", true)
+		return
+	}
 	s.kickLiveKitParticipant(callID, partID)
 	w.WriteHeader(http.StatusNoContent)
 }
