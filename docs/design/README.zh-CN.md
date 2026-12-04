@@ -1,9 +1,9 @@
 # RelayChat 自有产品设计包
 
-设计基线：2026-11-29。状态：**可进入技术验证的设计，不是已实现的生产系统**。
+> **文档状态**：**设计基线与契约参考（Reference）** —— 本设计包保留 2026-11-29 立项阶段的原始协议选型、领域边界与机器校验契约定义。  
+> **当前全栈实现（`v0.2.1`）**：已完成 Rust 多平面核心、Go 辅助服务、Flutter 跨端客户端与多轮安全审计，请优先查阅 [文档总览](../README.md)、[系统架构与详细设计](../architecture/system-architecture.zh-CN.md) 与 [安全模型与审计总结](../security/audit-summary.md)。
 
-已开始实现：[自有原生 NIP-17 P0 实施记录](../implementation/nip17-p0.zh-CN.md)。
-原生收发与 Dart/Flutter 桥已建立验证；内存模式不等于整个 P0 或产品完成。
+原始基线记录：2026-11-29。早期里程碑记录见 [历史实施与审计归档](../implementation/README.md) 与 [自有原生 NIP-17 P0 实施记录](../implementation/nip17-p0.zh-CN.md)。
 
 ## 已确定的产品方向
 

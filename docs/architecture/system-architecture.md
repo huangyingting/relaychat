@@ -1,7 +1,7 @@
 # RelayChat System Architecture & Detailed Design Specification
 
-> **Languages**: **English** | [简体中文](system-architecture.zh-CN.md)  
-> **Related Docs**: [End-User Guide (with Screenshots)](../user-guide/README.md) · [Historical Protocol Research (`docs/architecture.zh-CN.md`)](../architecture.zh-CN.md) · [Subsystem Specs (`docs/design/`)](../design/README.zh-CN.md)
+> **Documentation Hub**: [All Docs](../README.md) · **Languages**: **English** | [简体中文](system-architecture.zh-CN.md)  
+> **Related Docs**: [End-User Guide](../user-guide/README.md) · [Developer Guide](../developer/getting-started.md) · [Security Audit Summary](../security/audit-summary.md) · [Design Baseline (`docs/design/`)](../design/README.zh-CN.md)
 
 ---
 

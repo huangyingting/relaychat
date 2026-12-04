@@ -88,11 +88,26 @@ def parse_safe_xml(path):
 
 def validate_links(root):
     paths = list((root / "docs/design").glob("*.md"))
-    for extra_dir in ("docs/implementation", "docs/user-guide", "docs/architecture"):
+    for extra_dir in (
+        "docs/implementation",
+        "docs/user-guide",
+        "docs/architecture",
+        "docs/developer",
+        "docs/operations",
+        "docs/security",
+        "docs/reference",
+    ):
         candidate = root / extra_dir
         if candidate.is_dir():
             paths += list(candidate.glob("*.md"))
-    paths += [root / "README.md", root / "docs/architecture.zh-CN.md"]
+    for extra_file in (
+        root / "README.md",
+        root / "docs/README.md",
+        root / "docs/architecture.zh-CN.md",
+        root / "apps/relaychat/README.md",
+    ):
+        if extra_file.is_file():
+            paths.append(extra_file)
     for path in paths:
         text = path.read_text(encoding="utf-8")
         targets = re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", text)

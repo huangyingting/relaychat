@@ -1,7 +1,7 @@
 # RelayChat (微联) End-User Guide — WeChat-Style Consumer Edition
 
-> **Languages**: **English** | [简体中文](README.zh-CN.md)  
-> **Related Docs**: [System Architecture & Design](../architecture/system-architecture.md) · [中文架构与设计文档](../architecture/system-architecture.zh-CN.md)
+> **Documentation Hub**: [All Docs](../README.md) · **Languages**: **English** | [简体中文](README.zh-CN.md)  
+> **Related Docs**: [System Architecture & Design](../architecture/system-architecture.md) · [中文架构与设计文档](../architecture/system-architecture.zh-CN.md) · [Security Summary](../security/audit-summary.md)
 
 Welcome to **RelayChat (微联)** — a private messenger designed to feel **as effortless and familiar as WeChat**, requiring **zero phone number or email**, and working seamlessly both online and completely offline via nearby Bluetooth.
 

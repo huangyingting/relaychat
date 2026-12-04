@@ -1,7 +1,7 @@
 # 微联（RelayChat）用户使用指南（微信风格图文手册）
 
-> **语言切换**：[English](README.md) | **简体中文**  
-> **关联文档**：[系统架构与详细设计文档](../architecture/system-architecture.zh-CN.md) · [System Architecture & Design (EN)](../architecture/system-architecture.md)
+> **文档总览**：[全部文档目录](../README.md) · **语言切换**：[English](README.md) | **简体中文**  
+> **关联文档**：[系统架构与详细设计文档](../architecture/system-architecture.zh-CN.md) · [System Architecture & Design (EN)](../architecture/system-architecture.md) · [安全模型与审计总结](../security/audit-summary.md)
 
 欢迎使用 **微联（RelayChat）** —— 一款**像微信一样简单顺手、无需手机号或邮箱注册、没网也能面对面畅聊**的私密聊天应用。
 

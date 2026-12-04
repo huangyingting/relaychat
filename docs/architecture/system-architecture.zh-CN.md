@@ -1,7 +1,7 @@
 # RelayChat 系统架构与详细设计说明书
 
-> **语言切换**：[English](system-architecture.md) | **简体中文**  
-> **关联文档**：[终端用户图文使用手册](../user-guide/README.zh-CN.md) · [早期逆向与协议选型总览 (`docs/architecture.zh-CN.md`)](../architecture.zh-CN.md) · [九大子系统专题规格 (`docs/design/`)](../design/README.zh-CN.md)
+> **文档总览**：[全部文档目录](../README.md) · **语言切换**：[English](system-architecture.md) | **简体中文**  
+> **关联文档**：[终端用户图文使用手册](../user-guide/README.zh-CN.md) · [开发者入门指南](../developer/getting-started.md) · [安全模型与审计总结](../security/audit-summary.md) · [设计基线 (`docs/design/`)](../design/README.zh-CN.md)
 
 ---
 
@@ -51,11 +51,11 @@
                  SendPort/ReceivePort                 MethodChannel/EventChannel
                                 ▼                              ▼
 ┌───────────────────────────────────────────┐  ┌───────────────────────────────┐
-│ 2. 常驻后台 Worker Isolate                │  │ 3. 原生操作系统宿主桥接层     │
+│ 2. 专用三后台 Isolate FFI 桥接层          │  │ 3. 原生操作系统宿主桥接层     │
 │    (WorkerIsolateEngineGateway)           │  │    Android Kotlin / iOS Swift │
-│    • 串行化 JSON-RPC 调用信封             │  │    / Linux C++ GTK            │
-│    • 在独立后台线程调用 Rust C-ABI        │  │    • 硬件密钥库与生物识别解锁 │
-│    • 40ms 低开销增量轮询底层异步事件队列  │  │    • BLE GATT 广播扫描与外设  │
+│    • relaychat-ffi-worker (命令通道)      │  │    / Linux C++ GTK            │
+│    • relaychat-ffi-realtime (查询与媒体)  │  │    • 硬件密钥库与生物识别解锁 │
+│    • relaychat-event-pump (零轮询推送)    │  │    • BLE GATT 广播扫描与外设  │
 └─────────────────────┬─────────────────────┘  │    • 16kHz 单声道 PCM 录放音  │
                       │ C-ABI (UTF-8 指针)     │    • LiveKit WebRTC 与防截屏  │
                       ▼                        └───────────────────────────────┘
