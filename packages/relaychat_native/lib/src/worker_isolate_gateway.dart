@@ -195,23 +195,31 @@ String resolveNativeLibraryPath({String? overridePath}) {
 
   final exeDir = File(Platform.resolvedExecutable).parent.path;
   const isProductMode = bool.fromEnvironment('dart.vm.product');
-  final candidates = <String>[
+  final bundledCandidates = <String>[
     if (Platform.isMacOS) '$exeDir/../Frameworks/$libFileName',
     '$exeDir/lib/$libFileName',
     '$exeDir/$libFileName',
-    if (!isProductMode) ...[
-      'native/relaychat_nostr/target/release/$libFileName',
-      'native/relaychat_nostr/target/debug/$libFileName',
-      '../../native/relaychat_nostr/target/release/$libFileName',
-      '../../native/relaychat_nostr/target/debug/$libFileName',
-    ],
   ];
-  for (final candidate in candidates) {
+  for (final candidate in bundledCandidates) {
     if (File(candidate).existsSync()) {
       return File(candidate).absolute.path;
     }
   }
-  return candidates.first;
+  if (!isProductMode) {
+    final devCandidates = <File>[
+      File('native/relaychat_nostr/target/release/$libFileName'),
+      File('native/relaychat_nostr/target/debug/$libFileName'),
+      File('../../native/relaychat_nostr/target/release/$libFileName'),
+      File('../../native/relaychat_nostr/target/debug/$libFileName'),
+    ].where((f) => f.existsSync()).toList();
+    if (devCandidates.isNotEmpty) {
+      devCandidates.sort(
+        (a, b) => b.statSync().modified.compareTo(a.statSync().modified),
+      );
+      return devCandidates.first.absolute.path;
+    }
+  }
+  return bundledCandidates.first;
 }
 
 int _sourceTagToU16(String sourceTag) {

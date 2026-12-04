@@ -249,7 +249,7 @@ class RelayChatMediaHostBridge {
     if (_hasNativeMediaChannel) {
       try {
         final picked = await _media.invokeMethod<String>('pickFile');
-        if (picked != null && picked.isNotEmpty) return picked;
+        return (picked != null && picked.isNotEmpty) ? picked : null;
       } on MissingPluginException {
         // Fall back below.
       } on PlatformException {

@@ -1331,7 +1331,10 @@ class RelayChatController {
     Nip05Verification? res;
     await _runGuarded(() async {
       res = await gateway.resolveNip05(identifier.trim());
-      if (_disposed || (startAcct != null && !_isCurrentSession(startAcct))) {
+      final sameSession = startAcct == null
+          ? (_activeAccount == null && !_disposed)
+          : _isCurrentSession(startAcct);
+      if (!sameSession) {
         return;
       }
       _lastNip05Verification = res;
@@ -1433,9 +1436,16 @@ class RelayChatController {
       final targetId =
           res['account_id']?.toString() ?? _activeAccount?.accountId;
       if (targetId != null) {
-        final activated = await gateway.activateAccount(targetId);
-        await _applyActivatedAccount(activated);
-        await refreshPairedDevices();
+        final matched =
+            _accounts.where((a) => a.accountId == targetId).firstOrNull;
+        if (matched != null && matched.locked) {
+          _purgeSensitiveSessionState();
+          _activeAccount = matched;
+        } else {
+          final activated = await gateway.activateAccount(targetId);
+          await _applyActivatedAccount(activated);
+          await refreshPairedDevices();
+        }
       }
       _statusMessage = '已完成 MLS 跨设备安全配对与群组叶子注册';
     });
@@ -1893,6 +1903,16 @@ class RelayChatController {
     _notify();
   }
 
+  void _markAccountLockedInMemory(AccountSummary acct) {
+    final lockedAcct = acct.copyWith(locked: true);
+    _accounts = _accounts
+        .map(
+            (a) => a.accountId == acct.accountId ? a.copyWith(locked: true) : a)
+        .toList(growable: false);
+    _purgeSensitiveSessionState();
+    _activeAccount = lockedAcct;
+  }
+
   void _handleBridgeEvent(BridgeEvent event) {
     final acct = _activeAccount;
     if (acct == null || _disposed) return;
@@ -1905,9 +1925,7 @@ class RelayChatController {
     }
     if (event.type == 'accountLocked' ||
         (event.type == 'accountState' && event.payload['state'] == 'locked')) {
-      final lockedAcct = acct.copyWith(locked: true);
-      _purgeSensitiveSessionState();
-      _activeAccount = lockedAcct;
+      _markAccountLockedInMemory(acct);
       _notify();
       return;
     }
@@ -1960,10 +1978,11 @@ class RelayChatController {
     }
     _eventRefreshRunning = true;
     unawaited(() async {
+      AccountSummary? current;
       try {
         do {
           _eventRefreshPending = false;
-          final current = _activeAccount;
+          current = _activeAccount;
           if (current == null || _disposed || current.locked) break;
           await _refreshSnapshotFor(current);
           final selected = _selectedConversationId;
@@ -1972,6 +1991,13 @@ class RelayChatController {
           }
           _notify();
         } while (_eventRefreshPending && !_disposed);
+      } on MessagingException catch (error) {
+        if (error.failure == MessagingFailure.accountLocked &&
+            current != null &&
+            _isCurrentSession(current)) {
+          _markAccountLockedInMemory(current);
+          _notify();
+        }
       } catch (_) {
         // Ignore transient races if session closed concurrently.
       } finally {
@@ -1992,9 +2018,7 @@ class RelayChatController {
     } on MessagingException catch (error) {
       if (error.failure == MessagingFailure.accountLocked &&
           _activeAccount != null) {
-        final lockedAcct = _activeAccount!.copyWith(locked: true);
-        _purgeSensitiveSessionState();
-        _activeAccount = lockedAcct;
+        _markAccountLockedInMemory(_activeAccount!);
       }
       _errorMessage = error.toString();
     } catch (error) {
