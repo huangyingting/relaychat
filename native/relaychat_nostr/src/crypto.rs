@@ -16,7 +16,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::session::EngineError;
 
-const FIELD_ENVELOPE_V1: u8 = 0x01;
 const FIELD_ENVELOPE_V2: u8 = 0x02;
 const BACKUP_ENVELOPE_V1: u8 = 0xB1;
 
@@ -55,10 +54,6 @@ pub fn derive_subkey(
     Ok(okm)
 }
 
-fn field_aad_v1(account_id: &str, table: &str, row_id: &str) -> String {
-    format!("relaychat:v1:{account_id}:{table}:{row_id}")
-}
-
 fn field_aad_v2(account_id: &str, table: &str, row_id: &str) -> String {
     format!(
         "relaychat:v2:{}:{account_id}:{}:{table}:{}:{row_id}",
@@ -69,7 +64,7 @@ fn field_aad_v2(account_id: &str, table: &str, row_id: &str) -> String {
 }
 
 /// Versioned ChaCha20-Poly1305 envelope: `[0x02 || 12B nonce || ciphertext+16B tag]`
-/// with length-prefixed AAD (`field_aad_v2`), backward-compatible with `0x01` on decrypt.
+/// with length-prefixed AAD (`field_aad_v2`).
 /// Output is always >= 29 bytes, satisfying `schema/client.sql` >= 16-byte cipher checks.
 pub fn encrypt_field(
     projection_key: &[u8; 32],
@@ -104,14 +99,10 @@ pub fn decrypt_field(
     row_id: &str,
     envelope: &[u8],
 ) -> Result<Vec<u8>, EngineError> {
-    if envelope.len() < 1 + 12 + 16 {
+    if envelope.len() < 1 + 12 + 16 || envelope[0] != FIELD_ENVELOPE_V2 {
         return Err(EngineError::CryptoFailure);
     }
-    let aad = match envelope[0] {
-        FIELD_ENVELOPE_V2 => field_aad_v2(account_id, table, row_id),
-        FIELD_ENVELOPE_V1 => field_aad_v1(account_id, table, row_id),
-        _ => return Err(EngineError::CryptoFailure),
-    };
+    let aad = field_aad_v2(account_id, table, row_id);
     let cipher = ChaCha20Poly1305::new(ChaChaKey::from_slice(projection_key));
     let nonce = ChaChaNonce::from_slice(&envelope[1..13]);
     cipher

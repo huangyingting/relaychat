@@ -76,25 +76,6 @@ paths:
                     type: array
                     items: {type: string, format: uri}
         default: {$ref: '#/components/responses/Error'}
-  /v1/bootstrap/relays:
-    get:
-      operationId: listBootstrapRelaysCompat
-      tags: [Public]
-      security: []
-      responses:
-        '200':
-          description: Compatibility alias for recommended public Nostr bootstrap relays.
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required: [relays]
-                properties:
-                  relays:
-                    type: array
-                    items: {type: string, format: uri}
-        default: {$ref: '#/components/responses/Error'}
   /list/{pubkey}:
     parameters:
       - name: pubkey

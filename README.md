@@ -1,6 +1,6 @@
 # RelayChat (微联)
 
-**RelayChat (微联)** is a full-stack, zero-knowledge decentralized messenger (`v0.2.1`, application ID `io.relaychat.app`) that combines **global online Nostr & OpenMLS messaging** with **zero-internet nearby Bluetooth/LAN mesh networking**, delivered through a familiar WeChat-style multi-platform client completely independent of legacy `0xchat` runtime plugins.
+**RelayChat (微联)** is a full-stack, zero-knowledge decentralized messenger (`v0.2.1`, application ID `io.relaychat.app`) that combines **global online Nostr & OpenMLS messaging** with **zero-internet nearby Bluetooth/LAN mesh networking**, delivered through a familiar WeChat-style multi-platform client built from first principles in Rust, Go, Dart, and Flutter.
 
 ---
 
@@ -41,8 +41,6 @@ All documentation is organized systematically under [**`docs/README.md`**](docs/
 | **Self-Hosting & Ops** | [Deployment & Operations (`docs/operations/deployment.md`)](docs/operations/deployment.md) | Current |
 | **System Architecture** | [English (`docs/architecture/system-architecture.md`)](docs/architecture/system-architecture.md) · [简体中文 (`docs/architecture/system-architecture.zh-CN.md`)](docs/architecture/system-architecture.zh-CN.md) | Current |
 | **Security & Audits** | [Security Model & Audit Summary (`docs/security/audit-summary.md`)](docs/security/audit-summary.md) | Current |
-| **Design Baseline** | [Product Design Package (`docs/design/README.zh-CN.md`)](docs/design/README.zh-CN.md) | Reference |
-| **Historical Archive** | [Implementation & Audit Archive (`docs/implementation/README.md`)](docs/implementation/README.md) · [Legacy Bootstrap & Research (`docs/reference/legacy-bootstrap.md`)](docs/reference/legacy-bootstrap.md) | Archive |
 
 ---
 
@@ -88,7 +86,7 @@ Automated releases are built by [`.github/workflows/relaychat-release.yml`](.git
 
 ---
 
-## Legacy Bootstrap & License Boundary
+## License
 
-The independent RelayChat codebase (`apps/relaychat`, `packages/relaychat_*`, `native/relaychat_nostr`, `services/relaychatd`) has no runtime dependency on the historical `0xchat` bootstrap isolated in root `lib/`. See [`docs/reference/legacy-bootstrap.md`](docs/reference/legacy-bootstrap.md) for bootstrap isolation details, upstream license notices (`MIT` / `LGPL-3.0`), and clean-room Mosavi static research artifacts.
+Licensed under the terms in [`LICENSE`](LICENSE).
 

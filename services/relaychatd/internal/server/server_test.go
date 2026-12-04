@@ -946,8 +946,8 @@ func TestV4HardeningBootstrapRangeRevocationPruneAndProxyLimiter(t *testing.T) {
 	t.Cleanup(ts.Close)
 	client := ts.Client()
 
-	// 1. Canonical OpenAPI GET /v1/relays/bootstrap AND legacy /v1/bootstrap/relays
-	for _, path := range []string{"/v1/relays/bootstrap", "/v1/bootstrap/relays"} {
+	// 1. Canonical OpenAPI GET /v1/relays/bootstrap
+	for _, path := range []string{"/v1/relays/bootstrap"} {
 		resp, err := client.Get(ts.URL + path)
 		if err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("bootstrap %s failed: %v %v", path, resp, err)

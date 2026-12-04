@@ -1,13 +1,13 @@
 # RelayChat 系统架构与详细设计说明书
 
 > **文档总览**：[全部文档目录](../README.md) · **语言切换**：[English](system-architecture.md) | **简体中文**  
-> **关联文档**：[终端用户图文使用手册](../user-guide/README.zh-CN.md) · [开发者入门指南](../developer/getting-started.md) · [安全模型与审计总结](../security/audit-summary.md) · [设计基线 (`docs/design/`)](../design/README.zh-CN.md)
+> **关联文档**：[终端用户图文使用手册](../user-guide/README.zh-CN.md) · [开发者入门指南](../developer/getting-started.md) · [安全模型与审计总结](../security/audit-summary.md)
 
 ---
 
 ## 1. 架构愿景与核心设计原则
 
-**RelayChat** 是在对商业去中心化加密通信软件（Mosavi / 0xChat）进行洁净室协议面逆向分析，并深度融合离线蓝牙网状网项目（BitChat）与现代 IETF 群组密码学标准（OpenMLS RFC 9420）后，从零构建的生产级全栈去中心化通信系统。
+**RelayChat** 是从零构建的生产级全栈去中心化通信系统，深度融合全球在线加密协议（Nostr `NIP-17/44/59` 与 IETF `OpenMLS RFC 9420`）与零网络近场蓝牙/局域网多跳通信（`RelayMesh v1` 与 `BitChat v1`）。
 
 ### 五大架构基石
 

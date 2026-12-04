@@ -3,8 +3,6 @@ export 'src/models.dart';
 export 'src/qr_matrix.dart';
 export 'src/reactive_controller.dart';
 
-enum DeliveryState { pending, relayAccepted, failed, unknown }
-
 enum MessagingFailure {
   sessionRequired,
   sessionChanged,
@@ -56,7 +54,7 @@ class MessagingException implements Exception {
         MessagingFailure.recipientNotReady =>
           'No usable NIP-17 inbox relay list (kind 10050) was found for this peer.',
         MessagingFailure.payloadTooLarge =>
-          'This prototype supports at most 4096 UTF-8 bytes per message.',
+          'Message exceeds the maximum supported UTF-8 byte limit.',
         MessagingFailure.invalidRelay =>
           'Use wss:// relay URLs, or ws:// with a loopback IP for local testing.',
         MessagingFailure.idempotencyConflict =>
@@ -72,105 +70,8 @@ class MessagingException implements Exception {
         MessagingFailure.nativeUnavailable =>
           'The native engine could not be loaded. Build it and check the library path.',
         MessagingFailure.resourceLimit =>
-          'This in-memory demo reached its resource limit. Do not use it for important conversations.',
+          'The native engine reached a safety resource limit.',
         MessagingFailure.protocolFailure =>
           'The native protocol operation failed.',
       };
-}
-
-class Contact {
-  const Contact({required this.publicKey, required this.name});
-
-  final String publicKey;
-  final String name;
-}
-
-class DirectMessage {
-  const DirectMessage({
-    required this.id,
-    required this.sender,
-    required this.recipient,
-    required this.text,
-    required this.createdAt,
-    required this.delivery,
-  });
-
-  final String id;
-  final String sender;
-  final String recipient;
-  final String text;
-  final DateTime createdAt;
-  final DeliveryState delivery;
-}
-
-class SendReceipt {
-  const SendReceipt(this.eventId);
-
-  final String eventId;
-}
-
-abstract interface class MessagingGateway {
-  String? get currentPublicKey;
-  String resolvePublicKey(String input);
-  Future<List<Contact>> loadContacts();
-  Future<List<DirectMessage>> loadMessages(String peer, {int limit = 100});
-  Future<SendReceipt> sendText(String peer, String text);
-}
-
-class ConversationService {
-  ConversationService(this.gateway, String recipient)
-      : identity = gateway.currentPublicKey?.trim().toLowerCase(),
-        peer = gateway.resolvePublicKey(recipient).trim().toLowerCase() {
-    _checkSession();
-    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(peer)) {
-      throw const MessagingException(MessagingFailure.invalidRecipient);
-    }
-  }
-
-  final MessagingGateway gateway;
-  final String? identity;
-  final String peer;
-
-  Future<List<DirectMessage>> history({int limit = 100}) async {
-    _checkSession();
-    if (limit < 1 || limit > 100) throw ArgumentError.value(limit, 'limit');
-    final messages = await gateway.loadMessages(peer, limit: limit);
-    _checkSession();
-    final byId = <String, DirectMessage>{};
-    for (final message in messages) {
-      final sender = message.sender.trim().toLowerCase();
-      final recipientKey = message.recipient.trim().toLowerCase();
-      if ((sender == identity && recipientKey == peer) ||
-          (sender == peer && recipientKey == identity)) {
-        byId[message.id] = message;
-      }
-    }
-    final result = byId.values.toList()
-      ..sort((a, b) {
-        final time = a.createdAt.compareTo(b.createdAt);
-        return time != 0 ? time : a.id.compareTo(b.id);
-      });
-    return List.unmodifiable(
-      result.length > limit ? result.sublist(result.length - limit) : result,
-    );
-  }
-
-  Future<SendReceipt> send(String text) async {
-    _checkSession();
-    if (text.trim().isEmpty) {
-      throw const MessagingException(MessagingFailure.emptyMessage);
-    }
-    final receipt = await gateway.sendText(peer, text);
-    _checkSession();
-    return receipt;
-  }
-
-  void _checkSession() {
-    if (identity == null || identity!.isEmpty) {
-      throw const MessagingException(MessagingFailure.sessionRequired);
-    }
-    if (gateway.currentPublicKey?.trim().toLowerCase() != identity) {
-      throw const MessagingException(MessagingFailure.sessionChanged);
-    }
-  }
 }

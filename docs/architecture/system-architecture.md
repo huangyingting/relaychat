@@ -1,13 +1,13 @@
 # RelayChat System Architecture & Detailed Design Specification
 
 > **Documentation Hub**: [All Docs](../README.md) · **Languages**: **English** | [简体中文](system-architecture.zh-CN.md)  
-> **Related Docs**: [End-User Guide](../user-guide/README.md) · [Developer Guide](../developer/getting-started.md) · [Security Audit Summary](../security/audit-summary.md) · [Design Baseline (`docs/design/`)](../design/README.zh-CN.md)
+> **Related Docs**: [End-User Guide](../user-guide/README.md) · [Developer Guide](../developer/getting-started.md) · [Security Audit Summary](../security/audit-summary.md)
 
 ---
 
 ## 1. Architectural Vision & Design Goals
 
-**RelayChat** is a production-grade, sovereign, multi-plane encrypted communication platform engineered from first principles after reverse-engineering commercial decentralized messengers (Mosavi / 0xChat) and offline BLE mesh protocols (BitChat).
+**RelayChat** is a production-grade, sovereign, multi-plane encrypted communication platform engineered from first principles to unify global Nostr & OpenMLS messaging with offline BLE/LAN mesh networking (`RelayMesh v1` & `BitChat v1`).
 
 ### Core Architectural Tenets
 

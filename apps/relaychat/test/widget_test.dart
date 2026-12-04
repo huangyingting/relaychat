@@ -1,13 +1,9 @@
-// ignore_for_file: deprecated_member_use
-
 import 'dart:io';
 
-import 'package:flutter/material.dart' as legacy_material;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:relaychat_native/relaychat_native.dart';
-import 'package:relaychat_ui/native_demo.dart';
 import 'package:relaychat_ui/relaychat_app.dart';
 
 void main() {
@@ -75,20 +71,4 @@ void main() {
       }
     }
   });
-
-  testWidgets(
-    'legacy NativeRelayChat remains functional for P0 compatibility',
-    (tester) async {
-      await tester.pumpWidget(
-        const legacy_material.MaterialApp(home: NativeRelayChat()),
-      );
-      await tester.pump();
-      expect(
-        find.textContaining('identity and history are memory-only'),
-        findsOneWidget,
-      );
-      expect(find.text('Create ephemeral identity'), findsOneWidget);
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
 }

@@ -403,7 +403,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/capabilities", s.handleCapabilities)
 	s.mux.HandleFunc("GET /v1/relays/bootstrap", s.handleBootstrapRelays)
-	s.mux.HandleFunc("GET /v1/bootstrap/relays", s.handleBootstrapRelays)
 
 	// Auxiliary Sessions, Devices, Preferences, Push, Diagnostics (api/relaychat-services.openapi.yaml)
 	s.mux.HandleFunc("POST /v1/sessions/challenges", s.handleIssueChallenge)

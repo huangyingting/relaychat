@@ -39,11 +39,9 @@ This guide covers everything needed to set up a local development environment, u
 ├── api/                           # OpenAPI 3.1 & JSON Schema machine-validated contracts
 ├── schema/                        # Canonical SQLite (client.sql) & PostgreSQL (services/calls.sql)
 ├── scripts/                       # Cross-platform native build script (build_mobile_native.sh)
-├── tools/                         # Design contract validator & clean-room APK inspectors
+├── tools/                         # Design contract & OpenAPI/SQL schema validator
 └── docs/                          # Systematic documentation hub (see docs/README.md)
 ```
-
-> **Note on Legacy Directories**: Root `lib/` and upstream `packages/0xchat-core`, `packages/base_framework`, `packages/business_modules`, `packages/nostr-dart`, and `packages/cashu-dart` are isolated historical bootstrap code and are **not** imported by `apps/relaychat`, `packages/relaychat_*`, `native/relaychat_nostr`, or `services/relaychatd`. See [Legacy Bootstrap Reference](../reference/legacy-bootstrap.md).
 
 ---
 

@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use nostr_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
@@ -13,22 +12,16 @@ use zeroize::Zeroizing;
 
 use crate::engine::RelayChatEngine;
 use crate::nostr_ext::{ProfileMetadataDto, RelayPolicyEntryDto, verify_nip05_identifier};
-use crate::session::{EngineError, Nip17Session, SessionConfig, parse_peer};
+use crate::session::{EngineError, parse_peer};
 use crate::store::EndpointConfig;
 
 const MAX_REQUEST_BYTES: usize = 65_536;
 const MAX_MEDIA_ENGINE_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SESSIONS: usize = 16;
 const MAX_ENGINES: usize = 16;
 
-static SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Nip17Session>>>> = OnceLock::new();
 static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<RelayChatEngine>>>> = OnceLock::new();
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
-
-fn sessions() -> &'static Mutex<HashMap<u64, Arc<Nip17Session>>> {
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn engines() -> &'static Mutex<HashMap<u64, Arc<RelayChatEngine>>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -56,32 +49,8 @@ fn allocate_handle() -> Result<u64, EngineError> {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    // === P0 backward-compatible NIP-17 gateway commands ===
-    Open {
-        config: SessionConfig,
-    },
     ResolvePeer {
         input: String,
-    },
-    Identity {
-        handle: u64,
-    },
-    Contacts {
-        handle: u64,
-    },
-    History {
-        handle: u64,
-        peer: String,
-        limit: usize,
-    },
-    SendText {
-        handle: u64,
-        peer: String,
-        client_id: String,
-        text: String,
-    },
-    Close {
-        handle: u64,
     },
 
     // === Full Multi-Plane RelayChatEngine Bridge Commands ===
@@ -802,15 +771,6 @@ fn default_mesh_mode() -> String {
     "balanced".into()
 }
 
-fn session(handle: u64) -> Result<Arc<Nip17Session>, EngineError> {
-    sessions()
-        .lock()
-        .map_err(|_| EngineError::SessionClosed)?
-        .get(&handle)
-        .cloned()
-        .ok_or(EngineError::SessionClosed)
-}
-
 fn engine(handle: u64) -> Result<Arc<RelayChatEngine>, EngineError> {
     engines()
         .lock()
@@ -822,77 +782,7 @@ fn engine(handle: u64) -> Result<Arc<RelayChatEngine>, EngineError> {
 
 async fn dispatch(request: Request) -> Result<Value, EngineError> {
     match request {
-        Request::Open { config } => {
-            if sessions()
-                .lock()
-                .map_err(|_| EngineError::SessionClosed)?
-                .len()
-                >= MAX_SESSIONS
-            {
-                return Err(EngineError::ResourceLimit);
-            }
-            let session = Nip17Session::connect(Keys::generate(), config).await?;
-            let handle = match allocate_handle() {
-                Ok(handle) => handle,
-                Err(_) => {
-                    session.close().await;
-                    return Err(EngineError::ResourceLimit);
-                }
-            };
-            let result = json!({"handle":handle,"public_key":session.public_key().to_hex(),
-                "npub":session.public_key().to_bech32().map_err(|_| EngineError::CryptoFailure)?,
-                "crypto_suite":"nip17","storage":"memory-only","session_generation":1});
-            let inserted = {
-                let mut all = sessions().lock().map_err(|_| EngineError::SessionClosed)?;
-                if all.len() >= MAX_SESSIONS {
-                    false
-                } else {
-                    all.insert(handle, session.clone());
-                    true
-                }
-            };
-            if !inserted {
-                session.close().await;
-                return Err(EngineError::ResourceLimit);
-            }
-            Ok(result)
-        }
         Request::ResolvePeer { input } => Ok(json!({"public_key":parse_peer(&input)?.to_hex()})),
-        Request::Identity { handle } => {
-            let session = session(handle)?;
-            Ok(json!({"public_key":session.public_key().to_hex()}))
-        }
-        Request::Contacts { handle } => Ok(json!(session(handle)?.contacts().await?)),
-        Request::History {
-            handle,
-            peer,
-            limit,
-        } => Ok(json!(
-            session(handle)?
-                .history(parse_peer(&peer)?, limit.clamp(1, 200))
-                .await?
-        )),
-        Request::SendText {
-            handle,
-            peer,
-            client_id,
-            text,
-        } => {
-            let event_id = session(handle)?
-                .send_text(parse_peer(&peer)?, &client_id, &text)
-                .await?;
-            Ok(json!({"event_id":event_id,"delivery":"relay_accepted"}))
-        }
-        Request::Close { handle } => {
-            let removed = sessions()
-                .lock()
-                .map_err(|_| EngineError::SessionClosed)?
-                .remove(&handle);
-            if let Some(session) = removed {
-                session.close().await;
-            }
-            Ok(json!({}))
-        }
 
         // === Multi-Plane Engine Dispatch ===
         Request::EngineOpen { data_dir } => {

@@ -87,15 +87,13 @@ def parse_safe_xml(path):
 
 
 def validate_links(root):
-    paths = list((root / "docs/design").glob("*.md"))
+    paths = []
     for extra_dir in (
-        "docs/implementation",
         "docs/user-guide",
         "docs/architecture",
         "docs/developer",
         "docs/operations",
         "docs/security",
-        "docs/reference",
     ):
         candidate = root / extra_dir
         if candidate.is_dir():
@@ -103,7 +101,6 @@ def validate_links(root):
     for extra_file in (
         root / "README.md",
         root / "docs/README.md",
-        root / "docs/architecture.zh-CN.md",
         root / "apps/relaychat/README.md",
     ):
         if extra_file.is_file():
@@ -119,7 +116,7 @@ def validate_links(root):
             resolved = (path.parent / unquote(parsed.path)).resolve()
             if not resolved.is_relative_to(root.resolve()) or not resolved.exists():
                 raise ValueError(f"Broken local link in {path.relative_to(root)}: {target}")
-        for target in re.findall(r"`((?:api|schema|research|tools)/[^`\s]+\.(?:json|yaml|sql|py|txt))`", text):
+        for target in re.findall(r"`((?:api|schema|tools)/[^`\s]+\.(?:json|yaml|sql|py|txt))`", text):
             if not (root / target).is_file():
                 raise ValueError(f"Missing contract in {path.relative_to(root)}: {target}")
 
@@ -178,7 +175,7 @@ def validate_design(root=ROOT):
             failures.append(f"{name}: {error}")
 
     check("documentation links", lambda: validate_links(root))
-    for path in [*sorted((root / "api").glob("*.json")), root / "research/decentralized-offline-evaluation.json"]:
+    for path in sorted((root / "api").glob("*.json")):
         check(str(path.relative_to(root)), lambda path=path: json.loads(path.read_text()))
     operation_ids = []
     for path in sorted((root / "api").glob("*.openapi.yaml")):
@@ -228,10 +225,10 @@ def validate_design(root=ROOT):
 
     check("Go/OpenAPI route parity", lambda: validate_go_openapi_parity(root))
     check("native DTO/command contracts", native_contract)
-    check("SVG syntax (ui-wireframes)", lambda: parse_safe_xml(root / "docs/design/ui-wireframes.svg"))
-    arch_svg = root / "docs/architecture/system-architecture.svg"
-    if arch_svg.is_file():
-        check("SVG syntax (system-architecture)", lambda: parse_safe_xml(arch_svg))
+    check(
+        "SVG syntax (system-architecture)",
+        lambda: parse_safe_xml(root / "docs/architecture/system-architecture.svg"),
+    )
     return failures
 
 

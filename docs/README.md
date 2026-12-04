@@ -11,8 +11,7 @@ Use the role-based map below to jump straight to the guide you need. Every local
 | Badge | Meaning |
 | :--- | :--- |
 | **Current** | Maintained source of truth reflecting `v0.2.1` and `main` |
-| **Reference** | Machine-validated protocol/API/SQL contracts or static research baselines |
-| **Archive** | Historical milestone and audit records preserved for traceability |
+| **Reference** | Machine-validated protocol, OpenAPI, JSON Schema, and SQL contracts |
 
 ---
 
@@ -53,11 +52,4 @@ Use the role-based map below to jump straight to the guide you need. Every local
   - `schema/client.sql`, `schema/services.sql`, `schema/calls.sql` — Canonical SQLite & PostgreSQL DDL
 
 ### 5. Security & Verification (`docs/security/`) — **Current**
-- [Security Model & Hardening Audit Summary](security/audit-summary.md) — Threat model, cross-layer security invariants, consolidated audit milestones (`v1`–`v9` + Passes 1–29 through `242d9cf3`), and verification baseline.
-
-### 6. Design Baseline & Research (`docs/design/`, `docs/reference/`) — **Reference / Archive**
-- [Product Design Package (`docs/design/README.zh-CN.md`)](design/README.zh-CN.md) — Original 7-part design specification (`01` protocol evaluation through `07` UI design + [wireframes SVG](design/ui-wireframes.svg)).
-- [Legacy Bootstrap Boundary & Research (`docs/reference/legacy-bootstrap.md`)](reference/legacy-bootstrap.md) — Historical `0xchat` bootstrap isolation rules, web preview mode, and clean-room [Mosavi Android Technical Dossier](mosavi-reverse-engineering.md) / [Early Nostr Architecture (`docs/architecture.zh-CN.md`)](architecture.zh-CN.md).
-
-### 7. Historical Implementation & Audit Records (`docs/implementation/`) — **Archive**
-- [Implementation & Audit Archive Index](implementation/README.md) — Chronological index of `nip17-p0` and `full-stack-v1` through `full-stack-v9` audit reports.
+- [Security Model & Hardening Audit Summary](security/audit-summary.md) — Threat model, cross-layer security invariants, hardening milestones, and verification baseline.

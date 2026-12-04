@@ -1584,29 +1584,20 @@ pub async fn register_device_with_auxiliary(
     Ok(tokens)
 }
 
-/// Fetches bootstrap relays and service capabilities from `/v1/relays/bootstrap`
-/// (with backward-compatible fallback to `/v1/bootstrap/relays`).
+/// Fetches bootstrap relays and service capabilities from `/v1/relays/bootstrap`.
 pub async fn fetch_bootstrap_relays(service_url: &str) -> Result<serde_json::Value, EngineError> {
     let base = service_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(EngineError::InvalidRelay);
     }
     let http = http_client_for(base).await?;
-    let primary = http
+    let resp = http
         .get(format!("{base}/v1/relays/bootstrap"))
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
-    if primary.status().is_success() {
-        return read_bounded_json(primary, MAX_HTTP_JSON_BYTES).await;
-    }
-    let fallback = http
-        .get(format!("{base}/v1/bootstrap/relays"))
-        .send()
-        .await
-        .map_err(|_| EngineError::RelayRejected)?;
-    if !fallback.status().is_success() {
+    if !resp.status().is_success() {
         return Err(EngineError::RelayRejected);
     }
-    read_bounded_json(fallback, MAX_HTTP_JSON_BYTES).await
+    read_bounded_json(resp, MAX_HTTP_JSON_BYTES).await
 }

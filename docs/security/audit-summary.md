@@ -1,6 +1,6 @@
 # Security Model & Full-Stack Hardening Audit Summary
 
-> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [System Architecture](../architecture/system-architecture.md) · [Historical Audit Archive](../implementation/README.md)
+> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [System Architecture](../architecture/system-architecture.md) · [Developer Guide](../developer/getting-started.md)
 
 This document summarizes RelayChat's threat model, enforced security invariants across all five engineering layers, and the cumulative hardening milestones completed through **`v0.2.1` / Passes 1–29 (`242d9cf3`)**.
 
@@ -47,23 +47,23 @@ This document summarizes RelayChat's threat model, enforced security invariants 
 
 ## 3. Cumulative Audit & Verification Timeline
 
-| Milestone | Scope | Detailed Record |
+| Milestone | Scope | Summary |
 | :--- | :--- | :--- |
-| **v1–v2** | Full-stack multi-plane build (NIP-17, OpenMLS, RelayMesh, BitChat, Blossom, Calls, PIN lock) | [`full-stack-v1`](../implementation/full-stack-v1.zh-CN.md), [`full-stack-v2`](../implementation/full-stack-v2.zh-CN.md) |
-| **v3–v7 (5 × 10 Passes)** | Iterative security, crypto, concurrency, SSRF, FFI, and UI hardening | [`v3`](../implementation/full-stack-v3-audit-10-passes.zh-CN.md) · [`v4`](../implementation/full-stack-v4-audit-10-passes.zh-CN.md) · [`v5`](../implementation/full-stack-v5-audit-10-passes.zh-CN.md) · [`v6`](../implementation/full-stack-v6-audit-10-passes.zh-CN.md) · [`v7`](../implementation/full-stack-v7-audit-10-passes.zh-CN.md) |
-| **v8–v9 (2 × 100 Passes)** | Cohort-based 10-layer security, protocol, native host, and UI stress audits | [`v8`](../implementation/full-stack-v8-audit-100-passes.zh-CN.md) · [`v9`](../implementation/full-stack-v9-audit-100-passes.zh-CN.md) |
-| **Post-v0.2.1 Convergence (Passes 1–29)** | Cross-account call isolation, fail-closed lock/disabled checks, atomic Go DB transactions, Android/iOS host concurrency & ANR fixes, Dart lock sync, Linux file picker fix, CLI response zeroization, release hardening (`77bf3504`..`242d9cf3`) | Git history on `main` (`523b6d38`, `80f3ed64`, `0caa8f7a`, `242d9cf3`) |
+| **v1–v2** | Full-stack multi-plane build | NIP-17, OpenMLS, RelayMesh, BitChat, Blossom, LiveKit E2EE Calls, PIN lock, and Go `relaychatd` |
+| **v3–v7 (5 × 10 Passes)** | Iterative security hardening | Cryptography, concurrency, SSRF protection, FFI boundaries, and Flutter UI lifecycle |
+| **v8–v9 (2 × 100 Passes)** | Deep 10-layer stress audits | Protocol wire framing, native Android/iOS/Desktop hosts, state isolation, and fuzz/edge cases |
+| **Post-v0.2.1 Convergence (Passes 1–29)** | Cross-account & release hardening | Cross-account call isolation, fail-closed lock/disabled checks, atomic Go DB transactions, Android/iOS host concurrency & ANR fixes, Dart lock sync, Linux file picker fix, CLI response zeroization, and release verification (`77bf3504`..`242d9cf3`) |
 
 ---
 
-## 4. Current Verified Baseline (`242d9cf3`)
+## 4. Current Verified Baseline
 
 | Layer | Verification Command | Result |
 | :--- | :--- | :--- |
 | **Rust Engine** | `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` | **49 / 49 PASS** |
 | **Go Backend** | `gofmt`, `go vet ./...`, `go test -race -count=1 ./...`, `CGO_ENABLED=0 go build` | **PASS** |
-| **Dart Core** | `dart format`, `dart analyze --fatal-infos`, `dart test` | **15 / 15 PASS** |
-| **Dart Native FFI** | `dart format`, `dart analyze --fatal-infos`, `dart test` | **6 / 6 PASS** |
+| **Dart Core** | `dart format`, `dart analyze --fatal-infos`, `dart test` | **9 / 9 PASS** |
+| **Dart Native FFI** | `dart format`, `dart analyze --fatal-infos`, `dart test` | **2 / 2 PASS** |
 | **Flutter UI** | `dart format`, `flutter analyze --fatal-infos`, `flutter test` | **16 / 16 PASS** |
-| **Client App** | `dart format`, `flutter analyze --fatal-infos`, `flutter test` | **3 / 3 PASS** |
-| **Design Contracts & Scripts** | `python3 -m unittest discover -s tools/tests`, `tools/validate_design.py`, `bash -n scripts/build_mobile_native.sh` | **21 / 21 PASS** |
+| **Client App** | `dart format`, `flutter analyze --fatal-infos`, `flutter test` | **2 / 2 PASS** |
+| **Design Contracts & Scripts** | `python3 -m unittest discover -s tools/tests`, `tools/validate_design.py`, `bash -n scripts/build_mobile_native.sh` | **13 / 13 PASS** |
