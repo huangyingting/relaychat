@@ -118,9 +118,19 @@ async fn validate_and_build_pinned_blossom_client(
     let port = parsed.port_or_known_default().unwrap_or(default_port);
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
 
+    let active_proxy = crate::active_socks5_proxy();
+    let use_remote_proxy = active_proxy.is_some()
+        && !crate::calls::is_loopback_http_host(host);
     let mut safe_addrs: Vec<SocketAddr> = Vec::new();
     let mut all_loopback = true;
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+    if use_remote_proxy {
+        all_loopback = false;
+        if let Ok(ip) = clean_host.parse::<IpAddr>()
+            && !is_publicly_routable_ip(ip)
+        {
+            return Err(EngineError::InvalidRelay);
+        }
+    } else if let Ok(ip) = clean_host.parse::<IpAddr>() {
         if is_publicly_routable_ip(ip) {
             all_loopback = false;
             safe_addrs.push(SocketAddr::new(ip, port));
@@ -163,11 +173,18 @@ async fn validate_and_build_pinned_blossom_client(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(25));
-    if all_loopback {
-        builder = builder.no_proxy();
-    }
-    if clean_host.parse::<IpAddr>().is_err() {
-        builder = builder.resolve_to_addrs(clean_host, &safe_addrs);
+    if let Some((ref proxy_url, _)) = active_proxy
+        && use_remote_proxy
+    {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| EngineError::InvalidRelay)?;
+        builder = builder.proxy(proxy);
+    } else {
+        if all_loopback {
+            builder = builder.no_proxy();
+        }
+        if clean_host.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(clean_host, &safe_addrs);
+        }
     }
     let client = builder.build().map_err(|_| EngineError::RelayRejected)?;
     Ok((parsed, client, explicitly_configured_origin))
@@ -370,6 +387,189 @@ fn server_origin_string(blossom_url: &str) -> Result<String, EngineError> {
     Ok(parsed.origin().ascii_serialization())
 }
 
+/// Strips privacy-sensitive metadata (EXIF, GPS coordinates, XMP, IPTC, comments)
+/// from JPEG and PNG images before client-side encryption. Returns `Some(cleaned)`
+/// when metadata chunks were removed, or `None` when the input has no removable
+/// metadata or is not a well-formed JPEG/PNG (fail-safe: never corrupts images).
+pub fn strip_image_metadata(mime_type: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    let lower = mime_type.to_ascii_lowercase();
+    if (lower == "image/jpeg" || lower == "image/jpg") && bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return strip_jpeg_metadata(bytes);
+    }
+    if lower == "image/png" && bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return strip_png_metadata(bytes);
+    }
+    None
+}
+
+fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[0..2]); // SOI (FF D8)
+    let mut pos = 2usize;
+    let mut stripped_any = false;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            // EOI
+            out.push(0xFF);
+            out.push(0xD9);
+            break;
+        }
+        if marker == 0xDA {
+            // SOS: copy remaining entropy-coded scan through EOF verbatim
+            out.push(0xFF);
+            out.push(0xDA);
+            out.extend_from_slice(&bytes[pos..]);
+            break;
+        }
+        // Standalone markers without length field (RST0..RST7, TEM)
+        if matches!(marker, 0x01 | 0xD0..=0xD7) {
+            out.push(0xFF);
+            out.push(marker);
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return None;
+        }
+        // Preserve APP14 (0xEE Adobe color-transform) while dropping EXIF/GPS/XMP/ICC/IPTC/comments.
+        // If EXIF APP1 carries a non-default Orientation (2..=8), emit a sterile minimal APP1 with ONLY tag 0x0112.
+        let drop_marker = matches!(marker, 0xE1 | 0xE2 | 0xEC | 0xED | 0xFE);
+        if drop_marker {
+            stripped_any = true;
+            if marker == 0xE1
+                && let Some(orient) = extract_exif_orientation(&bytes[pos + 2..pos + seg_len])
+                && (2..=8).contains(&orient)
+            {
+                let minimal = build_minimal_orientation_app1(orient);
+                out.extend_from_slice(&minimal);
+            }
+        } else {
+            out.push(0xFF);
+            out.push(marker);
+            out.extend_from_slice(&bytes[pos..pos + seg_len]);
+        }
+        pos += seg_len;
+    }
+    if stripped_any { Some(out) } else { None }
+}
+
+fn extract_exif_orientation(payload: &[u8]) -> Option<u16> {
+    if payload.len() < 14 || &payload[0..6] != b"Exif\0\0" {
+        return None;
+    }
+    let tiff = &payload[6..];
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |b: &[u8]| -> Option<u16> {
+        let arr: [u8; 2] = b.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(arr)
+        } else {
+            u16::from_be_bytes(arr)
+        })
+    };
+    let read_u32 = |b: &[u8]| -> Option<u32> {
+        let arr: [u8; 4] = b.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(arr)
+        } else {
+            u32::from_be_bytes(arr)
+        })
+    };
+    if read_u16(tiff.get(2..4)?)? != 42 {
+        return None;
+    }
+    let ifd_off = read_u32(tiff.get(4..8)?)? as usize;
+    let count = read_u16(tiff.get(ifd_off..ifd_off.checked_add(2)?)?)? as usize;
+    let max_entries = count.min(128);
+    for idx in 0..max_entries {
+        let e = ifd_off.checked_add(2)?.checked_add(idx.checked_mul(12)?)?;
+        let entry = tiff.get(e..e.checked_add(12)?)?;
+        let tag = read_u16(&entry[0..2])?;
+        let typ = read_u16(&entry[2..4])?;
+        let cnt = read_u32(&entry[4..8])?;
+        if tag == 0x0112 && typ == 3 && cnt == 1 {
+            return read_u16(&entry[8..10]);
+        }
+    }
+    None
+}
+
+fn build_minimal_orientation_app1(orientation: u16) -> Vec<u8> {
+    // Big-endian TIFF header + 1 IFD0 entry (tag 0x0112 Orientation = SHORT) + next-IFD=0.
+    let mut tiff = Vec::with_capacity(26);
+    tiff.extend_from_slice(b"MM");
+    tiff.extend_from_slice(&42u16.to_be_bytes());
+    tiff.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset
+    tiff.extend_from_slice(&1u16.to_be_bytes()); // 1 entry
+    tiff.extend_from_slice(&0x0112u16.to_be_bytes()); // Orientation tag
+    tiff.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_be_bytes()); // count = 1
+    tiff.extend_from_slice(&orientation.to_be_bytes());
+    tiff.extend_from_slice(&0u16.to_be_bytes()); // padding
+    tiff.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
+
+    let seg_len = (2 + 6 + tiff.len()) as u16;
+    let mut app1 = Vec::with_capacity(2 + seg_len as usize);
+    app1.push(0xFF);
+    app1.push(0xE1);
+    app1.extend_from_slice(&seg_len.to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+    app1
+}
+
+fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[0..8]); // PNG signature
+    let mut pos = 8usize;
+    let mut stripped_any = false;
+    while pos + 12 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]) as usize;
+        let total = 12usize.checked_add(chunk_len)?;
+        if pos.checked_add(total)? > bytes.len() {
+            return None;
+        }
+        let ctype = &bytes[pos + 4..pos + 8];
+        let drop_chunk = matches!(
+            ctype,
+            b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" | b"pHYs"
+        );
+        if drop_chunk {
+            stripped_any = true;
+        } else {
+            out.extend_from_slice(&bytes[pos..pos + total]);
+        }
+        pos += total;
+        if ctype == b"IEND" {
+            break;
+        }
+    }
+    if stripped_any { Some(out) } else { None }
+}
+
 /// Encrypts a local file with AES-256-GCM, uploads ciphertext to Blossom via BUD-06 + BUD-02 + BUD-11
 /// with automatic comma-separated BUD-03 mirror failover (or stages ciphertext locally when
 /// `blossom_url` is empty for offline/local media), and caches verified plaintext in the account
@@ -389,8 +589,12 @@ pub async fn encrypt_and_upload_attachment(
     if metadata.len() > MAX_ATTACHMENT_BYTES {
         return Err(EngineError::PayloadTooLarge);
     }
-    let plaintext = Zeroizing::new(fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?);
+    let raw_bytes = Zeroizing::new(fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?);
     let mime_type = infer_mime_type(source_path, explicit_mime);
+    let plaintext = match strip_image_metadata(&mime_type, &raw_bytes) {
+        Some(cleaned) => Zeroizing::new(cleaned),
+        None => raw_bytes,
+    };
     let file_name = source_path
         .file_name()
         .and_then(|n| n.to_str())

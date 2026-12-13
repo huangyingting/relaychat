@@ -875,6 +875,85 @@ class ProvisioningBundle {
   }
 }
 
+enum DeepLinkKind { provision, addContact, joinChannel }
+
+/// Validated `relaychat://` OS deep link (`provision`, `add`, or `join`).
+class RelayChatDeepLink {
+  const RelayChatDeepLink({
+    required this.kind,
+    this.provisioning,
+    this.targetId = '',
+    this.displayName = '',
+    this.plane = 'nostr',
+  });
+
+  final DeepLinkKind kind;
+  final ProvisioningBundle? provisioning;
+  final String targetId;
+  final String displayName;
+  final String plane;
+
+  static RelayChatDeepLink? tryParse(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.length > 4096) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.scheme != 'relaychat') return null;
+    switch (uri.host.toLowerCase()) {
+      case 'provision':
+        final bundle = ProvisioningBundle.tryParse(trimmed);
+        if (bundle == null) return null;
+        return RelayChatDeepLink(
+          kind: DeepLinkKind.provision,
+          provisioning: bundle,
+          displayName: bundle.label,
+        );
+      case 'add':
+        final id = (uri.queryParameters['id'] ??
+                uri.queryParameters['npub'] ??
+                uri.queryParameters['pubkey'] ??
+                '')
+            .trim();
+        if (id.isEmpty || id.length > 160 || _containsControlChars(id)) {
+          return null;
+        }
+        final name = _sanitizeDisplayLabel(uri.queryParameters['name'] ?? '');
+        final planeRaw = (uri.queryParameters['plane'] ?? 'nostr').trim();
+        final plane = planeRaw == 'relaymesh' ? 'relaymesh' : 'nostr';
+        return RelayChatDeepLink(
+          kind: DeepLinkKind.addContact,
+          targetId: id,
+          displayName: name,
+          plane: plane,
+        );
+      case 'join':
+        final channel =
+            (uri.queryParameters['channel'] ?? uri.queryParameters['id'] ?? '')
+                .trim();
+        final title = _sanitizeDisplayLabel(uri.queryParameters['title'] ?? '');
+        if ((channel.isEmpty && title.isEmpty) ||
+            channel.length > 160 ||
+            _containsControlChars(channel)) {
+          return null;
+        }
+        return RelayChatDeepLink(
+          kind: DeepLinkKind.joinChannel,
+          targetId: channel,
+          displayName: title,
+        );
+      default:
+        return null;
+    }
+  }
+
+  static bool _containsControlChars(String s) {
+    for (var i = 0; i < s.length; i++) {
+      final c = s.codeUnitAt(i);
+      if (c < 0x20 || c == 0x7F) return true;
+    }
+    return false;
+  }
+}
+
 class EngineStateSnapshot {
   const EngineStateSnapshot({
     required this.account,

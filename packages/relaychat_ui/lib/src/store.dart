@@ -58,8 +58,14 @@ class RelayMeshBleHostBridge {
     }
     final gen = ++_generation;
     try {
-      await _control.invokeMethod<void>('startMesh', {'mode': mode});
+      final status = await _control.invokeMethod<String>('startMesh', {
+        'mode': mode,
+      });
       if (gen != _generation) {
+        return;
+      }
+      if (status != null && status != 'poweredOn') {
+        await stop();
         return;
       }
       if (!_active) {
@@ -173,9 +179,13 @@ class RelayChatMediaHostBridge {
   int _clipboardSeq = 0;
   final StreamController<String> _droppedFilesController =
       StreamController<String>.broadcast();
+  final StreamController<String> _deepLinksController =
+      StreamController<String>.broadcast();
+  String? _bufferedDeepLink;
   bool _incomingHandlerBound = false;
 
   Stream<String> get droppedFiles => _droppedFilesController.stream;
+  Stream<String> get deepLinks => _deepLinksController.stream;
 
   void bindIncomingHostEvents() {
     if (_incomingHandlerBound || !_hasNativeMediaChannel) return;
@@ -187,9 +197,67 @@ class RelayChatMediaHostBridge {
         if (path != null && path.isNotEmpty && !_droppedFilesController.isClosed) {
           _droppedFilesController.add(path);
         }
+      } else if (call.method == 'deepLinkReceived') {
+        final args = call.arguments;
+        final uri = args is Map ? args['uri']?.toString().trim() : null;
+        if (uri != null && uri.isNotEmpty && !_deepLinksController.isClosed) {
+          if (_deepLinksController.hasListener) {
+            _deepLinksController.add(uri);
+          } else {
+            _bufferedDeepLink = uri;
+          }
+        }
       }
       return null;
     });
+  }
+
+  Future<String?> getInitialDeepLink() async {
+    final buffered = _bufferedDeepLink;
+    if (buffered != null) {
+      _bufferedDeepLink = null;
+      return buffered;
+    }
+    if (!_hasNativeMediaChannel) return null;
+    try {
+      final raw = await _media.invokeMethod<String>('getInitialDeepLink');
+      return (raw != null && raw.trim().isNotEmpty) ? raw.trim() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> requestPermissions(String scope) async {
+    if (!_hasMobileHostPlugin) return true;
+    try {
+      final ok = await _media.invokeMethod<bool>('requestPermissions', {
+        'scope': scope,
+      });
+      return ok ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> setAudioRoute(String route) async {
+    if (!_hasNativeMediaChannel) return;
+    try {
+      await _media.invokeMethod<bool>('setAudioRoute', {'route': route});
+    } catch (_) {}
+  }
+
+  Future<void> setPlaybackSpeed(double speed) async {
+    if (!_hasNativeMediaChannel) return;
+    try {
+      await _media.invokeMethod<bool>('setPlaybackSpeed', {'speed': speed});
+    } catch (_) {}
+  }
+
+  Future<void> seekAudio(int positionMs) async {
+    if (!_hasNativeMediaChannel) return;
+    try {
+      await _media.invokeMethod<bool>('seekAudio', {'position_ms': positionMs});
+    } catch (_) {}
   }
 
   void dispose() {
@@ -205,6 +273,9 @@ class RelayChatMediaHostBridge {
     }
     if (!_droppedFilesController.isClosed) {
       unawaited(_droppedFilesController.close());
+    }
+    if (!_deepLinksController.isClosed) {
+      unawaited(_deepLinksController.close());
     }
   }
 
@@ -735,6 +806,7 @@ class RelayChatStore extends ChangeNotifier {
   final RelayChatMediaHostBridge mediaBridge;
   StreamSubscription<dynamic>? _callkitEventSub;
   String? _lastSyncedCallId;
+  String? _lastActiveCallId;
   String _lastSyncedBleMode = 'off';
   String? _prefsLoadedForAccountId;
   int _lastUnreadCount = 0;
@@ -903,6 +975,14 @@ class RelayChatStore extends ChangeNotifier {
         ),
       );
     }
+    final activeCallId =
+        (acct != null && !controller.isAccountLocked)
+        ? controller.activeCall?.callId
+        : null;
+    if (_lastActiveCallId != null && activeCallId == null) {
+      unawaited(mediaBridge.setAudioRoute('reset'));
+    }
+    _lastActiveCallId = activeCallId;
     final desiredBleMode =
         (controller.activeAccount != null &&
             !controller.isAccountLocked &&
@@ -958,6 +1038,10 @@ class RelayChatStore extends ChangeNotifier {
     String mode, {
     List<String> peerUdpAddrs = const [],
   }) async {
+    if (mode != 'off') {
+      final granted = await mediaBridge.requestPermissions('bluetooth');
+      if (!granted) return;
+    }
     await controller.configureMesh(mode: mode, peerUdpAddrs: peerUdpAddrs);
     final effectiveMode =
         (controller.activeAccount != null &&

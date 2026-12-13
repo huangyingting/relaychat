@@ -16,6 +16,7 @@ namespace {
 constexpr gint64 kMaxPickedFileBytes = 20LL * 1024LL * 1024LL;
 constexpr size_t kMaxFilePathLen = 4096;
 static gboolean g_pick_in_progress = FALSE;
+static gchar* g_initial_deep_link = nullptr;
 
 static bool has_no_control_chars(const gchar* s) {
   if (s == nullptr) return false;
@@ -368,7 +369,17 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
     gtk_window_set_urgency_hint(parent_window, count > 0);
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
-  } else if (g_strcmp0(method, "stopAudio") == 0) {
+  } else if (g_strcmp0(method, "getInitialDeepLink") == 0) {
+    g_autoptr(FlValue) val = g_initial_deep_link != nullptr
+                                 ? fl_value_new_string(g_initial_deep_link)
+                                 : fl_value_new_null();
+    g_clear_pointer(&g_initial_deep_link, g_free);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "requestPermissions") == 0 ||
+             g_strcmp0(method, "setAudioRoute") == 0 ||
+             g_strcmp0(method, "setPlaybackSpeed") == 0 ||
+             g_strcmp0(method, "seekAudio") == 0 ||
+             g_strcmp0(method, "stopAudio") == 0) {
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else {
@@ -396,6 +407,14 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  GtkWindow* existing =
+      gtk_application_get_active_window(GTK_APPLICATION(application));
+  if (existing != nullptr || self->media_channel != nullptr) {
+    if (existing != nullptr) {
+      gtk_window_present(existing);
+    }
+    return;
+  }
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
@@ -489,25 +508,45 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
-// Implements GApplication::local_command_line.
-static gboolean my_application_local_command_line(GApplication* application,
-                                                  gchar*** arguments,
-                                                  int* exit_status) {
+// Implements GApplication::command_line so clicking relaychat:// URIs while an
+// instance is running forwards them to the primary window instead of spawning a
+// second process against the same SQLite vault.
+static gint my_application_command_line(GApplication* application,
+                                        GApplicationCommandLine* cmdline) {
   MyApplication* self = MY_APPLICATION(application);
-  // Strip out the first argument as it is the binary name.
-  self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
-
-  g_autoptr(GError) error = nullptr;
-  if (!g_application_register(application, nullptr, &error)) {
-    g_warning("Failed to register: %s", error->message);
-    *exit_status = 1;
-    return TRUE;
+  gint argc = 0;
+  gchar** argv = g_application_command_line_get_arguments(cmdline, &argc);
+  g_autofree gchar* deep_link = nullptr;
+  for (gint i = 1; i < argc; ++i) {
+    if (g_str_has_prefix(argv[i], "relaychat://") && strlen(argv[i]) <= 4096 &&
+        has_no_control_chars(argv[i])) {
+      deep_link = g_strdup(argv[i]);
+      break;
+    }
   }
-
-  g_application_activate(application);
-  *exit_status = 0;
-
-  return TRUE;
+  if (self->media_channel != nullptr) {
+    GtkWindow* win =
+        gtk_application_get_active_window(GTK_APPLICATION(application));
+    if (win != nullptr) {
+      gtk_window_present(win);
+    }
+    if (deep_link != nullptr) {
+      g_autoptr(FlValue) map = fl_value_new_map();
+      fl_value_set_string_take(map, "uri", fl_value_new_string(deep_link));
+      fl_method_channel_invoke_method(self->media_channel, "deepLinkReceived",
+                                      map, nullptr, nullptr, nullptr);
+    }
+  } else {
+    g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+    self->dart_entrypoint_arguments = argc > 1 ? g_strdupv(argv + 1) : nullptr;
+    if (deep_link != nullptr) {
+      g_clear_pointer(&g_initial_deep_link, g_free);
+      g_initial_deep_link = g_strdup(deep_link);
+    }
+    g_application_activate(application);
+  }
+  g_strfreev(argv);
+  return 0;
 }
 
 // Implements GApplication::startup.
@@ -539,8 +578,7 @@ static void my_application_dispose(GObject* object) {
 
 static void my_application_class_init(MyApplicationClass* klass) {
   G_APPLICATION_CLASS(klass)->activate = my_application_activate;
-  G_APPLICATION_CLASS(klass)->local_command_line =
-      my_application_local_command_line;
+  G_APPLICATION_CLASS(klass)->command_line = my_application_command_line;
   G_APPLICATION_CLASS(klass)->startup = my_application_startup;
   G_APPLICATION_CLASS(klass)->shutdown = my_application_shutdown;
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
@@ -555,7 +593,16 @@ MyApplication* my_application_new() {
   // the application to be recognized beyond its binary name.
   g_set_prgname(APPLICATION_ID);
 
+  // Use single-instance command-line forwarding whenever a session D-Bus is
+  // available; fall back to NON_UNIQUE only for isolated headless test sessions.
+  const bool has_session_dbus = g_getenv("DBUS_SESSION_BUS_ADDRESS") != nullptr;
+  const bool isolated_vault = g_getenv("RELAYCHAT_DATA_DIR") != nullptr;
+  const int app_flags =
+      G_APPLICATION_HANDLES_COMMAND_LINE |
+      ((has_session_dbus && !isolated_vault) ? 0 : G_APPLICATION_NON_UNIQUE);
+
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     static_cast<GApplicationFlags>(app_flags),
+                                     nullptr));
 }

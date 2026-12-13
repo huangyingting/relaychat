@@ -32,6 +32,7 @@ class _SettingsViewState extends State<SettingsView> {
   late final TextEditingController _blossomCtrl;
   late final TextEditingController _serviceCtrl;
   late final TextEditingController _callCtrl;
+  final _proxyCtrl = TextEditingController();
   final _backupPassCtrl = TextEditingController();
   final _pinCtrl = TextEditingController();
   final _profileDisplayCtrl = TextEditingController();
@@ -71,6 +72,7 @@ class _SettingsViewState extends State<SettingsView> {
     _blossomCtrl.dispose();
     _serviceCtrl.dispose();
     _callCtrl.dispose();
+    _proxyCtrl.dispose();
     _backupPassCtrl.dispose();
     _pinCtrl.dispose();
     _profileDisplayCtrl.dispose();
@@ -100,6 +102,7 @@ class _SettingsViewState extends State<SettingsView> {
     _blossomCtrl.text = ep.blossomUrl;
     _serviceCtrl.text = ep.serviceUrl;
     _callCtrl.text = ep.callUrl;
+    _proxyCtrl.text = ctrl.proxyUrl;
     _profileDisplayCtrl.text = acct?.displayName ?? '';
     _profileNip05Ctrl.text = acct?.nip05 ?? '';
     _profileAboutCtrl.text = ctrl.currentProfile?.about ?? '';
@@ -130,6 +133,7 @@ class _SettingsViewState extends State<SettingsView> {
   @override
   Widget build(BuildContext context) {
     _syncFieldsFromStore();
+    final s = widget.store.strings;
     final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
@@ -145,6 +149,7 @@ class _SettingsViewState extends State<SettingsView> {
           SnackBar(
             content: Text(label),
             duration: const Duration(seconds: 2),
+            margin: const EdgeInsets.fromLTRB(20, 0, 20, 74),
           ),
         );
     }
@@ -242,7 +247,7 @@ class _SettingsViewState extends State<SettingsView> {
                                   borderRadius: BorderRadius.circular(8),
                                 ),
                                 child: Text(
-                                  '微联号：$displayId',
+                                  s.t('微联号：$displayId', 'ID: $displayId'),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -261,7 +266,7 @@ class _SettingsViewState extends State<SettingsView> {
                                 Clipboard.setData(
                                   ClipboardData(text: copyableId),
                                 );
-                                showCopiedToast('已复制微联号');
+                                showCopiedToast(s.t('已复制微联号', 'ID copied'));
                               },
                               child: Padding(
                                 padding: const EdgeInsets.all(4),
@@ -279,7 +284,7 @@ class _SettingsViewState extends State<SettingsView> {
                         const SizedBox(height: 8),
                         WeChatPopupMenu<String>(
                           key: const Key('me-status-pill'),
-                          tooltip: '设置我的状态',
+                          tooltip: s.t('设置我的状态', 'Set status'),
                           alignRight: false,
                           minWidth: 164,
                           onSelected: (val) => widget.store.setUserStatus(
@@ -287,29 +292,37 @@ class _SettingsViewState extends State<SettingsView> {
                           ),
                           itemsBuilder: (_) => [
                             WeChatMenuAction(
-                              value: '🟢 在线',
-                              label: '🟢 在线',
-                              selected: widget.store.userStatus == '🟢 在线',
+                              value: s.t('🟢 在线', '🟢 Online'),
+                              label: s.t('🟢 在线', '🟢 Online'),
+                              selected:
+                                  widget.store.userStatus ==
+                                  s.t('🟢 在线', '🟢 Online'),
                             ),
                             WeChatMenuAction(
-                              value: '💻 工作中',
-                              label: '💻 工作中',
-                              selected: widget.store.userStatus == '💻 工作中',
+                              value: s.t('💻 工作中', '💻 Working'),
+                              label: s.t('💻 工作中', '💻 Working'),
+                              selected:
+                                  widget.store.userStatus ==
+                                  s.t('💻 工作中', '💻 Working'),
                             ),
                             WeChatMenuAction(
-                              value: '☕ 休息一下',
-                              label: '☕ 休息一下',
-                              selected: widget.store.userStatus == '☕ 休息一下',
+                              value: s.t('☕ 休息一下', '☕ On a break'),
+                              label: s.t('☕ 休息一下', '☕ On a break'),
+                              selected:
+                                  widget.store.userStatus ==
+                                  s.t('☕ 休息一下', '☕ On a break'),
                             ),
                             WeChatMenuAction(
-                              value: '🏕 户外无网',
-                              label: '🏕 户外无网',
-                              selected: widget.store.userStatus == '🏕 户外无网',
+                              value: s.t('🏕 户外无网', '🏕 Off-grid'),
+                              label: s.t('🏕 户外无网', '🏕 Off-grid'),
+                              selected:
+                                  widget.store.userStatus ==
+                                  s.t('🏕 户外无网', '🏕 Off-grid'),
                             ),
                             if (widget.store.userStatus != null)
-                              const WeChatMenuAction(
+                              WeChatMenuAction(
                                 value: '_clear',
-                                label: '清除状态',
+                                label: s.t('清除状态', 'Clear status'),
                                 icon: Icons.close_rounded,
                                 isDestructive: true,
                                 dividerBefore: true,
@@ -335,7 +348,8 @@ class _SettingsViewState extends State<SettingsView> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  widget.store.userStatus ?? '+ 状态',
+                                  widget.store.userStatus ??
+                                      s.t('+ 状态', '+ Status'),
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w500,
@@ -508,8 +522,10 @@ class _SettingsViewState extends State<SettingsView> {
           key: const Key('me-security-cell'),
           icon: Icons.lock_outline_rounded,
           iconColor: WeChatColors.brandGreen,
-          title: '账号与锁屏安全',
-          valueText: acct.hasPin ? '锁屏已开启' : '未设置密码',
+          title: s.t('账号与锁屏安全', 'Security & Vault Lock'),
+          valueText: acct.hasPin
+              ? s.t('锁屏已开启', 'PIN Enabled')
+              : s.t('未设置密码', 'No PIN'),
           selected: wide && _desktopSection == 'security',
           onTap: () => setState(() {
             if (wide) {
@@ -524,8 +540,8 @@ class _SettingsViewState extends State<SettingsView> {
           key: const Key('me-devices-cell'),
           icon: Icons.devices_rounded,
           iconColor: WeChatColors.blueAccent,
-          title: '登录设备管理',
-          subtitle: '扫码同步手机或电脑登录',
+          title: s.t('登录设备管理', 'Linked Devices'),
+          subtitle: s.t('扫码同步手机或电脑登录', 'Pair another phone or desktop via QR'),
           selected: wide && _desktopSection == 'devices',
           onTap: () => setState(() {
             if (wide) {
@@ -540,8 +556,8 @@ class _SettingsViewState extends State<SettingsView> {
           key: const Key('me-backup-cell'),
           icon: Icons.cloud_done_rounded,
           iconColor: WeChatColors.orangeAccent,
-          title: '聊天与账号备份',
-          subtitle: '换机前生成备份，避免账号丢失',
+          title: s.t('聊天与账号备份', 'Account & Vault Backup'),
+          subtitle: s.t('换机前生成备份，避免账号丢失', 'Export encrypted recovery bundle'),
           selected: wide && _desktopSection == 'backup',
           onTap: () => setState(() {
             if (wide) {
@@ -920,19 +936,21 @@ class _SettingsViewState extends State<SettingsView> {
           key: const Key('settings-add-account-btn'),
           icon: Icons.switch_account_rounded,
           iconColor: WeChatColors.blueAccent,
-          title: '添加或切换其他账号',
+          title: s.t('添加或切换其他账号', 'Add or Switch Account'),
           onTap: widget.onAddAnotherAccount,
         ),
         WeChatCell(
           key: const Key('me-advanced-network-cell'),
           icon: Icons.settings_ethernet_rounded,
           iconColor: WeChatColors.indigoAccent,
-          title: '网络与服务器',
+          title: s.t('网络与服务器', 'Network & Relays'),
           subtitle: wide
-              ? '默认自动连接'
+              ? (ctrl.proxyUrl.isNotEmpty
+                    ? s.t('已启用代理', 'Proxy Active')
+                    : s.t('默认自动连接', 'Auto Connect'))
               : _showAdvancedNetwork
-              ? '点击收起高级节点设置'
-              : '默认自动连接',
+              ? s.t('点击收起高级节点设置', 'Tap to collapse')
+              : s.t('默认自动连接', 'Auto Connect'),
           selected: wide && _desktopSection == 'network',
           expanded: !wide && _showAdvancedNetwork,
           onTap: () => setState(() {
@@ -997,10 +1015,53 @@ class _SettingsViewState extends State<SettingsView> {
           TextField(
             key: const Key('settings-call-url'),
             controller: _callCtrl,
-            decoration: const InputDecoration(
-              labelText: '语音视频通话服务地址',
+            decoration: InputDecoration(
+              labelText: s.t('语音视频通话服务地址', 'Call Admission Server URL'),
               isDense: true,
             ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('settings-socks5-proxy-input'),
+                  controller: _proxyCtrl,
+                  decoration: InputDecoration(
+                    labelText: s.t(
+                      'Tor / SOCKS5 代理（选填）',
+                      'Tor / SOCKS5 Proxy (optional)',
+                    ),
+                    hintText: 'socks5h://127.0.0.1:9050',
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                key: const Key('settings-proxy-tor-preset-btn'),
+                onPressed: () =>
+                    setState(() => _proxyCtrl.text = 'socks5h://127.0.0.1:9050'),
+                child: const Text('Tor'),
+              ),
+              const SizedBox(width: 6),
+              FilledButton(
+                key: const Key('settings-save-proxy-btn'),
+                onPressed: ctrl.busy
+                    ? null
+                    : () async {
+                        final ok = await ctrl.saveProxyUrl(_proxyCtrl.text);
+                        if (mounted && ok) {
+                          showCopiedToast(
+                            _proxyCtrl.text.trim().isEmpty
+                                ? s.t('已关闭代理', 'Proxy disabled')
+                                : s.t('代理配置已保存', 'Proxy saved'),
+                          );
+                        }
+                      },
+                child: Text(s.t('应用代理', 'Apply')),
+              ),
+            ],
           ),
           const SizedBox(height: 12),
           Wrap(
@@ -1205,7 +1266,6 @@ class _SettingsViewState extends State<SettingsView> {
       ),
     );
 
-    final s = widget.store.strings;
     final themeCard = WeChatPanel(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -1338,7 +1398,7 @@ class _SettingsViewState extends State<SettingsView> {
             padding: const EdgeInsets.symmetric(vertical: 14),
             child: Center(
               child: Text(
-                '退出登录',
+                s.t('退出登录', 'Sign Out'),
                 style: TextStyle(
                   fontSize: 15.5,
                   color: pal.textPrimary,
@@ -1414,12 +1474,12 @@ class _SettingsViewState extends State<SettingsView> {
                   );
                   await ctrl.logoutCurrentAccount(eraseLocalData: true);
                 },
-          child: const Padding(
-            padding: EdgeInsets.symmetric(vertical: 14),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 14),
             child: Center(
               child: Text(
-                '清空本机账号与聊天记录',
-                style: TextStyle(
+                s.t('清空本机账号与聊天记录', 'Erase Local Account & Data'),
+                style: const TextStyle(
                   fontSize: 15,
                   color: WeChatColors.unreadRed,
                   fontWeight: FontWeight.w500,
@@ -1486,7 +1546,10 @@ class _SettingsViewState extends State<SettingsView> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '账号状态：${widget.store.userStatus ?? '正常使用中'}',
+                        s.t(
+                          '账号状态：${widget.store.userStatus ?? '正常使用中'}',
+                          'Status: ${widget.store.userStatus ?? 'Active'}',
+                        ),
                         style: TextStyle(
                           fontSize: 13.5,
                           color: pal.textSecondary,
@@ -1516,7 +1579,10 @@ class _SettingsViewState extends State<SettingsView> {
                                 ),
                                 const SizedBox(width: 4),
                                 Text(
-                                  '端到端隐私保护已开启',
+                                  s.t(
+                                    '端到端隐私保护已开启',
+                                    'End-to-End Encryption Active',
+                                  ),
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,
@@ -1536,7 +1602,9 @@ class _SettingsViewState extends State<SettingsView> {
                               borderRadius: BorderRadius.circular(12),
                             ),
                             child: Text(
-                              acct.hasPin ? '锁屏密码已开启' : '未设置锁屏密码',
+                              acct.hasPin
+                                  ? s.t('锁屏密码已开启', 'Vault PIN Active')
+                                  : s.t('未设置锁屏密码', 'No PIN Set'),
                               style: TextStyle(
                                 fontSize: 12,
                                 color: pal.textSecondary,
@@ -1558,7 +1626,7 @@ class _SettingsViewState extends State<SettingsView> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '快捷安全管理',
+                  s.t('快捷安全管理', 'Quick Security Actions'),
                   style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
@@ -1576,7 +1644,11 @@ class _SettingsViewState extends State<SettingsView> {
                         _showSecuritySection = true;
                       }),
                       icon: const Icon(Icons.lock_outline_rounded, size: 17),
-                      label: Text(acct.hasPin ? '管理锁屏密码' : '设置锁屏密码'),
+                      label: Text(
+                        acct.hasPin
+                            ? s.t('管理锁屏密码', 'Manage Vault PIN')
+                            : s.t('设置锁屏密码', 'Set Vault PIN'),
+                      ),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => setState(() {
@@ -1584,7 +1656,7 @@ class _SettingsViewState extends State<SettingsView> {
                         _showDevicesSection = true;
                       }),
                       icon: const Icon(Icons.devices_rounded, size: 17),
-                      label: const Text('扫码同步新设备'),
+                      label: Text(s.t('扫码同步新设备', 'Link New Device')),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => setState(() {
@@ -1592,7 +1664,7 @@ class _SettingsViewState extends State<SettingsView> {
                         _showBackupSection = true;
                       }),
                       icon: const Icon(Icons.cloud_done_outlined, size: 17),
-                      label: const Text('生成换机备份'),
+                      label: Text(s.t('生成换机备份', 'Export Vault Backup')),
                     ),
                   ],
                 ),
@@ -1694,11 +1766,16 @@ class _SettingsViewState extends State<SettingsView> {
                 child: buildOverviewStatCard(
                   icon: Icons.verified_user_rounded,
                   accent: WeChatColors.brandGreen,
-                  label: '锁屏与隐私保护',
-                  value: acct.hasPin ? '锁屏密码已开启' : '未设置锁屏密码',
+                  label: s.t('锁屏与隐私保护', 'Lock & Screen Privacy'),
+                  value: acct.hasPin
+                      ? s.t('锁屏密码已开启', 'Vault PIN Active')
+                      : s.t('未设置锁屏密码', 'No PIN Set'),
                   hint: widget.store.screenPrivacyEnabled
-                      ? '防偷窥与端到端加密已生效'
-                      : '可随时设置应用锁',
+                      ? s.t(
+                          '防偷窥与端到端加密已生效',
+                          'Screen privacy & E2EE active',
+                        )
+                      : s.t('可随时设置应用锁', 'Set an app PIN anytime'),
                   onTap: () => setState(() {
                     _desktopSection = 'security';
                     _showSecuritySection = true;
@@ -1710,9 +1787,15 @@ class _SettingsViewState extends State<SettingsView> {
                 child: buildOverviewStatCard(
                   icon: Icons.devices_rounded,
                   accent: WeChatColors.blueAccent,
-                  label: '多设备同步',
-                  value: '已连接 $totalDevices 台设备',
-                  hint: '支持面对面扫码同步手机与电脑',
+                  label: s.t('多设备同步', 'Multi-Device Sync'),
+                  value: s.t(
+                    '已连接 $totalDevices 台设备',
+                    '$totalDevices device(s) linked',
+                  ),
+                  hint: s.t(
+                    '支持面对面扫码同步手机与电脑',
+                    'Pair phones and desktops via QR',
+                  ),
                   onTap: () => setState(() {
                     _desktopSection = 'devices';
                     _showDevicesSection = true;
@@ -1728,9 +1811,14 @@ class _SettingsViewState extends State<SettingsView> {
                 child: buildOverviewStatCard(
                   icon: Icons.cloud_done_rounded,
                   accent: WeChatColors.orangeAccent,
-                  label: '换机与账号备份',
-                  value: ctrl.lastBackup != null ? '已生成最新备份' : '随时一键加密导出',
-                  hint: '换手机时输入保护密码即可完整找回',
+                  label: s.t('换机与账号备份', 'Account & Vault Backup'),
+                  value: ctrl.lastBackup != null
+                      ? s.t('已生成最新备份', 'Backup Ready')
+                      : s.t('随时一键加密导出', 'One-Tap Encrypted Export'),
+                  hint: s.t(
+                    '换手机时输入保护密码即可完整找回',
+                    'Restore full account on any new device',
+                  ),
                   onTap: () => setState(() {
                     _desktopSection = 'backup';
                     _showBackupSection = true;
@@ -1742,9 +1830,14 @@ class _SettingsViewState extends State<SettingsView> {
                 child: buildOverviewStatCard(
                   icon: Icons.hub_rounded,
                   accent: WeChatColors.indigoAccent,
-                  label: '消息与网络节点',
-                  value: relayCount > 0 ? '已配置 $relayCount 个节点' : '自动优化连接',
-                  hint: '联网自动中继 · 断网自动无网直连',
+                  label: s.t('消息与网络节点', 'Network & Relays'),
+                  value: relayCount > 0
+                      ? s.t('已配置 $relayCount 个节点', '$relayCount relay(s) configured')
+                      : s.t('自动优化连接', 'Auto-Optimized'),
+                  hint: s.t(
+                    '联网自动中继 · 断网自动无网直连',
+                    'Cloud relays online · BLE/LAN offline',
+                  ),
                   onTap: () => setState(() {
                     _desktopSection = 'network';
                     _showAdvancedNetwork = true;
@@ -1758,12 +1851,12 @@ class _SettingsViewState extends State<SettingsView> {
     );
 
     final desktopTitle = switch (_desktopSection) {
-      'profile' => '编辑个人资料',
-      'security' => '账号与锁屏安全',
-      'devices' => '登录设备管理',
-      'backup' => '聊天与账号备份',
-      'network' => '网络与服务器设置（高级）',
-      _ => '个人资料与账号安全',
+      'profile' => s.t('编辑个人资料', 'Edit Profile'),
+      'security' => s.t('账号与锁屏安全', 'Security & Vault Lock'),
+      'devices' => s.t('登录设备管理', 'Linked Devices'),
+      'backup' => s.t('聊天与账号备份', 'Account & Vault Backup'),
+      'network' => s.t('网络与服务器设置（高级）', 'Network, Relays & Proxy'),
+      _ => s.t('个人资料与账号安全', 'Profile & Security'),
     };
 
     return LayoutBuilder(
@@ -1797,7 +1890,7 @@ class _SettingsViewState extends State<SettingsView> {
                         child: Row(
                           children: [
                             Text(
-                              '我',
+                              s.tabMe,
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w700,
@@ -1917,8 +2010,10 @@ class _SettingsViewState extends State<SettingsView> {
                     key: const Key('me-security-cell'),
                     icon: Icons.lock_outline_rounded,
                     iconColor: WeChatColors.brandGreen,
-                    title: '账号与锁屏安全',
-                    valueText: acct.hasPin ? '锁屏已开启' : '未设置密码',
+                    title: s.t('账号与锁屏安全', 'Security & Vault Lock'),
+                    valueText: acct.hasPin
+                        ? s.t('锁屏已开启', 'PIN Enabled')
+                        : s.t('未设置密码', 'No PIN'),
                     expanded: _showSecuritySection,
                     onTap: () => setState(
                       () => _showSecuritySection = !_showSecuritySection,
@@ -1933,8 +2028,11 @@ class _SettingsViewState extends State<SettingsView> {
                     key: const Key('me-devices-cell'),
                     icon: Icons.devices_rounded,
                     iconColor: WeChatColors.blueAccent,
-                    title: '登录设备管理',
-                    subtitle: '扫码同步手机或电脑登录',
+                    title: s.t('登录设备管理', 'Linked Devices'),
+                    subtitle: s.t(
+                      '扫码同步手机或电脑登录',
+                      'Pair another phone or desktop via QR',
+                    ),
                     expanded:
                         _showDevicesSection ||
                         ctrl.lastDevicePairingToken != null,
@@ -1952,8 +2050,11 @@ class _SettingsViewState extends State<SettingsView> {
                     key: const Key('me-backup-cell'),
                     icon: Icons.cloud_done_rounded,
                     iconColor: WeChatColors.orangeAccent,
-                    title: '聊天与账号备份',
-                    subtitle: '换机前生成备份，避免账号丢失',
+                    title: s.t('聊天与账号备份', 'Account & Vault Backup'),
+                    subtitle: s.t(
+                      '换机前生成备份，避免账号丢失',
+                      'Export encrypted recovery bundle',
+                    ),
                     expanded: _showBackupSection || ctrl.lastBackup != null,
                     onTap: () => setState(
                       () => _showBackupSection = !_showBackupSection,

@@ -174,6 +174,9 @@ func main() {
 
 	go func() {
 		log.Printf("relaychatd listening on http://%s", ln.Addr().String())
+		if strings.TrimSpace(*publicURL) != "" {
+			log.Printf("relaychatd 1-scan client provisioning URI: %s", srv.ProvisionURI(*publicURL))
+		}
 		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}

@@ -1972,6 +1972,65 @@ impl MeshSubsystem {
     ) -> Result<(MessageViewDto, Vec<Vec<u8>>), EngineError> {
         let (noise_sk, fp, noise_pub_b64, _, sign_pub_b64, name) =
             Self::local_identity_material(store, account_id)?;
+        // Self-conversation ("Saved Messages" / File Transfer Assistant) on local-only
+        // accounts: preserve the conversation title and persist locally without queuing
+        // or broadcasting Noise handshakes to ourselves over BLE/UDP.
+        if peer_fingerprint == fp {
+            let existing_title = store
+                .list_conversations(account_id, true)
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|c| c.plane == "relaymesh" && c.external_id == peer_fingerprint)
+                        .map(|c| c.title)
+                })
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Saved Messages".into());
+            let conv = store.upsert_conversation(
+                account_id,
+                "relaymesh",
+                peer_fingerprint,
+                "noise",
+                "direct",
+                "private",
+                &existing_title,
+            )?;
+            let ts = now_ms();
+            let mut msg = store.insert_or_get_message(
+                account_id,
+                "relaymesh",
+                &conv.conversation_id,
+                None,
+                Some(&cleartext.client_id),
+                &fp,
+                &cleartext.kind,
+                Some(&MessageBodyEnvelope {
+                    text: cleartext.text.clone(),
+                    reply_to: cleartext.reply_to.clone(),
+                    reactions: Default::default(),
+                    edited: false,
+                }),
+                "available",
+                cleartext.reply_to.as_deref(),
+                ts,
+                cleartext.expires_at_ms,
+                "delivered",
+            )?;
+            if let (Some(inline), Some(raw_bytes)) = (&cleartext.attachment, raw_attachment_bytes)
+                && msg.attachments.is_empty()
+            {
+                persist_mesh_inline_attachment(
+                    store,
+                    account_id,
+                    &msg.message_id,
+                    inline,
+                    raw_bytes,
+                )?;
+                msg = store.get_message(account_id, &msg.message_id)?;
+            }
+            return Ok((msg, Vec::new()));
+        }
+
         let peer_record =
             Self::ensure_peer_not_quarantined_or_blocked(store, account_id, peer_fingerprint)?;
         let title = peer_record

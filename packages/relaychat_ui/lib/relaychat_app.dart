@@ -13,6 +13,7 @@ import 'src/nearby_view.dart';
 import 'src/onboarding_screen.dart';
 import 'src/settings_view.dart';
 import 'src/store.dart';
+import 'src/wechat_controls.dart';
 import 'src/wechat_theme.dart';
 
 export 'src/l10n.dart';
@@ -297,15 +298,129 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     with WidgetsBindingObserver {
   int _tabIndex = 0;
   bool _addingAccount = false;
+  StreamSubscription<String>? _deepLinkSub;
+  String? _pendingDeepLink;
+  bool _deepLinkDialogOpen = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.store.addListener(_drainPendingDeepLink);
+    _deepLinkSub = widget.store.mediaBridge.deepLinks.listen(_handleDeepLink);
+    unawaited(_checkInitialDeepLink());
+  }
+
+  void _drainPendingDeepLink() {
+    final uri = _pendingDeepLink;
+    if (uri == null || _deepLinkDialogOpen || !mounted) return;
+    final acct = widget.store.controller.activeAccount;
+    if (acct == null || acct.locked) return;
+    _pendingDeepLink = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_handleDeepLink(uri));
+      }
+    });
+  }
+
+  Future<void> _checkInitialDeepLink() async {
+    final initial = await widget.store.mediaBridge.getInitialDeepLink();
+    if (initial != null && mounted) {
+      await _handleDeepLink(initial);
+    }
+  }
+
+  Future<void> _handleDeepLink(String rawUri) async {
+    final parsed = RelayChatDeepLink.tryParse(rawUri);
+    if (parsed == null || !mounted) return;
+    final ctrl = widget.store.controller;
+    final acct = ctrl.activeAccount;
+    if (acct == null || acct.locked || _deepLinkDialogOpen) {
+      // Queue until onboarding finishes or the PIN lock screen is unlocked.
+      _pendingDeepLink = rawUri;
+      return;
+    }
+    final s = widget.store.strings;
+    _deepLinkDialogOpen = true;
+    bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => WeChatDialog(
+          key: const Key('deeplink-confirm-dialog'),
+          title: switch (parsed.kind) {
+            DeepLinkKind.provision => s.t('应用服务器配置', 'Apply Server Configuration'),
+            DeepLinkKind.addContact => s.t('添加链接中的好友', 'Add Contact from Link'),
+            DeepLinkKind.joinChannel => s.t('加入公开频道', 'Join Public Channel'),
+          },
+          icon: Icons.link_rounded,
+          iconColor: WeChatColors.brandGreen,
+          content: Text(
+            switch (parsed.kind) {
+              DeepLinkKind.provision => s.t(
+                '检测到一键服务器配置链接（${parsed.provisioning!.relays.length} 个消息节点），是否立即应用？',
+                'Apply server configuration (${parsed.provisioning!.relays.length} relays)?',
+              ),
+              DeepLinkKind.addContact => s.t(
+                '添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」到通讯录？',
+                'Add contact "${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}"?',
+              ),
+              DeepLinkKind.joinChannel => s.t(
+                '加入公开讨论频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}」？',
+                'Join public channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}"?',
+              ),
+            },
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.5,
+              color: WeChatColors.of(ctx).textSecondary,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              key: const Key('deeplink-confirm-btn'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(s.t('确认', 'Confirm')),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted || ctrl.isAccountLocked) return;
+      switch (parsed.kind) {
+        case DeepLinkKind.provision:
+          await ctrl.applyProvisioningUri(rawUri);
+        case DeepLinkKind.addContact:
+          await ctrl.addOrUpdateContact(
+            plane: parsed.plane,
+            externalId: parsed.targetId,
+            name: parsed.displayName.isEmpty ? null : parsed.displayName,
+          );
+          if (mounted) setState(() => _tabIndex = 1);
+        case DeepLinkKind.joinChannel:
+          await ctrl.createConversation(
+            plane: 'nostr',
+            cryptoSuite: 'public',
+            kind: 'channel',
+            title: parsed.displayName,
+            invitees: parsed.targetId.isEmpty ? const [] : [parsed.targetId],
+          );
+          if (mounted) setState(() => _tabIndex = 0);
+      }
+    } finally {
+      _deepLinkDialogOpen = false;
+      _drainPendingDeepLink();
+    }
   }
 
   @override
   void dispose() {
+    widget.store.removeListener(_drainPendingDeepLink);
+    unawaited(_deepLinkSub?.cancel() ?? Future<void>.value());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -567,8 +682,8 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               IconButton(
                 key: const Key('desktop-theme-toggle-btn'),
                 tooltip: Theme.of(context).brightness == Brightness.dark
-                    ? '切换浅色模式'
-                    : '切换深色模式',
+                    ? s.t('切换浅色模式', 'Switch to Light Mode')
+                    : s.t('切换深色模式', 'Switch to Dark Mode'),
                 onPressed: () {
                   final next = Theme.of(context).brightness == Brightness.dark
                       ? ThemeMode.light
@@ -586,7 +701,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               if (acct.hasPin)
                 IconButton(
                   key: const Key('appbar-lock-vault-btn'),
-                  tooltip: '锁定屏幕',
+                  tooltip: s.lockScreen,
                   onPressed: ctrl.busy ? null : ctrl.lockCurrentAccount,
                   icon: const Icon(
                     Icons.lock_outline,
@@ -595,7 +710,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                   ),
                 ),
               IconButton(
-                tooltip: '刷新消息',
+                tooltip: s.t('刷新消息', 'Refresh Messages'),
                 onPressed: ctrl.busy ? null : ctrl.refreshAll,
                 icon: const Icon(
                   Icons.sync,
@@ -868,7 +983,9 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                                 ),
                               ),
                               Text(
-                                '邀请你进行${incomingCall.video ? "视频" : "语音"}通话',
+                                incomingCall.video
+                                    ? s.t('邀请你进行视频通话', 'Incoming encrypted video call')
+                                    : s.t('邀请你进行语音通话', 'Incoming encrypted audio call'),
                                 style: const TextStyle(
                                   color: Color(0xFFB2B2B2),
                                   fontSize: 12.5,
@@ -883,7 +1000,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                             foregroundColor: WeChatColors.unreadRed,
                           ),
                           onPressed: () => ctrl.declineIncomingCall(),
-                          child: const Text('挂断'),
+                          child: Text(s.t('挂断', 'Decline')),
                         ),
                         const SizedBox(width: 6),
                         FilledButton.icon(
@@ -893,7 +1010,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                             if (mounted) setState(() => _tabIndex = 0);
                           },
                           icon: const Icon(Icons.call, size: 16),
-                          label: const Text('接听'),
+                          label: Text(s.t('接听', 'Answer')),
                         ),
                       ],
                     ),
@@ -932,7 +1049,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                             ).colorScheme.secondary,
                           ),
                           onPressed: ctrl.clearNotifications,
-                          child: const Text('知道了'),
+                          child: Text(s.t('知道了', 'Dismiss')),
                         ),
                       ],
                     ),
@@ -984,14 +1101,14 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                           if (acct.hasPin)
                             IconButton(
                               key: const Key('appbar-lock-vault-btn'),
-                              tooltip: '锁定屏幕',
+                              tooltip: s.lockScreen,
                               onPressed: ctrl.busy
                                   ? null
                                   : ctrl.lockCurrentAccount,
                               icon: const Icon(Icons.lock_outline, size: 21),
                             ),
                           IconButton(
-                            tooltip: '刷新',
+                            tooltip: s.refresh,
                             onPressed: ctrl.busy ? null : ctrl.refreshAll,
                             icon: const Icon(Icons.sync, size: 21),
                           ),

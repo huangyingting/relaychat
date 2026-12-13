@@ -13,13 +13,39 @@ import io.flutter.embedding.engine.FlutterEngine
 class MainActivity : FlutterActivity() {
     private var blePlugin: RelayMeshBlePlugin? = null
     private var hostPlugin: RelayChatHostPlugin? = null
+    private var pendingDeepLink: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Default to FLAG_SECURE before the first frame renders so E2EE chat previews
         // never leak into the Android Recents screenshot buffer.
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        extractDeepLink(intent)?.let { pendingDeepLink = it }
         super.onCreate(savedInstanceState)
         configureEdgeToEdge()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractDeepLink(intent)?.let { uri ->
+            val plugin = hostPlugin
+            if (plugin != null) {
+                plugin.dispatchDeepLink(uri)
+            } else {
+                pendingDeepLink = uri
+            }
+        }
+    }
+
+    private fun extractDeepLink(intent: Intent?): String? {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
+        val raw = intent.dataString?.trim() ?: return null
+        return if (raw.startsWith("relaychat://", ignoreCase = true) && raw.length <= 4096) {
+            raw
+        } else {
+            null
+        }
     }
 
     private fun configureEdgeToEdge() {
@@ -62,6 +88,21 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         blePlugin = RelayMeshBlePlugin.registerWith(flutterEngine, this)
         hostPlugin = RelayChatHostPlugin.registerWith(flutterEngine, this)
+        pendingDeepLink?.let {
+            hostPlugin?.setInitialDeepLink(it)
+            pendingDeepLink = null
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (hostPlugin?.onRequestPermissionsResult(requestCode, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     @Deprecated("Deprecated in Java")
@@ -75,6 +116,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         blePlugin?.stopAll()
+        RelayChatMeshService.stop(this)
         hostPlugin?.dispose()
         super.onDestroy()
     }

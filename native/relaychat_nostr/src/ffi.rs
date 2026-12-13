@@ -1550,7 +1550,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            let parsed_proxy = if name == "endpoint_proxy_url" {
+                crate::engine::parse_socks5_proxy_addr(&value)?
+            } else {
+                None
+            };
             let rev = inst.store.put_setting(&account_id, &name, &value)?;
+            if name == "endpoint_proxy_url" {
+                crate::set_active_socks5_proxy(Some(&account_id), parsed_proxy);
+                let endpoints = inst.store.get_endpoints(&account_id)?;
+                inst.configure_endpoints(&account_id, endpoints).await?;
+            }
             Ok(json!({"revision": rev}))
         }
         Request::SettingsGet {

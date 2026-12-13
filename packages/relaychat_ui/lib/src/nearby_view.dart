@@ -46,6 +46,7 @@ class _NearbyViewState extends State<NearbyView> {
 
   @override
   Widget build(BuildContext context) {
+    final s = widget.store.strings;
     final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
@@ -145,28 +146,33 @@ class _NearbyViewState extends State<NearbyView> {
         WeChatCell(
           icon: Icons.wifi_tethering_rounded,
           iconColor: WeChatColors.brandGreen,
-          title: '附近无网畅聊',
+          title: s.t('附近无网畅聊', 'Offline Nearby Mesh'),
           subtitle: mesh.enabled
-              ? '已开启 · 附近共有 $nearbyTotal 人'
-              : '没网也能和身边人直连',
+              ? s.t(
+                  '已开启 · 附近共有 $nearbyTotal 人',
+                  'Active · $nearbyTotal nearby peer(s)',
+                )
+              : s.t('没网也能和身边人直连', 'Direct BLE/LAN chat without internet'),
           showChevron: false,
           trailing: WeChatSwitch(
             key: const Key('mesh-quick-toggle-switch'),
             value: mesh.enabled,
             onChanged: ctrl.busy
                 ? null
-                : (on) => widget.store.setMeshMode(
-                    on ? 'foreground' : 'off',
-                    peerUdpAddrs: _parsePeers(),
-                  ),
+                : (on) async {
+                    await widget.store.setMeshMode(
+                      on ? 'foreground' : 'off',
+                      peerUdpAddrs: _parsePeers(),
+                    );
+                  },
           ),
         ),
         WeChatCell(
           key: const Key('open-nearby-public-channel'),
           icon: Icons.groups_rounded,
           iconColor: WeChatColors.orangeAccent,
-          title: '附近大家聊',
-          subtitle: '进入身边的公开群聊广场',
+          title: s.t('附近大家聊', 'Nearby Public Channel'),
+          subtitle: s.t('进入身边的公开群聊广场', 'Join local broadcast square'),
           onTap: ctrl.busy
               ? null
               : () async {
@@ -175,7 +181,7 @@ class _NearbyViewState extends State<NearbyView> {
                     plane: 'relaymesh',
                     cryptoSuite: 'public',
                     kind: 'channel',
-                    title: '附近大家聊',
+                    title: s.t('附近大家聊', 'Nearby Public'),
                   );
                   if (mounted &&
                       conv != null &&
@@ -246,8 +252,8 @@ class _NearbyViewState extends State<NearbyView> {
           key: const Key('generate-mesh-qr-btn'),
           icon: Icons.qr_code_2_rounded,
           iconColor: WeChatColors.blueAccent,
-          title: '我的面对面二维码',
-          subtitle: '让身边的朋友扫一扫添加我',
+          title: s.t('我的面对面二维码', 'My Face-to-Face QR Card'),
+          subtitle: s.t('让身边的朋友扫一扫添加我', 'Let nearby friends scan to add me'),
           selected: showQrDetail && !_showAdvancedMesh,
           onTap: ctrl.busy
               ? null
@@ -262,8 +268,8 @@ class _NearbyViewState extends State<NearbyView> {
           key: const Key('discover-scan-friend-cell'),
           icon: Icons.qr_code_scanner_rounded,
           iconColor: WeChatColors.brandGreen,
-          title: '扫一扫加身边好友',
-          subtitle: '扫码或输入口令添加身边好友',
+          title: s.t('扫一扫加身边好友', 'Scan Nearby Friend QR'),
+          subtitle: s.t('扫码或输入口令添加身边好友', 'Scan or paste a friend QR code'),
           onTap: () => setState(() => _showQrPanel = !_showQrPanel),
         ),
       ],
@@ -753,7 +759,7 @@ class _NearbyViewState extends State<NearbyView> {
                         child: Row(
                           children: [
                             Text(
-                              '发现',
+                              s.tabDiscover,
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w700,
@@ -787,7 +793,9 @@ class _NearbyViewState extends State<NearbyView> {
                                   ),
                                   const SizedBox(width: 5),
                                   Text(
-                                    mesh.enabled ? '雷达扫描中' : '雷达未启动',
+                                    mesh.enabled
+                                        ? s.t('雷达扫描中', 'Radar On')
+                                        : s.t('雷达未启动', 'Radar Off'),
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w500,

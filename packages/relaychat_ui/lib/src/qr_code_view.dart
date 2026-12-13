@@ -129,17 +129,26 @@ Future<String?> showQrScannerOrPasteDialog({
 
   final value = await showDialog<String>(
     context: context,
-    builder: (_) => _QrPasteDialog(title: title, hintText: hintText),
+    builder: (_) => _QrPasteDialog(
+      title: title,
+      hintText: hintText,
+      isEnglish: store.strings.isEnglish,
+    ),
   );
   if (value != null && value.trim().isNotEmpty) return value.trim();
   return null;
 }
 
 class _QrPasteDialog extends StatefulWidget {
-  const _QrPasteDialog({required this.title, required this.hintText});
+  const _QrPasteDialog({
+    required this.title,
+    required this.hintText,
+    this.isEnglish = false,
+  });
 
   final String title;
   final String hintText;
+  final bool isEnglish;
 
   @override
   State<_QrPasteDialog> createState() => _QrPasteDialogState();
@@ -166,7 +175,9 @@ class _QrPasteDialogState extends State<_QrPasteDialog> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          '未检测到系统扫码应用，可直接粘贴二维码数据：',
+          widget.isEnglish
+              ? 'Camera scanner unavailable; paste the QR payload directly:'
+              : '未检测到系统扫码应用，可直接粘贴二维码数据：',
           style: TextStyle(
             fontSize: 13.5,
             color: WeChatColors.of(context).textSecondary,
@@ -187,11 +198,11 @@ class _QrPasteDialogState extends State<_QrPasteDialog> {
     actions: [
       TextButton(
         onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
+        child: Text(widget.isEnglish ? 'Cancel' : '取消'),
       ),
       FilledButton(
         onPressed: () => Navigator.pop(context, _textCtrl.text.trim()),
-        child: const Text('确认导入'),
+        child: Text(widget.isEnglish ? 'Import' : '确认导入'),
       ),
     ],
   );

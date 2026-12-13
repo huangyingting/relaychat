@@ -14,6 +14,38 @@ pub mod store;
 pub use engine::RelayChatEngine;
 pub use session::{EngineError, Message, Nip17Session, SessionConfig};
 
+static ACTIVE_SOCKS5_PROXY: std::sync::RwLock<Option<(String, String, std::net::SocketAddr)>> =
+    std::sync::RwLock::new(None);
+
+pub(crate) fn set_active_socks5_proxy(
+    account_id: Option<&str>,
+    proxy_addr: Option<std::net::SocketAddr>,
+) {
+    if let Ok(mut guard) = ACTIVE_SOCKS5_PROXY.write() {
+        *guard = match (account_id, proxy_addr) {
+            // Canonicalize every SOCKS5 proxy to `socks5h://` so reqwest always
+            // performs remote DNS resolution through the proxy (zero local DNS leak).
+            (Some(aid), Some(addr)) => Some((aid.to_owned(), format!("socks5h://{addr}"), addr)),
+            _ => None,
+        };
+    }
+}
+
+pub(crate) fn clear_active_socks5_proxy_for(account_id: &str) {
+    if let Ok(mut guard) = ACTIVE_SOCKS5_PROXY.write()
+        && guard.as_ref().is_some_and(|(aid, _, _)| aid == account_id)
+    {
+        *guard = None;
+    }
+}
+
+pub(crate) fn active_socks5_proxy() -> Option<(String, std::net::SocketAddr)> {
+    ACTIVE_SOCKS5_PROXY
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, url, addr)| (url.clone(), *addr)))
+}
+
 pub(crate) fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -90,5 +122,134 @@ mod tls_tests {
             .await
             .expect("accept pairing");
         assert!(accepted["backfilled_messages"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[test]
+    fn strip_image_metadata_removes_jpeg_exif_and_png_text_chunks() {
+        // Synthetic minimal JPEG: SOI + APP1(EXIF GPS) + DQT + SOS + EOI
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x0A, b'E', b'x', b'i', b'f', 0, 0, 1, 2]);
+        jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xAA, 0xBB, 0xFF, 0xD9]);
+        let cleaned = crate::media::strip_image_metadata("image/jpeg", &jpeg).expect("stripped");
+        assert!(!cleaned.windows(4).any(|w| w == b"Exif"));
+        assert!(cleaned.starts_with(&[0xFF, 0xD8]));
+        assert!(cleaned.ends_with(&[0xFF, 0xD9]));
+
+        // Synthetic minimal PNG: signature + IHDR + tEXt(GPS) + IEND
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 1, b'I', b'H', b'D', b'R', 0, 0, 0, 0, 0]);
+        png.extend_from_slice(&[0, 0, 0, 3, b't', b'E', b'X', b't', b'G', b'P', b'S', 0, 0, 0, 0]);
+        png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
+        let cleaned_png =
+            crate::media::strip_image_metadata("image/png", &png).expect("stripped png");
+        assert!(!cleaned_png.windows(4).any(|w| w == b"tEXt"));
+        assert!(cleaned_png.windows(4).any(|w| w == b"IHDR"));
+        assert!(cleaned_png.windows(4).any(|w| w == b"IEND"));
+    }
+
+    #[test]
+    fn strip_image_metadata_preserves_app14_and_exif_orientation_while_dropping_gps() {
+        // JPEG with EXIF APP1 (Orientation=6 + GPS string), APP14 Adobe color transform, DQT, SOS, EOI.
+        let mut exif = b"Exif\0\0MM".to_vec();
+        exif.extend_from_slice(&42u16.to_be_bytes());
+        exif.extend_from_slice(&8u32.to_be_bytes());
+        exif.extend_from_slice(&1u16.to_be_bytes());
+        exif.extend_from_slice(&0x0112u16.to_be_bytes());
+        exif.extend_from_slice(&3u16.to_be_bytes());
+        exif.extend_from_slice(&1u32.to_be_bytes());
+        exif.extend_from_slice(&6u16.to_be_bytes());
+        exif.extend_from_slice(&0u16.to_be_bytes());
+        exif.extend_from_slice(&0u32.to_be_bytes());
+        exif.extend_from_slice(b"SECRET_GPS_LAT_37_7749");
+        let app1_len = (exif.len() + 2) as u16;
+
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.push(0xFF);
+        jpeg.push(0xE1);
+        jpeg.extend_from_slice(&app1_len.to_be_bytes());
+        jpeg.extend_from_slice(&exif);
+        // APP14 Adobe marker (must be preserved for YCCK/CMYK color decoding)
+        jpeg.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 1]);
+        jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xAA, 0xBB, 0xFF, 0xD9]);
+
+        let cleaned = crate::media::strip_image_metadata("image/jpeg", &jpeg).expect("stripped");
+        assert!(!cleaned.windows(10).any(|w| w == b"SECRET_GPS"));
+        assert!(cleaned.windows(5).any(|w| w == b"Adobe"));
+        // Minimal sterile EXIF APP1 preserves Orientation=6 (tag 0x0112)
+        assert!(cleaned.windows(4).any(|w| w == [0x01, 0x12, 0x00, 0x03]));
+    }
+
+    #[test]
+    fn socks5_proxy_parser_validates_tor_and_rejects_bad_schemes() {
+        let tor = crate::engine::parse_socks5_proxy_addr("socks5h://127.0.0.1:9050")
+            .expect("valid tor")
+            .expect("some");
+        assert_eq!(tor.port(), 9050);
+        assert!(crate::engine::parse_socks5_proxy_addr("").expect("empty").is_none());
+        assert!(crate::engine::parse_socks5_proxy_addr("http://127.0.0.1:8080").is_err());
+        assert!(crate::engine::parse_socks5_proxy_addr("socks5h://u:p@127.0.0.1:9050").is_err());
+        assert!(crate::engine::parse_socks5_proxy_addr("socks5h://127.0.0.1:9050/path").is_err());
+        assert!(crate::engine::parse_socks5_proxy_addr("socks5h://127.0.0.1:9050?a=1").is_err());
+
+        // Canonicalization: even `socks5://` is always stored as `socks5h://` so reqwest
+        // resolves hostnames remotely through the proxy with zero local DNS leaks.
+        let bare = crate::engine::parse_socks5_proxy_addr("socks5://127.0.0.1:9050")
+            .expect("socks5")
+            .expect("addr");
+        crate::set_active_socks5_proxy(Some("acct-tor"), Some(bare));
+        let (canonical, addr) = crate::active_socks5_proxy().expect("active proxy");
+        assert_eq!(canonical, "socks5h://127.0.0.1:9050");
+        assert_eq!(addr.port(), 9050);
+        // Stopping another account never clears acct-tor's active proxy
+        crate::clear_active_socks5_proxy_for("acct-other");
+        assert!(crate::active_socks5_proxy().is_some());
+        crate::clear_active_socks5_proxy_for("acct-tor");
+        assert!(crate::active_socks5_proxy().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_mesh_saved_messages_preserves_title_and_emits_no_self_handshake() {
+        let eng = RelayChatEngine::open(None).expect("open");
+        let acct = eng
+            .store
+            .create_local_account(Some("Solo"))
+            .expect("create local");
+        let conv = eng
+            .store
+            .upsert_conversation(
+                &acct.account_id,
+                "relaymesh",
+                &acct.mesh_fingerprint,
+                "noise",
+                "direct",
+                "private",
+                "Saved Messages",
+            )
+            .expect("upsert self conv");
+        let (msg, packets) = eng
+            .mesh
+            .send_private_direct_message(
+                &eng.store,
+                &acct.account_id,
+                &acct.mesh_fingerprint,
+                "self-cid-1",
+                "Private local note",
+                None,
+                None,
+            )
+            .expect("send self text");
+        assert!(packets.is_empty());
+        assert_eq!(msg.delivery_state, "delivered");
+        let convs = eng
+            .store
+            .list_conversations(&acct.account_id, true)
+            .expect("list");
+        let saved = convs
+            .into_iter()
+            .find(|c| c.conversation_id == conv.conversation_id)
+            .expect("saved conv");
+        assert_eq!(saved.title, "Saved Messages");
     }
 }

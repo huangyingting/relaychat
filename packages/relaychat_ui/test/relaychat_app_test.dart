@@ -1,7 +1,8 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
-
-import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -2366,6 +2367,214 @@ void main() {
       expect(find.byKey(const Key('provision-export-qr')), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'v0.4 production features: Saved Messages, Rich Markdown & safe link confirm, In-Chat Search, Pinned Message banner, Media Gallery, Voice 1x/1.5x/2x, Tor SOCKS5 proxy, and full English UI',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gateway = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Alice Pro',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // Switch to English immediately and verify full English UI across tabs
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('me-locale-segmented')),
+          matching: find.text('English'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Security & Vault Lock'), findsOneWidget);
+      expect(find.text('Network & Relays'), findsWidgets);
+
+      // Configure Tor SOCKS5 proxy via preset
+      await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-proxy-tor-preset-btn')),
+      );
+      await tester.tap(find.byKey(const Key('settings-proxy-tor-preset-btn')));
+      await tester.tap(find.byKey(const Key('settings-save-proxy-btn')));
+      await tester.pumpAndSettle();
+
+      // Open Saved Messages from Contacts tab
+      await tester.tap(find.byKey(const Key('nav-tab-1')));
+      await tester.pumpAndSettle();
+      expect(find.text('Saved Messages'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('open-saved-messages-cell')));
+      await tester.pumpAndSettle();
+
+      // Send rich markdown + HTTPS link message and test safe external link confirmation
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        'Check **docs** `v0.4` at https://relaychat.example',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('https://relaychat.example'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('external-link-dialog')), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+
+      // Pin message and verify pinned banner + unpin
+      final msgMenu = find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith('msg-menu-'),
+      );
+      await tester.tap(msgMenu.first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pin Message'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('pinned-message-banner')), findsOneWidget);
+
+      // Record a voice note (materialize the mock cache path so playback runs) and verify speed pill cycles 1x -> 1.5x
+      final mockWav = File('/tmp/voice_2.wav')..writeAsBytesSync([0, 0, 0, 0]);
+      addTearDown(() {
+        if (mockWav.existsSync()) mockWav.deleteSync();
+      });
+      await tester.tap(find.byKey(const Key('record-voice-note-btn')));
+      await tester.pumpAndSettle();
+      final playVoice = find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith('play-voice-'),
+      );
+      await tester.tap(playVoice.first);
+      await tester.pump();
+      final speedBtn = find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith('voice-speed-btn-'),
+      );
+      expect(speedBtn, findsOneWidget);
+      await tester.tap(speedBtn.first);
+      await tester.pump();
+      expect(find.text('1.5x'), findsOneWidget);
+      // Stop playback before pumpAndSettle so periodic timer ends cleanly
+      final stopVoice = find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith('stop-voice-'),
+      );
+      await tester.tap(stopVoice.first);
+      await tester.pumpAndSettle();
+
+      // Open Media & Files gallery via chat overflow menu
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-media-gallery-item')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat-media-gallery-dialog')), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      // Open In-Chat Search via overflow menu and filter
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-in-chat-search-item')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('in-chat-search-input')), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const Key('in-chat-search-input')),
+        'relaychat.example',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1 match(es)'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'v0.4 review regressions: deep link queued during onboarding delivers after account creation, and denied mic permission blocks voice send',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var returnedInitial = false;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('io.relaychat.media/host'),
+        (call) async {
+          if (call.method == 'getInitialDeepLink' && !returnedInitial) {
+            returnedInitial = true;
+            return 'relaychat://add?plane=nostr&id=${'7' * 64}&name=QueuedLinkPeer';
+          }
+          if (call.method == 'requestPermissions') {
+            return false;
+          }
+          return null;
+        },
+      );
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('io.relaychat.media/host'),
+          null,
+        );
+      });
+
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      final store = RelayChatStore(
+        ctrl,
+        mediaBridge: RelayChatMediaHostBridge(mobileHostOverride: true),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildWeChatTheme(),
+          home: RelayChatAdaptiveShell(store: store),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Deep link arrived before account creation — must NOT pop dialog over Onboarding
+      expect(find.byKey(const Key('deeplink-confirm-dialog')), findsNothing);
+
+      // Complete onboarding -> queued deep link must pop immediately!
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'QueueTester',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('deeplink-confirm-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('deeplink-confirm-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('QueuedLinkPeer'), findsWidgets);
+
+      // Open Saved Messages and verify denied microphone permission sends zero voice notes
+      await tester.tap(find.byKey(const Key('nav-tab-0')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('inbox-saved-messages-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('record-voice-note-btn')));
+      await tester.pumpAndSettle();
+      // Zero messages sent when requestPermissions('microphone') returns false
+      expect(find.byType(WeChatBubbleContainer), findsNothing);
+
+      await tester.pumpWidget(const SizedBox());
+      store.dispose();
+      unawaited(ctrl.dispose());
+      unawaited(gw.close());
+      await tester.pump();
     },
   );
 }

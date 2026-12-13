@@ -87,15 +87,42 @@ class RelayMeshBlePlugin(private val context: Context) :
         eventSink = null
     }
 
+    private fun hasBleRuntimePermissions(): Boolean {
+        val required = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            arrayOf(
+                android.Manifest.permission.BLUETOOTH_SCAN,
+                android.Manifest.permission.BLUETOOTH_ADVERTISE,
+                android.Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        return required.all {
+            context.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "startMesh", "setMode" -> {
                 val mode = call.argument<String>("mode") ?: "foreground"
+                if (mode != "off" && !hasBleRuntimePermissions()) {
+                    stopAll()
+                    RelayChatMeshService.stop(context)
+                    result.success("unauthorized")
+                    return
+                }
                 val btState = applyPowerMode(mode)
+                if (mode != "off" && btState == "poweredOn") {
+                    RelayChatMeshService.start(context)
+                } else {
+                    RelayChatMeshService.stop(context)
+                }
                 result.success(btState)
             }
             "stopMesh" -> {
                 stopAll()
+                RelayChatMeshService.stop(context)
                 result.success("off")
             }
             "getStatus" -> {

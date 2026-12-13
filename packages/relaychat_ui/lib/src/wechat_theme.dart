@@ -1119,13 +1119,15 @@ abstract final class WeChatFormatters {
     return 'wx_${head}_$tail';
   }
 
-  static String formatChatTimestamp(int? epochMs) {
+  static String formatChatTimestamp(int? epochMs, {bool isEnglish = false}) {
     if (epochMs == null || epochMs <= 0) return '';
     final dt = DateTime.fromMillisecondsSinceEpoch(epochMs).toLocal();
     final now = DateTime.now();
     final hh = dt.hour.toString().padLeft(2, '0');
     final mm = dt.minute.toString().padLeft(2, '0');
-    final period = dt.hour < 12 ? '上午' : (dt.hour < 18 ? '下午' : '晚上');
+    final period = isEnglish
+        ? (dt.hour < 12 ? 'AM' : 'PM')
+        : (dt.hour < 12 ? '上午' : (dt.hour < 18 ? '下午' : '晚上'));
     final sameDay =
         dt.year == now.year && dt.month == now.month && dt.day == now.day;
     if (sameDay) return '$period $hh:$mm';
@@ -1133,9 +1135,11 @@ abstract final class WeChatFormatters {
     if (dt.year == yesterday.year &&
         dt.month == yesterday.month &&
         dt.day == yesterday.day) {
-      return '昨天 $hh:$mm';
+      return isEnglish ? 'Yesterday $hh:$mm' : '昨天 $hh:$mm';
     }
-    return '${dt.month}月${dt.day}日 $hh:$mm';
+    return isEnglish
+        ? '${dt.month}/${dt.day} $hh:$mm'
+        : '${dt.month}月${dt.day}日 $hh:$mm';
   }
 
   static const Map<String, String> _cjkInitialMap = <String, String>{
@@ -1307,69 +1311,81 @@ abstract final class WeChatFormatters {
     Iterable<PeerSummary> peers, {
     String? myExternalId,
     AccountSummary? myAccount,
+    bool isEnglish = false,
   }) {
     if (myAccount != null && myAccount.ownsExternalId(externalId)) {
-      return '我';
+      return isEnglish ? 'Me' : '我';
     }
     if (myExternalId != null &&
         myExternalId.isNotEmpty &&
         externalId == myExternalId) {
-      return '我';
+      return isEnglish ? 'Me' : '我';
     }
     for (final p in peers) {
       if (p.externalId == externalId || p.peerId == externalId) {
         if (p.displayName.trim().isNotEmpty) return p.displayName.trim();
       }
     }
-    return '好友 ${clipRunes(externalId, 6)}';
+    return isEnglish
+        ? 'Peer ${clipRunes(externalId, 6)}'
+        : '好友 ${clipRunes(externalId, 6)}';
   }
 
-  static String conversationTypeLabel(ConversationSummary conv) {
-    if (conv.isMarmotGroup || conv.kind == 'group') return '群聊';
+  static String conversationTypeLabel(
+    ConversationSummary conv, {
+    bool isEnglish = false,
+  }) {
+    if (conv.isMarmotGroup || conv.kind == 'group') {
+      return isEnglish ? 'Group' : '群聊';
+    }
     if (conv.kind == 'channel') {
       return (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
-          ? '附近频道'
-          : '公共频道';
+          ? (isEnglish ? 'Nearby Channel' : '附近频道')
+          : (isEnglish ? 'Public Channel' : '公共频道');
     }
     if (conv.plane == 'relaymesh' || conv.plane == 'bitchat') {
-      return '附近直连';
+      return isEnglish ? 'Nearby Direct' : '附近直连';
     }
-    return '私聊';
+    return isEnglish ? 'Private DM' : '私聊';
   }
 
   static String conversationSubtitle(
     ConversationSummary conv,
-    List<MessageItem> timeline,
-  ) {
+    List<MessageItem> timeline, {
+    bool isEnglish = false,
+  }) {
     if (timeline.isNotEmpty) {
       final last = timeline.last;
-      if (last.isRedacted) return '撤回了一条消息';
+      if (last.isRedacted) {
+        return isEnglish ? 'Message retracted' : '撤回了一条消息';
+      }
       if (last.attachments.isNotEmpty) {
         final first = last.attachments.first;
         if (first.isAudio) {
           final dur = first.formattedDuration;
-          return '[语音] ${dur.isNotEmpty ? dur : ""}'.trim();
+          final tag = isEnglish ? '[Voice]' : '[语音]';
+          return '$tag ${dur.isNotEmpty ? dur : ""}'.trim();
         }
-        if (first.isImage) return '[图片]';
-        return '[文件] ${first.fileName}';
+        if (first.isImage) return isEnglish ? '[Image]' : '[图片]';
+        return '${isEnglish ? "[File]" : "[文件]"} ${first.fileName}';
       }
       final body = last.displayText.trim();
       if (body.isNotEmpty) return body;
     }
     return switch (conv.kind) {
-      'group' => '群聊已创建，点击开始聊天',
+      'group' => isEnglish ? 'Encrypted group ready' : '群聊已创建，点击开始聊天',
       'channel' =>
         (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
-            ? '附近广播频道'
-            : '公共讨论频道',
+            ? (isEnglish ? 'Offline nearby broadcast' : '附近广播频道')
+            : (isEnglish ? 'Public discussion channel' : '公共讨论频道'),
       _ =>
         (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
-            ? '无网面对面直连'
-            : '端到端隐私保护',
+            ? (isEnglish ? 'Offline direct mesh' : '无网面对面直连')
+            : (isEnglish ? 'End-to-end encrypted' : '端到端隐私保护'),
     };
   }
 
-  static String formatTimeShort(int? epochMs) {
+  static String formatTimeShort(int? epochMs, {bool isEnglish = false}) {
     if (epochMs == null || epochMs <= 0) return '';
     final dt = DateTime.fromMillisecondsSinceEpoch(epochMs).toLocal();
     final now = DateTime.now();
@@ -1382,9 +1398,24 @@ abstract final class WeChatFormatters {
     if (dt.year == yesterday.year &&
         dt.month == yesterday.month &&
         dt.day == yesterday.day) {
-      return '昨天';
+      return isEnglish ? 'Yesterday' : '昨天';
     }
-    return '${dt.month}月${dt.day}日';
+    return isEnglish ? '${dt.month}/${dt.day}' : '${dt.month}月${dt.day}日';
+  }
+
+  static String formatCountdown(int expiresAtMs, {bool isEnglish = false}) {
+    final remSec =
+        ((expiresAtMs - DateTime.now().millisecondsSinceEpoch) / 1000).ceil();
+    if (remSec <= 0) return isEnglish ? 'Expiring' : '即将销毁';
+    if (remSec < 60) return '${remSec}s';
+    final mins = remSec ~/ 60;
+    final secs = remSec % 60;
+    if (mins < 60) {
+      return isEnglish ? '${mins}m ${secs}s' : '$mins分$secs秒';
+    }
+    final hrs = mins ~/ 60;
+    final remM = mins % 60;
+    return isEnglish ? '${hrs}h ${remM}m' : '$hrs小时$remM分';
   }
 
   static String formatBytes(int bytes) {

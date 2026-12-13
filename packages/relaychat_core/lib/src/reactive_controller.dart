@@ -44,6 +44,8 @@ class RelayChatController {
   final Map<String, String> _lastMarkedReadMessageId = {};
   final Map<String, String> _drafts = {};
   final Map<String, String> _groupAnnouncements = {};
+  final Map<String, String> _pinnedMessages = {};
+  String _proxyUrl = '';
 
   String _searchQuery = '';
   List<MessageItem> _searchResults = const [];
@@ -122,12 +124,29 @@ class RelayChatController {
   MeshStatus get mesh => _mesh;
   RelayHealth get relayHealth => _relayHealth;
   List<CallSessionView> get calls => _calls;
+  String get proxyUrl => _proxyUrl;
 
   String draftFor(String conversationId) => _drafts[conversationId] ?? '';
 
   String? groupAnnouncementFor(String conversationId) {
     final v = _groupAnnouncements[conversationId]?.trim();
     return (v == null || v.isEmpty) ? null : v;
+  }
+
+  String? pinnedMessageIdFor(String conversationId) {
+    final v = _pinnedMessages[conversationId]?.trim();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  MessageItem? pinnedMessageFor(String conversationId) {
+    final id = pinnedMessageIdFor(conversationId);
+    if (id == null) return null;
+    final list = _timelines[conversationId];
+    if (list == null) return null;
+    for (final m in list) {
+      if (m.messageId == id && !m.isRedacted) return m;
+    }
+    return null;
   }
 
   bool hasUnreadMention(String conversationId) {
@@ -409,6 +428,8 @@ class RelayChatController {
     _lastMarkedReadMessageId.clear();
     _drafts.clear();
     _groupAnnouncements.clear();
+    _pinnedMessages.clear();
+    _proxyUrl = '';
     _relayHealth = const RelayHealth();
     _selectedConversationId = null;
     _searchQuery = '';
@@ -755,6 +776,92 @@ class RelayChatController {
         _statusMessage = trimmed.isEmpty ? '已清除群公告' : '群公告已保存';
       }
     });
+  }
+
+  Future<void> setPinnedMessage(
+    String conversationId,
+    String? messageId,
+  ) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final trimmed = (messageId ?? '').trim();
+    await _runGuarded(() async {
+      await gateway.putSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'pinned_msg:$conversationId',
+        value: trimmed,
+      );
+      if (_isCurrentSession(acct)) {
+        if (trimmed.isEmpty) {
+          _pinnedMessages.remove(conversationId);
+        } else {
+          _pinnedMessages[conversationId] = trimmed;
+        }
+      }
+    });
+  }
+
+  Future<ConversationSummary?> openSavedMessages({
+    String title = '文件传输助手',
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    final existing = _conversations
+        .where((c) => c.kind == 'direct' && acct.ownsExternalId(c.externalId))
+        .firstOrNull;
+    if (existing != null) {
+      await selectConversation(existing.conversationId);
+      return existing;
+    }
+    final useNostr = acct.isNostr;
+    final conv = await createConversation(
+      plane: useNostr ? 'nostr' : 'relaymesh',
+      cryptoSuite: useNostr ? 'nip17' : 'noise',
+      kind: 'direct',
+      title: title,
+      invitees: [useNostr ? acct.primaryExternalId : acct.meshFingerprint],
+    );
+    if (conv != null && _isCurrentSession(acct)) {
+      await pinConversation(conv.conversationId, pinned: true);
+    }
+    return conv;
+  }
+
+  static bool isValidSocks5ProxyUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return true;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.isEmpty || !uri.hasPort || uri.port <= 0) {
+      return false;
+    }
+    return uri.scheme == 'socks5' || uri.scheme == 'socks5h';
+  }
+
+  Future<bool> saveProxyUrl(String raw) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return false;
+    final trimmed = raw.trim();
+    if (!isValidSocks5ProxyUrl(trimmed)) {
+      _errorMessage = '代理地址须为 socks5://host:port 或 socks5h://host:port';
+      _notify();
+      return false;
+    }
+    var ok = false;
+    await _runGuarded(() async {
+      await gateway.putSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'endpoint_proxy_url',
+        value: trimmed,
+      );
+      if (_isCurrentSession(acct)) {
+        _proxyUrl = trimmed;
+        _statusMessage = trimmed.isEmpty ? '已关闭 SOCKS5 代理' : '已启用代理 $trimmed';
+        ok = true;
+      }
+    });
+    return ok;
   }
 
   Future<void> saveDraft(String conversationId, String text) async {
@@ -2062,6 +2169,16 @@ class RelayChatController {
     );
     if (!_isCurrentSession(acct)) return;
     _identityBindings = bindings;
+    try {
+      final savedProxy = await gateway.getSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'endpoint_proxy_url',
+      );
+      if (_isCurrentSession(acct) && savedProxy != null) {
+        _proxyUrl = savedProxy.trim();
+      }
+    } catch (_) {}
     for (final c in allConvs) {
       if (c.kind == 'group' && !_members.containsKey(c.conversationId)) {
         try {
@@ -2113,6 +2230,16 @@ class RelayChatController {
           savedNotice != null &&
           savedNotice.trim().isNotEmpty) {
         _groupAnnouncements[conversationId] = savedNotice.trim();
+      }
+      final savedPin = await gateway.getSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'pinned_msg:$conversationId',
+      );
+      if (_isCurrentSession(acct) &&
+          savedPin != null &&
+          savedPin.trim().isNotEmpty) {
+        _pinnedMessages[conversationId] = savedPin.trim();
       }
       final conv = _conversations
           .where((c) => c.conversationId == conversationId)

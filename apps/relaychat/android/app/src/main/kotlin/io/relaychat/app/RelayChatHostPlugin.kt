@@ -1,5 +1,6 @@
 package io.relaychat.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.KeyguardManager
@@ -9,12 +10,15 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -63,6 +67,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
         private const val REQ_PICK_FILE = 9401
         private const val REQ_SCAN_QR = 9402
         private const val REQ_CONFIRM_CREDENTIAL = 9403
+        private const val REQ_RUNTIME_PERMS = 9404
         private const val KEYSTORE_ALIAS = "io.relaychat.vault.pin.v2"
         private const val CALL_NOTIF_CHANNEL = "io.relaychat.calls"
         private const val CALL_NOTIF_ID = 42017
@@ -73,7 +78,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
         fun registerWith(flutterEngine: FlutterEngine, activity: Activity): RelayChatHostPlugin {
             val plugin = RelayChatHostPlugin(activity)
             val messenger = flutterEngine.dartExecutor.binaryMessenger
-            MethodChannel(messenger, MEDIA_CHANNEL).setMethodCallHandler(plugin::onMediaCall)
+            val mediaCh = MethodChannel(messenger, MEDIA_CHANNEL)
+            plugin.mediaChannel = mediaCh
+            mediaCh.setMethodCallHandler(plugin::onMediaCall)
             MethodChannel(messenger, SCANNER_CHANNEL).setMethodCallHandler(plugin::onScannerCall)
             MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler(plugin::onBiometricCall)
             MethodChannel(messenger, CALLKIT_CHANNEL).setMethodCallHandler(plugin::onCallKitCall)
@@ -96,12 +103,39 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
     private val audioExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private var mediaChannel: MethodChannel? = null
     private var mediaPlayer: MediaPlayer? = null
     private var callEventSink: EventChannel.EventSink? = null
     private var pendingFileResult: MethodChannel.Result? = null
     private var pendingScanResult: MethodChannel.Result? = null
     private var pendingBiometricResult: MethodChannel.Result? = null
     private var pendingBiometricAccountId: String? = null
+    private var pendingPermResult: MethodChannel.Result? = null
+    private var initialDeepLink: String? = null
+
+    fun setInitialDeepLink(uri: String) {
+        initialDeepLink = uri
+    }
+
+    fun dispatchDeepLink(uri: String) {
+        val ch = mediaChannel
+        if (ch == null) {
+            initialDeepLink = uri
+            return
+        }
+        activity.runOnUiThread {
+            ch.invokeMethod("deepLinkReceived", mapOf("uri" to uri))
+        }
+    }
+
+    fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
+        if (requestCode != REQ_RUNTIME_PERMS) return false
+        val cb = pendingPermResult ?: return false
+        pendingPermResult = null
+        val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        cb.success(granted)
+        return true
+    }
     private val interactiveRecordingActive = AtomicBoolean(false)
     private val interactiveRecordingCancel = AtomicBoolean(false)
     private val interactiveRecordingLevelPermille = AtomicInteger(0)
@@ -181,6 +215,73 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 result.success(true)
             }
             "setUnreadBadge" -> {
+                result.success(true)
+            }
+            "getInitialDeepLink" -> {
+                val link = initialDeepLink
+                initialDeepLink = null
+                result.success(link)
+            }
+            "requestPermissions" -> {
+                val scope = call.argument<String>("scope") ?: "bluetooth"
+                requestRuntimePermissions(scope, result)
+            }
+            "setAudioRoute" -> {
+                val route = call.argument<String>("route") ?: "speaker"
+                if (route == "reset") {
+                    resetAudioRoute()
+                    result.success(true)
+                    return
+                }
+                val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null) {
+                    runCatching {
+                        am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        @Suppress("DEPRECATION")
+                        when (route) {
+                            "bluetooth" -> {
+                                val canBt = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                                    activity.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
+                                    PackageManager.PERMISSION_GRANTED
+                                if (canBt) {
+                                    am.isSpeakerphoneOn = false
+                                    am.startBluetoothSco()
+                                    am.isBluetoothScoOn = true
+                                }
+                            }
+                            "earpiece" -> {
+                                am.stopBluetoothSco()
+                                am.isBluetoothScoOn = false
+                                am.isSpeakerphoneOn = false
+                            }
+                            else -> {
+                                am.stopBluetoothSco()
+                                am.isBluetoothScoOn = false
+                                am.isSpeakerphoneOn = true
+                            }
+                        }
+                    }
+                }
+                result.success(true)
+            }
+            "setPlaybackSpeed" -> {
+                val speed = (call.argument<Number>("speed")?.toFloat() ?: 1.0f).coerceIn(0.5f, 2.5f)
+                runCatching {
+                    val mp = mediaPlayer
+                    if (mp != null) {
+                        mp.playbackParams = PlaybackParams().setSpeed(speed)
+                    }
+                }
+                result.success(true)
+            }
+            "seekAudio" -> {
+                val posMs = (call.argument<Number>("position_ms")?.toInt() ?: 0).coerceAtLeast(0)
+                runCatching {
+                    val mp = mediaPlayer
+                    if (mp != null) {
+                        mp.seekTo(posMs.coerceAtMost(mp.duration.coerceAtLeast(0)))
+                    }
+                }
                 result.success(true)
             }
             "playAudio" -> {
@@ -406,6 +507,46 @@ class RelayChatHostPlugin(private val activity: Activity) {
             pendingStopRecordResult = result
         }
         interactiveRecordingActive.set(false)
+    }
+
+    private fun requestRuntimePermissions(scope: String, result: MethodChannel.Result) {
+        val needed = when (scope) {
+            "bluetooth" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                listOf(
+                    Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_ADVERTISE,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                )
+            } else {
+                listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            "microphone" -> listOf(Manifest.permission.RECORD_AUDIO)
+            "camera" -> listOf(Manifest.permission.CAMERA)
+            "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                listOf(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                emptyList()
+            }
+            else -> emptyList()
+        }
+        val missing = needed.filter {
+            activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            result.success(true)
+            return
+        }
+        if (pendingPermResult != null) {
+            result.success(false)
+            return
+        }
+        pendingPermResult = result
+        try {
+            activity.requestPermissions(missing.toTypedArray(), REQ_RUNTIME_PERMS)
+        } catch (_: Exception) {
+            pendingPermResult = null
+            result.success(false)
+        }
     }
 
     private fun showLocalMessageNotification(title: String, body: String) {
@@ -828,7 +969,24 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
+    private fun resetAudioRoute() {
+        val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            @Suppress("DEPRECATION")
+            am.stopBluetoothSco()
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn = false
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            }
+            am.mode = AudioManager.MODE_NORMAL
+        }
+    }
+
     fun dispose() {
+        resetAudioRoute()
         interactiveRecordingCancel.set(true)
         interactiveRecordingActive.set(false)
         synchronized(recordLock) {
@@ -843,6 +1001,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
         pendingBiometricResult?.success(null)
         pendingBiometricResult = null
         pendingBiometricAccountId = null
+        pendingPermResult?.success(false)
+        pendingPermResult = null
+        mediaChannel = null
         RelayChatConnectionService.eventListener = null
         callEventSink = null
         mediaPlayer?.release()

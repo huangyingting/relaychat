@@ -403,6 +403,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/capabilities", s.handleCapabilities)
 	s.mux.HandleFunc("GET /v1/relays/bootstrap", s.handleBootstrapRelays)
+	s.mux.HandleFunc("GET /v1/provision", s.handleProvision)
 
 	// Auxiliary Sessions, Devices, Preferences, Push, Diagnostics (api/relaychat-services.openapi.yaml)
 	s.mux.HandleFunc("POST /v1/sessions/challenges", s.handleIssueChallenge)
@@ -563,6 +564,34 @@ func (s *Server) handleBootstrapRelays(w http.ResponseWriter, r *http.Request) {
 		"blossom_url": origin,
 		"call_url":    origin,
 		"service_url": origin,
+	})
+}
+
+// ProvisionURI builds a 1-scan `relaychat://provision?...` client onboarding URI.
+func (s *Server) ProvisionURI(origin string) string {
+	q := url.Values{}
+	if len(s.cfg.BootstrapRelays) > 0 {
+		q.Set("relays", strings.Join(s.cfg.BootstrapRelays, ","))
+	}
+	base := strings.TrimSpace(origin)
+	if base == "" {
+		base = strings.TrimSpace(s.cfg.PublicBaseURL)
+	}
+	if base != "" {
+		q.Set("service", base)
+		q.Set("blossom", base)
+		q.Set("call", base)
+	}
+	return (&url.URL{Scheme: "relaychat", Host: "provision", RawQuery: q.Encode()}).String()
+}
+
+func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
+	origin := s.serverOrigin(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provision_uri": s.ProvisionURI(origin),
+		"relays":        s.cfg.BootstrapRelays,
+		"service_url":   origin,
+		"sfu_url":       strings.TrimSpace(s.cfg.SFUURL),
 	})
 }
 

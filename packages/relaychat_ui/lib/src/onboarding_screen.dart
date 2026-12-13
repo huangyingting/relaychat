@@ -161,15 +161,40 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final s = widget.store.strings;
     final ctrl = widget.store.controller;
 
-    final modeOptions = const <(_OnboardingMode, String, IconData)>[
-      (_OnboardingMode.createNostr, '快速注册', Icons.person_add_alt_1_outlined),
-      (_OnboardingMode.pairDevice, '扫码同步登录', Icons.qr_code_scanner),
-      (_OnboardingMode.restoreBackup, '从备份恢复', Icons.restore_outlined),
-      (_OnboardingMode.importKey, '已有账号登录', Icons.key_outlined),
-      (_OnboardingMode.localMesh, '无网离线使用', Icons.wifi_tethering),
-      (_OnboardingMode.nip46Bunker, '远程安全签名', Icons.verified_user_outlined),
+    final modeOptions = <(_OnboardingMode, String, IconData)>[
+      (
+        _OnboardingMode.createNostr,
+        s.t('快速注册', 'Quick Sign Up'),
+        Icons.person_add_alt_1_outlined,
+      ),
+      (
+        _OnboardingMode.pairDevice,
+        s.t('扫码同步登录', 'Pair Device QR'),
+        Icons.qr_code_scanner,
+      ),
+      (
+        _OnboardingMode.restoreBackup,
+        s.t('从备份恢复', 'Restore Backup'),
+        Icons.restore_outlined,
+      ),
+      (
+        _OnboardingMode.importKey,
+        s.t('已有账号登录', 'Import Key'),
+        Icons.key_outlined,
+      ),
+      (
+        _OnboardingMode.localMesh,
+        s.t('无网离线使用', 'Offline Mesh Only'),
+        Icons.wifi_tethering,
+      ),
+      (
+        _OnboardingMode.nip46Bunker,
+        s.t('远程安全签名', 'Remote Signer'),
+        Icons.verified_user_outlined,
+      ),
     ];
 
     final pal = WeChatColors.of(context);
@@ -178,7 +203,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       appBar: widget.onCancelAddAccount != null
           ? AppBar(
               backgroundColor: Colors.transparent,
-              title: const Text('添加或切换账号'),
+              title: Text(s.t('添加或切换账号', 'Add or Switch Account')),
               leading: IconButton(
                 icon: Icon(WeChatPlatform.backIcon(), size: 20),
                 onPressed: widget.onCancelAddAccount,
@@ -371,7 +396,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                               SizedBox(
                                                 width: 68,
                                                 child: Text(
-                                                  '昵称',
+                                                  s.t('昵称', 'Name'),
                                                   style: TextStyle(
                                                     fontSize: 16,
                                                     color: pal.textPrimary,
@@ -393,23 +418,23 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                                     fontSize: 16,
                                                     color: pal.textPrimary,
                                                   ),
-                                                  decoration:
-                                                      const InputDecoration(
-                                                        hintText:
-                                                            '例如：陈明 / Alice',
-                                                        filled: false,
-                                                        border:
-                                                            InputBorder.none,
-                                                        enabledBorder:
-                                                            InputBorder.none,
-                                                        focusedBorder:
-                                                            InputBorder.none,
-                                                        isDense: true,
-                                                        contentPadding:
-                                                            EdgeInsets.symmetric(
-                                                              vertical: 10,
-                                                            ),
-                                                      ),
+                                                  decoration: InputDecoration(
+                                                    hintText: s.t(
+                                                      '例如：陈明 / Alice',
+                                                      'e.g., Alice / Chen',
+                                                    ),
+                                                    filled: false,
+                                                    border: InputBorder.none,
+                                                    enabledBorder:
+                                                        InputBorder.none,
+                                                    focusedBorder:
+                                                        InputBorder.none,
+                                                    isDense: true,
+                                                    contentPadding:
+                                                        const EdgeInsets.symmetric(
+                                                          vertical: 10,
+                                                        ),
+                                                  ),
                                                 ),
                                               ),
                                             ],
@@ -642,15 +667,28 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                           ),
                                         )
                                       : Text(switch (_mode) {
-                                          _OnboardingMode.createNostr => '开始使用',
-                                          _OnboardingMode.importKey => '登录账号',
-                                          _OnboardingMode.nip46Bunker =>
+                                          _OnboardingMode.createNostr =>
+                                            s.startUsing,
+                                          _OnboardingMode.importKey => s.t(
+                                            '登录账号',
+                                            'Sign In',
+                                          ),
+                                          _OnboardingMode.nip46Bunker => s.t(
                                             '连接并登录',
-                                          _OnboardingMode.localMesh => '进入无网畅聊',
-                                          _OnboardingMode.pairDevice =>
+                                            'Connect & Sign In',
+                                          ),
+                                          _OnboardingMode.localMesh => s.t(
+                                            '进入无网畅聊',
+                                            'Start Offline Mesh',
+                                          ),
+                                          _OnboardingMode.pairDevice => s.t(
                                             '确认同步登录',
-                                          _OnboardingMode.restoreBackup =>
+                                            'Pair & Sign In',
+                                          ),
+                                          _OnboardingMode.restoreBackup => s.t(
                                             '恢复并进入',
+                                            'Restore & Continue',
+                                          ),
                                         }),
                                 ),
                               ),
@@ -674,8 +712,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                           ),
                           child: Text(
                             _showLoginMethods
-                                ? '收起其他登录方式'
-                                : '已有账号 / 扫码登录 / 恢复备份',
+                                ? s.t('收起其他登录方式', 'Hide Sign-In Options')
+                                : s.t(
+                                    '已有账号 / 扫码登录 / 恢复备份',
+                                    'Existing Account / Pair QR / Restore',
+                                  ),
                           ),
                         ),
                         if (_mode == _OnboardingMode.createNostr ||
@@ -690,24 +731,29 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                               () => _showCustomServer = !_showCustomServer,
                             ),
                             child: Text(
-                              _showCustomServer ? '隐藏服务器设置' : '自定义服务器',
+                              _showCustomServer
+                                  ? s.t('隐藏服务器设置', 'Hide Server Settings')
+                                  : s.t('自定义服务器', 'Custom Server'),
                             ),
                           ),
                       ],
                     ),
                     const SizedBox(height: 14),
-                    const Row(
+                    Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Icon(
+                        const Icon(
                           Icons.verified_user_outlined,
                           size: 13.5,
                           color: WeChatColors.textHint,
                         ),
-                        SizedBox(width: 5),
+                        const SizedBox(width: 5),
                         Text(
-                          '全程私密保护 · 聊天记录仅存于本机',
-                          style: TextStyle(
+                          s.t(
+                            '全程私密保护 · 聊天记录仅存于本机',
+                            'End-to-End Encrypted · Stored Locally Only',
+                          ),
+                          style: const TextStyle(
                             fontSize: 12,
                             color: WeChatColors.textHint,
                           ),

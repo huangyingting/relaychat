@@ -1006,6 +1006,32 @@ void main() {
       );
       expect(incomingMention.mentionsAccount(ctrl.activeAccount), isTrue);
 
+      // Deep link parser: provision, add contact, join channel, reject bad schemes
+      final addLink = RelayChatDeepLink.tryParse(
+        'relaychat://add?id=${'c' * 64}&name=Charlie',
+      );
+      expect(addLink?.kind, DeepLinkKind.addContact);
+      expect(addLink?.displayName, 'Charlie');
+      final joinLink = RelayChatDeepLink.tryParse(
+        'relaychat://join?title=General',
+      );
+      expect(joinLink?.kind, DeepLinkKind.joinChannel);
+      expect(RelayChatDeepLink.tryParse('https://evil.example/add'), isNull);
+
+      // Saved Messages (File Transfer Assistant) + Pinned Message + SOCKS5 proxy
+      final saved = await ctrl.openSavedMessages(title: 'Saved Messages');
+      expect(saved, isNotNull);
+      expect(saved!.pinned || ctrl.allConversations.any((c) => c.conversationId == saved.conversationId && c.pinned), isTrue);
+
+      await ctrl.sendComposerText('Important pinned note');
+      final firstMsg = ctrl.timelineFor(saved.conversationId).first;
+      await ctrl.setPinnedMessage(saved.conversationId, firstMsg.messageId);
+      expect(ctrl.pinnedMessageFor(saved.conversationId)?.messageId, firstMsg.messageId);
+
+      expect(await ctrl.saveProxyUrl('http://127.0.0.1:8080'), isFalse);
+      expect(await ctrl.saveProxyUrl('socks5h://127.0.0.1:9050'), isTrue);
+      expect(ctrl.proxyUrl, 'socks5h://127.0.0.1:9050');
+
       await ctrl.dispose();
       await gw.close();
     },

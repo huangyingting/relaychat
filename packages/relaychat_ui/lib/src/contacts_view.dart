@@ -211,6 +211,7 @@ class _ContactsViewState extends State<ContactsView> {
   }
 
   Widget _buildPeerBusinessCard(BuildContext context, PeerSummary? peer) {
+    final s = widget.store.strings;
     final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     if (peer == null) {
@@ -225,7 +226,7 @@ class _ContactsViewState extends State<ContactsView> {
             ),
             const SizedBox(height: 12),
             Text(
-              '选择左侧联系人查看名片',
+              s.t('选择左侧联系人查看名片', 'Select a contact to view profile'),
               style: TextStyle(fontSize: 14, color: pal.textHint),
             ),
           ],
@@ -472,6 +473,7 @@ class _ContactsViewState extends State<ContactsView> {
 
   @override
   Widget build(BuildContext context) {
+    final s = widget.store.strings;
     final ctrl = widget.store.controller;
     final activeAcctId = ctrl.activeAccount?.accountId;
     if (activeAcctId != _lastAccountId) {
@@ -664,19 +666,45 @@ class _ContactsViewState extends State<ContactsView> {
                 WeChatCellGroup(
                   children: [
                     WeChatCell(
+                      key: const Key('open-saved-messages-cell'),
+                      icon: Icons.bookmark_rounded,
+                      iconColor: WeChatColors.brandGreen,
+                      title: s.t('文件传输助手', 'Saved Messages'),
+                      subtitle: s.t(
+                        '加密笔记、链接与跨设备文件互传',
+                        'Encrypted notes & cross-device files',
+                      ),
+                      onTap: ctrl.busy
+                          ? null
+                          : () async {
+                              final conv = await ctrl.openSavedMessages(
+                                title: s.t('文件传输助手', 'Saved Messages'),
+                              );
+                              if (mounted && conv != null) {
+                                widget.onJumpToChats();
+                              }
+                            },
+                    ),
+                    WeChatCell(
                       key: const Key('open-add-contact-btn'),
                       icon: Icons.person_add_alt_1_rounded,
                       iconColor: WeChatColors.orangeAccent,
-                      title: '新的朋友',
-                      subtitle: '输入微联号或面对面扫码加好友',
+                      title: s.t('新的朋友', 'Add Friend'),
+                      subtitle: s.t(
+                        '输入微联号或面对面扫码加好友',
+                        'Add by ID or face-to-face QR scan',
+                      ),
                       onTap: _openAddContactDialog,
                     ),
                     WeChatCell(
                       key: const Key('toggle-account-lookup-cell'),
                       icon: Icons.verified_outlined,
                       iconColor: WeChatColors.brandGreen,
-                      title: '查找认证账号',
-                      subtitle: '支持输入 name@domain.com 查找好友',
+                      title: s.t('查找认证账号', 'Verify Handle (NIP-05)'),
+                      subtitle: s.t(
+                        '支持输入 name@domain.com 查找好友',
+                        'Look up name@domain.com',
+                      ),
                       onTap: () =>
                           setState(() => _showLookupBar = !_showLookupBar),
                     ),
@@ -684,7 +712,7 @@ class _ContactsViewState extends State<ContactsView> {
                       WeChatCell(
                         icon: Icons.cloud_sync_rounded,
                         iconColor: WeChatColors.blueAccent,
-                        title: '云端通讯录',
+                        title: s.t('云端通讯录', 'Cloud Sync'),
                         showChevron: false,
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -702,7 +730,7 @@ class _ContactsViewState extends State<ContactsView> {
                               onPressed: ctrl.busy
                                   ? null
                                   : ctrl.syncNip02Contacts,
-                              child: const Text('恢复'),
+                              child: Text(s.t('恢复', 'Pull')),
                             ),
                             const SizedBox(width: 6),
                             OutlinedButton(
@@ -718,7 +746,7 @@ class _ContactsViewState extends State<ContactsView> {
                               onPressed: ctrl.busy
                                   ? null
                                   : ctrl.publishNip02Contacts,
-                              child: const Text('备份'),
+                              child: Text(s.t('备份', 'Push')),
                             ),
                           ],
                         ),
@@ -812,7 +840,10 @@ class _ContactsViewState extends State<ContactsView> {
                     child: Row(
                       children: [
                         WeChatFilterPill(
-                          label: '全部 (${ctrl.peers.length})',
+                          label: s.t(
+                            '全部 (${ctrl.peers.length})',
+                            'All (${ctrl.peers.length})',
+                          ),
                           selected:
                               _planeFilter == 'all' && _letterFilter == null,
                           onTap: () => setState(() {
@@ -822,7 +853,7 @@ class _ContactsViewState extends State<ContactsView> {
                         ),
                         const SizedBox(width: 6),
                         WeChatFilterPill(
-                          label: '附近认识',
+                          label: s.t('附近认识', 'Nearby'),
                           selected: _planeFilter == 'relaymesh',
                           onTap: () => setState(() {
                             _planeFilter = 'relaymesh';
@@ -832,7 +863,10 @@ class _ContactsViewState extends State<ContactsView> {
                         const SizedBox(width: 6),
                         WeChatFilterPill(
                           key: const Key('contacts-blocked-filter-chip'),
-                          label: '黑名单 (${ctrl.blockedPeers.length})',
+                          label: s.t(
+                            '黑名单 (${ctrl.blockedPeers.length})',
+                            'Blocked (${ctrl.blockedPeers.length})',
+                          ),
                           selected: _planeFilter == 'blocked',
                           onTap: () => setState(() {
                             _planeFilter = 'blocked';
@@ -1103,7 +1137,7 @@ class _ContactsViewState extends State<ContactsView> {
                     onChanged: (_) => setState(() {}),
                     style: TextStyle(fontSize: 13.5, color: pal.textPrimary),
                     decoration: InputDecoration(
-                      hintText: '搜索好友或微联号',
+                      hintText: s.t('搜索好友或微联号', 'Search contacts or IDs'),
                       hintStyle: TextStyle(fontSize: 13, color: pal.textHint),
                       prefixIcon: Icon(
                         Icons.search_rounded,
@@ -1204,8 +1238,11 @@ class _ContactsViewState extends State<ContactsView> {
                           children: [
                             Text(
                               selectedPeer != null
-                                  ? '好友资料 · ${selectedPeer.displayName}'
-                                  : '通讯录',
+                                  ? s.t(
+                                      '好友资料 · ${selectedPeer.displayName}',
+                                      'Contact · ${selectedPeer.displayName}',
+                                    )
+                                  : s.tabContacts,
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w600,

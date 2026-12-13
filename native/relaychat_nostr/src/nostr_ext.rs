@@ -687,6 +687,11 @@ pub async fn is_safe_discovered_relay_url(input: &str, allow_loopback: bool) -> 
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return !is_ssrf_blocked_ip(ip, allow_loopback);
     }
+    if crate::active_socks5_proxy().is_some() {
+        // Avoid leaking DNS queries to the local resolver when a SOCKS5/Tor proxy is active.
+        let lower = bare.to_ascii_lowercase();
+        return !lower.ends_with(".local") && !lower.ends_with(".internal");
+    }
     let port = parsed.port_or_known_default().unwrap_or(443);
     let Ok(Ok(addrs)) = tokio::time::timeout(
         Duration::from_secs(2),
@@ -829,32 +834,46 @@ pub async fn verify_nip05_identifier(
         return Err(EngineError::InvalidRequest);
     }
 
+    let active_proxy = crate::active_socks5_proxy();
+    let use_remote_proxy = active_proxy.is_some() && !is_loopback;
     let port = parsed_url.port_or_known_default().unwrap_or(443);
-    let resolved_addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
-        Duration::from_secs(4),
-        tokio::net::lookup_host((bare_host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| EngineError::RelayRejected)?
-    .map_err(|_| EngineError::RelayRejected)?
-    .collect();
-    if resolved_addrs.is_empty()
-        || resolved_addrs
-            .iter()
-            .any(|sa| is_ssrf_blocked_ip(sa.ip(), allow_loopback_http))
-    {
-        return Err(EngineError::InvalidRequest);
-    }
+    let resolved_addrs: Vec<std::net::SocketAddr> = if use_remote_proxy {
+        Vec::new()
+    } else {
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::net::lookup_host((bare_host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| EngineError::RelayRejected)?
+        .map_err(|_| EngineError::RelayRejected)?
+        .collect();
+        if addrs.is_empty()
+            || addrs
+                .iter()
+                .any(|sa| is_ssrf_blocked_ip(sa.ip(), allow_loopback_http))
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+        addrs
+    };
 
     let mut client_builder = reqwest::Client::builder()
         .tls_backend_preconfigured(crate::tls_client_config())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6));
-    if bare_host.parse::<std::net::IpAddr>().is_err() {
-        client_builder = client_builder.resolve_to_addrs(&bare_host, &resolved_addrs);
-    }
-    if is_loopback {
-        client_builder = client_builder.no_proxy();
+    if let Some((ref proxy_url, _)) = active_proxy
+        && use_remote_proxy
+    {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| EngineError::InvalidRelay)?;
+        client_builder = client_builder.proxy(proxy);
+    } else {
+        if bare_host.parse::<std::net::IpAddr>().is_err() {
+            client_builder = client_builder.resolve_to_addrs(&bare_host, &resolved_addrs);
+        }
+        if is_loopback {
+            client_builder = client_builder.no_proxy();
+        }
     }
     let client = client_builder
         .build()
@@ -996,9 +1015,12 @@ pub async fn nip46_rpc_call(
     params: Vec<String>,
     timeout_ms: u64,
 ) -> Result<String, EngineError> {
-    let client = Client::builder()
-        .authenticator(SignerAuthenticator::new(client_keys.clone()))
-        .build();
+    let mut cb = Client::builder()
+        .authenticator(SignerAuthenticator::new(client_keys.clone()));
+    if let Some((_, proxy_addr)) = crate::active_socks5_proxy() {
+        cb = cb.proxy(nostr_sdk::proxy::Proxy::all(proxy_addr));
+    }
+    let client = cb.build();
     for r in &bunker.relays {
         let mut limits = RelayLimits::default();
         limits.messages.max_size = Some(crate::session::MAX_EVENT_BYTES as u32);

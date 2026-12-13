@@ -117,6 +117,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final s = widget.store.strings;
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
     if (_trackedAccountId != acct?.accountId) {
@@ -163,7 +164,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     ),
                     const SizedBox(height: 16),
                     Text(
-                      acct?.title ?? '我的账号',
+                      acct?.title ?? s.t('我的账号', 'My Account'),
                       style: TextStyle(
                         fontSize: 22,
                         fontWeight: FontWeight.w700,
@@ -182,7 +183,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                         ),
                         const SizedBox(width: 4),
                         Text(
-                          '请输入锁屏密码',
+                          s.t('请输入锁屏密码', 'Enter Vault PIN'),
                           style: TextStyle(
                             fontSize: 13.5,
                             color: pal.textSecondary,
@@ -275,7 +276,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                     SizedBox(
                                       width: 68,
                                       child: Text(
-                                        '密码',
+                                        s.t('密码', 'PIN'),
                                         style: TextStyle(
                                           fontSize: 16,
                                           color: pal.textPrimary,
@@ -295,16 +296,17 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                           fontSize: 16,
                                           color: pal.textPrimary,
                                         ),
-                                        decoration: const InputDecoration(
-                                          hintText: '填写锁屏密码',
+                                        decoration: InputDecoration(
+                                          hintText: s.t('填写锁屏密码', 'Enter vault PIN'),
                                           filled: false,
                                           border: InputBorder.none,
                                           enabledBorder: InputBorder.none,
                                           focusedBorder: InputBorder.none,
                                           isDense: true,
-                                          contentPadding: EdgeInsets.symmetric(
-                                            vertical: 10,
-                                          ),
+                                          contentPadding:
+                                              const EdgeInsets.symmetric(
+                                                vertical: 10,
+                                              ),
                                         ),
                                       ),
                                     ),
@@ -321,8 +323,11 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                       : _unlockWithPin,
                                   child: Text(
                                     cooldownSec > 0
-                                        ? '请稍候 (${cooldownSec}s)'
-                                        : '进入微联',
+                                        ? s.t(
+                                            '请稍候 (${cooldownSec}s)',
+                                            'Wait (${cooldownSec}s)',
+                                          )
+                                        : s.t('进入微联', 'Unlock RelayChat'),
                                   ),
                                 ),
                               ),
@@ -344,7 +349,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                               ? null
                               : _tryBiometricUnlock,
                           icon: const Icon(Icons.fingerprint, size: 18),
-                          label: const Text('指纹 / 面容解锁'),
+                          label: Text(s.t('指纹 / 面容解锁', 'Biometric Unlock')),
                         ),
                         const Text(
                           '·',
@@ -354,10 +359,8 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                           style: TextButton.styleFrom(
                             foregroundColor: WeChatColors.linkBlue,
                           ),
-                          onPressed: ctrl.busy
-                              ? null
-                              : widget.onAddAnotherAccount,
-                          child: const Text('切换账号'),
+                          onPressed: ctrl.busy ? null : widget.onAddAnotherAccount,
+                          child: Text(s.t('切换账号', 'Switch Account')),
                         ),
                       ],
                     ),

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=RelayChat
+Name[zh_CN]=微联
+Comment=Zero-knowledge decentralized Nostr, OpenMLS & Offline Mesh Messenger
+Comment[zh_CN]=私密安全 · 多平面即时通讯（联网 Nostr/MLS + 无网近场直连）
+Exec=relaychat %u
+Icon=relaychat_icon
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+MimeType=x-scheme-handler/relaychat;
+StartupWMClass=io.relaychat.app

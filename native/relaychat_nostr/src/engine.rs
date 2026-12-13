@@ -56,6 +56,38 @@ const EVENT_RING_CAPACITY: usize = 512;
 const RELAYMESH_MAX_TEXT_BYTES: usize = 4096;
 const ONLINE_MAX_TEXT_BYTES: usize = 16_384;
 
+pub(crate) fn parse_socks5_proxy_addr(raw: &str) -> Result<Option<SocketAddr>, EngineError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(EngineError::InvalidRelay);
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| EngineError::InvalidRelay)?;
+    if !matches!(parsed.scheme(), "socks5" | "socks5h")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(EngineError::InvalidRelay);
+    }
+    let port = parsed.port().ok_or(EngineError::InvalidRelay)?;
+    if port == 0 {
+        return Err(EngineError::InvalidRelay);
+    }
+    let host = parsed.host_str().ok_or(EngineError::InvalidRelay)?;
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    let ip: std::net::IpAddr = if clean.eq_ignore_ascii_case("localhost") {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        clean.parse().map_err(|_| EngineError::InvalidRelay)?
+    };
+    Ok(Some(SocketAddr::new(ip, port)))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeEventDto {
     pub account_id: String,
@@ -240,6 +272,7 @@ impl RelayChatEngine {
         if let Ok(mut pending) = self.pending_marmot_frames.lock() {
             pending.clear();
         }
+        crate::set_active_socks5_proxy(None, None);
     }
 
     pub async fn stop_account_runtimes(&self, account_id: &str) {
@@ -252,6 +285,7 @@ impl RelayChatEngine {
             rt.sweeper_task.abort();
             rt.client.disconnect().await;
         }
+        crate::clear_active_socks5_proxy_for(account_id);
         if let Ok(mut pending) = self.pending_marmot_frames.lock() {
             pending.retain(|(aid, _), _| aid != account_id);
         }
@@ -372,6 +406,7 @@ impl RelayChatEngine {
                 return Err(err);
             }
         };
+        let _ = self.sync_active_socks5_proxy(account_id);
         if let Ok(endpoints) = self.store.get_endpoints(account_id)
             && acct.kind == "nostr"
             && !endpoints.relays.is_empty()
@@ -509,6 +544,21 @@ impl RelayChatEngine {
         ]
     }
 
+    pub(crate) fn sync_active_socks5_proxy(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<SocketAddr>, EngineError> {
+        let proxy_raw = self
+            .store
+            .get_setting(account_id, "endpoint_proxy_url")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let parsed = parse_socks5_proxy_addr(&proxy_raw)?;
+        crate::set_active_socks5_proxy(Some(account_id), parsed);
+        Ok(parsed)
+    }
+
     pub async fn activate_account(
         self: &Arc<Self>,
         account_id: &str,
@@ -517,6 +567,7 @@ impl RelayChatEngine {
             return Err(EngineError::AccountLocked);
         }
         let account = self.store.get_account(account_id)?;
+        let _ = self.sync_active_socks5_proxy(account_id);
         let endpoints = self.store.get_endpoints(account_id)?;
         if account.kind == "nostr" && !endpoints.relays.is_empty() {
             self.ensure_nostr_connected(account_id, &endpoints).await?;
@@ -578,6 +629,7 @@ impl RelayChatEngine {
         account_id: &str,
         endpoints: &EndpointConfig,
     ) -> Result<(Client, crate::nostr_ext::AccountNostrSigner), EngineError> {
+        let active_proxy = self.sync_active_socks5_proxy(account_id)?;
         {
             let map = self.nostr_runtimes.read().await;
             if let Some(existing) = map.get(account_id) {
@@ -590,9 +642,12 @@ impl RelayChatEngine {
             .ok_or(EngineError::InvalidRequest)?;
         crate::ensure_crypto_provider();
         let my_pubkey = signer.public_key();
-        let client = Client::builder()
-            .authenticator(SignerAuthenticator::new(signer.transport_keys().clone()))
-            .build();
+        let mut client_builder = Client::builder()
+            .authenticator(SignerAuthenticator::new(signer.transport_keys().clone()));
+        if let Some(proxy_addr) = active_proxy {
+            client_builder = client_builder.proxy(nostr_sdk::proxy::Proxy::all(proxy_addr));
+        }
+        let client = client_builder.build();
         let mut seen_relays = std::collections::HashSet::new();
         for relay in endpoints.relays.iter().chain(endpoints.dm_relays.iter()) {
             let trimmed = relay.trim();
@@ -3344,7 +3399,7 @@ impl RelayChatEngine {
             if meta.len() > 262_144 {
                 return Err(EngineError::PayloadTooLarge);
             }
-            let raw_bytes =
+            let file_bytes =
                 zeroize::Zeroizing::new(std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?);
             let fname = p
                 .file_name()
@@ -3352,6 +3407,10 @@ impl RelayChatEngine {
                 .map(sanitize_display_filename)
                 .unwrap_or_else(|| "attachment.bin".into());
             let resolved_mime = infer_mime_type(p, mime_type);
+            let raw_bytes = match crate::media::strip_image_metadata(&resolved_mime, &file_bytes) {
+                Some(cleaned) => zeroize::Zeroizing::new(cleaned),
+                None => file_bytes,
+            };
             let (dur_ms, _wave) = if resolved_mime.starts_with("audio/") {
                 extract_wav_metadata(&raw_bytes)
             } else {

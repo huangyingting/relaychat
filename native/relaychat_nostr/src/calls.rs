@@ -124,9 +124,17 @@ pub(crate) async fn http_client_for(base: &str) -> Result<reqwest::Client, Engin
     let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
     let port = parsed.port_or_known_default().unwrap_or(default_port);
 
+    let active_proxy = crate::active_socks5_proxy();
+    let use_remote_proxy = active_proxy.is_some() && !is_loopback;
     let mut safe_addrs: Vec<std::net::SocketAddr> = Vec::new();
     let is_ip_literal = clean_host.parse::<std::net::IpAddr>().is_ok();
-    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+    if use_remote_proxy {
+        if let Ok(ip) = clean_host.parse::<std::net::IpAddr>()
+            && crate::nostr_ext::is_ssrf_blocked_ip(ip, false)
+        {
+            return Err(EngineError::InvalidRelay);
+        }
+    } else if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
         if crate::nostr_ext::is_ssrf_blocked_ip(ip, is_loopback) {
             return Err(EngineError::InvalidRelay);
         }
@@ -155,11 +163,18 @@ pub(crate) async fn http_client_for(base: &str) -> Result<reqwest::Client, Engin
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20));
-    if is_loopback {
-        b = b.no_proxy();
-    }
-    if !is_ip_literal {
-        b = b.resolve_to_addrs(clean_host, &safe_addrs);
+    if let Some((ref proxy_url, _)) = active_proxy
+        && use_remote_proxy
+    {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| EngineError::InvalidRelay)?;
+        b = b.proxy(proxy);
+    } else {
+        if is_loopback {
+            b = b.no_proxy();
+        }
+        if !is_ip_literal {
+            b = b.resolve_to_addrs(clean_host, &safe_addrs);
+        }
     }
     b.build().map_err(|_| EngineError::RelayRejected)
 }
