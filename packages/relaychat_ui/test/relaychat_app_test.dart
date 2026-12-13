@@ -2251,6 +2251,123 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'v0.3 roadmap UI: bilingual locale switch, group rename & announcement banner, @mention picker, multi-select toolbar, live E2EE call video stage, and provisioning QR export',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gateway = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Alice v0.3',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // 1. Relay health dot present on desktop sidebar
+      expect(find.byKey(const Key('relay-health-dot')), findsOneWidget);
+
+      // 2. Create OpenMLS group -> rename + set announcement + test @mention picker
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('new-conv-preset-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('发起群聊').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('new-conv-title')), 'Alpha');
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('mls-inspector-btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('group-rename-input')),
+        'Omega Squad',
+      );
+      await tester.tap(find.byKey(const Key('group-rename-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Omega Squad'), findsWidgets);
+
+      await tester.enterText(
+        find.byKey(const Key('group-announcement-input')),
+        'All hands at 15:00',
+      );
+      await tester.tap(find.byKey(const Key('group-announcement-save-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('group-announcement-banner')), findsOneWidget);
+      expect(find.text('群公告：All hands at 15:00'), findsOneWidget);
+
+      // Typing '@' displays group mention picker
+      await tester.enterText(find.byKey(const Key('composer-input')), 'Hi @');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('group-mention-picker')), findsOneWidget);
+
+      // Send a message, enter multi-select via popup menu, verify toolbar & exit
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        'Batch test message',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+
+      final msgMenuFinder = find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith('msg-menu-'),
+      );
+      await tester.tap(msgMenuFinder.first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('多选'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('multi-select-toolbar')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('exit-multi-select-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('multi-select-toolbar')), findsNothing);
+
+      // 3. Start call -> expand E2EE video stage + cycle audio output route -> hangup
+      await tester.tap(find.byKey(const Key('start-audio-call-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('call-toggle-stage-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('call-video-stage')), findsOneWidget);
+      expect(find.textContaining('AES-256-GCM SFrame'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('call-audio-route-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('听筒'), findsOneWidget);
+      await tester.tap(find.text('挂断'));
+      await tester.pumpAndSettle();
+
+      // 4. Me -> Language switch ('English') updates nav tabs & Provisioning QR export works
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('me-locale-segmented')),
+          matching: find.text('English'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Chats'), findsOneWidget);
+      expect(find.text('Contacts'), findsOneWidget);
+      expect(find.text('Discover'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-export-provision-btn')),
+      );
+      await tester.tap(find.byKey(const Key('settings-export-provision-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('provision-export-qr')), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

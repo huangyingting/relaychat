@@ -5,9 +5,12 @@ import android.app.Activity
 import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaPlayer
@@ -15,6 +18,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -32,10 +36,14 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.security.KeyStore
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * Native Android host bridge for:
@@ -58,6 +66,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
         private const val KEYSTORE_ALIAS = "io.relaychat.vault.pin.v2"
         private const val CALL_NOTIF_CHANNEL = "io.relaychat.calls"
         private const val CALL_NOTIF_ID = 42017
+        private const val MSG_NOTIF_CHANNEL = "io.relaychat.messages"
+        private const val MSG_NOTIF_ID = 42018
         private const val MAX_PICKED_FILE_BYTES = 20L * 1024L * 1024L
 
         fun registerWith(flutterEngine: FlutterEngine, activity: Activity): RelayChatHostPlugin {
@@ -92,6 +102,14 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private var pendingScanResult: MethodChannel.Result? = null
     private var pendingBiometricResult: MethodChannel.Result? = null
     private var pendingBiometricAccountId: String? = null
+    private val interactiveRecordingActive = AtomicBoolean(false)
+    private val interactiveRecordingCancel = AtomicBoolean(false)
+    private val interactiveRecordingLevelPermille = AtomicInteger(0)
+    private var interactiveRecordBuffer: ByteArrayOutputStream? = null
+    private var interactiveRecordSampleRate = 16_000
+    private var interactiveRecordStartMs = 0L
+    private var pendingStopRecordResult: MethodChannel.Result? = null
+    private val recordLock = Any()
 
     private fun onMediaCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
@@ -135,6 +153,35 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val durationMs = (call.argument<Number>("duration_ms")?.toInt() ?: 1800).coerceIn(300, 60_000)
                 val sampleRate = (call.argument<Number>("sample_rate_hz")?.toInt() ?: 16000).coerceIn(8_000, 48_000)
                 captureAudioRecordPcm(durationMs, sampleRate, result)
+            }
+            "startVoiceRecording" -> {
+                val sampleRate = (call.argument<Number>("sample_rate_hz")?.toInt() ?: 16000).coerceIn(8_000, 48_000)
+                startInteractiveVoiceRecording(sampleRate, result)
+            }
+            "getVoiceRecordingLevel" -> {
+                result.success(interactiveRecordingLevelPermille.get() / 1000.0)
+            }
+            "stopVoiceRecording" -> {
+                stopInteractiveVoiceRecording(cancel = false, result = result)
+            }
+            "cancelVoiceRecording" -> {
+                stopInteractiveVoiceRecording(cancel = true, result = result)
+            }
+            "showMessageNotification" -> {
+                val title = (call.argument<String>("title") ?: "微联 RelayChat")
+                    .filter { !it.isISOControl() }.take(80)
+                val body = (call.argument<String>("body") ?: "你收到了一条新的加密消息")
+                    .filter { !it.isISOControl() }.take(160)
+                showLocalMessageNotification(title, body)
+                result.success(true)
+            }
+            "cancelMessageNotifications" -> {
+                val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(MSG_NOTIF_ID)
+                result.success(true)
+            }
+            "setUnreadBadge" -> {
+                result.success(true)
             }
             "playAudio" -> {
                 val path = call.argument<String>("path")?.trim()
@@ -249,6 +296,151 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun startInteractiveVoiceRecording(sampleRate: Int, result: MethodChannel.Result) {
+        if (!interactiveRecordingActive.compareAndSet(false, true)) {
+            result.success(false)
+            return
+        }
+        interactiveRecordingCancel.set(false)
+        interactiveRecordingLevelPermille.set(0)
+        interactiveRecordSampleRate = sampleRate
+        interactiveRecordStartMs = System.currentTimeMillis()
+        audioExecutor.execute {
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                interactiveRecordingActive.set(false)
+                activity.runOnUiThread { result.success(false) }
+                return@execute
+            }
+            var recorder: AudioRecord? = null
+            val out = ByteArrayOutputStream(sampleRate * 2 * 4)
+            synchronized(recordLock) { interactiveRecordBuffer = out }
+            val chunk = ByteArray(minBuf)
+            val maxBytes = sampleRate * 2 * 60
+            try {
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    interactiveRecordingActive.set(false)
+                    activity.runOnUiThread { result.success(false) }
+                    return@execute
+                }
+                recorder.startRecording()
+                activity.runOnUiThread { result.success(true) }
+                while (interactiveRecordingActive.get() && out.size() < maxBytes) {
+                    val read = recorder.read(chunk, 0, chunk.size)
+                    if (read <= 0) break
+                    out.write(chunk, 0, read)
+                    // Compute normalized RMS audio level for live hold-to-talk waveform
+                    var sumSq = 0.0
+                    val samples = read / 2
+                    for (i in 0 until samples) {
+                        val lo = chunk[i * 2].toInt() and 0xFF
+                        val hi = chunk[i * 2 + 1].toInt()
+                        val s = (hi shl 8) or lo
+                        sumSq += s.toDouble() * s.toDouble()
+                    }
+                    val rms = if (samples > 0) sqrt(sumSq / samples) / 18000.0 else 0.0
+                    interactiveRecordingLevelPermille.set((rms.coerceIn(0.0, 1.0) * 1000).toInt())
+                }
+                runCatching { recorder.stop() }
+                val cancelled = interactiveRecordingCancel.get()
+                val rawPcm = out.toByteArray()
+                val elapsedMs = (System.currentTimeMillis() - interactiveRecordStartMs).toInt().coerceIn(300, 60_000)
+                val cb: MethodChannel.Result?
+                synchronized(recordLock) {
+                    cb = pendingStopRecordResult
+                    pendingStopRecordResult = null
+                    interactiveRecordBuffer = null
+                }
+                if (cb != null) {
+                    if (cancelled || rawPcm.isEmpty()) {
+                        rawPcm.fill(0)
+                        activity.runOnUiThread { cb.success(null) }
+                    } else {
+                        val b64 = Base64.encodeToString(rawPcm, Base64.NO_WRAP)
+                        rawPcm.fill(0)
+                        activity.runOnUiThread {
+                            cb.success(mapOf("pcm_base64" to b64, "duration_ms" to elapsedMs))
+                        }
+                    }
+                } else {
+                    rawPcm.fill(0)
+                }
+            } catch (_: Exception) {
+                val cb: MethodChannel.Result?
+                synchronized(recordLock) {
+                    cb = pendingStopRecordResult
+                    pendingStopRecordResult = null
+                    interactiveRecordBuffer = null
+                }
+                if (cb != null) {
+                    activity.runOnUiThread { cb.success(null) }
+                }
+            } finally {
+                chunk.fill(0)
+                interactiveRecordingActive.set(false)
+                interactiveRecordingLevelPermille.set(0)
+                recorder?.release()
+            }
+        }
+    }
+
+    private fun stopInteractiveVoiceRecording(cancel: Boolean, result: MethodChannel.Result) {
+        if (!interactiveRecordingActive.get()) {
+            result.success(null)
+            return
+        }
+        interactiveRecordingCancel.set(cancel)
+        synchronized(recordLock) {
+            pendingStopRecordResult = result
+        }
+        interactiveRecordingActive.set(false)
+    }
+
+    private fun showLocalMessageNotification(title: String, body: String) {
+        val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                MSG_NOTIF_CHANNEL,
+                "微联端到端加密消息",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
+            }
+            nm.createNotificationChannel(ch)
+            val launchIntent = Intent(activity, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pending = PendingIntent.getActivity(
+                activity,
+                MSG_NOTIF_ID,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = android.app.Notification.Builder(activity, MSG_NOTIF_CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setCategory(android.app.Notification.CATEGORY_MESSAGE)
+                .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .build()
+            runCatching { nm.notify(MSG_NOTIF_ID, notif) }
+        }
+    }
+
     private fun onScannerCall(call: MethodCall, result: MethodChannel.Result) {
         if (call.method != "scanQrCode") {
             result.notImplemented()
@@ -258,16 +450,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
             result.error("busy", "QR scanner already active", null)
             return
         }
-        val intent = Intent("com.google.zxing.client.android.SCAN").apply {
-            putExtra("SCAN_MODE", "QR_CODE_MODE")
-        }
-        if (intent.resolveActivity(activity.packageManager) == null) {
-            result.success(null)
-            return
-        }
+        val embeddedIntent = Intent(activity, RelayChatQrScannerActivity::class.java)
         pendingScanResult = result
         try {
-            activity.startActivityForResult(intent, REQ_SCAN_QR)
+            activity.startActivityForResult(embeddedIntent, REQ_SCAN_QR)
         } catch (_: Exception) {
             pendingScanResult = null
             result.success(null)
@@ -327,6 +513,50 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     // Never release stored vault PIN without active OS lockscreen/biometric verification.
                     result.success(null)
                     return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    pendingBiometricAccountId = accountId
+                    pendingBiometricResult = result
+                    try {
+                        val builder = BiometricPrompt.Builder(activity)
+                            .setTitle("解锁微联密钥保险箱")
+                            .setSubtitle("验证指纹、面容或系统锁屏凭据以解密本地保险箱")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            builder.setAllowedAuthenticators(
+                                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            builder.setDeviceCredentialAllowed(true)
+                        }
+                        val prompt = builder.build()
+                        val cancelSignal = CancellationSignal()
+                        prompt.authenticate(
+                            cancelSignal,
+                            activity.mainExecutor,
+                            object : BiometricPrompt.AuthenticationCallback() {
+                                override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
+                                    val cb = pendingBiometricResult ?: return
+                                    val aid = pendingBiometricAccountId
+                                    pendingBiometricResult = null
+                                    pendingBiometricAccountId = null
+                                    cb.success(if (aid != null) decryptPinFromPrefs(aid) else null)
+                                }
+
+                                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                                    val cb = pendingBiometricResult ?: return
+                                    pendingBiometricResult = null
+                                    pendingBiometricAccountId = null
+                                    cb.success(null)
+                                }
+                            }
+                        )
+                        return
+                    } catch (_: Exception) {
+                        pendingBiometricResult = null
+                        pendingBiometricAccountId = null
+                    }
                 }
                 @Suppress("DEPRECATION")
                 val confirm = km.createConfirmDeviceCredentialIntent(
@@ -599,6 +829,13 @@ class RelayChatHostPlugin(private val activity: Activity) {
     }
 
     fun dispose() {
+        interactiveRecordingCancel.set(true)
+        interactiveRecordingActive.set(false)
+        synchronized(recordLock) {
+            pendingStopRecordResult?.success(null)
+            pendingStopRecordResult = null
+            interactiveRecordBuffer = null
+        }
         pendingFileResult?.success(null)
         pendingFileResult = null
         pendingScanResult?.success(null)

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -682,6 +683,7 @@ class WeChatAvatar extends StatelessWidget {
     required this.label,
     this.seed,
     this.icon,
+    this.imagePath,
     this.backgroundColor,
     this.size = 44,
     this.unreadCount = 0,
@@ -692,6 +694,7 @@ class WeChatAvatar extends StatelessWidget {
   final String label;
   final String? seed;
   final IconData? icon;
+  final String? imagePath;
   final Color? backgroundColor;
   final double size;
   final int unreadCount;
@@ -717,6 +720,11 @@ class WeChatAvatar extends StatelessWidget {
       baseColor: backgroundColor,
     );
     final radius = BorderRadius.circular(size * 0.24);
+    final hasPhoto =
+        imagePath != null &&
+        imagePath!.isNotEmpty &&
+        FileSystemEntity.typeSync(imagePath!, followLinks: false) ==
+            FileSystemEntityType.file;
     final box = Container(
       width: size,
       height: size,
@@ -736,7 +744,24 @@ class WeChatAvatar extends StatelessWidget {
           ),
         ],
       ),
-      child: icon != null
+      clipBehavior: Clip.antiAlias,
+      child: hasPhoto
+          ? Image.file(
+              File(imagePath!),
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => Text(
+                _initial(),
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: size * 0.42,
+                  fontWeight: FontWeight.w600,
+                  height: 1.0,
+                ),
+              ),
+            )
+          : icon != null
           ? Icon(icon, color: Colors.white, size: size * 0.50)
           : Text(
               _initial(),

@@ -31,6 +31,7 @@ class RelayChatController {
   List<ConversationSummary> _conversations = const [];
   List<PeerSummary> _peers = const [];
   MeshStatus _mesh = const MeshStatus();
+  RelayHealth _relayHealth = const RelayHealth();
   List<CallSessionView> _calls = const [];
 
   String _planeFilter = 'all';
@@ -41,6 +42,8 @@ class RelayChatController {
   final Map<String, bool> _timelineHasMore = {};
   final Map<String, List<ParticipantSummary>> _members = {};
   final Map<String, String> _lastMarkedReadMessageId = {};
+  final Map<String, String> _drafts = {};
+  final Map<String, String> _groupAnnouncements = {};
 
   String _searchQuery = '';
   List<MessageItem> _searchResults = const [];
@@ -117,7 +120,73 @@ class RelayChatController {
   List<PeerSummary> get quarantinedPeers =>
       _peers.where((p) => p.isQuarantined).toList(growable: false);
   MeshStatus get mesh => _mesh;
+  RelayHealth get relayHealth => _relayHealth;
   List<CallSessionView> get calls => _calls;
+
+  String draftFor(String conversationId) => _drafts[conversationId] ?? '';
+
+  String? groupAnnouncementFor(String conversationId) {
+    final v = _groupAnnouncements[conversationId]?.trim();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  bool hasUnreadMention(String conversationId) {
+    final conv = _conversations
+        .where((c) => c.conversationId == conversationId)
+        .firstOrNull;
+    if (conv == null || conv.unreadCount <= 0) return false;
+    final items = _timelines[conversationId];
+    if (items == null || items.isEmpty) return false;
+    final tail = items.length > conv.unreadCount
+        ? items.sublist(items.length - conv.unreadCount)
+        : items;
+    return tail.any((m) => m.mentionsAccount(_activeAccount));
+  }
+
+  IdentityBindingSummary? bindingForConversation(ConversationSummary conv) {
+    if (conv.kind != 'direct') return null;
+    for (final b in _identityBindings) {
+      if (conv.plane == 'nostr' &&
+          b.nostrPubkey.toLowerCase() == conv.externalId.toLowerCase()) {
+        return b;
+      }
+      if ((conv.plane == 'relaymesh' || conv.plane == 'bitchat') &&
+          b.meshFingerprint.toLowerCase() == conv.externalId.toLowerCase()) {
+        return b;
+      }
+    }
+    return null;
+  }
+
+  ConversationSummary? linkedCounterpartConversation(ConversationSummary conv) {
+    final binding = bindingForConversation(conv);
+    if (binding == null) return null;
+    final wantPlane = conv.plane == 'nostr' ? 'relaymesh' : 'nostr';
+    final wantExternal =
+        conv.plane == 'nostr' ? binding.meshFingerprint : binding.nostrPubkey;
+    for (final c in _conversations) {
+      if (c.kind == 'direct' &&
+          c.plane == wantPlane &&
+          c.externalId.toLowerCase() == wantExternal.toLowerCase()) {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  List<MessageItem> unifiedTimelineFor(String conversationId) {
+    final base = _timelines[conversationId] ?? const <MessageItem>[];
+    final conv = _conversations
+        .where((c) => c.conversationId == conversationId)
+        .firstOrNull;
+    if (conv == null) return base;
+    final linked = linkedCounterpartConversation(conv);
+    if (linked == null) return base;
+    final extra = _timelines[linked.conversationId];
+    if (extra == null || extra.isEmpty) return base;
+    final merged = <MessageItem>[...base, ...extra]..sort(_compareMessages);
+    return merged;
+  }
   CallSessionView? get activeCall =>
       _calls.where((c) => c.isActive).firstOrNull;
   IncomingCallInvitation? get incomingCall => _incomingCall;
@@ -338,6 +407,9 @@ class RelayChatController {
     _timelineHasMore.clear();
     _members.clear();
     _lastMarkedReadMessageId.clear();
+    _drafts.clear();
+    _groupAnnouncements.clear();
+    _relayHealth = const RelayHealth();
     _selectedConversationId = null;
     _searchQuery = '';
     _searchResults = const [];
@@ -637,6 +709,157 @@ class RelayChatController {
         _statusMessage = muted ? '已开启会话免打扰' : '已恢复会话通知';
       }
     });
+  }
+
+  Future<void> renameConversation(
+    String conversationId,
+    String newTitle,
+  ) async {
+    final acct = _activeAccount;
+    final trimmed = newTitle.trim();
+    if (acct == null || trimmed.isEmpty) return;
+    await _runGuarded(() async {
+      await gateway.renameConversation(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        conversationId: conversationId,
+        title: trimmed,
+      );
+      if (_isCurrentSession(acct)) {
+        await _refreshSnapshotFor(acct);
+        _statusMessage = '已更新会话名称';
+      }
+    });
+  }
+
+  Future<void> saveGroupAnnouncement(
+    String conversationId,
+    String announcement,
+  ) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final trimmed = announcement.trim();
+    await _runGuarded(() async {
+      await gateway.putSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'group_announcement:$conversationId',
+        value: trimmed,
+      );
+      if (_isCurrentSession(acct)) {
+        if (trimmed.isEmpty) {
+          _groupAnnouncements.remove(conversationId);
+        } else {
+          _groupAnnouncements[conversationId] = trimmed;
+        }
+        _statusMessage = trimmed.isEmpty ? '已清除群公告' : '群公告已保存';
+      }
+    });
+  }
+
+  Future<void> saveDraft(String conversationId, String text) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    if (text.isEmpty) {
+      _drafts.remove(conversationId);
+    } else {
+      _drafts[conversationId] = text;
+    }
+    try {
+      await gateway.putSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'draft:$conversationId',
+        value: text,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> saveLocalSetting(String name, String value) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    try {
+      await gateway.putSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: name,
+        value: value,
+      );
+    } catch (_) {}
+  }
+
+  Future<String?> loadLocalSetting(String name) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    try {
+      return await gateway.getSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: name,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> switchOrCreateLinkedPlaneConversation(
+    ConversationSummary conv,
+  ) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final existing = linkedCounterpartConversation(conv);
+    if (existing != null) {
+      await selectConversation(existing.conversationId);
+      return;
+    }
+    final binding = bindingForConversation(conv);
+    if (binding == null) return;
+    final toMesh = conv.plane == 'nostr';
+    await createConversation(
+      plane: toMesh ? 'relaymesh' : 'nostr',
+      cryptoSuite: toMesh ? 'noise' : 'nip17',
+      kind: 'direct',
+      title: conv.displayTitle,
+      invitees: [toMesh ? binding.meshFingerprint : binding.nostrPubkey],
+    );
+  }
+
+  Future<void> batchRedactMessages(Iterable<String> messageIds) async {
+    for (final id in messageIds) {
+      await redactMessage(id);
+    }
+  }
+
+  Future<void> batchForwardMessages(
+    Iterable<String> messageIds,
+    String targetConversationId, {
+    required bool audienceConfirmed,
+  }) async {
+    for (final id in messageIds) {
+      await shareMessageCrossPlane(
+        sourceMessageId: id,
+        targetConversationId: targetConversationId,
+        audienceConfirmed: audienceConfirmed,
+      );
+    }
+  }
+
+  Future<bool> applyProvisioningUri(String rawUri) async {
+    final bundle = ProvisioningBundle.tryParse(rawUri);
+    if (bundle == null) {
+      _errorMessage = '无效的配置二维码或链接';
+      _notify();
+      return false;
+    }
+    await updateEndpoints(bundle.toEndpointConfig());
+    if (_errorMessage == null) {
+      _statusMessage = bundle.label.isNotEmpty
+          ? '已应用服务器配置：${bundle.label}'
+          : '已应用一键服务器配置';
+      _notify();
+      return true;
+    }
+    return false;
   }
 
   Future<void> refreshIdentityBindings() async {
@@ -1831,6 +2054,7 @@ class RelayChatController {
     _conversations = allConvs;
     _peers = snap.peers;
     _mesh = snap.mesh;
+    _relayHealth = snap.relayHealth;
     _calls = snap.calls;
     final bindings = await gateway.listIdentityBindings(
       accountId: acct.accountId,
@@ -1869,6 +2093,44 @@ class RelayChatController {
       sessionGeneration: acct.sessionGeneration,
       conversationId: conversationId,
     );
+    try {
+      final savedDraft = await gateway.getSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'draft:$conversationId',
+      );
+      if (_isCurrentSession(acct) &&
+          savedDraft != null &&
+          savedDraft.isNotEmpty) {
+        _drafts[conversationId] = savedDraft;
+      }
+      final savedNotice = await gateway.getSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'group_announcement:$conversationId',
+      );
+      if (_isCurrentSession(acct) &&
+          savedNotice != null &&
+          savedNotice.trim().isNotEmpty) {
+        _groupAnnouncements[conversationId] = savedNotice.trim();
+      }
+      final conv = _conversations
+          .where((c) => c.conversationId == conversationId)
+          .firstOrNull;
+      final linked =
+          conv == null ? null : linkedCounterpartConversation(conv);
+      if (linked != null && !_timelines.containsKey(linked.conversationId)) {
+        final linkedPage = await gateway.loadTimeline(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          conversationId: linked.conversationId,
+          limit: 60,
+        );
+        if (_isCurrentSession(acct)) {
+          _touchTimelineCache(linked.conversationId, linkedPage.items);
+        }
+      }
+    } catch (_) {}
     if (!_isCurrentSession(acct)) return;
     // Timeline items from SQLite are descending or ascending; normalize oldest->newest.
     final sorted = page.items.toList()..sort(_compareMessages);
@@ -4005,6 +4267,34 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       );
     }
     final updated = list[idx].copyWith(muted: muted);
+    list[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<ConversationSummary> renameConversation({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String title,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final trimmed = title.trim();
+    if (trimmed.isEmpty) {
+      throw const MessagingException(
+        MessagingFailure.invalidRequest,
+        'empty_title',
+      );
+    }
+    final list = _conversations[accountId] ?? [];
+    final idx = list.indexWhere((c) => c.conversationId == conversationId);
+    if (idx == -1) {
+      throw const MessagingException(
+        MessagingFailure.invalidRequest,
+        'conversation_not_found',
+      );
+    }
+    final updated = list[idx].copyWith(title: trimmed);
     list[idx] = updated;
     return updated;
   }

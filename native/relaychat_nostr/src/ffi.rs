@@ -719,6 +719,15 @@ enum Request {
         conversation_id: String,
         muted: bool,
     },
+    #[serde(alias = "conversations.rename")]
+    ConversationsRename {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        conversation_id: String,
+        title: String,
+    },
     #[serde(alias = "mesh.listBindings")]
     MeshListBindings {
         engine_handle: u64,
@@ -2042,6 +2051,20 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 &conversation_id,
                 muted,
             )?))
+        }
+        Request::ConversationsRename {
+            engine_handle,
+            account_id,
+            session_generation,
+            conversation_id,
+            title,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!(
+                inst.rename_conversation(&account_id, &conversation_id, &title)
+                    .await?
+            ))
         }
         Request::MeshListBindings {
             engine_handle,

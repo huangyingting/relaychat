@@ -40,4 +40,55 @@ mod tls_tests {
             .build();
         assert!(client.is_ok());
     }
+
+    #[tokio::test]
+    async fn rename_conversation_snapshot_relay_health_and_device_pairing_backfill() {
+        let eng_a = RelayChatEngine::open(None).expect("open A");
+        let acct = eng_a
+            .store
+            .create_local_account(Some("Alice"))
+            .expect("create local");
+        let conv = eng_a
+            .create_conversation(
+                &acct.account_id,
+                "relaymesh",
+                "public",
+                "channel",
+                "old-name",
+                &[],
+            )
+            .await
+            .expect("create conv");
+        let renamed = eng_a
+            .rename_conversation(&acct.account_id, &conv.conversation_id, "New Squad")
+            .await
+            .expect("rename");
+        assert_eq!(renamed.title, "New Squad");
+
+        let _ = eng_a
+            .send_text_in_conversation(
+                &acct.account_id,
+                &conv.conversation_id,
+                "cid-backfill-1",
+                "Hello paired sibling device!",
+                None,
+                None,
+            )
+            .await
+            .expect("send text");
+
+        let snap = eng_a.snapshot(&acct.account_id).await.expect("snapshot");
+        assert_eq!(snap["relay_health"]["status"], "offline");
+
+        let token = eng_a
+            .mls
+            .export_device_pairing_bundle(&eng_a.store, &acct.account_id, true)
+            .expect("export pairing");
+        let eng_b = RelayChatEngine::open(None).expect("open B");
+        let accepted = eng_b
+            .accept_device_pairing(None, &token)
+            .await
+            .expect("accept pairing");
+        assert!(accepted["backfilled_messages"].as_u64().unwrap_or(0) >= 1);
+    }
 }

@@ -181,6 +181,7 @@ struct ActiveMeshUdpRuntime {
     peers: Arc<RwLock<Vec<SocketAddr>>>,
     listener_task: JoinHandle<()>,
     ingest_worker: JoinHandle<()>,
+    discovery_task: Option<JoinHandle<()>>,
 }
 
 pub struct RelayChatEngine {
@@ -232,6 +233,9 @@ impl RelayChatEngine {
         for (_, rt) in mesh_map.drain() {
             rt.listener_task.abort();
             rt.ingest_worker.abort();
+            if let Some(dt) = rt.discovery_task {
+                dt.abort();
+            }
         }
         if let Ok(mut pending) = self.pending_marmot_frames.lock() {
             pending.clear();
@@ -3998,6 +4002,32 @@ impl RelayChatEngine {
 
     // === Nearby Mesh Runtime (UDP local mesh bus + GATT frame ABI) ===
 
+    pub async fn rename_conversation(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        new_title: &str,
+    ) -> Result<ConversationView, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let conv = self.store.get_conversation(account_id, conversation_id)?;
+        let updated = self
+            .store
+            .update_conversation_title(
+                account_id,
+                &conv.plane,
+                &conv.external_id,
+                new_title,
+            )?
+            .ok_or(EngineError::InvalidRequest)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "timelineChanged",
+            json!({"conversation_id": conversation_id, "title": &updated.title, "reason": "conversation_renamed"}),
+        );
+        Ok(updated)
+    }
+
     pub async fn start_mesh(
         self: &Arc<Self>,
         account_id: &str,
@@ -4084,6 +4114,77 @@ impl RelayChatEngine {
                         }
                     }
                 });
+                // Best-effort zero-config LAN UDP multicast discovery (`239.255.77.77:49217`)
+                // so peers on the same Wi-Fi automatically find each other without manual ip:port.
+                let discovery_task = {
+                    const LAN_MCAST_GROUP: std::net::Ipv4Addr =
+                        std::net::Ipv4Addr::new(239, 255, 77, 77);
+                    const LAN_MCAST_PORT: u16 = 49217;
+                    let my_fp_tag: String = acct.mesh_fingerprint.chars().take(16).collect();
+                    let my_port = local_addr.port();
+                    let peers_disc = peers.clone();
+                    let weak_disc = Arc::downgrade(self);
+                    let aid_disc = account_id.to_owned();
+                    Some(tokio::spawn(async move {
+                        let mcast_dest = SocketAddr::from((LAN_MCAST_GROUP, LAN_MCAST_PORT));
+                        let std_sock = match std::net::UdpSocket::bind(("0.0.0.0", 0)) {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        };
+                        let _ = std_sock.set_nonblocking(true);
+                        let _ = std_sock.set_multicast_loop_v4(false);
+                        let _ = std_sock.join_multicast_v4(
+                            &LAN_MCAST_GROUP,
+                            &std::net::Ipv4Addr::UNSPECIFIED,
+                        );
+                        let Ok(disc_sock) = UdpSocket::from_std(std_sock) else {
+                            return;
+                        };
+                        let beacon = format!("RLCD:{my_fp_tag}:{my_port}");
+                        let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
+                        let mut tick = tokio::time::interval(Duration::from_secs(6));
+                        let mut rx_buf = [0u8; 256];
+                        loop {
+                            tokio::select! {
+                                _ = tick.tick() => {
+                                    let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
+                                }
+                                recv = disc_sock.recv_from(&mut rx_buf) => {
+                                    let Ok((n, src)) = recv else { break; };
+                                    let Ok(line) = std::str::from_utf8(&rx_buf[..n]) else { continue; };
+                                    let mut parts = line.trim().split(':');
+                                    if parts.next() != Some("RLCD") {
+                                        continue;
+                                    }
+                                    let Some(fp_tag) = parts.next() else { continue; };
+                                    let Some(port_s) = parts.next() else { continue; };
+                                    if fp_tag == my_fp_tag || fp_tag.len() < 8 {
+                                        continue;
+                                    }
+                                    let Ok(peer_port) = port_s.parse::<u16>() else { continue; };
+                                    let candidate = SocketAddr::new(src.ip(), peer_port);
+                                    if !is_valid_udp_peer(&candidate) {
+                                        continue;
+                                    }
+                                    let added = {
+                                        let mut pw = peers_disc.write().await;
+                                        if pw.len() < MAX_UDP_MESH_PEERS && !pw.contains(&candidate) {
+                                            pw.push(candidate);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if added && let Some(eng) = weak_disc.upgrade()
+                                        && let Ok((cbor, _)) = eng.mesh.build_announce_beacon(&eng.store, &aid_disc)
+                                    {
+                                        eng.broadcast_mesh_udp(&aid_disc, &cbor).await;
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                };
                 map.insert(
                     account_id.to_owned(),
                     ActiveMeshUdpRuntime {
@@ -4092,6 +4193,7 @@ impl RelayChatEngine {
                         peers,
                         listener_task,
                         ingest_worker,
+                        discovery_task,
                     },
                 );
                 local_addr
@@ -4127,6 +4229,9 @@ impl RelayChatEngine {
             if let Some(rt) = map.remove(account_id) {
                 rt.listener_task.abort();
                 rt.ingest_worker.abort();
+                if let Some(dt) = rt.discovery_task {
+                    dt.abort();
+                }
             }
         }
         let status = self.mesh.status(&self.store, account_id, None)?;
@@ -5280,6 +5385,42 @@ impl RelayChatEngine {
         let peers = self.store.list_peers(account_id, None)?;
         let mesh = self.mesh_status(account_id).await?;
         let active_calls = self.calls.list_active_calls_for_account(account_id);
+        let configured_total = {
+            let mut set = std::collections::HashSet::new();
+            for r in endpoints.relays.iter().chain(endpoints.dm_relays.iter()) {
+                let t = r.trim();
+                if !t.is_empty() {
+                    set.insert(t);
+                }
+            }
+            set.len()
+        };
+        let (connected_relays, total_relays, relay_status) = {
+            let maybe_client = {
+                let map = self.nostr_runtimes.read().await;
+                map.get(account_id).map(|rt| rt.client.clone())
+            };
+            if let Some(client) = maybe_client {
+                let relays = client.relays().await;
+                let total = relays.len().max(configured_total);
+                let connected = relays
+                    .values()
+                    .filter(|r| matches!(r.status(), RelayStatus::Connected))
+                    .count();
+                let status = if connected > 0 {
+                    "connected"
+                } else if total > 0 {
+                    "connecting"
+                } else {
+                    "offline"
+                };
+                (connected, total, status)
+            } else if acct.kind == "local" || configured_total == 0 {
+                (0, 0, "offline")
+            } else {
+                (0, configured_total, "connecting")
+            }
+        };
         let current_seq = self
             .events
             .next_seq
@@ -5293,6 +5434,11 @@ impl RelayChatEngine {
             "peers": peers,
             "mesh": mesh,
             "calls": active_calls,
+            "relay_health": {
+                "connected": connected_relays,
+                "total": total_relays,
+                "status": relay_status,
+            },
             "sequence": current_seq,
         }))
     }

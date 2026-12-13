@@ -235,7 +235,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     ),
                     const SizedBox(height: 18),
                     Text(
-                      '欢迎使用微联',
+                      widget.store.strings.welcomeTitle,
                       style: TextStyle(
                         fontSize: 26,
                         fontWeight: FontWeight.w700,
@@ -245,7 +245,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      '像微信一样简单 · 私密安全 · 没网也能聊',
+                      widget.store.strings.welcomeSubtitle,
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 14, color: pal.textSecondary),
                     ),
@@ -581,6 +581,49 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                       child: const Text('自动获取'),
                                     ),
                                   ],
+                                ),
+                                const SizedBox(height: 10),
+                                OutlinedButton.icon(
+                                  key: const Key('onboarding-scan-provision-btn'),
+                                  onPressed: ctrl.busy
+                                      ? null
+                                      : () async {
+                                          final raw =
+                                              await showQrScannerOrPasteDialog(
+                                                context: context,
+                                                store: widget.store,
+                                                title: widget
+                                                    .store
+                                                    .strings
+                                                    .scanProvisionBtn,
+                                                hintText:
+                                                    'relaychat://provision?relays=wss://…&service=https://…',
+                                              );
+                                          if (!mounted || raw == null) return;
+                                          final bundle =
+                                              ProvisioningBundle.tryParse(raw);
+                                          if (bundle != null) {
+                                            setState(() {
+                                              if (bundle.relays.isNotEmpty) {
+                                                _relaysCtrl.text = bundle.relays
+                                                    .join(', ');
+                                              }
+                                              if (bundle
+                                                  .serviceUrl
+                                                  .isNotEmpty) {
+                                                _serviceUrlCtrl.text =
+                                                    bundle.serviceUrl;
+                                              }
+                                            });
+                                          }
+                                        },
+                                  icon: const Icon(
+                                    Icons.qr_code_scanner_rounded,
+                                    size: 17,
+                                  ),
+                                  label: Text(
+                                    widget.store.strings.scanProvisionBtn,
+                                  ),
                                 ),
                                 const SizedBox(height: 16),
                               ],

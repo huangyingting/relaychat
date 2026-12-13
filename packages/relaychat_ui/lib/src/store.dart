@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'l10n.dart';
+
 /// Bridges Android (`BluetoothLeScanner` + `BluetoothGattServer`) and iOS
 /// (`CoreBluetooth`) host plugins to the Rust `RelayMesh v1` GATT frame pipes.
 class RelayMeshBleHostBridge {
@@ -164,8 +166,58 @@ class RelayChatMediaHostBridge {
 
   late final bool? _mobileHostOverride;
   Process? _linuxAudioProcess;
+  Process? _linuxRecordProcess;
+  String? _linuxRecordTempPath;
+  DateTime? _linuxRecordStartTime;
   Timer? _clipboardClearTimer;
   int _clipboardSeq = 0;
+  final StreamController<String> _droppedFilesController =
+      StreamController<String>.broadcast();
+  bool _incomingHandlerBound = false;
+
+  Stream<String> get droppedFiles => _droppedFilesController.stream;
+
+  void bindIncomingHostEvents() {
+    if (_incomingHandlerBound || !_hasNativeMediaChannel) return;
+    _incomingHandlerBound = true;
+    _media.setMethodCallHandler((call) async {
+      if (call.method == 'fileDropped') {
+        final args = call.arguments;
+        final path = args is Map ? args['path']?.toString().trim() : null;
+        if (path != null && path.isNotEmpty && !_droppedFilesController.isClosed) {
+          _droppedFilesController.add(path);
+        }
+      }
+      return null;
+    });
+  }
+
+  void dispose() {
+    cancelClipboardTimer();
+    _linuxAudioProcess?.kill();
+    _linuxAudioProcess = null;
+    _linuxRecordProcess?.kill();
+    _linuxRecordProcess = null;
+    _cleanupLinuxRecordTemp();
+    if (_incomingHandlerBound) {
+      _media.setMethodCallHandler(null);
+      _incomingHandlerBound = false;
+    }
+    if (!_droppedFilesController.isClosed) {
+      unawaited(_droppedFilesController.close());
+    }
+  }
+
+  void _cleanupLinuxRecordTemp() {
+    final p = _linuxRecordTempPath;
+    _linuxRecordTempPath = null;
+    if (p != null) {
+      try {
+        final f = File(p);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
+  }
 
   bool get _hasMobileHostPlugin =>
       _mobileHostOverride ??
@@ -377,11 +429,186 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  /// Starts an interactive hold-to-talk 16 kHz mono PCM recording session.
+  /// Returns `true` when real microphone capture started (Android AudioRecord
+  /// or Linux `arecord`), or `false` when falling back to synthetic test audio.
+  Future<bool> startInteractiveVoiceRecording({int sampleRateHz = 16000}) async {
+    if (_hasMobileHostPlugin) {
+      try {
+        final ok = await _media.invokeMethod<bool>('startVoiceRecording', {
+          'sample_rate_hz': sampleRateHz,
+        });
+        if (ok == true) return true;
+      } on MissingPluginException {
+        // Fall through.
+      } on PlatformException {
+        // Fall through.
+      }
+    }
+    if (!kIsWeb &&
+        !Platform.environment.containsKey('FLUTTER_TEST') &&
+        Platform.isLinux) {
+      try {
+        _linuxRecordProcess?.kill();
+        _cleanupLinuxRecordTemp();
+        final tmpPath =
+            '${Directory.systemTemp.path}/relaychat_rec_${DateTime.now().millisecondsSinceEpoch}.pcm';
+        final proc = await Process.start('arecord', [
+          '-q',
+          '-f',
+          'S16_LE',
+          '-r',
+          '$sampleRateHz',
+          '-c',
+          '1',
+          '-t',
+          'raw',
+          tmpPath,
+        ]);
+        _linuxRecordProcess = proc;
+        _linuxRecordTempPath = tmpPath;
+        _linuxRecordStartTime = DateTime.now();
+        return true;
+      } catch (_) {
+        _linuxRecordProcess = null;
+        _cleanupLinuxRecordTemp();
+      }
+    }
+    _linuxRecordStartTime = DateTime.now();
+    return false;
+  }
+
+  Future<double> pollVoiceRecordingLevel() async {
+    if (_hasMobileHostPlugin) {
+      try {
+        final level = await _media.invokeMethod<double>(
+          'getVoiceRecordingLevel',
+        );
+        if (level != null) return level.clamp(0.0, 1.0);
+      } catch (_) {}
+    }
+    return 0.25 + (Random().nextDouble() * 0.55);
+  }
+
+  Future<({String pcmBase64, int durationMs})?> stopInteractiveVoiceRecording({
+    bool cancel = false,
+  }) async {
+    final elapsedMs = _linuxRecordStartTime == null
+        ? 1500
+        : DateTime.now()
+              .difference(_linuxRecordStartTime!)
+              .inMilliseconds
+              .clamp(400, 60000);
+    _linuxRecordStartTime = null;
+
+    if (_hasMobileHostPlugin) {
+      try {
+        final res = await _media.invokeMapMethod<String, dynamic>(
+          cancel ? 'cancelVoiceRecording' : 'stopVoiceRecording',
+        );
+        if (cancel) return null;
+        final b64 = res?['pcm_base64'] as String?;
+        if (b64 != null && b64.isNotEmpty) {
+          return (
+            pcmBase64: b64,
+            durationMs:
+                ((res?['duration_ms'] as num?)?.toInt() ?? elapsedMs).clamp(
+                  300,
+                  60000,
+                ),
+          );
+        }
+      } catch (_) {
+        if (cancel) return null;
+      }
+    }
+
+    if (_linuxRecordProcess != null) {
+      final proc = _linuxRecordProcess!;
+      final tmpPath = _linuxRecordTempPath;
+      _linuxRecordProcess = null;
+      proc.kill(ProcessSignal.sigterm);
+      await proc.exitCode
+          .timeout(const Duration(milliseconds: 400), onTimeout: () => 0)
+          .catchError((Object _) => 0);
+      if (cancel) {
+        _cleanupLinuxRecordTemp();
+        return null;
+      }
+      if (tmpPath != null) {
+        try {
+          final f = File(tmpPath);
+          if (f.existsSync() && f.lengthSync() > 640) {
+            final bytes = await f.readAsBytes();
+            _cleanupLinuxRecordTemp();
+            return (
+              pcmBase64: base64Encode(bytes),
+              durationMs: elapsedMs,
+            );
+          }
+        } catch (_) {}
+        _cleanupLinuxRecordTemp();
+      }
+    }
+
+    if (cancel) return null;
+    return captureVoiceNotePcm(durationMs: elapsedMs);
+  }
+
+  /// Extracts a PNG image from the Linux desktop clipboard (`Ctrl+V` screenshot
+  /// paste) into a temporary file, returning `null` if no image is present.
+  Future<String?> pasteClipboardImageFile() async {
+    if (kIsWeb ||
+        Platform.environment.containsKey('FLUTTER_TEST') ||
+        !Platform.isLinux) {
+      return null;
+    }
+    final tmpPath =
+        '${Directory.systemTemp.path}/relaychat_paste_${DateTime.now().millisecondsSinceEpoch}.png';
+    for (final (cmd, args) in const <(String, List<String>)>[
+      ('wl-paste', ['--type', 'image/png']),
+      ('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-o']),
+    ]) {
+      try {
+        final res = await Process.run(cmd, args, stdoutEncoding: null);
+        if (res.exitCode == 0 && res.stdout is List<int>) {
+          final bytes = res.stdout as List<int>;
+          if (bytes.length > 64 && bytes.length <= 20 * 1024 * 1024) {
+            final f = File(tmpPath);
+            await f.writeAsBytes(bytes, flush: true);
+            return f.path;
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  Future<void> showMessageNotification({
+    required String title,
+    required String body,
+  }) async {
+    if (!_hasNativeMediaChannel) return;
+    try {
+      await _media.invokeMethod<bool>('showMessageNotification', {
+        'title': title,
+        'body': body,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> setUnreadBadge(int count) async {
+    if (!_hasNativeMediaChannel) return;
+    try {
+      await _media.invokeMethod<bool>('setUnreadBadge', {'count': count});
+    } catch (_) {}
+  }
+
   Future<bool> saveBiometricPin({
     required String accountId,
     required String pin,
   }) async {
-    if (!_hasMobileHostPlugin || accountId.isEmpty || pin.isEmpty) {
+    if (!_hasNativeMediaChannel || accountId.isEmpty || pin.isEmpty) {
       return false;
     }
     try {
@@ -398,7 +625,7 @@ class RelayChatMediaHostBridge {
   }
 
   Future<String?> authenticateBiometricPin({required String accountId}) async {
-    if (!_hasMobileHostPlugin) return null;
+    if (!_hasNativeMediaChannel) return null;
     try {
       return await _biometrics.invokeMethod<String>('unlockPin', {
         'account_id': accountId,
@@ -411,7 +638,7 @@ class RelayChatMediaHostBridge {
   }
 
   Future<bool> clearBiometricPin({required String accountId}) async {
-    if (!_hasMobileHostPlugin || accountId.isEmpty) return false;
+    if (!_hasNativeMediaChannel || accountId.isEmpty) return false;
     try {
       final ok = await _biometrics.invokeMethod<bool>('clearPin', {
         'account_id': accountId,
@@ -496,6 +723,7 @@ class RelayChatStore extends ChangeNotifier {
     RelayChatMediaHostBridge? mediaBridge,
   }) : bleBridge = bleBridge ?? RelayMeshBleHostBridge(controller),
        mediaBridge = mediaBridge ?? RelayChatMediaHostBridge() {
+    this.mediaBridge.bindIncomingHostEvents();
     controller.addListener(_onControllerChanged);
     _callkitEventSub = this.mediaBridge.listenSystemCallActions(
       _handleSystemCallAction,
@@ -508,13 +736,24 @@ class RelayChatStore extends ChangeNotifier {
   StreamSubscription<dynamic>? _callkitEventSub;
   String? _lastSyncedCallId;
   String _lastSyncedBleMode = 'off';
+  String? _prefsLoadedForAccountId;
+  int _lastUnreadCount = 0;
+
   ThemeMode _themeMode = ThemeMode.light;
+  String _localePreference = 'zh';
+  bool _screenPrivacyEnabled = true;
+  String? _userStatus;
+  String? _avatarPath;
 
   ThemeMode get themeMode => _themeMode;
+  String get localePreference => _localePreference;
+  RelayChatStrings get strings =>
+      RelayChatStrings.forPreference(_localePreference);
+  bool get screenPrivacyEnabled => _screenPrivacyEnabled;
+  String? get userStatus => _userStatus;
+  String? get avatarPath => _avatarPath;
 
-  void setThemeMode(ThemeMode mode) {
-    if (_themeMode == mode) return;
-    _themeMode = mode;
+  void _syncNativeDarkTheme(ThemeMode mode) {
     final platformDark =
         WidgetsBinding.instance.platformDispatcher.platformBrightness ==
         Brightness.dark;
@@ -524,12 +763,134 @@ class RelayChatStore extends ChangeNotifier {
       ThemeMode.system => platformDark,
     };
     unawaited(mediaBridge.setNativeWindowDarkTheme(dark: dark));
+  }
+
+  void setThemeMode(ThemeMode mode) {
+    if (_themeMode == mode) return;
+    _themeMode = mode;
+    _syncNativeDarkTheme(mode);
+    final raw = switch (mode) {
+      ThemeMode.dark => 'dark',
+      ThemeMode.light => 'light',
+      ThemeMode.system => 'system',
+    };
+    unawaited(controller.saveLocalSetting('ui_theme_mode', raw));
     notifyListeners();
   }
 
+  void setLocalePreference(String pref) {
+    if (_localePreference == pref) return;
+    _localePreference = pref;
+    unawaited(controller.saveLocalSetting('ui_locale', pref));
+    notifyListeners();
+  }
+
+  void setScreenPrivacyEnabled(bool enabled) {
+    _screenPrivacyEnabled = enabled;
+    unawaited(mediaBridge.setScreenPrivacy(enabled: enabled));
+    unawaited(
+      controller.saveLocalSetting('ui_screen_privacy', enabled ? '1' : '0'),
+    );
+    notifyListeners();
+  }
+
+  void setUserStatus(String? status) {
+    _userStatus = status;
+    unawaited(controller.saveLocalSetting('ui_user_status', status ?? ''));
+    notifyListeners();
+  }
+
+  void setAvatarPath(String? path) {
+    _avatarPath = (path != null && path.trim().isNotEmpty) ? path.trim() : null;
+    unawaited(
+      controller.saveLocalSetting('ui_avatar_path', _avatarPath ?? ''),
+    );
+    notifyListeners();
+  }
+
+  Future<void> _loadPersistedPreferences(String accountId) async {
+    final themeRaw = await controller.loadLocalSetting('ui_theme_mode');
+    final localeRaw = await controller.loadLocalSetting('ui_locale');
+    final privacyRaw = await controller.loadLocalSetting('ui_screen_privacy');
+    final statusRaw = await controller.loadLocalSetting('ui_user_status');
+    final avatarRaw = await controller.loadLocalSetting('ui_avatar_path');
+    if (controller.activeAccount?.accountId != accountId) return;
+    var changed = false;
+    if (themeRaw != null && themeRaw.isNotEmpty) {
+      final parsed = switch (themeRaw) {
+        'dark' => ThemeMode.dark,
+        'system' => ThemeMode.system,
+        _ => ThemeMode.light,
+      };
+      if (parsed != _themeMode) {
+        _themeMode = parsed;
+        _syncNativeDarkTheme(parsed);
+        changed = true;
+      }
+    }
+    if (localeRaw != null &&
+        (localeRaw == 'zh' || localeRaw == 'en' || localeRaw == 'system') &&
+        localeRaw != _localePreference) {
+      _localePreference = localeRaw;
+      changed = true;
+    }
+    if (privacyRaw == '0' || privacyRaw == '1') {
+      final val = privacyRaw == '1';
+      if (val != _screenPrivacyEnabled) {
+        _screenPrivacyEnabled = val;
+        unawaited(mediaBridge.setScreenPrivacy(enabled: val));
+        changed = true;
+      }
+    }
+    if (statusRaw != null) {
+      final nextStatus = statusRaw.trim().isEmpty ? null : statusRaw.trim();
+      if (nextStatus != _userStatus) {
+        _userStatus = nextStatus;
+        changed = true;
+      }
+    }
+    if (avatarRaw != null) {
+      final nextAvatar = avatarRaw.trim().isEmpty ? null : avatarRaw.trim();
+      if (nextAvatar != _avatarPath) {
+        _avatarPath = nextAvatar;
+        changed = true;
+      }
+    }
+    if (changed) notifyListeners();
+  }
+
   void _onControllerChanged() {
-    if (controller.activeAccount == null || controller.isAccountLocked) {
+    final acct = controller.activeAccount;
+    if (acct == null || controller.isAccountLocked) {
       unawaited(mediaBridge.stopAudioPlayback());
+      if (_lastUnreadCount != 0) {
+        _lastUnreadCount = 0;
+        unawaited(mediaBridge.setUnreadBadge(0));
+      }
+    } else {
+      if (_prefsLoadedForAccountId != acct.accountId) {
+        _prefsLoadedForAccountId = acct.accountId;
+        _userStatus = null;
+        _avatarPath = null;
+        unawaited(_loadPersistedPreferences(acct.accountId));
+      }
+      final unread = controller.totalUnreadCount;
+      if (unread != _lastUnreadCount) {
+        final increased = unread > _lastUnreadCount;
+        _lastUnreadCount = unread;
+        unawaited(mediaBridge.setUnreadBadge(unread));
+        if (increased) {
+          unawaited(
+            mediaBridge.showMessageNotification(
+              title: strings.t('微联新消息', 'New RelayChat Message'),
+              body: strings.t(
+                '你有 $unread 条未读加密消息',
+                'You have $unread unread encrypted message(s)',
+              ),
+            ),
+          );
+        }
+      }
     }
     final incoming = controller.incomingCall;
     if (incoming?.callId != _lastSyncedCallId) {
@@ -613,8 +974,8 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
-    mediaBridge.cancelClipboardTimer();
     unawaited(mediaBridge.stopAudioPlayback());
+    mediaBridge.dispose();
     unawaited(_callkitEventSub?.cancel() ?? Future<void>.value());
     unawaited(bleBridge.stop());
     super.dispose();

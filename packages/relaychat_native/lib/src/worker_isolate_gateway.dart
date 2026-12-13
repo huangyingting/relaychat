@@ -1938,6 +1938,22 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   @override
+  Future<ConversationSummary> renameConversation({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String title,
+  }) async {
+    final map = await _invoke('conversations_rename', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'conversation_id': conversationId,
+      'title': title,
+    }) as Map<String, dynamic>;
+    return ConversationSummary.fromJson(map);
+  }
+
+  @override
   Future<List<IdentityBindingSummary>> listIdentityBindings({
     required String accountId,
     required int sessionGeneration,

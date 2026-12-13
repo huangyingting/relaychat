@@ -228,7 +228,7 @@ class _NearbyViewState extends State<NearbyView> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    '附近无网雷达扫描中 · 附近共有 $nearbyTotal 位微联好友',
+                    '附近无网雷达扫描中 · 局域网自动发现已开启 · 附近共有 $nearbyTotal 位微联好友',
                     style: TextStyle(
                       fontSize: 13,
                       color: pal.chipSelectedText,
@@ -549,12 +549,25 @@ class _NearbyViewState extends State<NearbyView> {
                             ],
                           ],
                         ),
-                        Text(
-                          peer.trust == 'verified' ? '已当面核实' : '在附近',
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            color: WeChatColors.textSecondary,
-                          ),
+                        Row(
+                          children: [
+                            Text(
+                              peer.trust == 'verified' ? '已当面核实' : '在附近',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: pal.textSecondary,
+                              ),
+                            ),
+                            if (widget.store.bleBridge.peerRssi.isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              _RssiSignalBars(
+                                rssi:
+                                    widget.store.bleBridge.peerRssi[peer
+                                        .externalId] ??
+                                    widget.store.bleBridge.peerRssi.values.first,
+                              ),
+                            ],
+                          ],
                         ),
                       ],
                     ),
@@ -949,6 +962,48 @@ class _NearbyViewState extends State<NearbyView> {
           ),
         );
       },
+    );
+  }
+}
+
+class _RssiSignalBars extends StatelessWidget {
+  const _RssiSignalBars({required this.rssi});
+
+  final int rssi;
+
+  @override
+  Widget build(BuildContext context) {
+    final strength = rssi >= -55
+        ? 4
+        : rssi >= -70
+        ? 3
+        : rssi >= -85
+        ? 2
+        : 1;
+    final activeColor = strength >= 3
+        ? WeChatColors.brandGreen
+        : strength == 2
+        ? WeChatColors.orangeAccent
+        : WeChatColors.unreadRed;
+    final inactiveColor = WeChatColors.of(context).divider;
+    return Tooltip(
+      message: '蓝牙信号强度 $rssi dBm',
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          for (var i = 1; i <= 4; i++)
+            Container(
+              width: 3,
+              height: 4.0 + i * 2.5,
+              margin: const EdgeInsets.only(right: 1.5),
+              decoration: BoxDecoration(
+                color: i <= strength ? activeColor : inactiveColor,
+                borderRadius: BorderRadius.circular(1.5),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

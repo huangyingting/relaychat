@@ -40,14 +40,13 @@ class _SettingsViewState extends State<SettingsView> {
   final _pairAcceptCtrl = TextEditingController();
   final _pushTokenCtrl = TextEditingController();
 
-  bool _screenPrivacyEnabled = true;
   bool _showProfileEdit = false;
   bool _showSecuritySection = false;
   bool _showDevicesSection = false;
   bool _showBackupSection = false;
   bool _showAdvancedNetwork = false;
   String _desktopSection = 'overview';
-  String? _userStatus;
+  String? _exportedProvisionUri;
   String? _loadedForAccountId;
 
   @override
@@ -88,7 +87,7 @@ class _SettingsViewState extends State<SettingsView> {
     final acctId = acct?.accountId;
     if (_loadedForAccountId == acctId) return;
     _loadedForAccountId = acctId;
-    _userStatus = null;
+    _exportedProvisionUri = null;
     _desktopSection = 'overview';
     _showProfileEdit = false;
     _showSecuritySection = false;
@@ -209,6 +208,7 @@ class _SettingsViewState extends State<SettingsView> {
                     child: WeChatAvatar(
                       label: acct.title,
                       seed: acct.accountId,
+                      imagePath: widget.store.avatarPath,
                       size: wide ? 54 : 64,
                     ),
                   ),
@@ -282,31 +282,31 @@ class _SettingsViewState extends State<SettingsView> {
                           tooltip: '设置我的状态',
                           alignRight: false,
                           minWidth: 164,
-                          onSelected: (val) => setState(
-                            () => _userStatus = val == '_clear' ? null : val,
+                          onSelected: (val) => widget.store.setUserStatus(
+                            val == '_clear' ? null : val,
                           ),
                           itemsBuilder: (_) => [
                             WeChatMenuAction(
                               value: '🟢 在线',
                               label: '🟢 在线',
-                              selected: _userStatus == '🟢 在线',
+                              selected: widget.store.userStatus == '🟢 在线',
                             ),
                             WeChatMenuAction(
                               value: '💻 工作中',
                               label: '💻 工作中',
-                              selected: _userStatus == '💻 工作中',
+                              selected: widget.store.userStatus == '💻 工作中',
                             ),
                             WeChatMenuAction(
                               value: '☕ 休息一下',
                               label: '☕ 休息一下',
-                              selected: _userStatus == '☕ 休息一下',
+                              selected: widget.store.userStatus == '☕ 休息一下',
                             ),
                             WeChatMenuAction(
                               value: '🏕 户外无网',
                               label: '🏕 户外无网',
-                              selected: _userStatus == '🏕 户外无网',
+                              selected: widget.store.userStatus == '🏕 户外无网',
                             ),
-                            if (_userStatus != null)
+                            if (widget.store.userStatus != null)
                               const WeChatMenuAction(
                                 value: '_clear',
                                 label: '清除状态',
@@ -321,12 +321,12 @@ class _SettingsViewState extends State<SettingsView> {
                               vertical: 4.5,
                             ),
                             decoration: BoxDecoration(
-                              color: _userStatus != null
+                              color: widget.store.userStatus != null
                                   ? pal.chipSelectedBg
                                   : pal.surface,
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
-                                color: _userStatus != null
+                                color: widget.store.userStatus != null
                                     ? const Color(0x6607C160)
                                     : pal.cardBorder,
                               ),
@@ -335,14 +335,14 @@ class _SettingsViewState extends State<SettingsView> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  _userStatus ?? '+ 状态',
+                                  widget.store.userStatus ?? '+ 状态',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w500,
                                     height: 1.25,
                                     leadingDistribution:
                                         TextLeadingDistribution.even,
-                                    color: _userStatus != null
+                                    color: widget.store.userStatus != null
                                         ? pal.chipSelectedText
                                         : pal.textSecondary,
                                   ),
@@ -351,7 +351,7 @@ class _SettingsViewState extends State<SettingsView> {
                                 Icon(
                                   Icons.keyboard_arrow_down_rounded,
                                   size: 14,
-                                  color: _userStatus != null
+                                  color: widget.store.userStatus != null
                                       ? pal.chipSelectedText
                                       : pal.textHint,
                                 ),
@@ -397,9 +397,28 @@ class _SettingsViewState extends State<SettingsView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text(
-            '编辑个人资料',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '编辑个人资料',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                ),
+              ),
+              OutlinedButton.icon(
+                key: const Key('settings-pick-avatar-btn'),
+                onPressed: () async {
+                  final picked = await widget.store.mediaBridge
+                      .pickAttachmentFile();
+                  if (mounted && picked != null && picked.isNotEmpty) {
+                    widget.store.setAvatarPath(picked);
+                    showCopiedToast('已更新本地头像');
+                  }
+                },
+                icon: const Icon(Icons.photo_camera_outlined, size: 16),
+                label: const Text('更换头像'),
+              ),
+            ],
           ),
           const SizedBox(height: 12),
           Row(
@@ -626,13 +645,8 @@ class _SettingsViewState extends State<SettingsView> {
             key: const Key('settings-screen-privacy-switch'),
             title: '防截屏隐私保护',
             subtitle: '开启后防止他人截屏或在后台预览聊天画面',
-            value: _screenPrivacyEnabled,
-            onChanged: (val) {
-              setState(() => _screenPrivacyEnabled = val);
-              unawaited(
-                widget.store.mediaBridge.setScreenPrivacy(enabled: val),
-              );
-            },
+            value: widget.store.screenPrivacyEnabled,
+            onChanged: widget.store.setScreenPrivacyEnabled,
           ),
         ],
       ),
@@ -1021,6 +1035,49 @@ class _SettingsViewState extends State<SettingsView> {
                       },
                 child: const Text('获取推荐节点'),
               ),
+              OutlinedButton.icon(
+                key: const Key('settings-scan-provision-btn'),
+                onPressed: ctrl.busy
+                    ? null
+                    : () async {
+                        final raw = await showQrScannerOrPasteDialog(
+                          context: context,
+                          store: widget.store,
+                          title: widget.store.strings.scanProvisionBtn,
+                          hintText:
+                              'relaychat://provision?relays=wss://…&service=https://…',
+                        );
+                        if (!mounted || raw == null) return;
+                        final ok = await ctrl.applyProvisioningUri(raw);
+                        if (mounted && ok) {
+                          final ep = ctrl.endpoints;
+                          _relaysCtrl.text = ep.relays.join(', ');
+                          _dmRelaysCtrl.text = ep.dmRelays.join(', ');
+                          _blossomCtrl.text = ep.blossomUrl;
+                          _serviceCtrl.text = ep.serviceUrl;
+                          _callCtrl.text = ep.callUrl;
+                          showCopiedToast('已应用服务器一键配置');
+                        }
+                      },
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
+                label: Text(widget.store.strings.scanProvisionBtn),
+              ),
+              OutlinedButton.icon(
+                key: const Key('settings-export-provision-btn'),
+                onPressed: () {
+                  final bundle = ProvisioningBundle(
+                    relays: _parseList(_relaysCtrl.text),
+                    dmRelays: _parseList(_dmRelaysCtrl.text),
+                    blossomUrl: _blossomCtrl.text.trim(),
+                    serviceUrl: _serviceCtrl.text.trim(),
+                    callUrl: _callCtrl.text.trim(),
+                    label: acct.title,
+                  );
+                  setState(() => _exportedProvisionUri = bundle.toUri());
+                },
+                icon: const Icon(Icons.qr_code_2_rounded, size: 16),
+                label: Text(widget.store.strings.exportProvisionBtn),
+              ),
               if (acct.isNostr) ...[
                 OutlinedButton(
                   onPressed: ctrl.busy
@@ -1050,7 +1107,8 @@ class _SettingsViewState extends State<SettingsView> {
                   onPressed: ctrl.busy
                       ? null
                       : () => ctrl.saveSyncedPreferences({
-                          'theme': 'wechat_light',
+                          'theme': widget.store.themeMode.name,
+                          'locale': widget.store.localePreference,
                           'courier_opt_in': ctrl.mesh.courierEnabled,
                         }),
                   child: const Text('同步使用偏好'),
@@ -1068,6 +1126,31 @@ class _SettingsViewState extends State<SettingsView> {
               ],
             ],
           ),
+          if (_exportedProvisionUri != null) ...[
+            const SizedBox(height: 14),
+            Center(
+              child: Column(
+                children: [
+                  QrCodeView(
+                    key: const Key('provision-export-qr'),
+                    data: _exportedProvisionUri!,
+                    size: 176,
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(
+                        ClipboardData(text: _exportedProvisionUri!),
+                      );
+                      showCopiedToast('已复制服务器配置链接');
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 15),
+                    label: const Text('复制配置链接'),
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (acct.isNostr && _serviceCtrl.text.trim().isNotEmpty) ...[
             const SizedBox(height: 10),
             Row(
@@ -1122,50 +1205,114 @@ class _SettingsViewState extends State<SettingsView> {
       ),
     );
 
+    final s = widget.store.strings;
     final themeCard = WeChatPanel(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
+      child: Column(
         children: [
-          Container(
-            width: 30,
-            height: 30,
-            decoration: BoxDecoration(
-              gradient: WeChatColors.avatarGradientFor(
-                '',
-                baseColor: WeChatColors.indigoAccent,
+          Row(
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  gradient: WeChatColors.avatarGradientFor(
+                    '',
+                    baseColor: WeChatColors.indigoAccent,
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(
+                  pal.isDark
+                      ? Icons.dark_mode_rounded
+                      : Icons.light_mode_rounded,
+                  color: Colors.white,
+                  size: 17,
+                ),
               ),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Icon(
-              pal.isDark ? Icons.dark_mode_rounded : Icons.light_mode_rounded,
-              color: Colors.white,
-              size: 17,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              '外观主题',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w500,
-                color: pal.textPrimary,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  s.appearanceTheme,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: pal.textPrimary,
+                  ),
+                ),
               ),
-            ),
+              Flexible(
+                flex: 0,
+                child: WeChatSegmentedControl<ThemeMode>(
+                  key: const Key('me-theme-segmented'),
+                  options: [
+                    WeChatSegmentOption(
+                      value: ThemeMode.light,
+                      label: s.themeLight,
+                    ),
+                    WeChatSegmentOption(
+                      value: ThemeMode.dark,
+                      label: s.themeDark,
+                    ),
+                    WeChatSegmentOption(
+                      value: ThemeMode.system,
+                      label: s.themeSystem,
+                    ),
+                  ],
+                  selected: widget.store.themeMode,
+                  onChanged: widget.store.setThemeMode,
+                ),
+              ),
+            ],
           ),
-          Flexible(
-            flex: 0,
-            child: WeChatSegmentedControl<ThemeMode>(
-              key: const Key('me-theme-segmented'),
-              options: const [
-                WeChatSegmentOption(value: ThemeMode.light, label: '浅色'),
-                WeChatSegmentOption(value: ThemeMode.dark, label: '深色'),
-                WeChatSegmentOption(value: ThemeMode.system, label: '系统'),
-              ],
-              selected: widget.store.themeMode,
-              onChanged: widget.store.setThemeMode,
-            ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Divider(height: 0.6, thickness: 0.6, color: pal.divider),
+          ),
+          Row(
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  gradient: WeChatColors.avatarGradientFor(
+                    '',
+                    baseColor: WeChatColors.blueAccent,
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(
+                  Icons.translate_rounded,
+                  color: Colors.white,
+                  size: 17,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  s.languageLabel,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: pal.textPrimary,
+                  ),
+                ),
+              ),
+              Flexible(
+                flex: 0,
+                child: WeChatSegmentedControl<String>(
+                  key: const Key('me-locale-segmented'),
+                  options: [
+                    WeChatSegmentOption(value: 'zh', label: s.langZh),
+                    WeChatSegmentOption(value: 'en', label: s.langEn),
+                    WeChatSegmentOption(value: 'system', label: s.langSystem),
+                  ],
+                  selected: widget.store.localePreference,
+                  onChanged: widget.store.setLocalePreference,
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -1319,6 +1466,7 @@ class _SettingsViewState extends State<SettingsView> {
                   child: WeChatAvatar(
                     label: acct.title,
                     seed: acct.accountId,
+                    imagePath: widget.store.avatarPath,
                     size: 70,
                   ),
                 ),
@@ -1338,7 +1486,7 @@ class _SettingsViewState extends State<SettingsView> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '账号状态：${_userStatus ?? '正常使用中'}',
+                        '账号状态：${widget.store.userStatus ?? '正常使用中'}',
                         style: TextStyle(
                           fontSize: 13.5,
                           color: pal.textSecondary,
@@ -1548,7 +1696,9 @@ class _SettingsViewState extends State<SettingsView> {
                   accent: WeChatColors.brandGreen,
                   label: '锁屏与隐私保护',
                   value: acct.hasPin ? '锁屏密码已开启' : '未设置锁屏密码',
-                  hint: _screenPrivacyEnabled ? '防偷窥与端到端加密已生效' : '可随时设置应用锁',
+                  hint: widget.store.screenPrivacyEnabled
+                      ? '防偷窥与端到端加密已生效'
+                      : '可随时设置应用锁',
                   onTap: () => setState(() {
                     _desktopSection = 'security';
                     _showSecuritySection = true;

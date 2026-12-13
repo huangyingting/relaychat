@@ -1178,6 +1178,18 @@ fn extract_credential_identity(cred: &Credential) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedHistoryItem {
+    pub plane: String,
+    pub crypto_suite: String,
+    pub kind: String,
+    pub external_id: String,
+    pub conversation_title: String,
+    pub sender_external_id: String,
+    pub text: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevicePairingPayload {
     pub format: String,
     pub nostr_public_key: Option<String>,
@@ -1191,6 +1203,8 @@ pub struct DevicePairingPayload {
     pub endpoints: crate::store::EndpointConfig,
     pub issued_at_ms: u64,
     pub device_signature_b64: String,
+    #[serde(default)]
+    pub recent_history: Vec<PairedHistoryItem>,
 }
 
 impl Drop for DevicePairingPayload {
@@ -1237,6 +1251,45 @@ impl MarmotEngine {
             ts
         );
         let sig = crate::crypto::sign_ed25519_detached(&device_sk, canonical.as_bytes());
+        // Collect a compact encrypted history backfill (up to 20 recent non-redacted
+        // messages, ≤ 12 KiB total) when exporting full account keys to a new device.
+        let mut recent_history = Vec::new();
+        if include_account_keys && let Ok(convs) = store.list_conversations(account_id, false) {
+            let mut total_bytes = 0usize;
+            for conv in convs.into_iter().take(8) {
+                if recent_history.len() >= 20 || total_bytes >= 12_288 {
+                    break;
+                }
+                if let Ok(page) = store.timeline_page(account_id, &conv.conversation_id, None, 5) {
+                    for msg in page.items {
+                        if recent_history.len() >= 20 || total_bytes >= 12_288 {
+                            break;
+                        }
+                        if msg.content_state != "available" {
+                            continue;
+                        }
+                        let Some(body) = msg.decrypted_body else {
+                            continue;
+                        };
+                        let trimmed = body.trim();
+                        if trimmed.is_empty() || trimmed.len() > 1024 {
+                            continue;
+                        }
+                        total_bytes += trimmed.len() + conv.title.len() + 64;
+                        recent_history.push(PairedHistoryItem {
+                            plane: conv.plane.clone(),
+                            crypto_suite: conv.crypto_suite.clone(),
+                            kind: conv.kind.clone(),
+                            external_id: conv.external_id.clone(),
+                            conversation_title: conv.title.clone(),
+                            sender_external_id: msg.sender_external_id,
+                            text: trimmed.to_owned(),
+                            created_at_ms: msg.created_at_ms,
+                        });
+                    }
+                }
+            }
+        }
         let payload = DevicePairingPayload {
             format: "relaychat-device-pair-v1".into(),
             nostr_public_key: acct.nostr_public_key,
@@ -1262,6 +1315,7 @@ impl MarmotEngine {
             endpoints,
             issued_at_ms: ts,
             device_signature_b64: BASE64_STD.encode(sig),
+            recent_history,
         };
         let otp_secret = Zeroizing::new(random_bytes::<32>());
         let aead_key = Zeroizing::new(crate::crypto::derive_subkey(
@@ -1453,6 +1507,57 @@ impl MarmotEngine {
             &mdk_ref,
             &payload.origin_device_pub_b64,
         )?;
+        let mut backfilled_messages = 0usize;
+        for item in payload.recent_history.iter().take(40) {
+            if item.text.trim().is_empty() || item.text.len() > 2048 {
+                continue;
+            }
+            let privacy = if item.crypto_suite == "public" {
+                "public"
+            } else {
+                "private"
+            };
+            if let Ok(conv) = store.upsert_conversation(
+                &target_account_id,
+                &item.plane,
+                &item.external_id,
+                &item.crypto_suite,
+                &item.kind,
+                privacy,
+                &item.conversation_title,
+            ) {
+                let dedup_id = format!(
+                    "pair-backfill-{}-{}",
+                    item.created_at_ms,
+                    &sha256_hex(item.text.as_bytes())[..12]
+                );
+                if store
+                    .insert_or_get_message(
+                        &target_account_id,
+                        &item.plane,
+                        &conv.conversation_id,
+                        None,
+                        Some(&dedup_id),
+                        &item.sender_external_id,
+                        "text",
+                        Some(&crate::store::MessageBodyEnvelope {
+                            text: item.text.clone(),
+                            reply_to: None,
+                            reactions: Default::default(),
+                            edited: false,
+                        }),
+                        "available",
+                        None,
+                        item.created_at_ms,
+                        None,
+                        "delivered",
+                    )
+                    .is_ok()
+                {
+                    backfilled_messages += 1;
+                }
+            }
+        }
         let account_view = store.get_account(&target_account_id)?;
         let has_kp = payload.mls_keypackage_b64.is_some();
         Ok(serde_json::json!({
@@ -1461,6 +1566,7 @@ impl MarmotEngine {
             "paired_device": device_rec,
             "has_mls_keypackage": has_kp,
             "mls_keypackage_b64": payload.mls_keypackage_b64,
+            "backfilled_messages": backfilled_messages,
         }))
     }
 }

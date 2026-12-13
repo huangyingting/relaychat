@@ -534,6 +534,23 @@ class MessageItem {
   final List<AttachmentSummary> attachments;
 
   bool get isRedacted => contentState == 'redacted';
+
+  bool mentionsAccount(AccountSummary? acct) {
+    if (isRedacted || acct == null || acct.ownsExternalId(senderExternalId)) {
+      return false;
+    }
+    final text = displayText;
+    if (!text.contains('@')) return false;
+    final lower = text.toLowerCase();
+    if (lower.contains('@all') || text.contains('@所有人') || text.contains('@我')) {
+      return true;
+    }
+    final name = acct.displayName?.trim();
+    if (name != null && name.isNotEmpty && lower.contains('@${name.toLowerCase()}')) {
+      return true;
+    }
+    return false;
+  }
   bool isExpiredAt(int nowMs) => expiresAtMs != null && expiresAtMs! <= nowMs;
 
   String get displayText {
@@ -735,6 +752,129 @@ class BridgeEvent {
   final Map<String, dynamic> payload;
 }
 
+class RelayHealth {
+  const RelayHealth({
+    this.connected = 0,
+    this.total = 0,
+    this.status = 'offline',
+  });
+
+  factory RelayHealth.fromJson(Map<String, dynamic> json) => RelayHealth(
+        connected: (json['connected'] as num?)?.toInt() ?? 0,
+        total: (json['total'] as num?)?.toInt() ?? 0,
+        status: json['status'] as String? ?? 'offline',
+      );
+
+  final int connected;
+  final int total;
+  final String status; // 'connected' | 'connecting' | 'offline'
+
+  bool get isConnected => status == 'connected' && connected > 0;
+}
+
+/// Validated one-scan self-host provisioning bundle (`relaychat://provision?...`)
+/// for teams or families running their own `relaychatd` + private Nostr relay.
+class ProvisioningBundle {
+  const ProvisioningBundle({
+    required this.relays,
+    this.dmRelays = const [],
+    this.blossomUrl = '',
+    this.serviceUrl = '',
+    this.callUrl = '',
+    this.label = '',
+  });
+
+  final List<String> relays;
+  final List<String> dmRelays;
+  final String blossomUrl;
+  final String serviceUrl;
+  final String callUrl;
+  final String label;
+
+  EndpointConfig toEndpointConfig() => EndpointConfig(
+        relays: relays,
+        dmRelays: dmRelays.isEmpty ? relays : dmRelays,
+        blossomUrl: blossomUrl.isNotEmpty ? blossomUrl : serviceUrl,
+        serviceUrl: serviceUrl,
+        callUrl: callUrl.isNotEmpty ? callUrl : serviceUrl,
+      );
+
+  String toUri() {
+    final params = <String, String>{};
+    if (relays.isNotEmpty) params['relays'] = relays.join(',');
+    if (dmRelays.isNotEmpty) params['dm_relays'] = dmRelays.join(',');
+    if (blossomUrl.isNotEmpty) params['blossom'] = blossomUrl;
+    if (serviceUrl.isNotEmpty) params['service'] = serviceUrl;
+    if (callUrl.isNotEmpty) params['call'] = callUrl;
+    if (label.isNotEmpty) params['label'] = label;
+    return Uri(
+      scheme: 'relaychat',
+      host: 'provision',
+      queryParameters: params,
+    ).toString();
+  }
+
+  static bool _isSafeRelayUrl(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null || uri.host.isEmpty) return false;
+    if (uri.scheme == 'wss') return true;
+    return uri.scheme == 'ws' &&
+        (uri.host == '127.0.0.1' || uri.host == 'localhost' || uri.host == '::1');
+  }
+
+  static bool _isSafeHttpUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return true;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.isEmpty) return false;
+    if (uri.scheme == 'https') return true;
+    return uri.scheme == 'http' &&
+        (uri.host == '127.0.0.1' || uri.host == 'localhost' || uri.host == '::1');
+  }
+
+  static ProvisioningBundle? tryParse(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.length > 4096) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.scheme != 'relaychat' || uri.host != 'provision') {
+      return null;
+    }
+    List<String> parseRelays(String? v) => (v ?? '')
+        .split(RegExp(r'[\s,]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+
+    final relays = parseRelays(uri.queryParameters['relays']);
+    final dmRelays = parseRelays(uri.queryParameters['dm_relays']);
+    final blossom = (uri.queryParameters['blossom'] ?? '').trim();
+    final service = (uri.queryParameters['service'] ?? '').trim();
+    final call = (uri.queryParameters['call'] ?? '').trim();
+    final label = _sanitizeDisplayLabel(uri.queryParameters['label'] ?? '');
+
+    if (relays.isEmpty && service.isEmpty && blossom.isEmpty && call.isEmpty) {
+      return null;
+    }
+    if (relays.length > 8 || dmRelays.length > 8) return null;
+    if (!relays.every(_isSafeRelayUrl) || !dmRelays.every(_isSafeRelayUrl)) {
+      return null;
+    }
+    if (!_isSafeHttpUrl(blossom) ||
+        !_isSafeHttpUrl(service) ||
+        !_isSafeHttpUrl(call)) {
+      return null;
+    }
+    return ProvisioningBundle(
+      relays: relays,
+      dmRelays: dmRelays,
+      blossomUrl: blossom,
+      serviceUrl: service,
+      callUrl: call,
+      label: label,
+    );
+  }
+}
+
 class EngineStateSnapshot {
   const EngineStateSnapshot({
     required this.account,
@@ -745,6 +885,7 @@ class EngineStateSnapshot {
     required this.mesh,
     required this.calls,
     required this.sequence,
+    this.relayHealth = const RelayHealth(),
   });
 
   factory EngineStateSnapshot.fromJson(Map<String, dynamic> json) =>
@@ -768,6 +909,11 @@ class EngineStateSnapshot {
             .map((e) => CallSessionView.fromJson(e as Map<String, dynamic>))
             .toList(growable: false),
         sequence: (json['sequence'] as num?)?.toInt() ?? 0,
+        relayHealth: json['relay_health'] is Map<String, dynamic>
+            ? RelayHealth.fromJson(
+                json['relay_health'] as Map<String, dynamic>,
+              )
+            : const RelayHealth(),
       );
 
   final AccountSummary account;
@@ -778,6 +924,7 @@ class EngineStateSnapshot {
   final MeshStatus mesh;
   final List<CallSessionView> calls;
   final int sequence;
+  final RelayHealth relayHealth;
 }
 
 class ProfileMetadata {

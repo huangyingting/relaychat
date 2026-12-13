@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -11,7 +12,8 @@ import 'wechat_controls.dart';
 import 'wechat_theme.dart';
 
 /// WeChat-style `消息` (Chats) inbox, adaptive conversation canvas, outgoing/incoming
-/// speech bubbles, voice/file cards, desktop shortcuts, and encrypted calls.
+/// speech bubbles, hold-to-talk voice notes, image lightbox, multi-select,
+/// desktop drag-and-drop & shortcuts, dual-plane switching, and E2EE calls.
 class ChatsView extends StatefulWidget {
   const ChatsView({super.key, required this.store});
 
@@ -29,6 +31,12 @@ class _ChatsViewState extends State<ChatsView> {
   final _timelineScrollCtrl = ScrollController();
   final _groupAddPeerCtrl = TextEditingController();
   final _groupAddPeerFocus = FocusNode();
+  final _groupRenameCtrl = TextEditingController();
+  final _groupAnnouncementCtrl = TextEditingController();
+  StreamSubscription<String>? _droppedFilesSub;
+  Timer? _draftSaveTimer;
+  Timer? _holdRecordTimer;
+  Timer? _voicePlaybackTimer;
   String? _lastAccountId;
   String? _lastSelectedConversationId;
   int _lastTimelineCount = 0;
@@ -37,6 +45,27 @@ class _ChatsViewState extends State<ChatsView> {
   bool _showPlusPanel = false;
   bool _showGroupDrawer = false;
   bool _showGroupAdvancedSecurity = false;
+  bool _showUnifiedTimeline = false;
+  bool _multiSelectMode = false;
+  final Set<String> _selectedMessageIds = <String>{};
+  bool _holdRecording = false;
+  bool _holdRecordCancelling = false;
+  int _holdRecordElapsedMs = 0;
+  final List<double> _holdRecordLevels = <double>[
+    0.2,
+    0.35,
+    0.5,
+    0.4,
+    0.6,
+    0.45,
+    0.3,
+    0.5,
+  ];
+  String? _playingAttachmentId;
+  double _voicePlaybackProgress = 0.0;
+  bool _callStageExpanded = false;
+  String _callAudioRoute = 'speaker'; // 'speaker' | 'earpiece' | 'bluetooth'
+  String? _dismissedAnnouncementForConv;
 
   static const List<String> _commonWeChatEmojis = <String>[
     '😀',
@@ -73,6 +102,9 @@ class _ChatsViewState extends State<ChatsView> {
         widget.store.controller.selectedConversationId;
     _composerCtrl.addListener(_onComposerChanged);
     widget.store.addListener(_onStoreChanged);
+    _droppedFilesSub = widget.store.mediaBridge.droppedFiles.listen(
+      _handleDroppedFile,
+    );
   }
 
   @override
@@ -80,10 +112,44 @@ class _ChatsViewState extends State<ChatsView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.store != widget.store) {
       oldWidget.store.removeListener(_onStoreChanged);
+      unawaited(_droppedFilesSub?.cancel() ?? Future<void>.value());
       _lastAccountId = widget.store.controller.activeAccount?.accountId;
       _lastSelectedConversationId =
           widget.store.controller.selectedConversationId;
       widget.store.addListener(_onStoreChanged);
+      _droppedFilesSub = widget.store.mediaBridge.droppedFiles.listen(
+        _handleDroppedFile,
+      );
+    }
+  }
+
+  Future<void> _handleDroppedFile(String filePath) async {
+    if (!mounted) return;
+    final ctrl = widget.store.controller;
+    final conv = ctrl.selectedConversation;
+    if (conv == null || !conv.supportsAttachments || ctrl.busy) return;
+    final consented = await _ensurePublicBroadcastConsent(conv);
+    if (!consented || !mounted) return;
+    final lower = filePath.toLowerCase();
+    final mime = lower.endsWith('.png')
+        ? 'image/png'
+        : (lower.endsWith('.jpg') || lower.endsWith('.jpeg'))
+        ? 'image/jpeg'
+        : lower.endsWith('.webp')
+        ? 'image/webp'
+        : lower.endsWith('.pdf')
+        ? 'application/pdf'
+        : 'application/octet-stream';
+    await ctrl.sendEncryptedAttachment(filePath: filePath, mimeType: mime);
+  }
+
+  Future<void> _tryPasteClipboardImage() async {
+    final ctrl = widget.store.controller;
+    final conv = ctrl.selectedConversation;
+    if (conv == null || !conv.supportsAttachments || ctrl.busy) return;
+    final pastedPath = await widget.store.mediaBridge.pasteClipboardImageFile();
+    if (pastedPath != null && mounted) {
+      await _handleDroppedFile(pastedPath);
     }
   }
 
@@ -98,15 +164,26 @@ class _ChatsViewState extends State<ChatsView> {
       _showPlusPanel = false;
       _showGroupDrawer = false;
       _showGroupAdvancedSecurity = false;
+      _showUnifiedTimeline = false;
+      _multiSelectMode = false;
+      _selectedMessageIds.clear();
+      _playingAttachmentId = null;
+      _voicePlaybackTimer?.cancel();
       _searchCtrl.clear();
       _composerCtrl.clear();
       _groupAddPeerCtrl.clear();
+      _groupRenameCtrl.clear();
+      _groupAnnouncementCtrl.clear();
       return;
     }
     if (selectedId != _lastSelectedConversationId) {
+      final prevId = _lastSelectedConversationId;
       final shouldClearEdit =
           _composerEditingMessageBody != null &&
           _composerCtrl.text == _composerEditingMessageBody;
+      if (prevId != null && !shouldClearEdit) {
+        unawaited(widget.store.controller.saveDraft(prevId, _composerCtrl.text));
+      }
       _composerEditingMessageBody = null;
       _lastSelectedConversationId = selectedId;
       _lastTimelineCount = selectedId == null
@@ -116,8 +193,15 @@ class _ChatsViewState extends State<ChatsView> {
       _showPlusPanel = false;
       _showGroupDrawer = false;
       _showGroupAdvancedSecurity = false;
-      if (shouldClearEdit) {
-        _composerCtrl.clear();
+      _showUnifiedTimeline = false;
+      _multiSelectMode = false;
+      _selectedMessageIds.clear();
+      _dismissedAnnouncementForConv = null;
+      final restoredDraft = selectedId == null
+          ? ''
+          : widget.store.controller.draftFor(selectedId);
+      if (shouldClearEdit || restoredDraft != _composerCtrl.text) {
+        _composerCtrl.text = restoredDraft;
       }
       _scheduleScrollToBottom(jump: true);
       return;
@@ -150,12 +234,27 @@ class _ChatsViewState extends State<ChatsView> {
   }
 
   void _onComposerChanged() {
+    final convId = widget.store.controller.selectedConversationId;
+    if (convId != null && widget.store.controller.editingMessage == null) {
+      _draftSaveTimer?.cancel();
+      final text = _composerCtrl.text;
+      _draftSaveTimer = Timer(const Duration(milliseconds: 350), () {
+        if (mounted &&
+            widget.store.controller.selectedConversationId == convId) {
+          unawaited(widget.store.controller.saveDraft(convId, text));
+        }
+      });
+    }
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     widget.store.removeListener(_onStoreChanged);
+    unawaited(_droppedFilesSub?.cancel() ?? Future<void>.value());
+    _draftSaveTimer?.cancel();
+    _holdRecordTimer?.cancel();
+    _voicePlaybackTimer?.cancel();
     _composerCtrl.removeListener(_onComposerChanged);
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -164,6 +263,8 @@ class _ChatsViewState extends State<ChatsView> {
     _timelineScrollCtrl.dispose();
     _groupAddPeerCtrl.dispose();
     _groupAddPeerFocus.dispose();
+    _groupRenameCtrl.dispose();
+    _groupAnnouncementCtrl.dispose();
     super.dispose();
   }
 
@@ -490,6 +591,250 @@ class _ChatsViewState extends State<ChatsView> {
       sampleRateHz: 16000,
       durationMs: captured.durationMs,
     );
+  }
+
+  Future<void> _startHoldToTalk() async {
+    if (_holdRecording) return;
+    final ctrl = widget.store.controller;
+    final conv = ctrl.selectedConversation;
+    if (conv == null || !conv.supportsAttachments || ctrl.busy) return;
+    WeChatPlatform.lightImpactHaptic();
+    setState(() {
+      _holdRecording = true;
+      _holdRecordCancelling = false;
+      _holdRecordElapsedMs = 0;
+    });
+    await widget.store.mediaBridge.startInteractiveVoiceRecording();
+    _holdRecordTimer?.cancel();
+    _holdRecordTimer = Timer.periodic(const Duration(milliseconds: 120), (
+      _,
+    ) async {
+      if (!mounted || !_holdRecording) return;
+      final level = await widget.store.mediaBridge.pollVoiceRecordingLevel();
+      if (!mounted || !_holdRecording) return;
+      setState(() {
+        _holdRecordElapsedMs = (_holdRecordElapsedMs + 120).clamp(0, 60000);
+        _holdRecordLevels
+          ..removeAt(0)
+          ..add(level.clamp(0.12, 1.0));
+      });
+    });
+  }
+
+  Future<void> _finishHoldToTalk({required bool cancel}) async {
+    if (!_holdRecording) return;
+    _holdRecordTimer?.cancel();
+    _holdRecordTimer = null;
+    final shouldCancel = cancel || _holdRecordCancelling;
+    setState(() {
+      _holdRecording = false;
+      _holdRecordCancelling = false;
+    });
+    final captured = await widget.store.mediaBridge
+        .stopInteractiveVoiceRecording(cancel: shouldCancel);
+    if (shouldCancel || captured == null || !mounted) return;
+    final ctrl = widget.store.controller;
+    final conv = ctrl.selectedConversation;
+    if (conv == null || ctrl.isAccountLocked) return;
+    final consented = await _ensurePublicBroadcastConsent(conv);
+    if (!consented || !mounted) return;
+    await ctrl.sendVoiceNoteMessage(
+      pcmBase64: captured.pcmBase64,
+      sampleRateHz: 16000,
+      durationMs: captured.durationMs,
+    );
+  }
+
+  void _startVoicePlayback(AttachmentSummary att) {
+    final path = att.localCachePath;
+    if (path == null) return;
+    unawaited(widget.store.mediaBridge.playAudioFile(path));
+    _voicePlaybackTimer?.cancel();
+    final totalMs = (att.durationMs ?? 1800).clamp(400, 60000);
+    final startedAt = DateTime.now();
+    setState(() {
+      _playingAttachmentId = att.attachmentId;
+      _voicePlaybackProgress = 0.05;
+    });
+    _voicePlaybackTimer = Timer.periodic(const Duration(milliseconds: 80), (
+      timer,
+    ) {
+      if (!mounted || _playingAttachmentId != att.attachmentId) {
+        timer.cancel();
+        return;
+      }
+      final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
+      if (elapsed >= totalMs) {
+        timer.cancel();
+        setState(() {
+          _playingAttachmentId = null;
+          _voicePlaybackProgress = 0.0;
+        });
+      } else {
+        setState(() {
+          _voicePlaybackProgress = (elapsed / totalMs).clamp(0.0, 1.0);
+        });
+      }
+    });
+  }
+
+  void _stopVoicePlayback() {
+    _voicePlaybackTimer?.cancel();
+    _voicePlaybackTimer = null;
+    unawaited(widget.store.mediaBridge.stopAudioPlayback());
+    if (_playingAttachmentId != null && mounted) {
+      setState(() {
+        _playingAttachmentId = null;
+        _voicePlaybackProgress = 0.0;
+      });
+    }
+  }
+
+  Future<void> _openImageLightbox(AttachmentSummary att) async {
+    final path = att.localCachePath;
+    if (path == null) return;
+    await showDialog<void>(
+      context: context,
+      barrierColor: const Color(0xE8000000),
+      builder: (ctx) => Dialog.fullscreen(
+        backgroundColor: Colors.black,
+        child: Stack(
+          key: const Key('image-lightbox-dialog'),
+          children: [
+            Center(
+              child: InteractiveViewer(
+                minScale: 0.8,
+                maxScale: 4.5,
+                child: Image.file(
+                  File(path),
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, _, _) => const Icon(
+                    Icons.broken_image_outlined,
+                    size: 48,
+                    color: Colors.white54,
+                  ),
+                ),
+              ),
+            ),
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            att.fileName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            WeChatFormatters.formatBytes(att.bytes),
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('image-lightbox-close-btn'),
+                      tooltip: '关闭',
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: Colors.white,
+                        size: 26,
+                      ),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openBatchForwardDialog() async {
+    if (_selectedMessageIds.isEmpty) return;
+    final ctrl = widget.store.controller;
+    final candidates = ctrl.allConversations
+        .where((c) => !c.archived)
+        .toList(growable: false);
+    if (candidates.isEmpty) return;
+    var targetId = candidates.first.conversationId;
+    var confirmed = false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => WeChatDialog(
+          title: '批量转发 (${_selectedMessageIds.length} 条)',
+          icon: Icons.forward_to_inbox_rounded,
+          iconColor: WeChatColors.blueAccent,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              WeChatSelectField<String>(
+                label: '目标会话',
+                value: targetId,
+                options: [
+                  for (final c in candidates)
+                    WeChatSelectOption(
+                      value: c.conversationId,
+                      label: c.displayTitle,
+                      subtitle: WeChatFormatters.conversationTypeLabel(c),
+                    ),
+                ],
+                onChanged: (v) => setModalState(() {
+                  targetId = v;
+                  confirmed = false;
+                }),
+              ),
+              const SizedBox(height: 10),
+              WeChatCheckRow(
+                title: '确认转发所选消息',
+                value: confirmed,
+                highlightedCard: true,
+                onChanged: (v) => setModalState(() => confirmed = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: confirmed ? () => Navigator.pop(ctx, true) : null,
+              child: const Text('转发'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true && confirmed && mounted) {
+      final ids = _selectedMessageIds.toList(growable: false);
+      setState(() {
+        _multiSelectMode = false;
+        _selectedMessageIds.clear();
+      });
+      await ctrl.batchForwardMessages(ids, targetId, audienceConfirmed: true);
+    }
   }
 
   Future<bool> _ensurePublicBroadcastConsent(ConversationSummary conv) async {
@@ -1009,6 +1354,69 @@ class _ChatsViewState extends State<ChatsView> {
           ],
         ),
         const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('group-rename-input'),
+                controller: _groupRenameCtrl,
+                decoration: InputDecoration(
+                  labelText: '群聊名称',
+                  hintText: latestConv.displayTitle,
+                  isDense: true,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              key: const Key('group-rename-btn'),
+              onPressed: ctrl.busy
+                  ? null
+                  : () async {
+                      final next = _groupRenameCtrl.text.trim();
+                      if (next.isEmpty) return;
+                      _groupRenameCtrl.clear();
+                      await ctrl.renameConversation(conv.conversationId, next);
+                    },
+              child: const Text('改名'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('group-announcement-input'),
+                controller: _groupAnnouncementCtrl,
+                decoration: InputDecoration(
+                  labelText: '群公告',
+                  hintText:
+                      ctrl.groupAnnouncementFor(conv.conversationId) ??
+                      '设置置顶群公告…',
+                  isDense: true,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              key: const Key('group-announcement-save-btn'),
+              onPressed: ctrl.busy
+                  ? null
+                  : () async {
+                      final notice = _groupAnnouncementCtrl.text.trim();
+                      await ctrl.saveGroupAnnouncement(
+                        conv.conversationId,
+                        notice,
+                      );
+                      _groupAnnouncementCtrl.clear();
+                      if (mounted) setState(() {});
+                    },
+              child: const Text('发布'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
         WeChatSwitchRow(
           value: latestConv.pinned,
           title: '置顶聊天',
@@ -1281,6 +1689,9 @@ class _ChatsViewState extends State<ChatsView> {
       }
     }
     WeChatPlatform.lightImpactHaptic();
+    if (targetConvId != null) {
+      unawaited(ctrl.saveDraft(targetConvId, ''));
+    }
     _composerCtrl.clear();
     await ctrl.sendComposerText(text);
     if (!mounted) return;
@@ -1304,8 +1715,15 @@ class _ChatsViewState extends State<ChatsView> {
             _searchFocus.requestFocus(),
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () =>
             _searchFocus.requestFocus(),
+        const SingleActivator(LogicalKeyboardKey.keyV, control: true): () =>
+            unawaited(_tryPasteClipboardImage()),
         const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_showEmojiPanel || _showPlusPanel || _showGroupDrawer) {
+          if (_multiSelectMode) {
+            setState(() {
+              _multiSelectMode = false;
+              _selectedMessageIds.clear();
+            });
+          } else if (_showEmojiPanel || _showPlusPanel || _showGroupDrawer) {
             setState(() {
               _showEmojiPanel = false;
               _showPlusPanel = false;
@@ -1758,12 +2176,61 @@ class _ChatsViewState extends State<ChatsView> {
                                               const SizedBox(height: 4),
                                               Row(
                                                 children: [
+                                                  if (!selected &&
+                                                      ctrl
+                                                          .draftFor(
+                                                            c.conversationId,
+                                                          )
+                                                          .trim()
+                                                          .isNotEmpty)
+                                                    Text(
+                                                      widget
+                                                          .store
+                                                          .strings
+                                                          .draftPrefix,
+                                                      style: const TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: WeChatColors
+                                                            .unreadRed,
+                                                      ),
+                                                    )
+                                                  else if (ctrl
+                                                      .hasUnreadMention(
+                                                        c.conversationId,
+                                                      ))
+                                                    Text(
+                                                      widget
+                                                          .store
+                                                          .strings
+                                                          .mentionBadge,
+                                                      style: const TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: WeChatColors
+                                                            .unreadRed,
+                                                      ),
+                                                    ),
                                                   Expanded(
                                                     child: Text(
-                                                      WeChatFormatters.conversationSubtitle(
-                                                        c,
-                                                        timeline,
-                                                      ),
+                                                      (!selected &&
+                                                              ctrl
+                                                                  .draftFor(
+                                                                    c.conversationId,
+                                                                  )
+                                                                  .trim()
+                                                                  .isNotEmpty)
+                                                          ? ctrl
+                                                                .draftFor(
+                                                                  c.conversationId,
+                                                                )
+                                                                .trim()
+                                                          : WeChatFormatters.conversationSubtitle(
+                                                              c,
+                                                              timeline,
+                                                            ),
                                                       maxLines: 1,
                                                       overflow:
                                                           TextOverflow.ellipsis,
@@ -1865,13 +2332,21 @@ class _ChatsViewState extends State<ChatsView> {
     required bool showBack,
   }) {
     final ctrl = widget.store.controller;
-    final messages = ctrl.timelineFor(conv.conversationId);
+    final dualBinding = ctrl.bindingForConversation(conv);
+    final messages = (_showUnifiedTimeline && dualBinding != null)
+        ? ctrl.unifiedTimelineFor(conv.conversationId)
+        : ctrl.timelineFor(conv.conversationId);
     final myId = ctrl.activeAccount?.primaryExternalId ?? '';
     final myName = ctrl.activeAccount?.title ?? '我';
     final activeCall = ctrl.activeCall;
-    final memberCount = conv.isMarmotGroup
-        ? ctrl.membersFor(conv.conversationId).length
-        : 0;
+    final groupMembers = conv.kind == 'group'
+        ? ctrl.membersFor(conv.conversationId)
+        : const <ParticipantSummary>[];
+    final memberCount = conv.isMarmotGroup ? groupMembers.length : 0;
+    final groupAnnouncement = ctrl.groupAnnouncementFor(conv.conversationId);
+    final showAnnouncementBanner =
+        groupAnnouncement != null &&
+        _dismissedAnnouncementForConv != conv.conversationId;
 
     final ttlOptions = const <(int?, String)>[
       (null, '定时销毁：关闭'),
@@ -1984,6 +2459,78 @@ class _ChatsViewState extends State<ChatsView> {
                     ],
                   ),
                 ),
+                if (dualBinding != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: WeChatPopupMenu<String>(
+                      key: const Key('dual-plane-switch-btn'),
+                      tooltip: '有网 / 无网互通切换',
+                      minWidth: 186,
+                      onSelected: (action) {
+                        if (action == 'toggle_merge') {
+                          setState(
+                            () => _showUnifiedTimeline = !_showUnifiedTimeline,
+                          );
+                        } else if (action == 'switch_plane') {
+                          unawaited(
+                            ctrl.switchOrCreateLinkedPlaneConversation(conv),
+                          );
+                        }
+                      },
+                      itemsBuilder: (_) => [
+                        WeChatMenuAction(
+                          value: 'toggle_merge',
+                          label: _showUnifiedTimeline
+                              ? '关闭合并时间线'
+                              : '合并查看有网/无网记录',
+                          icon: Icons.merge_type_rounded,
+                          selected: _showUnifiedTimeline,
+                        ),
+                        WeChatMenuAction(
+                          value: 'switch_plane',
+                          label: conv.plane == 'nostr'
+                              ? '切换至无网近场直连发送'
+                              : '切换至互联网 NIP-17 发送',
+                          icon: conv.plane == 'nostr'
+                              ? Icons.wifi_tethering_rounded
+                              : Icons.public_rounded,
+                        ),
+                      ],
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: pal.chipSelectedBg,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: const Color(0x4407C160),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 13.5,
+                              color: WeChatColors.brandGreen,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              conv.plane == 'nostr' ? '互通' : '无网',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: pal.chipSelectedText,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 if (conv.supportsCalls) ...[
                   IconButton(
                     key: const Key('start-audio-call-btn'),
@@ -2132,6 +2679,51 @@ class _ChatsViewState extends State<ChatsView> {
               ],
             ),
           ),
+          if (showAnnouncementBanner)
+            Container(
+              key: const Key('group-announcement-banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: pal.chipSelectedBg,
+                border: Border(
+                  bottom: BorderSide(color: pal.divider, width: 0.6),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.campaign_rounded,
+                    size: 16,
+                    color: WeChatColors.brandGreen,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '群公告：$groupAnnouncement',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: pal.chipSelectedText,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: pal.textSecondary,
+                    ),
+                    onPressed: () => setState(
+                      () => _dismissedAnnouncementForConv = conv.conversationId,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           if (activeCall != null) _buildActiveCallBar(context, activeCall),
           Expanded(
             child: messages.isEmpty
@@ -2294,6 +2886,181 @@ class _ChatsViewState extends State<ChatsView> {
                     },
                   ),
           ),
+          if (_holdRecording)
+            Container(
+              key: const Key('hold-to-talk-overlay'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+              decoration: BoxDecoration(
+                color: _holdRecordCancelling
+                    ? WeChatColors.unreadRed.withValues(alpha: 0.92)
+                    : const Color(0xEE13221C),
+                border: Border(top: BorderSide(color: pal.divider, width: 0.6)),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    _holdRecordCancelling
+                        ? Icons.delete_sweep_rounded
+                        : Icons.mic_rounded,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    height: 22,
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        for (final lv in _holdRecordLevels)
+                          Container(
+                            width: 3.5,
+                            height: (5 + lv * 17).clamp(5.0, 22.0),
+                            margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                            decoration: BoxDecoration(
+                              color: _holdRecordCancelling
+                                  ? Colors.white70
+                                  : WeChatColors.brandGreenBright,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Text(
+                    '${(_holdRecordElapsedMs / 1000).toStringAsFixed(1)}s · ${_holdRecordCancelling ? widget.store.strings.releaseToCancel : widget.store.strings.holdToTalkHint}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (conv.kind == 'group' &&
+              _composerCtrl.text.endsWith('@') &&
+              groupMembers.isNotEmpty)
+            Container(
+              key: const Key('group-mention-picker'),
+              width: double.infinity,
+              color: pal.chromeBg,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    WeChatChoicePill(
+                      label: '@所有人',
+                      selected: false,
+                      onTap: () {
+                        _composerCtrl.text = '${_composerCtrl.text}所有人 ';
+                        _composerCtrl.selection = TextSelection.collapsed(
+                          offset: _composerCtrl.text.length,
+                        );
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    for (final m in groupMembers.where(
+                      (gm) =>
+                          !(ctrl.activeAccount?.ownsExternalId(gm.externalId) ??
+                              false),
+                    )) ...[
+                      Builder(
+                        builder: (_) {
+                          final mName = WeChatFormatters.peerDisplayName(
+                            m.externalId,
+                            ctrl.peers,
+                            myExternalId: myId,
+                            myAccount: ctrl.activeAccount,
+                          );
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: WeChatChoicePill(
+                              label: '@$mName',
+                              selected: false,
+                              onTap: () {
+                                _composerCtrl.text =
+                                    '${_composerCtrl.text}$mName ';
+                                _composerCtrl.selection =
+                                    TextSelection.collapsed(
+                                      offset: _composerCtrl.text.length,
+                                    );
+                              },
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          if (_multiSelectMode)
+            Container(
+              key: const Key('multi-select-toolbar'),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: pal.surface,
+                border: Border(top: BorderSide(color: pal.divider, width: 0.8)),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Row(
+                  children: [
+                    Text(
+                      '已选 ${_selectedMessageIds.length} 条',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: pal.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    OutlinedButton.icon(
+                      key: const Key('batch-forward-btn'),
+                      onPressed: _selectedMessageIds.isEmpty || ctrl.busy
+                          ? null
+                          : _openBatchForwardDialog,
+                      icon: const Icon(Icons.forward_to_inbox_rounded, size: 16),
+                      label: const Text('转发'),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      key: const Key('batch-redact-btn'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: WeChatColors.unreadRed,
+                      ),
+                      onPressed: _selectedMessageIds.isEmpty || ctrl.busy
+                          ? null
+                          : () async {
+                              final ids = _selectedMessageIds.toList(
+                                growable: false,
+                              );
+                              setState(() {
+                                _multiSelectMode = false;
+                                _selectedMessageIds.clear();
+                              });
+                              await ctrl.batchRedactMessages(ids);
+                            },
+                      icon: const Icon(Icons.undo_rounded, size: 16),
+                      label: const Text('撤回'),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton(
+                      key: const Key('exit-multi-select-btn'),
+                      onPressed: () => setState(() {
+                        _multiSelectMode = false;
+                        _selectedMessageIds.clear();
+                      }),
+                      child: const Text('取消'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           if (ctrl.replyingTo != null || ctrl.editingMessage != null)
             Container(
               color: pal.surfaceSubtle,
@@ -2373,18 +3140,47 @@ class _ChatsViewState extends State<ChatsView> {
                               return Row(
                                 children: [
                                   if (conv.supportsAttachments)
-                                    IconButton(
-                                      key: const Key('record-voice-note-btn'),
-                                      visualDensity: VisualDensity.compact,
-                                      tooltip: '发送语音消息',
-                                      icon: Icon(
-                                        Icons.keyboard_voice_outlined,
-                                        size: 24,
-                                        color: pal.textPrimary,
-                                      ),
-                                      onPressed: ctrl.busy
+                                    GestureDetector(
+                                      onLongPressStart: ctrl.busy
                                           ? null
-                                          : _recordAndSendVoiceNote,
+                                          : (_) => unawaited(_startHoldToTalk()),
+                                      onLongPressMoveUpdate: (details) {
+                                        if (!_holdRecording) return;
+                                        final cancelling =
+                                            details.offsetFromOrigin.dy < -55;
+                                        if (cancelling !=
+                                            _holdRecordCancelling) {
+                                          setState(
+                                            () => _holdRecordCancelling =
+                                                cancelling,
+                                          );
+                                        }
+                                      },
+                                      onLongPressEnd: (_) => unawaited(
+                                        _finishHoldToTalk(
+                                          cancel: _holdRecordCancelling,
+                                        ),
+                                      ),
+                                      onLongPressCancel: () => unawaited(
+                                        _finishHoldToTalk(cancel: true),
+                                      ),
+                                      child: IconButton(
+                                        key: const Key('record-voice-note-btn'),
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: '点击发送语音 · 长按自由录音（上滑取消）',
+                                        icon: Icon(
+                                          _holdRecording
+                                              ? Icons.mic_rounded
+                                              : Icons.keyboard_voice_outlined,
+                                          size: 24,
+                                          color: _holdRecording
+                                              ? WeChatColors.brandGreen
+                                              : pal.textPrimary,
+                                        ),
+                                        onPressed: ctrl.busy
+                                            ? null
+                                            : _recordAndSendVoiceNote,
+                                      ),
                                     ),
                                   Expanded(
                                     child: Focus(
@@ -2981,6 +3777,147 @@ class _ChatsViewState extends State<ChatsView> {
                 ],
               ),
               const SizedBox(height: 10),
+              if (_callStageExpanded || call.cameraEnabled)
+                Container(
+                  key: const Key('call-video-stage'),
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.34),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: const Color(0x3314D26E),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.enhanced_encryption_rounded,
+                            size: 13.5,
+                            color: Color(0xFF8EF5B8),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'AES-256-GCM SFrame · Epoch #${call.keyEpoch} · 安全码 ${WeChatFormatters.clipRunes(call.keyFingerprint, 12)}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Color(0xFFB7EBD0),
+                                fontSize: 11.5,
+                                fontFeatures: WeChatTypography.tabular,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            call.sfuUrl != null && call.sfuUrl!.isNotEmpty
+                                ? 'LiveKit SFU'
+                                : 'P2P / Mesh',
+                            style: const TextStyle(
+                              color: Colors.white60,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          for (final p in call.participants.take(6))
+                            Builder(
+                              builder: (_) {
+                                final isMe =
+                                    ctrl.activeAccount?.ownsExternalId(p) ??
+                                    false;
+                                final pName = WeChatFormatters.peerDisplayName(
+                                  p,
+                                  ctrl.peers,
+                                  myExternalId:
+                                      ctrl.activeAccount?.primaryExternalId,
+                                  myAccount: ctrl.activeAccount,
+                                );
+                                return Container(
+                                  width: 118,
+                                  height: 82,
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
+                                      colors: (isMe && call.cameraEnabled)
+                                          ? const [
+                                              Color(0xFF1A3A2E),
+                                              Color(0xFF0E211A),
+                                            ]
+                                          : const [
+                                              Color(0xFF1D2733),
+                                              Color(0xFF131921),
+                                            ],
+                                    ),
+                                    borderRadius: BorderRadius.circular(11),
+                                    border: Border.all(
+                                      color: (isMe && call.cameraEnabled)
+                                          ? const Color(0x8814D26E)
+                                          : Colors.white12,
+                                    ),
+                                  ),
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      WeChatAvatar(
+                                        label: pName,
+                                        seed: p,
+                                        imagePath: isMe
+                                            ? widget.store.avatarPath
+                                            : null,
+                                        size: 32,
+                                      ),
+                                      const SizedBox(height: 5),
+                                      Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          if (isMe && call.cameraEnabled)
+                                            const Padding(
+                                              padding: EdgeInsets.only(
+                                                right: 3,
+                                              ),
+                                              child: Icon(
+                                                Icons.videocam_rounded,
+                                                size: 11,
+                                                color: Color(0xFF8EF5B8),
+                                              ),
+                                            ),
+                                          Flexible(
+                                            child: Text(
+                                              pName,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -3001,6 +3938,38 @@ class _ChatsViewState extends State<ChatsView> {
                     label: call.cameraEnabled ? '摄像头已开' : '开启视频',
                     active: call.cameraEnabled,
                     onTap: () => ctrl.toggleCallCamera(call),
+                  ),
+                  _buildCallGlassPill(
+                    key: const Key('call-audio-route-btn'),
+                    icon: switch (_callAudioRoute) {
+                      'bluetooth' => Icons.bluetooth_audio_rounded,
+                      'earpiece' => Icons.hearing_rounded,
+                      _ => Icons.volume_up_rounded,
+                    },
+                    label: switch (_callAudioRoute) {
+                      'bluetooth' => '蓝牙',
+                      'earpiece' => '听筒',
+                      _ => '扬声器',
+                    },
+                    active: _callAudioRoute != 'earpiece',
+                    onTap: () => setState(() {
+                      _callAudioRoute = switch (_callAudioRoute) {
+                        'speaker' => 'earpiece',
+                        'earpiece' => 'bluetooth',
+                        _ => 'speaker',
+                      };
+                    }),
+                  ),
+                  _buildCallGlassPill(
+                    key: const Key('call-toggle-stage-btn'),
+                    icon: _callStageExpanded
+                        ? Icons.unfold_less_rounded
+                        : Icons.aspect_ratio_rounded,
+                    label: _callStageExpanded ? '收起画面' : '展开画面',
+                    active: _callStageExpanded,
+                    onTap: () => setState(
+                      () => _callStageExpanded = !_callStageExpanded,
+                    ),
                   ),
                   _buildCallGlassPill(
                     key: const Key('call-manage-members-chip'),
@@ -3084,6 +4053,7 @@ class _ChatsViewState extends State<ChatsView> {
       seed: outgoing
           ? (ctrl.activeAccount?.accountId ?? myId)
           : msg.senderExternalId,
+      imagePath: outgoing ? widget.store.avatarPath : null,
       size: 38,
     );
 
@@ -3119,10 +4089,17 @@ class _ChatsViewState extends State<ChatsView> {
               switch (action) {
                 case 'reply':
                   ctrl.setReplyingTo(msg);
+                case 'copy':
+                  Clipboard.setData(ClipboardData(text: msg.displayText));
                 case 'react_fire':
                   ctrl.toggleReaction(msg.messageId, '🔥');
                 case 'react_like':
                   ctrl.toggleReaction(msg.messageId, '👍');
+                case 'multi_select':
+                  setState(() {
+                    _multiSelectMode = true;
+                    _selectedMessageIds.add(msg.messageId);
+                  });
                 case 'edit':
                   ctrl.setEditingMessage(msg);
                   final body = msg.decryptedBody ?? '';
@@ -3140,6 +4117,12 @@ class _ChatsViewState extends State<ChatsView> {
                 label: '引用',
                 icon: Icons.reply_rounded,
               ),
+              if (msg.displayText.isNotEmpty)
+                const WeChatMenuAction(
+                  value: 'copy',
+                  label: '复制文本',
+                  icon: Icons.copy_rounded,
+                ),
               const WeChatMenuAction(
                 value: 'react_like',
                 label: '赞 👍',
@@ -3155,6 +4138,12 @@ class _ChatsViewState extends State<ChatsView> {
                 value: 'share',
                 label: '转发给朋友…',
                 icon: Icons.forward_to_inbox_outlined,
+              ),
+              WeChatMenuAction(
+                key: Key('msg-multiselect-${msg.messageId}'),
+                value: 'multi_select',
+                label: '多选',
+                icon: Icons.checklist_rounded,
               ),
               if (outgoing) ...const [
                 WeChatMenuAction(
@@ -3378,17 +4367,99 @@ class _ChatsViewState extends State<ChatsView> {
       ),
     );
 
-    return Padding(
+    final rowContent = Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Row(
         mainAxisAlignment: outgoing
             ? MainAxisAlignment.end
             : MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.start,
-        children: outgoing
-            ? [Flexible(child: bubble), const SizedBox(width: 10), avatar]
-            : [avatar, const SizedBox(width: 10), Flexible(child: bubble)],
+        children: [
+          if (_multiSelectMode && !msg.isRedacted)
+            Padding(
+              padding: const EdgeInsets.only(right: 10, top: 8),
+              child: WeChatCheckbox(
+                key: Key('select-msg-${msg.messageId}'),
+                value: _selectedMessageIds.contains(msg.messageId),
+                onChanged: (checked) => setState(() {
+                  if (checked) {
+                    _selectedMessageIds.add(msg.messageId);
+                  } else {
+                    _selectedMessageIds.remove(msg.messageId);
+                  }
+                }),
+              ),
+            ),
+          if (outgoing) ...[
+            Flexible(child: bubble),
+            const SizedBox(width: 10),
+            avatar,
+          ] else ...[
+            avatar,
+            const SizedBox(width: 10),
+            Flexible(child: bubble),
+          ],
+        ],
       ),
+    );
+
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragEnd: msg.isRedacted
+          ? null
+          : (details) {
+              final vel = details.primaryVelocity ?? 0;
+              if (vel.abs() > 260) {
+                WeChatPlatform.selectionHaptic();
+                ctrl.setReplyingTo(msg);
+                _composerFocus.requestFocus();
+              }
+            },
+      onSecondaryTapUp: msg.isRedacted
+          ? null
+          : (details) async {
+              final pos = details.globalPosition;
+              final action = await showMenu<String>(
+                context: context,
+                position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy),
+                items: [
+                  const PopupMenuItem(value: 'reply', child: Text('引用')),
+                  if (msg.displayText.isNotEmpty)
+                    const PopupMenuItem(value: 'copy', child: Text('复制文本')),
+                  const PopupMenuItem(value: 'react_like', child: Text('赞 👍')),
+                  const PopupMenuItem(value: 'share', child: Text('转发给朋友…')),
+                  const PopupMenuItem(value: 'multi_select', child: Text('多选')),
+                  if (outgoing) ...const [
+                    PopupMenuItem(value: 'edit', child: Text('重新编辑')),
+                    PopupMenuItem(value: 'redact', child: Text('撤回')),
+                  ],
+                ],
+              );
+              if (!mounted || action == null) return;
+              switch (action) {
+                case 'reply':
+                  ctrl.setReplyingTo(msg);
+                case 'copy':
+                  Clipboard.setData(ClipboardData(text: msg.displayText));
+                case 'react_like':
+                  ctrl.toggleReaction(msg.messageId, '👍');
+                case 'share':
+                  unawaited(_openShareCrossPlaneDialog(msg));
+                case 'multi_select':
+                  setState(() {
+                    _multiSelectMode = true;
+                    _selectedMessageIds.add(msg.messageId);
+                  });
+                case 'edit':
+                  ctrl.setEditingMessage(msg);
+                  final body = msg.decryptedBody ?? '';
+                  _composerEditingMessageBody = body;
+                  _composerCtrl.text = body;
+                case 'redact':
+                  ctrl.redactMessage(msg.messageId);
+              }
+            },
+      child: rowContent,
     );
   }
 
@@ -3477,16 +4548,19 @@ class _ChatsViewState extends State<ChatsView> {
           if (att.isImage && hasLocalFile)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 200),
-                  child: Image.file(
-                    File(att.localCachePath!),
-                    key: Key('inline-image-${att.attachmentId}'),
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) =>
-                        const Icon(Icons.broken_image_outlined),
+              child: GestureDetector(
+                onTap: () => unawaited(_openImageLightbox(att)),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 200),
+                    child: Image.file(
+                      File(att.localCachePath!),
+                      key: Key('inline-image-${att.attachmentId}'),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) =>
+                          const Icon(Icons.broken_image_outlined),
+                    ),
                   ),
                 ),
               ),
@@ -3621,6 +4695,7 @@ class _ChatsViewState extends State<ChatsView> {
     final voiceFg = outgoing ? pal.outgoingText : pal.textPrimary;
 
     if (att.isAudio) {
+      final isPlaying = _playingAttachmentId == att.attachmentId;
       final durSec = (att.durationMs ?? 1800) / 1000.0;
       final waveWidth = (64.0 + durSec * 14.0).clamp(76.0, 180.0);
       return Row(
@@ -3641,16 +4716,22 @@ class _ChatsViewState extends State<ChatsView> {
             child: IconButton(
               key: Key('play-voice-${att.attachmentId}'),
               padding: EdgeInsets.zero,
-              tooltip: hasLocalFile ? '播放语音' : '下载并播放语音',
+              tooltip: isPlaying
+                  ? '停止播放'
+                  : (hasLocalFile ? '播放语音' : '下载并播放语音'),
               icon: Icon(
-                hasLocalFile ? Icons.play_arrow_rounded : Icons.download_rounded,
+                isPlaying
+                    ? Icons.pause_rounded
+                    : (hasLocalFile
+                          ? Icons.play_arrow_rounded
+                          : Icons.download_rounded),
                 size: 19,
                 color: outgoing ? voiceFg : WeChatColors.brandGreen,
               ),
-              onPressed: hasLocalFile
-                  ? () => widget.store.mediaBridge.playAudioFile(
-                      att.localCachePath!,
-                    )
+              onPressed: isPlaying
+                  ? _stopVoicePlayback
+                  : hasLocalFile
+                  ? () => _startVoicePlayback(att)
                   : () => ctrl.downloadAttachment(att.attachmentId),
             ),
           ),
@@ -3663,7 +4744,7 @@ class _ChatsViewState extends State<ChatsView> {
                 padding: EdgeInsets.zero,
                 tooltip: '停止播放',
                 icon: Icon(Icons.stop_rounded, size: 16, color: voiceFg),
-                onPressed: widget.store.mediaBridge.stopAudioPlayback,
+                onPressed: _stopVoicePlayback,
               ),
             ),
           const SizedBox(width: 6),
@@ -3676,13 +4757,20 @@ class _ChatsViewState extends State<ChatsView> {
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    for (final amp in bars)
+                    for (var i = 0; i < bars.length; i++)
                       Expanded(
                         child: Container(
                           margin: const EdgeInsets.symmetric(horizontal: 1),
-                          height: 4 + (amp.clamp(5, 100) * 0.14),
+                          height: 4 + (bars[i].clamp(5, 100) * 0.14),
                           decoration: BoxDecoration(
-                            color: voiceFg.withValues(alpha: 0.65),
+                            color:
+                                isPlaying &&
+                                    ((i + 1) / bars.length) <=
+                                        _voicePlaybackProgress
+                                ? (outgoing
+                                      ? voiceFg
+                                      : WeChatColors.brandGreen)
+                                : voiceFg.withValues(alpha: 0.45),
                             borderRadius: BorderRadius.circular(2),
                           ),
                         ),
@@ -3742,16 +4830,19 @@ class _ChatsViewState extends State<ChatsView> {
           if (att.isImage && hasLocalFile)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 220),
-                  child: Image.file(
-                    File(att.localCachePath!),
-                    key: Key('inline-image-${att.attachmentId}'),
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) =>
-                        const Icon(Icons.broken_image_outlined),
+              child: GestureDetector(
+                onTap: () => unawaited(_openImageLightbox(att)),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: Image.file(
+                      File(att.localCachePath!),
+                      key: Key('inline-image-${att.attachmentId}'),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) =>
+                          const Icon(Icons.broken_image_outlined),
+                    ),
                   ),
                 ),
               ),

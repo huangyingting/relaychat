@@ -936,6 +936,80 @@ void main() {
     await ctrl.dispose();
     await gw.close();
   });
+
+  test(
+    'v0.3 core features: ProvisioningBundle SSRF guard, conversation rename, group announcement, persistent drafts, and @mention detection',
+    () async {
+      final valid = ProvisioningBundle.tryParse(
+        'relaychat://provision?relays=wss://relay.example.org,wss://nos.lol&service=https://api.example.org&label=TeamNode',
+      );
+      expect(valid, isNotNull);
+      expect(valid!.relays, ['wss://relay.example.org', 'wss://nos.lol']);
+      expect(valid.serviceUrl, 'https://api.example.org');
+      expect(valid.label, 'TeamNode');
+      expect(ProvisioningBundle.tryParse(valid.toUri())?.serviceUrl,
+          'https://api.example.org');
+      // Reject insecure non-loopback ws:// and http://
+      expect(
+        ProvisioningBundle.tryParse(
+          'relaychat://provision?relays=ws://evil.example.org',
+        ),
+        isNull,
+      );
+      expect(
+        ProvisioningBundle.tryParse(
+          'relaychat://provision?service=http://evil.example.org',
+        ),
+        isNull,
+      );
+
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+
+      final applied = await ctrl.applyProvisioningUri(valid.toUri());
+      expect(applied, isTrue);
+      expect(ctrl.endpoints.serviceUrl, 'https://api.example.org');
+
+      final grp = await ctrl.createConversation(
+        plane: 'marmot',
+        cryptoSuite: 'marmot',
+        kind: 'group',
+        title: 'Old Group',
+      );
+      expect(grp, isNotNull);
+      await ctrl.renameConversation(grp!.conversationId, 'Renamed Squad');
+      expect(
+        ctrl.allConversations
+            .firstWhere((c) => c.conversationId == grp.conversationId)
+            .title,
+        'Renamed Squad',
+      );
+
+      await ctrl.saveGroupAnnouncement(grp.conversationId, 'Weekly sync at 10am');
+      expect(ctrl.groupAnnouncementFor(grp.conversationId), 'Weekly sync at 10am');
+
+      await ctrl.saveDraft(grp.conversationId, 'unsent draft text');
+      expect(ctrl.draftFor(grp.conversationId), 'unsent draft text');
+
+      final incomingMention = MessageItem(
+        messageId: 'm-mention',
+        conversationId: grp.conversationId,
+        plane: 'marmot',
+        senderExternalId: 'b' * 64,
+        kind: 'text',
+        createdAtMs: DateTime.now().millisecondsSinceEpoch,
+        contentState: 'available',
+        deliveryState: 'delivered',
+        decryptedBody: 'Hey @Alice check this out!',
+      );
+      expect(incomingMention.mentionsAccount(ctrl.activeAccount), isTrue);
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
 }
 
 class _MarkReadCountingGateway extends InMemoryMultiPlaneGateway {

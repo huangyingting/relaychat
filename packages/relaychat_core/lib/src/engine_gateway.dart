@@ -541,6 +541,13 @@ abstract interface class RelayChatEngineGateway {
     required bool muted,
   });
 
+  Future<ConversationSummary> renameConversation({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String title,
+  });
+
   Future<List<IdentityBindingSummary>> listIdentityBindings({
     required String accountId,
     required int sessionGeneration,

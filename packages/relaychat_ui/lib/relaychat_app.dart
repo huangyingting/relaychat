@@ -15,6 +15,7 @@ import 'src/settings_view.dart';
 import 'src/store.dart';
 import 'src/wechat_theme.dart';
 
+export 'src/l10n.dart';
 export 'src/lock_screen.dart';
 export 'src/qr_code_view.dart';
 export 'src/store.dart';
@@ -328,13 +329,25 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     RelayChatController ctrl,
     AccountSummary acct,
   ) {
+    final s = widget.store.strings;
+    final health = ctrl.relayHealth;
+    final statusDotColor = health.isConnected
+        ? WeChatColors.brandGreenBright
+        : health.status == 'connecting'
+        ? WeChatColors.orangeAccent
+        : WeChatColors.desktopRailIcon;
+    final statusLabel = health.isConnected
+        ? '${s.relayConnected} (${health.connected}/${health.total})'
+        : health.status == 'connecting'
+        ? s.relayConnecting
+        : s.relayOffline;
     final hasQuarantine = ctrl.quarantinedPeers.isNotEmpty;
     final items = <(int, IconData, IconData, String, int, bool)>[
       (
         0,
         Icons.chat_bubble_outline_rounded,
         Icons.chat_bubble_rounded,
-        '消息',
+        s.tabChats,
         ctrl.totalUnreadCount,
         false,
       ),
@@ -342,7 +355,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         1,
         Icons.contacts_outlined,
         Icons.contacts_rounded,
-        '通讯录',
+        s.tabContacts,
         0,
         hasQuarantine,
       ),
@@ -350,11 +363,11 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         2,
         Icons.explore_outlined,
         Icons.explore_rounded,
-        '发现',
+        s.tabDiscover,
         0,
         ctrl.mesh.enabled,
       ),
-      (3, Icons.person_outline_rounded, Icons.person_rounded, '我', 0, false),
+      (3, Icons.person_outline_rounded, Icons.person_rounded, s.tabMe, 0, false),
     ];
 
     return Container(
@@ -379,7 +392,8 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               GestureDetector(
                 onTap: () => setState(() => _tabIndex = 3),
                 child: Tooltip(
-                  message: '${acct.title} · 在线',
+                  key: const Key('desktop-relay-health-tooltip'),
+                  message: '${acct.title} · $statusLabel',
                   child: Container(
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
@@ -395,24 +409,26 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                         WeChatAvatar(
                           label: acct.title,
                           seed: acct.accountId,
+                          imagePath: widget.store.avatarPath,
                           size: 38,
                         ),
                         Positioned(
                           right: -3,
                           bottom: -3,
                           child: Container(
+                            key: const Key('relay-health-dot'),
                             width: 12,
                             height: 12,
                             decoration: BoxDecoration(
-                              color: WeChatColors.brandGreenBright,
+                              color: statusDotColor,
                               shape: BoxShape.circle,
                               border: Border.all(
                                 color: WeChatColors.desktopRailBg,
                                 width: 2,
                               ),
-                              boxShadow: const [
+                              boxShadow: [
                                 BoxShadow(
-                                  color: Color(0x6607C160),
+                                  color: statusDotColor.withValues(alpha: 0.45),
                                   blurRadius: 6,
                                 ),
                               ],
@@ -429,7 +445,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                 Padding(
                   padding: const EdgeInsets.symmetric(
                     vertical: 4,
-                    horizontal: 8,
+                    horizontal: 6,
                   ),
                   child: InkWell(
                     key: Key('nav-tab-$idx'),
@@ -437,7 +453,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                     onTap: () => setState(() => _tabIndex = idx),
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 160),
-                      width: 56,
+                      width: 60,
                       height: 52,
                       decoration: BoxDecoration(
                         color: _tabIndex == idx
@@ -527,8 +543,11 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                               const SizedBox(height: 3),
                               Text(
                                 label,
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 10.5,
+                                  fontSize: 10,
                                   fontWeight: _tabIndex == idx
                                       ? FontWeight.w600
                                       : FontWeight.w400,
@@ -592,6 +611,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   }
 
   Widget _buildWeChatBottomBar(BuildContext context, RelayChatController ctrl) {
+    final s = widget.store.strings;
     final pal = WeChatColors.of(context);
     final hasQuarantine = ctrl.quarantinedPeers.isNotEmpty;
     final items = <(int, IconData, IconData, String, int, bool)>[
@@ -599,7 +619,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         0,
         Icons.chat_bubble_outline_rounded,
         Icons.chat_bubble_rounded,
-        '消息',
+        s.tabChats,
         ctrl.totalUnreadCount,
         false,
       ),
@@ -607,7 +627,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         1,
         Icons.contacts_outlined,
         Icons.contacts_rounded,
-        '通讯录',
+        s.tabContacts,
         0,
         hasQuarantine,
       ),
@@ -615,11 +635,11 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         2,
         Icons.explore_outlined,
         Icons.explore_rounded,
-        '发现',
+        s.tabDiscover,
         0,
         ctrl.mesh.enabled,
       ),
-      (3, Icons.person_outline_rounded, Icons.person_rounded, '我', 0, false),
+      (3, Icons.person_outline_rounded, Icons.person_rounded, s.tabMe, 0, false),
     ];
 
     return Material(
@@ -798,14 +818,15 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
             final inMobileChatRoom =
                 !useRail && _tabIndex == 0 && ctrl.selectedConversation != null;
 
+            final s = widget.store.strings;
             final mobileTitle = switch (_tabIndex) {
               0 =>
                 ctrl.totalUnreadCount > 0
-                    ? '微联 (${ctrl.totalUnreadCount})'
-                    : '微联',
-              1 => '通讯录',
-              2 => '发现',
-              _ => '我',
+                    ? '${s.appTitle} (${ctrl.totalUnreadCount})'
+                    : s.appTitle,
+              1 => s.tabContacts,
+              2 => s.tabDiscover,
+              _ => s.tabMe,
             };
 
             final callerName = incomingCall == null

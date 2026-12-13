@@ -1,6 +1,7 @@
 #include "my_application.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -32,25 +33,217 @@ static bool has_dotdot_segment(const gchar* s) {
          g_strcmp0(s, "..") == 0;
 }
 
+static bool is_valid_account_key(const gchar* s) {
+  if (s == nullptr) return false;
+  size_t len = strlen(s);
+  if (len == 0 || len > 128) return false;
+  return has_no_control_chars(s);
+}
+
+static gchar* find_bundled_icon_path() {
+  g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
+  if (exe_path == nullptr) return nullptr;
+  g_autofree gchar* exe_dir = g_path_get_dirname(exe_path);
+  gchar* icon_path =
+      g_build_filename(exe_dir, "data", "relaychat_icon.png", nullptr);
+  if (g_file_test(icon_path, G_FILE_TEST_IS_REGULAR)) {
+    return icon_path;
+  }
+  g_free(icon_path);
+  return nullptr;
+}
+
+// Stores/retrieves/clears vault PIN via Linux Secret Service (`secret-tool`
+// backed by GNOME Keyring / KWallet) with zero plaintext fallback on disk.
+static gboolean keyring_store_pin(const gchar* account_id, const gchar* pin) {
+  g_autofree gchar* tool = g_find_program_in_path("secret-tool");
+  if (tool == nullptr) return FALSE;
+  const gchar* argv[] = {
+      tool,       "store",    "--label=RelayChat Vault PIN",
+      "service",  "io.relaychat.app",
+      "account",  account_id,
+      nullptr,
+  };
+  g_autoptr(GSubprocess) proc = g_subprocess_newv(
+      argv,
+      static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                    G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                    G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+      nullptr);
+  if (proc == nullptr) return FALSE;
+  if (!g_subprocess_communicate_utf8(proc, pin, nullptr, nullptr, nullptr,
+                                     nullptr)) {
+    return FALSE;
+  }
+  return g_subprocess_get_successful(proc);
+}
+
+static gchar* keyring_lookup_pin(const gchar* account_id) {
+  g_autofree gchar* tool = g_find_program_in_path("secret-tool");
+  if (tool == nullptr) return nullptr;
+  const gchar* argv[] = {
+      tool,      "lookup",
+      "service", "io.relaychat.app",
+      "account", account_id,
+      nullptr,
+  };
+  g_autoptr(GSubprocess) proc = g_subprocess_newv(
+      argv,
+      static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                    G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+      nullptr);
+  if (proc == nullptr) return nullptr;
+  gchar* stdout_buf = nullptr;
+  if (!g_subprocess_communicate_utf8(proc, nullptr, nullptr, &stdout_buf,
+                                     nullptr, nullptr)) {
+    g_free(stdout_buf);
+    return nullptr;
+  }
+  if (!g_subprocess_get_successful(proc) || stdout_buf == nullptr) {
+    g_free(stdout_buf);
+    return nullptr;
+  }
+  g_strchomp(stdout_buf);
+  if (strlen(stdout_buf) == 0) {
+    g_free(stdout_buf);
+    return nullptr;
+  }
+  return stdout_buf;
+}
+
+static gboolean keyring_clear_pin(const gchar* account_id) {
+  g_autofree gchar* tool = g_find_program_in_path("secret-tool");
+  if (tool == nullptr) return TRUE;
+  const gchar* argv[] = {
+      tool,      "clear",
+      "service", "io.relaychat.app",
+      "account", account_id,
+      nullptr,
+  };
+  g_autoptr(GSubprocess) proc = g_subprocess_newv(
+      argv,
+      static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                    G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+      nullptr);
+  if (proc == nullptr) return FALSE;
+  return g_subprocess_wait_check(proc, nullptr, nullptr);
+}
+
+// Dispatches a native desktop notification via `org.freedesktop.Notifications`
+// over GIO GDBus (works on GNOME, KDE, XFCE, Sway without extra link deps).
+static void send_dbus_notification(const gchar* title, const gchar* body) {
+  g_autoptr(GDBusConnection) bus =
+      g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+  if (bus == nullptr) return;
+  g_autofree gchar* icon = find_bundled_icon_path();
+  const gchar* icon_arg = icon != nullptr ? icon : "mail-unread";
+  GVariantBuilder actions_b;
+  g_variant_builder_init(&actions_b, G_VARIANT_TYPE("as"));
+  GVariantBuilder hints_b;
+  g_variant_builder_init(&hints_b, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&hints_b, "{sv}", "desktop-entry",
+                        g_variant_new_string(APPLICATION_ID));
+  GVariant* params = g_variant_new(
+      "(susssasa{sv}i)", "微联 RelayChat", static_cast<guint32>(0), icon_arg,
+      title, body, &actions_b, &hints_b, static_cast<gint32>(5000));
+  g_dbus_connection_call(bus, "org.freedesktop.Notifications",
+                         "/org/freedesktop/Notifications",
+                         "org.freedesktop.Notifications", "Notify", params,
+                         nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr,
+                         nullptr, nullptr);
+}
+
 static void security_biometrics_method_call_cb(FlMethodChannel* channel,
                                                FlMethodCall* method_call,
                                                gpointer user_data) {
   const gchar* method = fl_method_call_get_name(method_call);
+  FlValue* args = fl_method_call_get_args(method_call);
   g_autoptr(FlMethodResponse) response = nullptr;
-  if (g_strcmp0(method, "setScreenPrivacy") == 0 ||
-      g_strcmp0(method, "clearPin") == 0) {
+  if (g_strcmp0(method, "setScreenPrivacy") == 0) {
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "savePin") == 0) {
-    g_autoptr(FlValue) val = fl_value_new_bool(FALSE);
+    gboolean ok = FALSE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* acct_v = fl_value_lookup_string(args, "account_id");
+      FlValue* pin_v = fl_value_lookup_string(args, "pin");
+      if (acct_v != nullptr && pin_v != nullptr &&
+          fl_value_get_type(acct_v) == FL_VALUE_TYPE_STRING &&
+          fl_value_get_type(pin_v) == FL_VALUE_TYPE_STRING) {
+        const gchar* acct = fl_value_get_string(acct_v);
+        const gchar* pin = fl_value_get_string(pin_v);
+        if (is_valid_account_key(acct) && pin != nullptr && strlen(pin) > 0 &&
+            strlen(pin) <= 256) {
+          ok = keyring_store_pin(acct, pin);
+        }
+      }
+    }
+    g_autoptr(FlValue) val = fl_value_new_bool(ok);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "unlockPin") == 0) {
-    g_autoptr(FlValue) val = fl_value_new_null();
+    g_autofree gchar* pin = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* acct_v = fl_value_lookup_string(args, "account_id");
+      if (acct_v != nullptr &&
+          fl_value_get_type(acct_v) == FL_VALUE_TYPE_STRING) {
+        const gchar* acct = fl_value_get_string(acct_v);
+        if (is_valid_account_key(acct)) {
+          pin = keyring_lookup_pin(acct);
+        }
+      }
+    }
+    g_autoptr(FlValue) val =
+        pin != nullptr ? fl_value_new_string(pin) : fl_value_new_null();
+    if (pin != nullptr) {
+      memset(pin, 0, strlen(pin));
+    }
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "clearPin") == 0) {
+    gboolean ok = TRUE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* acct_v = fl_value_lookup_string(args, "account_id");
+      if (acct_v != nullptr &&
+          fl_value_get_type(acct_v) == FL_VALUE_TYPE_STRING) {
+        const gchar* acct = fl_value_get_string(acct_v);
+        if (is_valid_account_key(acct)) {
+          ok = keyring_clear_pin(acct);
+        }
+      }
+    }
+    g_autoptr(FlValue) val = fl_value_new_bool(ok);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else {
     response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
   }
   fl_method_call_respond(method_call, response, nullptr);
+}
+
+static void on_drag_data_received(GtkWidget* widget, GdkDragContext* context,
+                                  gint x, gint y, GtkSelectionData* data,
+                                  guint info, guint time, gpointer user_data) {
+  FlMethodChannel* media_channel = FL_METHOD_CHANNEL(user_data);
+  gboolean success = FALSE;
+  gchar** uris = gtk_selection_data_get_uris(data);
+  if (uris != nullptr) {
+    for (gchar** p = uris; *p != nullptr; ++p) {
+      g_autofree gchar* filename = g_filename_from_uri(*p, nullptr, nullptr);
+      GStatBuf st{};
+      if (filename != nullptr && strlen(filename) <= kMaxFilePathLen &&
+          has_no_control_chars(filename) && !has_dotdot_segment(filename) &&
+          g_lstat(filename, &st) == 0 && !S_ISLNK(st.st_mode) &&
+          S_ISREG(st.st_mode) && g_access(filename, R_OK) == 0 &&
+          st.st_size > 0 && st.st_size <= kMaxPickedFileBytes) {
+        g_autoptr(FlValue) args = fl_value_new_map();
+        fl_value_set_string_take(args, "path", fl_value_new_string(filename));
+        fl_method_channel_invoke_method(media_channel, "fileDropped", args,
+                                        nullptr, nullptr, nullptr);
+        success = TRUE;
+        break;
+      }
+    }
+    g_strfreev(uris);
+  }
+  gtk_drag_finish(context, success, FALSE, time);
 }
 
 static void media_host_method_call_cb(FlMethodChannel* channel,
@@ -130,6 +323,51 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
       g_object_unref(dialog);
       g_pick_in_progress = FALSE;
     }
+  } else if (g_strcmp0(method, "showMessageNotification") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    const gchar* title = "微联 RelayChat";
+    const gchar* body = "收到新的端到端加密消息";
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* t = fl_value_lookup_string(args, "title");
+      FlValue* b = fl_value_lookup_string(args, "body");
+      if (t != nullptr && fl_value_get_type(t) == FL_VALUE_TYPE_STRING) {
+        const gchar* s = fl_value_get_string(t);
+        if (has_no_control_chars(s) && strlen(s) > 0 && strlen(s) <= 128) {
+          title = s;
+        }
+      }
+      if (b != nullptr && fl_value_get_type(b) == FL_VALUE_TYPE_STRING) {
+        const gchar* s = fl_value_get_string(b);
+        if (has_no_control_chars(s) && strlen(s) > 0 && strlen(s) <= 256) {
+          body = s;
+        }
+      }
+    }
+    send_dbus_notification(title, body);
+    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "setUnreadBadge") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    gint64 count = 0;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* c = fl_value_lookup_string(args, "count");
+      if (c != nullptr && fl_value_get_type(c) == FL_VALUE_TYPE_INT) {
+        count = fl_value_get_int(c);
+      }
+    }
+    g_autofree gchar* win_title =
+        count > 0 ? g_strdup_printf("(%" G_GINT64_FORMAT ") 微联 RelayChat",
+                                    count > 99 ? 99 : count)
+                  : g_strdup("微联 RelayChat");
+    GtkWidget* titlebar = gtk_window_get_titlebar(parent_window);
+    if (titlebar != nullptr && GTK_IS_HEADER_BAR(titlebar)) {
+      gtk_header_bar_set_title(GTK_HEADER_BAR(titlebar), win_title);
+    } else {
+      gtk_window_set_title(parent_window, win_title);
+    }
+    gtk_window_set_urgency_hint(parent_window, count > 0);
+    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "stopAudio") == 0) {
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
@@ -234,6 +472,13 @@ static void my_application_activate(GApplication* application) {
       messenger, "io.relaychat.media/host", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(
       self->media_channel, media_host_method_call_cb, window, nullptr);
+  static GtkTargetEntry drop_targets[] = {
+      {const_cast<gchar*>("text/uri-list"), 0, 0},
+  };
+  gtk_drag_dest_set(GTK_WIDGET(view), GTK_DEST_DEFAULT_ALL, drop_targets, 1,
+                    GDK_ACTION_COPY);
+  g_signal_connect(GTK_WIDGET(view), "drag-data-received",
+                   G_CALLBACK(on_drag_data_received), self->media_channel);
   g_clear_object(&self->biometrics_channel);
   self->biometrics_channel = fl_method_channel_new(
       messenger, "io.relaychat.security/biometrics", FL_METHOD_CODEC(codec));
