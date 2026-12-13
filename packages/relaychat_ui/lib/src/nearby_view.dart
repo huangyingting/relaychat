@@ -46,6 +46,7 @@ class _NearbyViewState extends State<NearbyView> {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
     final acctId = acct?.accountId;
@@ -76,9 +77,9 @@ class _NearbyViewState extends State<NearbyView> {
             margin: const EdgeInsets.fromLTRB(12, 4, 12, 10),
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: const Color(0xFFFFF8E6),
+              color: pal.bannerWarnBg,
               borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: const Color(0xFFFFD591)),
+              border: Border.all(color: pal.bannerWarnBorder),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -147,7 +148,7 @@ class _NearbyViewState extends State<NearbyView> {
           title: '附近无网畅聊',
           subtitle: mesh.enabled
               ? '已开启 · 附近共有 $nearbyTotal 人'
-              : '没网或没信号时，和身边的人直连',
+              : '没网也能和身边人直连',
           showChevron: false,
           trailing: WeChatSwitch(
             key: const Key('mesh-quick-toggle-switch'),
@@ -192,8 +193,10 @@ class _NearbyViewState extends State<NearbyView> {
             margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFFE5F9EE), Color(0xFFF1FCF6)],
+              gradient: LinearGradient(
+                colors: pal.isDark
+                    ? const [Color(0xFF132D20), Color(0xFF15271E)]
+                    : const [Color(0xFFE5F9EE), Color(0xFFF1FCF6)],
               ),
               borderRadius: BorderRadius.circular(16),
               border: Border.all(color: const Color(0x5507C160), width: 0.9),
@@ -226,9 +229,9 @@ class _NearbyViewState extends State<NearbyView> {
                 Expanded(
                   child: Text(
                     '附近无网雷达扫描中 · 附近共有 $nearbyTotal 位微联好友',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 13,
-                      color: WeChatColors.brandGreenDark,
+                      color: pal.chipSelectedText,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -278,17 +281,14 @@ class _NearbyViewState extends State<NearbyView> {
               : Container(
                   padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
                   decoration: BoxDecoration(
-                    gradient: const LinearGradient(
+                    gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
-                      colors: [Color(0xFFF2FBF6), Colors.white],
+                      colors: pal.heroGradient,
                     ),
                     borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: WeChatColors.cardBorder,
-                      width: 0.9,
-                    ),
-                    boxShadow: WeChatColors.cardShadow,
+                    border: Border.all(color: pal.cardBorder, width: 0.9),
+                    boxShadow: pal.cardShadow,
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -310,17 +310,17 @@ class _NearbyViewState extends State<NearbyView> {
                                   acct?.title ?? '我的名片',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 15,
                                     fontWeight: FontWeight.w600,
-                                    color: WeChatColors.textPrimary,
+                                    color: pal.textPrimary,
                                   ),
                                 ),
-                                const Text(
+                                Text(
                                   '面对面安全二维码名片',
                                   style: TextStyle(
                                     fontSize: 11.5,
-                                    color: WeChatColors.textSecondary,
+                                    color: pal.textSecondary,
                                   ),
                                 ),
                               ],
@@ -715,18 +715,15 @@ class _NearbyViewState extends State<NearbyView> {
             constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
         if (wide) {
           return ColoredBox(
-            color: WeChatColors.canvasBg,
+            color: pal.canvasBg,
             child: Row(
               children: [
                 Container(
                   width: WeChatLayout.desktopMasterWidth,
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
+                  decoration: BoxDecoration(
+                    color: pal.surface,
                     border: Border(
-                      right: BorderSide(
-                        color: WeChatColors.divider,
-                        width: 0.8,
-                      ),
+                      right: BorderSide(color: pal.divider, width: 0.8),
                     ),
                   ),
                   child: Column(
@@ -734,23 +731,20 @@ class _NearbyViewState extends State<NearbyView> {
                       Container(
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 16),
-                        decoration: const BoxDecoration(
-                          color: Colors.white,
+                        decoration: BoxDecoration(
+                          color: pal.surface,
                           border: Border(
-                            bottom: BorderSide(
-                              color: WeChatColors.divider,
-                              width: 0.8,
-                            ),
+                            bottom: BorderSide(color: pal.divider, width: 0.8),
                           ),
                         ),
                         child: Row(
                           children: [
-                            const Text(
+                            Text(
                               '发现',
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w700,
-                                color: WeChatColors.textPrimary,
+                                color: pal.textPrimary,
                               ),
                             ),
                             const Spacer(),
@@ -761,8 +755,8 @@ class _NearbyViewState extends State<NearbyView> {
                               ),
                               decoration: BoxDecoration(
                                 color: mesh.enabled
-                                    ? const Color(0xFFE7F9EF)
-                                    : const Color(0xFFF2F4F7),
+                                    ? pal.chipSelectedBg
+                                    : pal.surfaceSubtle,
                                 borderRadius: BorderRadius.circular(12),
                               ),
                               child: Row(
@@ -774,7 +768,7 @@ class _NearbyViewState extends State<NearbyView> {
                                     decoration: BoxDecoration(
                                       color: mesh.enabled
                                           ? WeChatColors.brandGreen
-                                          : WeChatColors.textHint,
+                                          : pal.textHint,
                                       shape: BoxShape.circle,
                                     ),
                                   ),
@@ -785,8 +779,8 @@ class _NearbyViewState extends State<NearbyView> {
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w500,
                                       color: mesh.enabled
-                                          ? WeChatColors.brandGreenDark
-                                          : WeChatColors.textSecondary,
+                                          ? pal.chipSelectedText
+                                          : pal.textSecondary,
                                     ),
                                   ),
                                 ],
@@ -815,21 +809,20 @@ class _NearbyViewState extends State<NearbyView> {
                       Container(
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
-                        decoration: const BoxDecoration(
-                          color: Colors.white,
+                        decoration: BoxDecoration(
+                          color: pal.surface,
                           border: Border(
-                            bottom: BorderSide(
-                              color: WeChatColors.divider,
-                              width: 0.8,
-                            ),
+                            bottom: BorderSide(color: pal.divider, width: 0.8),
                           ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Color(0x060F172A),
-                              blurRadius: 8,
-                              offset: Offset(0, 2),
-                            ),
-                          ],
+                          boxShadow: pal.isDark
+                              ? null
+                              : const [
+                                  BoxShadow(
+                                    color: Color(0x060F172A),
+                                    blurRadius: 8,
+                                    offset: Offset(0, 2),
+                                  ),
+                                ],
                         ),
                         child: Row(
                           children: [
@@ -839,10 +832,10 @@ class _NearbyViewState extends State<NearbyView> {
                                   : showQrDetail
                                   ? '面对面二维码名片 · 身边的人'
                                   : '身边的人与无网直连',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w600,
-                                color: WeChatColors.textPrimary,
+                                color: pal.textPrimary,
                               ),
                             ),
                           ],
@@ -897,7 +890,7 @@ class _NearbyViewState extends State<NearbyView> {
                                           ),
                                         ),
                                         const SizedBox(width: 16),
-                                        const Expanded(
+                                        Expanded(
                                           child: Column(
                                             crossAxisAlignment:
                                                 CrossAxisAlignment.start,
@@ -907,17 +900,15 @@ class _NearbyViewState extends State<NearbyView> {
                                                 style: TextStyle(
                                                   fontSize: 16,
                                                   fontWeight: FontWeight.w700,
-                                                  color:
-                                                      WeChatColors.textPrimary,
+                                                  color: pal.textPrimary,
                                                 ),
                                               ),
-                                              SizedBox(height: 4),
+                                              const SizedBox(height: 4),
                                               Text(
                                                 '在左侧打开「附近无网畅聊」或点击「我的面对面二维码」，当面互扫即可直接添加好友。',
                                                 style: TextStyle(
                                                   fontSize: 13,
-                                                  color: WeChatColors
-                                                      .textSecondary,
+                                                  color: pal.textSecondary,
                                                 ),
                                               ),
                                             ],
@@ -942,7 +933,7 @@ class _NearbyViewState extends State<NearbyView> {
         }
 
         return ColoredBox(
-          color: WeChatColors.canvasBg,
+          color: pal.canvasBg,
           child: ListView(
             padding: const EdgeInsets.symmetric(vertical: 10),
             children: [

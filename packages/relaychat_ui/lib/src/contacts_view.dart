@@ -211,17 +211,22 @@ class _ContactsViewState extends State<ContactsView> {
   }
 
   Widget _buildPeerBusinessCard(BuildContext context, PeerSummary? peer) {
+    final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     if (peer == null) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          children: const [
-            Icon(Icons.badge_outlined, size: 64, color: Color(0xFFD6D6D6)),
-            SizedBox(height: 12),
+          children: [
+            Icon(
+              Icons.badge_outlined,
+              size: 64,
+              color: pal.textHint.withValues(alpha: 0.45),
+            ),
+            const SizedBox(height: 12),
             Text(
               '选择左侧联系人查看名片',
-              style: TextStyle(fontSize: 14, color: WeChatColors.textHint),
+              style: TextStyle(fontSize: 14, color: pal.textHint),
             ),
           ],
         ),
@@ -237,10 +242,10 @@ class _ContactsViewState extends State<ContactsView> {
           child: Container(
             key: Key('contact-profile-card-${peer.peerId}'),
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: pal.surface,
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: WeChatColors.cardBorder, width: 0.9),
-              boxShadow: WeChatColors.elevatedShadow,
+              border: Border.all(color: pal.cardBorder, width: 0.9),
+              boxShadow: pal.elevatedShadow,
             ),
             clipBehavior: Clip.antiAlias,
             child: Column(
@@ -249,11 +254,11 @@ class _ContactsViewState extends State<ContactsView> {
               children: [
                 Container(
                   padding: const EdgeInsets.fromLTRB(26, 26, 26, 22),
-                  decoration: const BoxDecoration(
+                  decoration: BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
-                      colors: [Color(0xFFF0FAF4), Colors.white],
+                      colors: pal.heroGradient,
                     ),
                   ),
                   child: Row(
@@ -285,11 +290,11 @@ class _ContactsViewState extends State<ContactsView> {
                                     peer.displayName,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 20,
                                       fontWeight: FontWeight.w700,
                                       letterSpacing: -0.3,
-                                      color: WeChatColors.textPrimary,
+                                      color: pal.textPrimary,
                                     ),
                                   ),
                                 ),
@@ -310,14 +315,14 @@ class _ContactsViewState extends State<ContactsView> {
                                 vertical: 3,
                               ),
                               decoration: BoxDecoration(
-                                color: const Color(0xFFF3F5F8),
+                                color: pal.surfaceSubtle,
                                 borderRadius: BorderRadius.circular(8),
                               ),
                               child: Text(
                                 '微联号：${WeChatFormatters.shortId(peer.externalId)}',
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12.5,
-                                  color: WeChatColors.textSecondary,
+                                  color: pal.textSecondary,
                                 ),
                               ),
                             ),
@@ -338,20 +343,20 @@ class _ContactsViewState extends State<ContactsView> {
                           vertical: 12,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFFF6F8FA),
+                          color: pal.surfaceSubtle,
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Column(
                           children: [
                             Row(
                               children: [
-                                const SizedBox(
+                                SizedBox(
                                   width: 72,
                                   child: Text(
                                     '来源',
                                     style: TextStyle(
                                       fontSize: 13.5,
-                                      color: WeChatColors.textSecondary,
+                                      color: pal.textSecondary,
                                     ),
                                   ),
                                 ),
@@ -360,32 +365,32 @@ class _ContactsViewState extends State<ContactsView> {
                                     peer.plane == 'relaymesh'
                                         ? '附近面对面添加'
                                         : '微联号添加',
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 13.5,
                                       fontWeight: FontWeight.w500,
-                                      color: WeChatColors.textPrimary,
+                                      color: pal.textPrimary,
                                     ),
                                   ),
                                 ),
                               ],
                             ),
-                            const Padding(
-                              padding: EdgeInsets.symmetric(vertical: 9),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 9),
                               child: Divider(
                                 height: 0.6,
                                 thickness: 0.6,
-                                color: WeChatColors.divider,
+                                color: pal.divider,
                               ),
                             ),
                             Row(
                               children: [
-                                const SizedBox(
+                                SizedBox(
                                   width: 72,
                                   child: Text(
                                     '安全状态',
                                     style: TextStyle(
                                       fontSize: 13.5,
-                                      color: WeChatColors.textSecondary,
+                                      color: pal.textSecondary,
                                     ),
                                   ),
                                 ),
@@ -403,7 +408,7 @@ class _ContactsViewState extends State<ContactsView> {
                                           ? WeChatColors.brandGreen
                                           : peer.trust == 'blocked'
                                           ? WeChatColors.unreadRed
-                                          : WeChatColors.textPrimary,
+                                          : pal.textPrimary,
                                     ),
                                   ),
                                 ),
@@ -581,6 +586,7 @@ class _ContactsViewState extends State<ContactsView> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
+        final pal = WeChatColors.of(context);
         final wide =
             constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
         final showAzGutter =
@@ -599,9 +605,9 @@ class _ContactsViewState extends State<ContactsView> {
                     margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFFFF8E6),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xFFFFD591)),
+                      color: pal.bannerWarnBg,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: pal.bannerWarnBorder),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -678,7 +684,7 @@ class _ContactsViewState extends State<ContactsView> {
                       WeChatCell(
                         icon: Icons.cloud_sync_rounded,
                         iconColor: WeChatColors.blueAccent,
-                        title: '云端通讯录同步',
+                        title: '云端通讯录',
                         showChevron: false,
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -872,8 +878,8 @@ class _ContactsViewState extends State<ContactsView> {
                         for (final p in sectionPeers)
                           Material(
                             color: (wide && _selectedPeerId == p.peerId)
-                                ? WeChatColors.listSelectedBg
-                                : WeChatColors.cellBg,
+                                ? pal.listSelectedBg
+                                : pal.surface,
                             child: InkWell(
                               key: Key('contact-row-${p.peerId}'),
                               onTap: p.trust == 'blocked'
@@ -919,11 +925,10 @@ class _ContactsViewState extends State<ContactsView> {
                                                   maxLines: 1,
                                                   overflow:
                                                       TextOverflow.ellipsis,
-                                                  style: const TextStyle(
+                                                  style: TextStyle(
                                                     fontSize: 15.5,
                                                     fontWeight: FontWeight.w500,
-                                                    color: WeChatColors
-                                                        .textPrimary,
+                                                    color: pal.textPrimary,
                                                   ),
                                                 ),
                                               ),
@@ -947,9 +952,9 @@ class _ContactsViewState extends State<ContactsView> {
                                                 : '微联号：${WeChatFormatters.shortId(p.externalId)}',
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
+                                            style: TextStyle(
                                               fontSize: 12,
-                                              color: WeChatColors.textSecondary,
+                                              color: pal.textSecondary,
                                             ),
                                           ),
                                         ],
@@ -1083,11 +1088,9 @@ class _ContactsViewState extends State<ContactsView> {
         final searchHeader = Container(
           height: WeChatLayout.desktopHeaderHeight,
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            border: Border(
-              bottom: BorderSide(color: WeChatColors.divider, width: 0.8),
-            ),
+          decoration: BoxDecoration(
+            color: pal.surface,
+            border: Border(bottom: BorderSide(color: pal.divider, width: 0.8)),
           ),
           child: Row(
             children: [
@@ -1098,17 +1101,14 @@ class _ContactsViewState extends State<ContactsView> {
                     key: const Key('contacts-search-input'),
                     controller: _searchCtrl,
                     onChanged: (_) => setState(() {}),
-                    style: const TextStyle(fontSize: 13.5),
+                    style: TextStyle(fontSize: 13.5, color: pal.textPrimary),
                     decoration: InputDecoration(
                       hintText: '搜索好友或微联号',
-                      hintStyle: const TextStyle(
-                        fontSize: 13,
-                        color: WeChatColors.textHint,
-                      ),
-                      prefixIcon: const Icon(
+                      hintStyle: TextStyle(fontSize: 13, color: pal.textHint),
+                      prefixIcon: Icon(
                         Icons.search_rounded,
                         size: 18,
-                        color: WeChatColors.textHint,
+                        color: pal.textHint,
                       ),
                       suffixIcon: _searchCtrl.text.isEmpty
                           ? null
@@ -1120,7 +1120,7 @@ class _ContactsViewState extends State<ContactsView> {
                               },
                             ),
                       filled: true,
-                      fillColor: const Color(0xFFF2F4F7),
+                      fillColor: pal.surfaceSubtle,
                       contentPadding: const EdgeInsets.symmetric(vertical: 0),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(10),
@@ -1139,17 +1139,17 @@ class _ContactsViewState extends State<ContactsView> {
                 width: 36,
                 height: 36,
                 child: Material(
-                  color: const Color(0xFFF2F4F7),
+                  color: pal.surfaceSubtle,
                   borderRadius: BorderRadius.circular(10),
                   child: InkWell(
                     borderRadius: BorderRadius.circular(10),
                     onTap: _openAddContactDialog,
-                    child: const Tooltip(
+                    child: Tooltip(
                       message: '添加朋友',
                       child: Icon(
                         Icons.person_add_alt_1_rounded,
                         size: 18,
-                        color: WeChatColors.textPrimary,
+                        color: pal.textPrimary,
                       ),
                     ),
                   ),
@@ -1161,18 +1161,15 @@ class _ContactsViewState extends State<ContactsView> {
 
         if (wide) {
           return ColoredBox(
-            color: WeChatColors.canvasBg,
+            color: pal.canvasBg,
             child: Row(
               children: [
                 Container(
                   width: WeChatLayout.desktopMasterWidth,
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
+                  decoration: BoxDecoration(
+                    color: pal.surface,
                     border: Border(
-                      right: BorderSide(
-                        color: WeChatColors.divider,
-                        width: 0.8,
-                      ),
+                      right: BorderSide(color: pal.divider, width: 0.8),
                     ),
                   ),
                   child: Column(
@@ -1188,21 +1185,20 @@ class _ContactsViewState extends State<ContactsView> {
                       Container(
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
-                        decoration: const BoxDecoration(
-                          color: Colors.white,
+                        decoration: BoxDecoration(
+                          color: pal.surface,
                           border: Border(
-                            bottom: BorderSide(
-                              color: WeChatColors.divider,
-                              width: 0.8,
-                            ),
+                            bottom: BorderSide(color: pal.divider, width: 0.8),
                           ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Color(0x060F172A),
-                              blurRadius: 8,
-                              offset: Offset(0, 2),
-                            ),
-                          ],
+                          boxShadow: pal.isDark
+                              ? null
+                              : const [
+                                  BoxShadow(
+                                    color: Color(0x060F172A),
+                                    blurRadius: 8,
+                                    offset: Offset(0, 2),
+                                  ),
+                                ],
                         ),
                         child: Row(
                           children: [
@@ -1210,10 +1206,10 @@ class _ContactsViewState extends State<ContactsView> {
                               selectedPeer != null
                                   ? '好友资料 · ${selectedPeer.displayName}'
                                   : '通讯录',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w600,
-                                color: WeChatColors.textPrimary,
+                                color: pal.textPrimary,
                               ),
                             ),
                           ],
@@ -1231,7 +1227,7 @@ class _ContactsViewState extends State<ContactsView> {
         }
 
         return ColoredBox(
-          color: WeChatColors.canvasBg,
+          color: pal.canvasBg,
           child: Column(
             children: [
               searchHeader,

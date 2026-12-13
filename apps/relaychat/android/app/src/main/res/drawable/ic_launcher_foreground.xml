@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Back bubble (peer / mesh node) -->
+    <path
+        android:fillColor="#B9F6D2"
+        android:pathData="M56,34h16c4.42,0 8,3.58 8,8v11c0,4.42 -3.58,8 -8,8h-2l2.6,5.8c0.35,0.78 -0.45,1.56 -1.22,1.18L63.5,61H56c-4.42,0 -8,-3.58 -8,-8V42c0,-4.42 3.58,-8 8,-8z" />
+    <!-- Primary front chat bubble -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,40h24c4.97,0 9,4.03 9,9v13c0,4.97 -4.03,9 -9,9H44.2l-8.4,5.4c-0.76,0.49 -1.75,-0.16 -1.58,-1.05L35.4,71H34c-4.97,0 -9,-4.03 -9,-9V49c0,-4.97 4.03,-9 9,-9z" />
+    <!-- Subtle emerald message dots inside front bubble -->
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M37,55.5m-2.7,0a2.7,2.7 0,1 1,5.4 0a2.7,2.7 0,1 1,-5.4 0" />
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M46,55.5m-2.7,0a2.7,2.7 0,1 1,5.4 0a2.7,2.7 0,1 1,-5.4 0" />
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M55,55.5m-2.7,0a2.7,2.7 0,1 1,5.4 0a2.7,2.7 0,1 1,-5.4 0" />
+</vector>

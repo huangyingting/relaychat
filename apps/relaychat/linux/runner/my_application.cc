@@ -60,7 +60,24 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
   const gchar* method = fl_method_call_get_name(method_call);
   g_autoptr(FlMethodResponse) response = nullptr;
 
-  if (g_strcmp0(method, "getVaultDir") == 0) {
+  if (g_strcmp0(method, "setWindowTheme") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    gboolean prefer_dark = FALSE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* dark_val = fl_value_lookup_string(args, "dark");
+      if (dark_val != nullptr &&
+          fl_value_get_type(dark_val) == FL_VALUE_TYPE_BOOL) {
+        prefer_dark = fl_value_get_bool(dark_val);
+      }
+    }
+    GtkSettings* settings = gtk_settings_get_default();
+    if (settings != nullptr) {
+      g_object_set(settings, "gtk-application-prefer-dark-theme", prefer_dark,
+                   nullptr);
+    }
+    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "getVaultDir") == 0) {
     const gchar* data_root = g_get_user_data_dir();
     if (data_root != nullptr && strlen(data_root) > 0) {
       g_autofree gchar* vault_dir =
@@ -164,14 +181,30 @@ static void my_application_activate(GApplication* application) {
   if (use_header_bar) {
     GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
     gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "RelayChat");
+    gtk_header_bar_set_title(header_bar, "微联 RelayChat");
+    gtk_header_bar_set_subtitle(header_bar, "私密安全 · 多平面即时通讯");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
   } else {
-    gtk_window_set_title(window, "RelayChat");
+    gtk_window_set_title(window, "微联 RelayChat");
   }
 
-  gtk_window_set_default_size(window, 1280, 720);
+  // Load bundled native brand window icon next to executable (`data/relaychat_icon.png`).
+  g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
+  if (exe_path != nullptr) {
+    g_autofree gchar* exe_dir = g_path_get_dirname(exe_path);
+    g_autofree gchar* icon_path =
+        g_build_filename(exe_dir, "data", "relaychat_icon.png", nullptr);
+    if (g_file_test(icon_path, G_FILE_TEST_IS_REGULAR)) {
+      gtk_window_set_icon_from_file(window, icon_path, nullptr);
+    }
+  }
+
+  gtk_window_set_default_size(window, 1240, 780);
+  GdkGeometry min_geom{};
+  min_geom.min_width = 400;
+  min_geom.min_height = 560;
+  gtk_window_set_geometry_hints(window, nullptr, &min_geom, GDK_HINT_MIN_SIZE);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
@@ -179,9 +212,8 @@ static void my_application_activate(GApplication* application) {
 
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;
-  // Background defaults to black, override it here if necessary, e.g. #00000000
-  // for transparent.
-  gdk_rgba_parse(&background_color, "#000000");
+  // Match RelayChat pearl canvas so first frame opens without a black flash.
+  gdk_rgba_parse(&background_color, "#F2F4F7");
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));

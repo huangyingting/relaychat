@@ -151,6 +151,7 @@ pub(crate) async fn http_client_for(base: &str) -> Result<reqwest::Client, Engin
     }
 
     let mut b = reqwest::Client::builder()
+        .tls_backend_preconfigured(crate::tls_client_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20));

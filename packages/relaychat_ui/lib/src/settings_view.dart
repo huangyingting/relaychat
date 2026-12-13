@@ -131,9 +131,24 @@ class _SettingsViewState extends State<SettingsView> {
   @override
   Widget build(BuildContext context) {
     _syncFieldsFromStore();
+    final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
     if (acct == null) return const SizedBox.shrink();
+
+    void showCopiedToast(String label) {
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger == null) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(label),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    }
 
     final copyableId = acct.npub ?? acct.meshFingerprint;
     final displayId = (acct.nip05 != null && acct.nip05!.isNotEmpty)
@@ -144,19 +159,19 @@ class _SettingsViewState extends State<SettingsView> {
       return Container(
         margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
         decoration: BoxDecoration(
-          gradient: const LinearGradient(
+          gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFFF2FBF6), Colors.white],
+            colors: pal.heroGradient,
           ),
           borderRadius: BorderRadius.circular(18),
           border: Border.all(
             color: wide && _desktopSection == 'profile'
                 ? const Color(0x6607C160)
-                : WeChatColors.cardBorder,
+                : pal.cardBorder,
             width: 0.9,
           ),
-          boxShadow: WeChatColors.elevatedShadow,
+          boxShadow: pal.elevatedShadow,
         ),
         clipBehavior: Clip.antiAlias,
         child: Material(
@@ -210,7 +225,7 @@ class _SettingsViewState extends State<SettingsView> {
                             fontSize: wide ? 18.5 : 21,
                             fontWeight: FontWeight.w700,
                             letterSpacing: -0.3,
-                            color: WeChatColors.textPrimary,
+                            color: pal.textPrimary,
                           ),
                         ),
                         const SizedBox(height: 5),
@@ -223,16 +238,16 @@ class _SettingsViewState extends State<SettingsView> {
                                   vertical: 2.5,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: const Color(0xFFF3F5F8),
+                                  color: pal.surfaceSubtle,
                                   borderRadius: BorderRadius.circular(8),
                                 ),
                                 child: Text(
                                   '微联号：$displayId',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 12,
-                                    color: WeChatColors.textSecondary,
+                                    color: pal.textSecondary,
                                   ),
                                 ),
                               ),
@@ -241,15 +256,21 @@ class _SettingsViewState extends State<SettingsView> {
                             InkWell(
                               key: const Key('me-copy-account-id-btn'),
                               borderRadius: BorderRadius.circular(6),
-                              onTap: () => Clipboard.setData(
-                                ClipboardData(text: copyableId),
-                              ),
-                              child: const Padding(
-                                padding: EdgeInsets.all(4),
+                              onTap: () {
+                                WeChatPlatform.selectionHaptic();
+                                Clipboard.setData(
+                                  ClipboardData(text: copyableId),
+                                );
+                                showCopiedToast('已复制微联号');
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
                                 child: Icon(
                                   Icons.copy_rounded,
                                   size: 14.5,
-                                  color: WeChatColors.linkBlue,
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.secondary,
                                 ),
                               ),
                             ),
@@ -301,13 +322,13 @@ class _SettingsViewState extends State<SettingsView> {
                             ),
                             decoration: BoxDecoration(
                               color: _userStatus != null
-                                  ? const Color(0xFFE7F9EF)
-                                  : Colors.white,
+                                  ? pal.chipSelectedBg
+                                  : pal.surface,
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
                                 color: _userStatus != null
                                     ? const Color(0x6607C160)
-                                    : WeChatColors.cardBorder,
+                                    : pal.cardBorder,
                               ),
                             ),
                             child: Row(
@@ -322,8 +343,8 @@ class _SettingsViewState extends State<SettingsView> {
                                     leadingDistribution:
                                         TextLeadingDistribution.even,
                                     color: _userStatus != null
-                                        ? WeChatColors.brandGreenDark
-                                        : WeChatColors.textSecondary,
+                                        ? pal.chipSelectedText
+                                        : pal.textSecondary,
                                   ),
                                 ),
                                 const SizedBox(width: 2),
@@ -331,8 +352,8 @@ class _SettingsViewState extends State<SettingsView> {
                                   Icons.keyboard_arrow_down_rounded,
                                   size: 14,
                                   color: _userStatus != null
-                                      ? WeChatColors.brandGreenDark
-                                      : WeChatColors.textHint,
+                                      ? pal.chipSelectedText
+                                      : pal.textHint,
                                 ),
                               ],
                             ),
@@ -345,21 +366,21 @@ class _SettingsViewState extends State<SettingsView> {
                     Container(
                       padding: const EdgeInsets.all(8),
                       decoration: BoxDecoration(
-                        color: const Color(0xFFF3F5F8),
+                        color: pal.surfaceSubtle,
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Icon(
+                      child: Icon(
                         Icons.qr_code_2_rounded,
                         size: 20,
-                        color: WeChatColors.textSecondary,
+                        color: pal.textSecondary,
                       ),
                     ),
                   if (acct.isNostr) ...[
                     const SizedBox(width: 4),
-                    const Icon(
+                    Icon(
                       Icons.chevron_right_rounded,
                       size: 20,
-                      color: WeChatColors.textHint,
+                      color: pal.textHint,
                     ),
                   ],
                 ],
@@ -831,7 +852,7 @@ class _SettingsViewState extends State<SettingsView> {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: WeChatColors.chromeBg,
+                color: pal.surfaceSubtle,
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Column(
@@ -892,13 +913,14 @@ class _SettingsViewState extends State<SettingsView> {
           key: const Key('me-advanced-network-cell'),
           icon: Icons.settings_ethernet_rounded,
           iconColor: WeChatColors.indigoAccent,
-          title: '网络与服务器设置（高级）',
-          valueText: wide
+          title: '网络与服务器',
+          subtitle: wide
               ? '默认自动连接'
               : _showAdvancedNetwork
-              ? '收起'
+              ? '点击收起高级节点设置'
               : '默认自动连接',
           selected: wide && _desktopSection == 'network',
+          expanded: !wide && _showAdvancedNetwork,
           onTap: () => setState(() {
             if (wide) {
               _desktopSection = 'network';
@@ -1100,13 +1122,62 @@ class _SettingsViewState extends State<SettingsView> {
       ),
     );
 
+    final themeCard = WeChatPanel(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Row(
+        children: [
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              gradient: WeChatColors.avatarGradientFor(
+                '',
+                baseColor: WeChatColors.indigoAccent,
+              ),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(
+              pal.isDark ? Icons.dark_mode_rounded : Icons.light_mode_rounded,
+              color: Colors.white,
+              size: 17,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              '外观主题',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w500,
+                color: pal.textPrimary,
+              ),
+            ),
+          ),
+          Flexible(
+            flex: 0,
+            child: WeChatSegmentedControl<ThemeMode>(
+              key: const Key('me-theme-segmented'),
+              options: const [
+                WeChatSegmentOption(value: ThemeMode.light, label: '浅色'),
+                WeChatSegmentOption(value: ThemeMode.dark, label: '深色'),
+                WeChatSegmentOption(value: ThemeMode.system, label: '系统'),
+              ],
+              selected: widget.store.themeMode,
+              onChanged: widget.store.setThemeMode,
+            ),
+          ),
+        ],
+      ),
+    );
+
     final logoutCard = Container(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: pal.surface,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: WeChatColors.cardBorder, width: 0.8),
-        boxShadow: WeChatColors.cardShadow,
+        border: Border.all(color: pal.cardBorder, width: 0.8),
+        boxShadow: pal.cardShadow,
       ),
       clipBehavior: Clip.antiAlias,
       child: Material(
@@ -1116,14 +1187,14 @@ class _SettingsViewState extends State<SettingsView> {
           onTap: ctrl.busy
               ? null
               : () => ctrl.logoutCurrentAccount(eraseLocalData: false),
-          child: const Padding(
-            padding: EdgeInsets.symmetric(vertical: 14),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 14),
             child: Center(
               child: Text(
                 '退出登录',
                 style: TextStyle(
                   fontSize: 15.5,
-                  color: WeChatColors.textPrimary,
+                  color: pal.textPrimary,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -1136,10 +1207,10 @@ class _SettingsViewState extends State<SettingsView> {
     final wipeCard = Container(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: pal.surface,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: WeChatColors.cardBorder, width: 0.8),
-        boxShadow: WeChatColors.cardShadow,
+        border: Border.all(color: pal.cardBorder, width: 0.8),
+        boxShadow: pal.cardShadow,
       ),
       clipBehavior: Clip.antiAlias,
       child: Material(
@@ -1216,10 +1287,10 @@ class _SettingsViewState extends State<SettingsView> {
     final desktopOverviewCard = Container(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: pal.surface,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: WeChatColors.cardBorder, width: 0.9),
-        boxShadow: WeChatColors.elevatedShadow,
+        border: Border.all(color: pal.cardBorder, width: 0.9),
+        boxShadow: pal.elevatedShadow,
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
@@ -1227,11 +1298,11 @@ class _SettingsViewState extends State<SettingsView> {
         children: [
           Container(
             padding: const EdgeInsets.fromLTRB(28, 26, 28, 22),
-            decoration: const BoxDecoration(
+            decoration: BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
-                colors: [Color(0xFFF0FBF5), Colors.white],
+                colors: pal.heroGradient,
               ),
             ),
             child: Row(
@@ -1258,19 +1329,19 @@ class _SettingsViewState extends State<SettingsView> {
                     children: [
                       Text(
                         acct.title,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 22,
                           fontWeight: FontWeight.w700,
                           letterSpacing: -0.3,
-                          color: WeChatColors.textPrimary,
+                          color: pal.textPrimary,
                         ),
                       ),
                       const SizedBox(height: 6),
                       Text(
                         '账号状态：${_userStatus ?? '正常使用中'}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 13.5,
-                          color: WeChatColors.textSecondary,
+                          color: pal.textSecondary,
                         ),
                       ),
                       const SizedBox(height: 8),
@@ -1284,24 +1355,24 @@ class _SettingsViewState extends State<SettingsView> {
                               vertical: 3.5,
                             ),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFE7F9EF),
+                              color: pal.chipSelectedBg,
                               borderRadius: BorderRadius.circular(12),
                             ),
-                            child: const Row(
+                            child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
+                                const Icon(
                                   Icons.verified_user_rounded,
                                   size: 13.5,
                                   color: WeChatColors.brandGreen,
                                 ),
-                                SizedBox(width: 4),
+                                const SizedBox(width: 4),
                                 Text(
                                   '端到端隐私保护已开启',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,
-                                    color: WeChatColors.brandGreenDark,
+                                    color: pal.chipSelectedText,
                                   ),
                                 ),
                               ],
@@ -1313,14 +1384,14 @@ class _SettingsViewState extends State<SettingsView> {
                               vertical: 3.5,
                             ),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFF2F4F7),
+                              color: pal.surfaceSubtle,
                               borderRadius: BorderRadius.circular(12),
                             ),
                             child: Text(
                               acct.hasPin ? '锁屏密码已开启' : '未设置锁屏密码',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
-                                color: WeChatColors.textSecondary,
+                                color: pal.textSecondary,
                               ),
                             ),
                           ),
@@ -1332,22 +1403,18 @@ class _SettingsViewState extends State<SettingsView> {
               ],
             ),
           ),
-          const Divider(
-            height: 0.6,
-            thickness: 0.6,
-            color: WeChatColors.divider,
-          ),
+          Divider(height: 0.6, thickness: 0.6, color: pal.divider),
           Padding(
             padding: const EdgeInsets.all(24),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   '快捷安全管理',
                   style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
-                    color: WeChatColors.textSecondary,
+                    color: pal.textSecondary,
                   ),
                 ),
                 const SizedBox(height: 14),
@@ -1398,10 +1465,10 @@ class _SettingsViewState extends State<SettingsView> {
     }) {
       return Container(
         decoration: BoxDecoration(
-          color: Colors.white,
+          color: pal.surface,
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: WeChatColors.cardBorder, width: 0.9),
-          boxShadow: WeChatColors.cardShadow,
+          border: Border.all(color: pal.cardBorder, width: 0.9),
+          boxShadow: pal.cardShadow,
         ),
         clipBehavior: Clip.antiAlias,
         child: Material(
@@ -1419,36 +1486,33 @@ class _SettingsViewState extends State<SettingsView> {
                         width: 36,
                         height: 36,
                         decoration: BoxDecoration(
-                          color: accent.withValues(alpha: 0.12),
+                          color: accent.withValues(alpha: 0.14),
                           borderRadius: BorderRadius.circular(10),
                         ),
                         child: Icon(icon, size: 20, color: accent),
                       ),
                       const Spacer(),
-                      const Icon(
+                      Icon(
                         Icons.chevron_right_rounded,
                         size: 18,
-                        color: WeChatColors.textHint,
+                        color: pal.textHint,
                       ),
                     ],
                   ),
                   const SizedBox(height: 14),
                   Text(
                     label,
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      color: WeChatColors.textSecondary,
-                    ),
+                    style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
                   ),
                   const SizedBox(height: 4),
                   Text(
                     value,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
-                      color: WeChatColors.textPrimary,
+                      color: pal.textPrimary,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -1456,10 +1520,7 @@ class _SettingsViewState extends State<SettingsView> {
                     hint,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: WeChatColors.textHint,
-                    ),
+                    style: TextStyle(fontSize: 12, color: pal.textHint),
                   ),
                 ],
               ),
@@ -1561,18 +1622,15 @@ class _SettingsViewState extends State<SettingsView> {
             constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
         if (wide) {
           return ColoredBox(
-            color: WeChatColors.canvasBg,
+            color: pal.canvasBg,
             child: Row(
               children: [
                 Container(
                   width: WeChatLayout.desktopMasterWidth,
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
+                  decoration: BoxDecoration(
+                    color: pal.surface,
                     border: Border(
-                      right: BorderSide(
-                        color: WeChatColors.divider,
-                        width: 0.8,
-                      ),
+                      right: BorderSide(color: pal.divider, width: 0.8),
                     ),
                   ),
                   child: Column(
@@ -1580,23 +1638,20 @@ class _SettingsViewState extends State<SettingsView> {
                       Container(
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 16),
-                        decoration: const BoxDecoration(
-                          color: Colors.white,
+                        decoration: BoxDecoration(
+                          color: pal.surface,
                           border: Border(
-                            bottom: BorderSide(
-                              color: WeChatColors.divider,
-                              width: 0.8,
-                            ),
+                            bottom: BorderSide(color: pal.divider, width: 0.8),
                           ),
                         ),
-                        child: const Row(
+                        child: Row(
                           children: [
                             Text(
                               '我',
                               style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w700,
-                                color: WeChatColors.textPrimary,
+                                color: pal.textPrimary,
                               ),
                             ),
                           ],
@@ -1624,30 +1679,29 @@ class _SettingsViewState extends State<SettingsView> {
                       Container(
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
-                        decoration: const BoxDecoration(
-                          color: Colors.white,
+                        decoration: BoxDecoration(
+                          color: pal.surface,
                           border: Border(
-                            bottom: BorderSide(
-                              color: WeChatColors.divider,
-                              width: 0.8,
-                            ),
+                            bottom: BorderSide(color: pal.divider, width: 0.8),
                           ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Color(0x060F172A),
-                              blurRadius: 8,
-                              offset: Offset(0, 2),
-                            ),
-                          ],
+                          boxShadow: pal.isDark
+                              ? null
+                              : const [
+                                  BoxShadow(
+                                    color: Color(0x060F172A),
+                                    blurRadius: 8,
+                                    offset: Offset(0, 2),
+                                  ),
+                                ],
                         ),
                         child: Row(
                           children: [
                             Text(
                               desktopTitle,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w600,
-                                color: WeChatColors.textPrimary,
+                                color: pal.textPrimary,
                               ),
                             ),
                           ],
@@ -1678,6 +1732,7 @@ class _SettingsViewState extends State<SettingsView> {
                                   advancedNetworkPanel
                                 else ...[
                                   desktopOverviewCard,
+                                  themeCard,
                                   desktopOverviewGrid,
                                   if (ctrl.lastBackup != null) backupPanel,
                                 ],
@@ -1694,18 +1749,68 @@ class _SettingsViewState extends State<SettingsView> {
           );
         }
 
+        // Mobile view: render each expandable section panel immediately
+        // beneath its own cell with a smooth rotating chevron so tapping
+        // never opens a disconnected panel further down the list.
         return ColoredBox(
-          color: WeChatColors.canvasBg,
+          color: pal.canvasBg,
           child: ListView(
             padding: const EdgeInsets.only(top: 10, bottom: 28),
             children: [
               buildHeroProfileCard(wide: false),
               if (_showProfileEdit && acct.isNostr) profileEditPanel,
               ?accountSwitcher,
-              buildGroup1Cells(wide: false),
+              themeCard,
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-security-cell'),
+                    icon: Icons.lock_outline_rounded,
+                    iconColor: WeChatColors.brandGreen,
+                    title: '账号与锁屏安全',
+                    valueText: acct.hasPin ? '锁屏已开启' : '未设置密码',
+                    expanded: _showSecuritySection,
+                    onTap: () => setState(
+                      () => _showSecuritySection = !_showSecuritySection,
+                    ),
+                  ),
+                ],
+              ),
               if (_showSecuritySection) securityPanel,
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-devices-cell'),
+                    icon: Icons.devices_rounded,
+                    iconColor: WeChatColors.blueAccent,
+                    title: '登录设备管理',
+                    subtitle: '扫码同步手机或电脑登录',
+                    expanded:
+                        _showDevicesSection ||
+                        ctrl.lastDevicePairingToken != null,
+                    onTap: () => setState(
+                      () => _showDevicesSection = !_showDevicesSection,
+                    ),
+                  ),
+                ],
+              ),
               if (_showDevicesSection || ctrl.lastDevicePairingToken != null)
                 devicesPanel,
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-backup-cell'),
+                    icon: Icons.cloud_done_rounded,
+                    iconColor: WeChatColors.orangeAccent,
+                    title: '聊天与账号备份',
+                    subtitle: '换机前生成备份，避免账号丢失',
+                    expanded: _showBackupSection || ctrl.lastBackup != null,
+                    onTap: () => setState(
+                      () => _showBackupSection = !_showBackupSection,
+                    ),
+                  ),
+                ],
+              ),
               if (_showBackupSection || ctrl.lastBackup != null) backupPanel,
               buildGroup2Cells(wide: false),
               if (_showAdvancedNetwork) advancedNetworkPanel,

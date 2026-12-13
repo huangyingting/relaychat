@@ -165,11 +165,11 @@ class _QrPasteDialogState extends State<_QrPasteDialog> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          '当前桌面环境未接入摄像头扫码器，可直接粘贴二维码数据：',
+        Text(
+          '未检测到系统扫码应用，可直接粘贴二维码数据：',
           style: TextStyle(
             fontSize: 13.5,
-            color: WeChatColors.textSecondary,
+            color: WeChatColors.of(context).textSecondary,
             height: 1.45,
           ),
         ),

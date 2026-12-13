@@ -111,13 +111,14 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final current = _selectedOption;
     final interactive = widget.enabled && widget.onChanged != null;
     final borderColor = _open
         ? WeChatColors.brandGreen
         : _hovered && interactive
-        ? const Color(0xFFBFC9D6)
-        : WeChatColors.cardBorder;
+        ? (pal.isDark ? const Color(0xFF475569) : const Color(0xFFBFC9D6))
+        : pal.cardBorder;
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -131,10 +132,10 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
               padding: const EdgeInsets.only(left: 2, bottom: 6),
               child: Text(
                 widget.label!,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w500,
-                  color: WeChatColors.textSecondary,
+                  color: pal.textSecondary,
                   height: 1.25,
                   leadingDistribution: TextLeadingDistribution.even,
                 ),
@@ -166,12 +167,12 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                 ),
                 decoration: BoxDecoration(
                   color: !interactive
-                      ? const Color(0xFFF3F5F8)
+                      ? pal.surfaceSubtle
                       : _open
-                      ? Colors.white
+                      ? pal.surface
                       : _hovered
-                      ? const Color(0xFFFAFBFD)
-                      : const Color(0xFFF6F8FA),
+                      ? pal.surfaceElevated
+                      : pal.surfaceSubtle,
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: borderColor,
@@ -195,7 +196,7 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                         height: 28,
                         decoration: BoxDecoration(
                           color: (current!.iconColor ?? WeChatColors.brandGreen)
-                              .withValues(alpha: 0.12),
+                              .withValues(alpha: 0.14),
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Icon(
@@ -219,8 +220,8 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                               fontSize: 14.5,
                               fontWeight: FontWeight.w500,
                               color: current != null
-                                  ? WeChatColors.textPrimary
-                                  : WeChatColors.textHint,
+                                  ? pal.textPrimary
+                                  : pal.textHint,
                               height: 1.35,
                               leadingDistribution: TextLeadingDistribution.even,
                             ),
@@ -231,9 +232,9 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                               current.subtitle!,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 11.5,
-                                color: WeChatColors.textSecondary,
+                                color: pal.textSecondary,
                                 height: 1.25,
                                 leadingDistribution:
                                     TextLeadingDistribution.even,
@@ -252,7 +253,7 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                         size: 20,
                         color: _open
                             ? WeChatColors.brandGreen
-                            : WeChatColors.textSecondary,
+                            : pal.textSecondary,
                       ),
                     ),
                   ],
@@ -279,23 +280,13 @@ class _WeChatSelectPopoverCard<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     return Container(
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: pal.surfaceElevated,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFFE3E8EF), width: 0.9),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x1E0F172A),
-            blurRadius: 28,
-            offset: Offset(0, 10),
-          ),
-          BoxShadow(
-            color: Color(0x0D0F172A),
-            blurRadius: 6,
-            offset: Offset(0, 2),
-          ),
-        ],
+        border: Border.all(color: pal.cardBorder, width: 0.9),
+        boxShadow: pal.elevatedShadow,
       ),
       child: Material(
         color: Colors.transparent,
@@ -341,18 +332,22 @@ class _WeChatSelectOptionRowState<T> extends State<_WeChatSelectOptionRow<T>> {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final opt = widget.option;
     final bg = widget.selected
-        ? const Color(0xFFECFBF2)
+        ? pal.chipSelectedBg
         : _hovered
-        ? const Color(0xFFF4F6F9)
+        ? pal.surfaceSubtle
         : Colors.transparent;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: InkWell(
-        onTap: widget.onTap,
+        onTap: () {
+          WeChatPlatform.selectionHaptic();
+          widget.onTap();
+        },
         borderRadius: BorderRadius.circular(10),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 120),
@@ -369,7 +364,7 @@ class _WeChatSelectOptionRowState<T> extends State<_WeChatSelectOptionRow<T>> {
                   height: 30,
                   decoration: BoxDecoration(
                     color: (opt.iconColor ?? WeChatColors.brandGreen)
-                        .withValues(alpha: widget.selected ? 0.16 : 0.10),
+                        .withValues(alpha: widget.selected ? 0.18 : 0.12),
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Icon(
@@ -395,8 +390,8 @@ class _WeChatSelectOptionRowState<T> extends State<_WeChatSelectOptionRow<T>> {
                             ? FontWeight.w600
                             : FontWeight.w500,
                         color: widget.selected
-                            ? WeChatColors.brandGreenDark
-                            : WeChatColors.textPrimary,
+                            ? pal.chipSelectedText
+                            : pal.textPrimary,
                         height: 1.35,
                         leadingDistribution: TextLeadingDistribution.even,
                       ),
@@ -407,9 +402,9 @@ class _WeChatSelectOptionRowState<T> extends State<_WeChatSelectOptionRow<T>> {
                         opt.subtitle!,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11.5,
-                          color: WeChatColors.textSecondary,
+                          color: pal.textSecondary,
                           height: 1.3,
                           leadingDistribution: TextLeadingDistribution.even,
                         ),
@@ -452,6 +447,7 @@ class WeChatSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -460,7 +456,12 @@ class WeChatSwitch extends StatelessWidget {
         enabled: enabled,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: enabled ? () => onChanged!(!value) : null,
+          onTap: enabled
+              ? () {
+                  WeChatPlatform.selectionHaptic();
+                  onChanged!(!value);
+                }
+              : null,
           child: Opacity(
             opacity: enabled ? 1.0 : 0.48,
             child: AnimatedContainer(
@@ -480,7 +481,11 @@ class WeChatSwitch extends StatelessWidget {
                         ],
                       )
                     : null,
-                color: value ? null : const Color(0xFFD5DCE5),
+                color: value
+                    ? null
+                    : (pal.isDark
+                          ? const Color(0xFF334155)
+                          : const Color(0xFFD5DCE5)),
                 borderRadius: BorderRadius.circular(13),
                 boxShadow: value
                     ? const [
@@ -539,9 +544,15 @@ class WeChatSwitchRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
     return InkWell(
-      onTap: enabled ? () => onChanged!(!value) : null,
+      onTap: enabled
+          ? () {
+              WeChatPlatform.selectionHaptic();
+              onChanged!(!value);
+            }
+          : null,
       borderRadius: BorderRadius.circular(10),
       child: Padding(
         padding: padding,
@@ -554,10 +565,10 @@ class WeChatSwitchRow extends StatelessWidget {
                 children: [
                   Text(
                     title,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 14.5,
                       fontWeight: FontWeight.w500,
-                      color: WeChatColors.textPrimary,
+                      color: pal.textPrimary,
                       height: 1.35,
                       leadingDistribution: TextLeadingDistribution.even,
                     ),
@@ -566,9 +577,9 @@ class WeChatSwitchRow extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       subtitle!,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12.5,
-                        color: WeChatColors.textSecondary,
+                        color: pal.textSecondary,
                         height: 1.38,
                         leadingDistribution: TextLeadingDistribution.even,
                       ),
@@ -601,6 +612,7 @@ class WeChatCheckbox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -609,7 +621,12 @@ class WeChatCheckbox extends StatelessWidget {
         enabled: enabled,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: enabled ? () => onChanged!(!value) : null,
+          onTap: enabled
+              ? () {
+                  WeChatPlatform.selectionHaptic();
+                  onChanged!(!value);
+                }
+              : null,
           child: Opacity(
             opacity: enabled ? 1.0 : 0.48,
             child: AnimatedContainer(
@@ -628,12 +645,14 @@ class WeChatCheckbox extends StatelessWidget {
                         ],
                       )
                     : null,
-                color: value ? null : Colors.white,
+                color: value ? null : pal.surface,
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(
                   color: value
                       ? WeChatColors.brandGreen
-                      : const Color(0xFFC5CFD9),
+                      : (pal.isDark
+                            ? const Color(0xFF475569)
+                            : const Color(0xFFC5CFD9)),
                   width: value ? 1.2 : 1.4,
                 ),
                 boxShadow: value
@@ -687,6 +706,7 @@ class WeChatCheckRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
     final content = Row(
       children: [
@@ -701,10 +721,10 @@ class WeChatCheckRow extends StatelessWidget {
             children: [
               Text(
                 title,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w500,
-                  color: WeChatColors.textPrimary,
+                  color: pal.textPrimary,
                   height: 1.35,
                   leadingDistribution: TextLeadingDistribution.even,
                 ),
@@ -713,9 +733,9 @@ class WeChatCheckRow extends StatelessWidget {
                 const SizedBox(height: 2),
                 Text(
                   subtitle!,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
-                    color: WeChatColors.textSecondary,
+                    color: pal.textSecondary,
                     height: 1.35,
                     leadingDistribution: TextLeadingDistribution.even,
                   ),
@@ -728,7 +748,12 @@ class WeChatCheckRow extends StatelessWidget {
     );
 
     return InkWell(
-      onTap: enabled ? () => onChanged!(!value) : null,
+      onTap: enabled
+          ? () {
+              WeChatPlatform.selectionHaptic();
+              onChanged!(!value);
+            }
+          : null,
       borderRadius: BorderRadius.circular(10),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
@@ -737,14 +762,10 @@ class WeChatCheckRow extends StatelessWidget {
             : const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
         decoration: highlightedCard
             ? BoxDecoration(
-                color: value
-                    ? const Color(0xFFEDFBF3)
-                    : const Color(0xFFF6F8FA),
+                color: value ? pal.chipSelectedBg : pal.surfaceSubtle,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: value
-                      ? const Color(0x6607C160)
-                      : WeChatColors.cardBorder,
+                  color: value ? const Color(0x6607C160) : pal.cardBorder,
                 ),
               )
             : null,
@@ -783,15 +804,16 @@ class WeChatSegmentedControl<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
     return Opacity(
       opacity: enabled ? 1.0 : 0.55,
       child: Container(
         padding: const EdgeInsets.all(3.5),
         decoration: BoxDecoration(
-          color: const Color(0xFFECEFF4),
+          color: pal.isDark ? const Color(0xFF10151C) : const Color(0xFFECEFF4),
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFFE1E6EE), width: 0.7),
+          border: Border.all(color: pal.cardBorder, width: 0.7),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -801,7 +823,12 @@ class WeChatSegmentedControl<T> extends StatelessWidget {
                 option: opt,
                 selected: opt.value == selected,
                 enabled: enabled,
-                onTap: enabled ? () => onChanged!(opt.value) : null,
+                onTap: enabled
+                    ? () {
+                        WeChatPlatform.selectionHaptic();
+                        onChanged!(opt.value);
+                      }
+                    : null,
               ),
           ],
         ),
@@ -825,6 +852,7 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
       child: GestureDetector(
@@ -835,7 +863,7 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
           curve: Curves.easeOutCubic,
           padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7.5),
           decoration: BoxDecoration(
-            color: selected ? Colors.white : Colors.transparent,
+            color: selected ? pal.surfaceElevated : Colors.transparent,
             borderRadius: BorderRadius.circular(9),
             boxShadow: selected
                 ? const [
@@ -854,9 +882,7 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
                 Icon(
                   option.icon,
                   size: 14.5,
-                  color: selected
-                      ? WeChatColors.brandGreen
-                      : WeChatColors.textSecondary,
+                  color: selected ? WeChatColors.brandGreen : pal.textSecondary,
                 ),
                 const SizedBox(width: 5),
               ],
@@ -865,9 +891,7 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                  color: selected
-                      ? WeChatColors.textPrimary
-                      : WeChatColors.textSecondary,
+                  color: selected ? pal.textPrimary : pal.textSecondary,
                   height: 1.25,
                   leadingDistribution: TextLeadingDistribution.even,
                 ),
@@ -904,6 +928,7 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final enabled = widget.onTap != null;
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -916,7 +941,12 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
         label: widget.label,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
+          onTap: enabled
+              ? () {
+                  WeChatPlatform.selectionHaptic();
+                  widget.onTap!();
+                }
+              : null,
           child: Opacity(
             opacity: enabled ? 1.0 : 0.52,
             child: AnimatedContainer(
@@ -928,17 +958,15 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
               ),
               decoration: BoxDecoration(
                 color: widget.selected
-                    ? const Color(0xFFE8F9F0)
+                    ? pal.chipSelectedBg
                     : _hovered
-                    ? const Color(0xFFEDF1F6)
-                    : const Color(0xFFF4F6F9),
+                    ? pal.surfaceElevated
+                    : pal.chipBg,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
                   color: widget.selected
                       ? const Color(0x8807C160)
-                      : _hovered
-                      ? const Color(0xFFD0D8E2)
-                      : const Color(0xFFE3E8EF),
+                      : pal.cardBorder,
                   width: widget.selected ? 1.15 : 0.9,
                 ),
                 boxShadow: widget.selected
@@ -959,8 +987,8 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
                       widget.icon,
                       size: 15,
                       color: widget.selected
-                          ? WeChatColors.brandGreenDark
-                          : WeChatColors.textSecondary,
+                          ? pal.chipSelectedText
+                          : pal.textSecondary,
                     ),
                     const SizedBox(width: 6),
                   ],
@@ -972,8 +1000,8 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
                           ? FontWeight.w600
                           : FontWeight.w500,
                       color: widget.selected
-                          ? WeChatColors.brandGreenDark
-                          : WeChatColors.textPrimary,
+                          ? pal.chipSelectedText
+                          : pal.textPrimary,
                       height: 1.25,
                       leadingDistribution: TextLeadingDistribution.even,
                     ),
@@ -1132,23 +1160,13 @@ class _WeChatMenuPopoverCard<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     return Container(
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: pal.surfaceElevated,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFFE3E8EF), width: 0.9),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x220F172A),
-            blurRadius: 28,
-            offset: Offset(0, 10),
-          ),
-          BoxShadow(
-            color: Color(0x0D0F172A),
-            blurRadius: 6,
-            offset: Offset(0, 2),
-          ),
-        ],
+        border: Border.all(color: pal.cardBorder, width: 0.9),
+        boxShadow: pal.elevatedShadow,
       ),
       child: Material(
         color: Colors.transparent,
@@ -1162,12 +1180,15 @@ class _WeChatMenuPopoverCard<T> extends StatelessWidget {
             children: [
               for (final item in items) ...[
                 if (item.dividerBefore)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
                     child: Divider(
                       height: 0.8,
                       thickness: 0.8,
-                      color: WeChatColors.divider,
+                      color: pal.divider,
                     ),
                   ),
                 _WeChatMenuRow<T>(
@@ -1198,17 +1219,18 @@ class _WeChatMenuRowState<T> extends State<_WeChatMenuRow<T>> {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     final item = widget.item;
     final fg = item.isDestructive
         ? WeChatColors.unreadRed
         : item.selected
-        ? WeChatColors.brandGreenDark
-        : WeChatColors.textPrimary;
+        ? pal.chipSelectedText
+        : pal.textPrimary;
     final hoverBg = item.isDestructive
-        ? const Color(0xFFFFF1F0)
+        ? pal.bannerErrorBg
         : item.selected
-        ? const Color(0xFFECFBF2)
-        : const Color(0xFFF3F6FA);
+        ? pal.chipSelectedBg
+        : pal.surfaceSubtle;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -1225,7 +1247,7 @@ class _WeChatMenuRowState<T> extends State<_WeChatMenuRow<T>> {
             color: _hovered
                 ? hoverBg
                 : item.selected
-                ? const Color(0xFFF4FBF7)
+                ? pal.chipSelectedBg.withValues(alpha: 0.65)
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(9),
           ),
@@ -1239,7 +1261,7 @@ class _WeChatMenuRowState<T> extends State<_WeChatMenuRow<T>> {
                       ? WeChatColors.unreadRed
                       : item.selected
                       ? WeChatColors.brandGreen
-                      : WeChatColors.textSecondary,
+                      : pal.textSecondary,
                 ),
                 const SizedBox(width: 9),
               ],
@@ -1302,6 +1324,7 @@ class WeChatDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = WeChatColors.of(context);
     return Dialog(
       backgroundColor: Colors.transparent,
       elevation: 0,
@@ -1310,21 +1333,10 @@ class WeChatDialog extends StatelessWidget {
         constraints: BoxConstraints(maxWidth: maxWidth),
         child: Container(
           decoration: BoxDecoration(
-            color: Colors.white,
+            color: pal.surface,
             borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: const Color(0xFFE5EAF0), width: 0.9),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x260F172A),
-                blurRadius: 36,
-                offset: Offset(0, 14),
-              ),
-              BoxShadow(
-                color: Color(0x0E0F172A),
-                blurRadius: 8,
-                offset: Offset(0, 2),
-              ),
-            ],
+            border: Border.all(color: pal.cardBorder, width: 0.9),
+            boxShadow: pal.elevatedShadow,
           ),
           clipBehavior: Clip.antiAlias,
           child: Column(
@@ -1340,7 +1352,7 @@ class WeChatDialog extends StatelessWidget {
                         width: 34,
                         height: 34,
                         decoration: BoxDecoration(
-                          color: iconColor.withValues(alpha: 0.12),
+                          color: iconColor.withValues(alpha: 0.14),
                           borderRadius: BorderRadius.circular(10),
                         ),
                         child: Icon(icon, size: 18.5, color: iconColor),
@@ -1354,10 +1366,10 @@ class WeChatDialog extends StatelessWidget {
                         children: [
                           Text(
                             title,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 16.5,
                               fontWeight: FontWeight.w600,
-                              color: WeChatColors.textPrimary,
+                              color: pal.textPrimary,
                               height: 1.32,
                               leadingDistribution: TextLeadingDistribution.even,
                             ),
@@ -1366,9 +1378,9 @@ class WeChatDialog extends StatelessWidget {
                             const SizedBox(height: 2),
                             Text(
                               subtitle!,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12.5,
-                                color: WeChatColors.textSecondary,
+                                color: pal.textSecondary,
                                 height: 1.32,
                                 leadingDistribution:
                                     TextLeadingDistribution.even,
@@ -1383,21 +1395,17 @@ class WeChatDialog extends StatelessWidget {
                         tooltip: '关闭',
                         visualDensity: VisualDensity.compact,
                         splashRadius: 18,
-                        icon: const Icon(
+                        icon: Icon(
                           Icons.close_rounded,
                           size: 19,
-                          color: WeChatColors.textHint,
+                          color: pal.textHint,
                         ),
                         onPressed: () => Navigator.of(context).maybePop(),
                       ),
                   ],
                 ),
               ),
-              const Divider(
-                height: 0.8,
-                thickness: 0.8,
-                color: WeChatColors.divider,
-              ),
+              Divider(height: 0.8, thickness: 0.8, color: pal.divider),
               Flexible(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
@@ -1407,10 +1415,10 @@ class WeChatDialog extends StatelessWidget {
               if (actions.isNotEmpty) ...[
                 Container(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-                  decoration: const BoxDecoration(
-                    color: Color(0xFFFAFBFD),
+                  decoration: BoxDecoration(
+                    color: pal.chromeBg,
                     border: Border(
-                      top: BorderSide(color: WeChatColors.divider, width: 0.8),
+                      top: BorderSide(color: pal.divider, width: 0.8),
                     ),
                   ),
                   child: Wrap(

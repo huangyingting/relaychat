@@ -847,6 +847,7 @@ pub async fn verify_nip05_identifier(
     }
 
     let mut client_builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(crate::tls_client_config())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6));
     if bare_host.parse::<std::net::IpAddr>().is_err() {

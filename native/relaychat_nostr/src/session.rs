@@ -289,6 +289,7 @@ pub fn decode_message(keys: &Keys, event: &Event) -> Result<(EventId, Message), 
 
 impl Nip17Session {
     pub async fn connect(keys: Keys, config: SessionConfig) -> Result<Arc<Self>, EngineError> {
+        crate::ensure_crypto_provider();
         if !(1..=30).contains(&config.timeout_seconds) {
             return Err(EngineError::InvalidRequest);
         }

@@ -172,24 +172,25 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       (_OnboardingMode.nip46Bunker, '远程安全签名', Icons.verified_user_outlined),
     ];
 
+    final pal = WeChatColors.of(context);
     return Scaffold(
-      backgroundColor: WeChatColors.canvasBg,
+      backgroundColor: pal.canvasBg,
       appBar: widget.onCancelAddAccount != null
           ? AppBar(
               backgroundColor: Colors.transparent,
               title: const Text('添加或切换账号'),
               leading: IconButton(
-                icon: const Icon(Icons.arrow_back_ios_new, size: 18),
+                icon: Icon(WeChatPlatform.backIcon(), size: 20),
                 onPressed: widget.onCancelAddAccount,
               ),
             )
           : null,
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFFEAF7F0), Color(0xFFF3F6FA), Color(0xFFF9FAFC)],
+            colors: pal.backdropGradient,
           ),
         ),
         child: SafeArea(
@@ -233,34 +234,28 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       ),
                     ),
                     const SizedBox(height: 18),
-                    const Text(
+                    Text(
                       '欢迎使用微联',
                       style: TextStyle(
                         fontSize: 26,
                         fontWeight: FontWeight.w700,
                         letterSpacing: -0.4,
-                        color: WeChatColors.textPrimary,
+                        color: pal.textPrimary,
                       ),
                     ),
                     const SizedBox(height: 6),
-                    const Text(
+                    Text(
                       '像微信一样简单 · 私密安全 · 没网也能聊',
                       textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: WeChatColors.textSecondary,
-                      ),
+                      style: TextStyle(fontSize: 14, color: pal.textSecondary),
                     ),
                     const SizedBox(height: 28),
                     Container(
                       decoration: BoxDecoration(
-                        color: Colors.white,
+                        color: pal.surface,
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: const Color(0xFFE6ECF2),
-                          width: 0.9,
-                        ),
-                        boxShadow: WeChatColors.elevatedShadow,
+                        border: Border.all(color: pal.cardBorder, width: 0.9),
+                        boxShadow: pal.elevatedShadow,
                       ),
                       child: Material(
                         color: Colors.transparent,
@@ -299,8 +294,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   margin: const EdgeInsets.only(bottom: 14),
                                   padding: const EdgeInsets.all(10),
                                   decoration: BoxDecoration(
-                                    color: const Color(0xFFFFF1F0),
-                                    borderRadius: BorderRadius.circular(6),
+                                    color: pal.bannerErrorBg,
+                                    borderRadius: BorderRadius.circular(8),
                                   ),
                                   child: Text(
                                     ctrl.errorMessage!,
@@ -337,19 +332,17 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                                     4,
                                                   ),
                                                   decoration: BoxDecoration(
-                                                    color:
-                                                        WeChatColors.chromeBg,
+                                                    color: pal.surface,
                                                     shape: BoxShape.circle,
                                                     border: Border.all(
-                                                      color:
-                                                          WeChatColors.divider,
+                                                      color: pal.cardBorder,
                                                     ),
                                                   ),
                                                   child: const Icon(
-                                                    Icons.camera_alt_outlined,
+                                                    Icons.verified_user_rounded,
                                                     size: 13,
-                                                    color: WeChatColors
-                                                        .textSecondary,
+                                                    color:
+                                                        WeChatColors.brandGreen,
                                                   ),
                                                 ),
                                               ),
@@ -361,28 +354,27 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                           padding: const EdgeInsets.symmetric(
                                             vertical: 4,
                                           ),
-                                          decoration: const BoxDecoration(
+                                          decoration: BoxDecoration(
                                             border: Border(
                                               top: BorderSide(
-                                                color: WeChatColors.divider,
+                                                color: pal.divider,
                                                 width: 0.6,
                                               ),
                                               bottom: BorderSide(
-                                                color: WeChatColors.divider,
+                                                color: pal.divider,
                                                 width: 0.6,
                                               ),
                                             ),
                                           ),
                                           child: Row(
                                             children: [
-                                              const SizedBox(
+                                              SizedBox(
                                                 width: 68,
                                                 child: Text(
                                                   '昵称',
                                                   style: TextStyle(
                                                     fontSize: 16,
-                                                    color: WeChatColors
-                                                        .textPrimary,
+                                                    color: pal.textPrimary,
                                                   ),
                                                 ),
                                               ),
@@ -392,8 +384,14 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                                     'onboarding-display-name',
                                                   ),
                                                   controller: _nameCtrl,
-                                                  style: const TextStyle(
+                                                  textInputAction:
+                                                      TextInputAction.done,
+                                                  onSubmitted: (_) {
+                                                    if (!ctrl.busy) _submit();
+                                                  },
+                                                  style: TextStyle(
                                                     fontSize: 16,
+                                                    color: pal.textPrimary,
                                                   ),
                                                   decoration:
                                                       const InputDecoration(
@@ -511,14 +509,14 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   margin: const EdgeInsets.only(bottom: 16),
                                   padding: const EdgeInsets.all(12),
                                   decoration: BoxDecoration(
-                                    color: WeChatColors.chromeBg,
-                                    borderRadius: BorderRadius.circular(8),
+                                    color: pal.surfaceSubtle,
+                                    borderRadius: BorderRadius.circular(10),
                                   ),
-                                  child: const Text(
+                                  child: Text(
                                     '无网离线模式无需连接互联网，开启后即可直接与身边同样打开微联的朋友面对面聊天。',
                                     style: TextStyle(
                                       fontSize: 13,
-                                      color: WeChatColors.textSecondary,
+                                      color: pal.textSecondary,
                                     ),
                                   ),
                                 ),

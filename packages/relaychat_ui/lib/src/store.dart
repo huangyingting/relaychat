@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 /// Bridges Android (`BluetoothLeScanner` + `BluetoothGattServer`) and iOS
@@ -437,6 +438,23 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  /// Synchronizes the native Linux GTK window chrome (HeaderBar & native file
+  /// picker) with RelayChat's active Light / Dark theme.
+  Future<void> setNativeWindowDarkTheme({required bool dark}) async {
+    if (kIsWeb ||
+        Platform.environment.containsKey('FLUTTER_TEST') ||
+        !Platform.isLinux) {
+      return;
+    }
+    try {
+      await _media.invokeMethod<bool>('setWindowTheme', {'dark': dark});
+    } on MissingPluginException {
+      // Ignore on hosts without the Linux window theme channel.
+    } on PlatformException {
+      // Ignore transient host errors.
+    }
+  }
+
   Future<void> syncIncomingCallSystemUi(
     IncomingCallInvitation? invite, {
     String? dismissedCallId,
@@ -490,6 +508,24 @@ class RelayChatStore extends ChangeNotifier {
   StreamSubscription<dynamic>? _callkitEventSub;
   String? _lastSyncedCallId;
   String _lastSyncedBleMode = 'off';
+  ThemeMode _themeMode = ThemeMode.light;
+
+  ThemeMode get themeMode => _themeMode;
+
+  void setThemeMode(ThemeMode mode) {
+    if (_themeMode == mode) return;
+    _themeMode = mode;
+    final platformDark =
+        WidgetsBinding.instance.platformDispatcher.platformBrightness ==
+        Brightness.dark;
+    final dark = switch (mode) {
+      ThemeMode.dark => true,
+      ThemeMode.light => false,
+      ThemeMode.system => platformDark,
+    };
+    unawaited(mediaBridge.setNativeWindowDarkTheme(dark: dark));
+    notifyListeners();
+  }
 
   void _onControllerChanged() {
     if (controller.activeAccount == null || controller.isAccountLocked) {

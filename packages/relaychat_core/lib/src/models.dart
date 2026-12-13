@@ -102,6 +102,16 @@ class AccountSummary {
 
   String get primaryExternalId => nostrPublicKey ?? meshFingerprint;
 
+  /// Returns `true` when [externalId] belongs to this account on any plane
+  /// (Nostr hex pubkey, `npub`, or RelayMesh/BitChat fingerprint).
+  bool ownsExternalId(String externalId) {
+    final trimmed = externalId.trim();
+    if (trimmed.isEmpty) return false;
+    return trimmed == meshFingerprint ||
+        (nostrPublicKey != null && trimmed == nostrPublicKey) ||
+        (npub != null && trimmed == npub);
+  }
+
   Map<String, Object?> toJson() => {
         'account_id': accountId,
         'kind': kind,

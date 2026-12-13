@@ -128,14 +128,15 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
     }
     final cooldownSec = _remainingCooldownSeconds();
 
+    final pal = WeChatColors.of(context);
     return Scaffold(
-      backgroundColor: WeChatColors.canvasBg,
+      backgroundColor: pal.canvasBg,
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFFEAF7F0), Color(0xFFF3F6FA), Color(0xFFF9FAFC)],
+            colors: pal.backdropGradient,
           ),
         ),
         child: SafeArea(
@@ -150,9 +151,9 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     Container(
                       padding: const EdgeInsets.all(4),
                       decoration: BoxDecoration(
-                        color: Colors.white,
+                        color: pal.surface,
                         borderRadius: BorderRadius.circular(24),
-                        boxShadow: WeChatColors.cardShadow,
+                        boxShadow: pal.cardShadow,
                       ),
                       child: WeChatAvatar(
                         label: acct?.title ?? '微联',
@@ -163,28 +164,28 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     const SizedBox(height: 16),
                     Text(
                       acct?.title ?? '我的账号',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 22,
                         fontWeight: FontWeight.w700,
                         letterSpacing: -0.3,
-                        color: WeChatColors.textPrimary,
+                        color: pal.textPrimary,
                       ),
                     ),
                     const SizedBox(height: 6),
-                    const Row(
+                    Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Icon(
                           Icons.lock_outline_rounded,
                           size: 14,
-                          color: WeChatColors.textSecondary,
+                          color: pal.textSecondary,
                         ),
-                        SizedBox(width: 4),
+                        const SizedBox(width: 4),
                         Text(
                           '请输入锁屏密码',
                           style: TextStyle(
                             fontSize: 13.5,
-                            color: WeChatColors.textSecondary,
+                            color: pal.textSecondary,
                           ),
                         ),
                       ],
@@ -192,13 +193,10 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     const SizedBox(height: 24),
                     Container(
                       decoration: BoxDecoration(
-                        color: Colors.white,
+                        color: pal.surface,
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: const Color(0xFFE6ECF2),
-                          width: 0.9,
-                        ),
-                        boxShadow: WeChatColors.elevatedShadow,
+                        border: Border.all(color: pal.cardBorder, width: 0.9),
+                        boxShadow: pal.elevatedShadow,
                       ),
                       child: Material(
                         color: Colors.transparent,
@@ -260,27 +258,27 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                 padding: const EdgeInsets.symmetric(
                                   vertical: 4,
                                 ),
-                                decoration: const BoxDecoration(
+                                decoration: BoxDecoration(
                                   border: Border(
                                     top: BorderSide(
-                                      color: WeChatColors.divider,
+                                      color: pal.divider,
                                       width: 0.6,
                                     ),
                                     bottom: BorderSide(
-                                      color: WeChatColors.divider,
+                                      color: pal.divider,
                                       width: 0.6,
                                     ),
                                   ),
                                 ),
                                 child: Row(
                                   children: [
-                                    const SizedBox(
+                                    SizedBox(
                                       width: 68,
                                       child: Text(
                                         '密码',
                                         style: TextStyle(
                                           fontSize: 16,
-                                          color: WeChatColors.textPrimary,
+                                          color: pal.textPrimary,
                                         ),
                                       ),
                                     ),
@@ -293,7 +291,10 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                         enableSuggestions: false,
                                         autocorrect: false,
                                         onSubmitted: (_) => _unlockWithPin(),
-                                        style: const TextStyle(fontSize: 16),
+                                        style: TextStyle(
+                                          fontSize: 16,
+                                          color: pal.textPrimary,
+                                        ),
                                         decoration: const InputDecoration(
                                           hintText: '填写锁屏密码',
                                           filled: false,

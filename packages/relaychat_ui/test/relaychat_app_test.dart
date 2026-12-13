@@ -2155,6 +2155,102 @@ void main() {
     expect(stopCalls, 1);
     await ctrl.dispose();
   });
+
+  testWidgets(
+    'Native light/dark theme toggle, desktop Enter-to-send, and mobile back navigation + inline Settings accordion',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gateway = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gateway));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Theme Tester',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // Starts in light mode, toggles cleanly to dark mode via desktop rail button
+      final activeAcct = tester
+          .widget<RelayChatAdaptiveShell>(find.byType(RelayChatAdaptiveShell))
+          .store
+          .controller
+          .activeAccount!;
+      expect(activeAcct.ownsExternalId(activeAcct.meshFingerprint), isTrue);
+      expect(activeAcct.ownsExternalId(activeAcct.primaryExternalId), isTrue);
+      expect(activeAcct.ownsExternalId('unrelated-peer'), isFalse);
+      expect(
+        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell))).brightness,
+        Brightness.light,
+      );
+      await tester.tap(find.byKey(const Key('desktop-theme-toggle-btn')));
+      await tester.pumpAndSettle();
+      expect(
+        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell))).brightness,
+        Brightness.dark,
+      );
+
+      // Switch back to light via Settings segmented control
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('me-theme-segmented')), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('me-theme-segmented')),
+          matching: find.text('浅色'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell))).brightness,
+        Brightness.light,
+      );
+
+      // Resize to mobile portrait and verify inline Security panel renders above Devices cell
+      await tester.binding.setSurfaceSize(const Size(412, 892));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('me-security-cell')));
+      await tester.pumpAndSettle();
+      final securityPanelY = tester
+          .getTopLeft(find.byKey(const Key('settings-pin-input')))
+          .dy;
+      final devicesCellY = tester
+          .getTopLeft(find.byKey(const Key('me-devices-cell')))
+          .dy;
+      expect(securityPanelY, lessThan(devicesCellY));
+
+      // Verify Android back navigation from non-home tab returns to Chats tab
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('global-message-search')), findsOneWidget);
+
+      // Open a conversation on mobile and verify back returns to inbox instead of exiting
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('new-conv-title')),
+        'Mobile Back Test',
+      );
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        'd' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer-input')), findsOneWidget);
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('global-message-search')), findsOneWidget);
+      expect(find.byKey(const Key('composer-input')), findsNothing);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

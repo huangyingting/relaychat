@@ -35,7 +35,9 @@ openmls_traits = "0.6.0"
 openmls_memory_storage = { version = "0.6", features = ["persistence"] }
 tls_codec = "0.5"
 ciborium = "0.2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 hex = "0.4"

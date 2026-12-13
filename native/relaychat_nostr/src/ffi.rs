@@ -28,6 +28,7 @@ fn engines() -> &'static Mutex<HashMap<u64, Arc<RelayChatEngine>>> {
 }
 
 fn runtime() -> &'static Runtime {
+    crate::ensure_crypto_provider();
     RUNTIME.get_or_init(|| {
         Builder::new_multi_thread()
             .worker_threads(4)

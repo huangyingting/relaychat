@@ -159,6 +159,7 @@ async fn validate_and_build_pinned_blossom_client(
     }
 
     let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(crate::tls_client_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(25));

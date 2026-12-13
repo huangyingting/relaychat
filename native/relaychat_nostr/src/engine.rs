@@ -199,6 +199,7 @@ pub struct RelayChatEngine {
 
 impl RelayChatEngine {
     pub fn open(data_dir: Option<&Path>) -> Result<Arc<Self>, EngineError> {
+        crate::ensure_crypto_provider();
         let store = match data_dir {
             Some(dir) => ClientStore::open_in_dir(dir)?,
             None => {
@@ -583,21 +584,22 @@ impl RelayChatEngine {
             .store
             .account_nostr_signer(account_id)?
             .ok_or(EngineError::InvalidRequest)?;
+        crate::ensure_crypto_provider();
         let my_pubkey = signer.public_key();
         let client = Client::builder()
             .authenticator(SignerAuthenticator::new(signer.transport_keys().clone()))
             .build();
+        let mut seen_relays = std::collections::HashSet::new();
         for relay in endpoints.relays.iter().chain(endpoints.dm_relays.iter()) {
             let trimmed = relay.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && seen_relays.insert(trimmed.to_owned()) {
                 client
                     .add_relay(trimmed)
-                    .and_connect()
                     .await
                     .map_err(|_| EngineError::InvalidRelay)?;
             }
         }
-        client.connect().and_wait(Duration::from_secs(3)).await;
+        client.connect().and_wait(Duration::from_secs(2)).await;
 
         let mut notifications = client.notifications();
 
@@ -616,19 +618,25 @@ impl RelayChatEngine {
             giftwrap_filter =
                 giftwrap_filter.since(Timestamp::from_secs(sync_secs.saturating_sub(172_800)));
         }
-        let _ = client.subscribe(giftwrap_filter).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.subscribe(giftwrap_filter),
+        )
+        .await;
         let _ = self.store.put_setting(
             account_id,
             "nostr_giftwrap_sync_secs",
             &Timestamp::now().as_secs().to_string(),
         );
-        let _ = client
-            .subscribe(
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.subscribe(
                 Filter::new()
                     .kind(Kind::Custom(KIND_MLS_GROUP_MESSAGE))
                     .limit(200),
-            )
-            .await;
+            ),
+        )
+        .await;
         if let Ok(groups) = self.store.list_mls_groups_for_backup(account_id) {
             let routing_ids: Vec<String> = groups
                 .into_iter()
@@ -638,18 +646,21 @@ impl RelayChatEngine {
             if !routing_ids.is_empty()
                 && let Ok(h_tag) = SingleLetterTag::from_char('h')
             {
-                let _ = client
-                    .subscribe(
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.subscribe(
                         Filter::new()
                             .kind(Kind::Custom(KIND_MLS_GROUP_MESSAGE))
                             .custom_tags(h_tag, routing_ids)
                             .limit(300),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
             }
         }
-        let _ = client
-            .subscribe(
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.subscribe(
                 Filter::new()
                     .kinds([
                         Kind::ChannelCreation,
@@ -659,43 +670,59 @@ impl RelayChatEngine {
                         Kind::EventDeletion,
                     ])
                     .limit(150),
-            )
-            .await;
+            ),
+        )
+        .await;
 
-        // Publish NIP-17 DM relay list (`kind 10050`) + NIP-65 relay list (`kind 10002`) via unified signer (local OR NIP-46 bunker)
-        if !endpoints.dm_relays.is_empty() {
-            let mut tags = Vec::new();
-            for r in &endpoints.dm_relays {
-                if let Ok(t) = Tag::parse(["relay", r]) {
-                    tags.push(t);
+        // Publish NIP-17 DM relay list (`kind 10050`) + NIP-65 relay list (`kind 10002`)
+        // asynchronously so onboarding and account activation never block on slow/offline relays.
+        let publish_client = client.clone();
+        let publish_signer = signer.clone();
+        let publish_dm_relays = endpoints.dm_relays.clone();
+        let publish_relays = endpoints.relays.clone();
+        tokio::spawn(async move {
+            if !publish_dm_relays.is_empty() {
+                let mut tags = Vec::new();
+                for r in &publish_dm_relays {
+                    if let Ok(t) = Tag::parse(["relay", r]) {
+                        tags.push(t);
+                    }
                 }
-            }
-            if !tags.is_empty()
-                && let Ok(ev) = signer
-                    .sign_builder(EventBuilder::new(Kind::InboxRelays, "").tags(tags))
-                    .await
-            {
-                let _ = client.send_event(&ev).await;
-            }
-        }
-        if !endpoints.relays.is_empty() {
-            let mut r_tags = Vec::new();
-            for r in &endpoints.relays {
-                let u = r.trim();
-                if !u.is_empty()
-                    && let Ok(t) = Tag::parse(["r", u])
+                if !tags.is_empty()
+                    && let Ok(ev) = publish_signer
+                        .sign_builder(EventBuilder::new(Kind::InboxRelays, "").tags(tags))
+                        .await
                 {
-                    r_tags.push(t);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        publish_client.send_event(&ev),
+                    )
+                    .await;
                 }
             }
-            if !r_tags.is_empty()
-                && let Ok(ev) = signer
-                    .sign_builder(EventBuilder::new(Kind::Custom(10002), "").tags(r_tags))
-                    .await
-            {
-                let _ = client.send_event(&ev).await;
+            if !publish_relays.is_empty() {
+                let mut r_tags = Vec::new();
+                for r in &publish_relays {
+                    let u = r.trim();
+                    if !u.is_empty()
+                        && let Ok(t) = Tag::parse(["r", u])
+                    {
+                        r_tags.push(t);
+                    }
+                }
+                if !r_tags.is_empty()
+                    && let Ok(ev) = publish_signer
+                        .sign_builder(EventBuilder::new(Kind::Custom(10002), "").tags(r_tags))
+                        .await
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        publish_client.send_event(&ev),
+                    )
+                    .await;
+                }
             }
-        }
+        });
 
         let engine_weak = Arc::downgrade(self);
         let aid = account_id.to_owned();
