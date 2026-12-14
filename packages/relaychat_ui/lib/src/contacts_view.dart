@@ -496,12 +496,10 @@ class _ContactsViewState extends State<ContactsView> {
                                 const SizedBox(height: 6),
                                 SelectableText(
                                   sn ?? '…',
-                                  style: TextStyle(
-                                    fontFamily: 'monospace',
+                                  style: WeChatTypography.mono(
                                     fontSize: 12,
                                     height: 1.5,
                                     color: pal.textPrimary,
-                                    fontFeatures: WeChatTypography.tabular,
                                   ),
                                 ),
                               ],

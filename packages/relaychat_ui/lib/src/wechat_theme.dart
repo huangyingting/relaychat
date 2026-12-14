@@ -177,71 +177,81 @@ class WeChatSurfaceColors {
   );
 }
 
-/// Platform-tuned Chinese (Simplified) typography tokens & font stack.
+/// Bundled Latin-first cross-platform typography tokens (SIL OFL 1.1).
 ///
-/// Prioritizes each OS's crisp native Chinese UI typeface (PingFang SC on
-/// Apple, Microsoft YaHei UI on Windows, HarmonyOS/MiSans/Noto Sans CJK SC on
-/// Android, Noto Sans CJK SC / Source Han Sans SC on Linux) and applies
-/// `Locale('zh', 'CN')` plus `TextLeadingDistribution.even` so Chinese glyphs
-/// render with authentic Simplified Chinese forms and optical vertical
-/// centering inside buttons, pills, badges, and form fields.
+/// Primary Latin UI uses bundled static [Inter] weights (400/500/600/700) so
+/// English copy, numbers, and timestamps remain sharp across every OS.
+/// Simplified Chinese falls back to native `PingFang SC` on Apple platforms
+/// and bundled static [NotoSansSC] (400/500/700) on Linux, Windows, and
+/// Android (also serving as Apple fallback), avoiding missing Medium/Bold CJK
+/// weights and ugly system fallbacks. Technical identifiers, safety numbers,
+/// coordinates, and inline code use bundled [JetBrainsMono] with tabular
+/// figures.
 abstract final class WeChatTypography {
   static const Locale zhCnLocale = Locale('zh', 'CN');
+
+  /// Explicit package-qualified family names keep bundled fonts resolvable
+  /// without prefixing system fonts (such as `PingFang SC` or Emoji) in
+  /// [TextStyle.fontFamilyFallback].
+  static const String sansFamily = 'packages/relaychat_ui/Inter';
+  static const String cjkFamily = 'packages/relaychat_ui/NotoSansSC';
+  static const String monoFamily = 'packages/relaychat_ui/JetBrainsMono';
 
   static const List<FontFeature> tabular = <FontFeature>[
     FontFeature.tabularFigures(),
   ];
 
-  static String primaryFontFamily([TargetPlatform? platform]) {
-    return switch (platform ?? defaultTargetPlatform) {
-      TargetPlatform.macOS || TargetPlatform.iOS => 'PingFang SC',
-      TargetPlatform.windows => 'Microsoft YaHei UI',
-      TargetPlatform.android => 'Noto Sans CJK SC',
-      TargetPlatform.linux || TargetPlatform.fuchsia => 'Noto Sans CJK SC',
-    };
-  }
+  static String primaryFontFamily([TargetPlatform? platform]) => sansFamily;
 
   static List<String> platformFontFallback([TargetPlatform? platform]) {
     return switch (platform ?? defaultTargetPlatform) {
       TargetPlatform.macOS || TargetPlatform.iOS => const <String>[
         'PingFang SC',
-        'SF Pro Text',
+        cjkFamily,
         'Hiragino Sans GB',
-        'Helvetica Neue',
-        'Noto Sans CJK SC',
         'Apple Color Emoji',
         'Noto Color Emoji',
       ],
       TargetPlatform.windows => const <String>[
+        cjkFamily,
         'Microsoft YaHei UI',
         'Microsoft YaHei',
-        'Segoe UI',
-        'Noto Sans CJK SC',
-        'DengXian',
         'Segoe UI Emoji',
         'Noto Color Emoji',
       ],
       TargetPlatform.android => const <String>[
+        cjkFamily,
         'HarmonyOS Sans SC',
         'MiSans',
         'Noto Sans CJK SC',
-        'Noto Sans SC',
-        'Roboto',
-        'Droid Sans Fallback',
         'Noto Color Emoji',
       ],
       TargetPlatform.linux || TargetPlatform.fuchsia => const <String>[
+        cjkFamily,
         'Noto Sans CJK SC',
         'Source Han Sans SC',
-        'HarmonyOS Sans SC',
-        'MiSans',
-        'WenQuanYi Micro Hei',
-        'WenQuanYi Zen Hei',
-        'DejaVu Sans',
         'Noto Color Emoji',
       ],
     };
   }
+
+  static TextStyle mono({
+    double fontSize = 12,
+    FontWeight fontWeight = FontWeight.w400,
+    double? height,
+    Color? color,
+    double? letterSpacing,
+    TargetPlatform? platform,
+  }) => TextStyle(
+    fontFamily: monoFamily,
+    fontFamilyFallback: platformFontFallback(platform),
+    fontSize: fontSize,
+    fontWeight: fontWeight,
+    height: height,
+    color: color,
+    letterSpacing: letterSpacing,
+    fontFeatures: tabular,
+  );
 }
 
 /// Refined flagship WeChat-inspired color palette, gradients, and elevation tokens.
@@ -373,7 +383,7 @@ ThemeData buildWeChatTheme({
     required double fontSize,
     FontWeight fontWeight = FontWeight.w400,
     double height = 1.42,
-    double letterSpacing = 0.05,
+    double letterSpacing = 0.0,
     Color? color,
   }) => TextStyle(
     fontFamily: primaryFont,
@@ -430,64 +440,64 @@ ThemeData buildWeChatTheme({
         headlineSmall: cjkStyle(
           fontSize: 21,
           fontWeight: FontWeight.w600,
-          height: 1.32,
-          letterSpacing: -0.2,
+          height: 1.30,
+          letterSpacing: -0.35,
         ),
         titleLarge: cjkStyle(
           fontSize: 18,
           fontWeight: FontWeight.w600,
-          height: 1.34,
-          letterSpacing: -0.1,
+          height: 1.32,
+          letterSpacing: -0.25,
         ),
         titleMedium: cjkStyle(
           fontSize: 15.5,
           fontWeight: FontWeight.w600,
-          height: 1.36,
-          letterSpacing: 0.0,
+          height: 1.35,
+          letterSpacing: -0.15,
         ),
         titleSmall: cjkStyle(
           fontSize: 14,
           fontWeight: FontWeight.w600,
-          height: 1.36,
-          letterSpacing: 0.05,
+          height: 1.35,
+          letterSpacing: -0.05,
         ),
         bodyLarge: cjkStyle(
           fontSize: 15,
           fontWeight: FontWeight.w400,
           height: 1.48,
-          letterSpacing: 0.08,
+          letterSpacing: 0.0,
         ),
         bodyMedium: cjkStyle(
           fontSize: 14,
           fontWeight: FontWeight.w400,
           height: 1.46,
-          letterSpacing: 0.06,
+          letterSpacing: 0.0,
         ),
         bodySmall: cjkStyle(
           fontSize: 12.5,
           fontWeight: FontWeight.w400,
           height: 1.42,
-          letterSpacing: 0.05,
+          letterSpacing: 0.0,
           color: pal.textSecondary,
         ),
         labelLarge: cjkStyle(
           fontSize: 14,
           fontWeight: FontWeight.w500,
           height: 1.28,
-          letterSpacing: 0.08,
+          letterSpacing: 0.0,
         ),
         labelMedium: cjkStyle(
           fontSize: 12.5,
           fontWeight: FontWeight.w500,
           height: 1.25,
-          letterSpacing: 0.06,
+          letterSpacing: 0.0,
           color: pal.textSecondary,
         ),
         labelSmall: cjkStyle(
           fontSize: 11.5,
           fontWeight: FontWeight.w500,
           height: 1.22,
-          letterSpacing: 0.05,
+          letterSpacing: 0.0,
           color: pal.textHint,
         ),
       );

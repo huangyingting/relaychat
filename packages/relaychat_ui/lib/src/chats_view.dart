@@ -1335,8 +1335,7 @@ class _ChatsViewState extends State<ChatsView> {
                     Flexible(
                       child: SelectableText(
                         sos.formattedCoords,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
+                        style: WeChatTypography.mono(
                           fontSize: 12,
                           color: textColor,
                         ),
@@ -1403,8 +1402,7 @@ class _ChatsViewState extends State<ChatsView> {
                   Flexible(
                     child: SelectableText(
                       loc.formattedCoords,
-                      style: TextStyle(
-                        fontFamily: 'monospace',
+                      style: WeChatTypography.mono(
                         fontSize: 12,
                         color: textColor,
                       ),
@@ -1586,11 +1584,7 @@ class _ChatsViewState extends State<ChatsView> {
               ),
               child: Text(
                 tok.substring(1, tok.length - 1),
-                style: TextStyle(
-                  fontFamily: 'monospace',
-                  fontSize: 13.5,
-                  color: textColor,
-                ),
+                style: WeChatTypography.mono(fontSize: 13.5, color: textColor),
               ),
             ),
           ),

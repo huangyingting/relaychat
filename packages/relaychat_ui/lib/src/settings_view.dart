@@ -1428,8 +1428,7 @@ class _SettingsViewState extends State<SettingsView> {
                     '• Proxy: ${ctrl.lastDiagnostics!.proxy.configured ? (ctrl.lastDiagnostics!.proxy.reachable ? "Reachable (${ctrl.lastDiagnostics!.proxy.rttMs}ms)" : "Unreachable") : "Direct"}\n'
                     '• Relays: ${ctrl.lastDiagnostics!.relays.where((r) => r["connected"] == true).length}/${ctrl.lastDiagnostics!.relays.length} connected · Blossom=${ctrl.lastDiagnostics!.blossomConfigured}\n'
                     '• Mesh: ${ctrl.lastDiagnostics!.meshEnabled ? ctrl.lastDiagnostics!.meshMode : "off"} · UDP=${ctrl.lastDiagnostics!.meshUdpBound} · Peers=${ctrl.lastDiagnostics!.meshNearbyPeers}',
-                    style: TextStyle(
-                      fontFamily: 'monospace',
+                    style: WeChatTypography.mono(
                       fontSize: 11.5,
                       height: 1.45,
                       color: pal.textSecondary,

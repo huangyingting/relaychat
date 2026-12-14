@@ -1887,22 +1887,43 @@ void main() {
   testWidgets(
     'Custom Chinese typography & WeChatControls kit: CJK theme metrics, WeChatSelectField, WeChatSwitch, WeChatCheckbox, WeChatSegmentedControl, WeChatPopupMenu (including nullable values), WeChatChoicePill, and WeChatDialog',
     (tester) async {
-      // 1. Platform-aware Chinese font stacks and CJK vertical alignment
+      // 1. Latin-first bundled Inter + platform-aware Chinese fallback (PingFang SC -> NotoSansSC on Apple; NotoSansSC first elsewhere) + JetBrainsMono
       expect(
         WeChatTypography.primaryFontFamily(TargetPlatform.macOS),
-        'PingFang SC',
+        WeChatTypography.sansFamily,
       );
       expect(
         WeChatTypography.primaryFontFamily(TargetPlatform.windows),
-        'Microsoft YaHei UI',
+        WeChatTypography.sansFamily,
       );
       expect(
         WeChatTypography.primaryFontFamily(TargetPlatform.linux),
-        'Noto Sans CJK SC',
+        WeChatTypography.sansFamily,
       );
+      expect(
+        WeChatTypography.platformFontFallback(TargetPlatform.macOS).take(2),
+        ['PingFang SC', WeChatTypography.cjkFamily],
+      );
+      expect(
+        WeChatTypography.platformFontFallback(TargetPlatform.linux).first,
+        WeChatTypography.cjkFamily,
+      );
+      expect(
+        WeChatTypography.platformFontFallback(TargetPlatform.android).first,
+        WeChatTypography.cjkFamily,
+      );
+      expect(WeChatTypography.mono().fontFamily, WeChatTypography.monoFamily);
+      expect(WeChatTypography.mono().fontFeatures, WeChatTypography.tabular);
 
       final macTheme = buildWeChatTheme(targetPlatform: TargetPlatform.macOS);
-      expect(macTheme.textTheme.bodyMedium?.fontFamily, 'PingFang SC');
+      expect(
+        macTheme.textTheme.bodyMedium?.fontFamily,
+        WeChatTypography.sansFamily,
+      );
+      expect(macTheme.textTheme.bodyMedium?.fontFamilyFallback?.take(2), [
+        'PingFang SC',
+        WeChatTypography.cjkFamily,
+      ]);
       expect(macTheme.textTheme.bodyMedium?.locale, const Locale('zh', 'CN'));
       expect(
         macTheme.textTheme.bodyMedium?.leadingDistribution,
