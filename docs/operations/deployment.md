@@ -30,7 +30,7 @@ curl -fsS http://127.0.0.1:8787/v1/healthz
 docker compose -f deploy/docker-compose.yml logs relaychatd | tail -n 40
 ```
 
-Firewall ports for self-hosted LiveKit WebRTC calls: `80/tcp`, `443/tcp` (HTTPS + `/relay` + `/sfu`), `7881/tcp` (WebRTC TCP fallback), `3478/udp` (built-in TURN), and `50000-50100/udp` (WebRTC media).
+Firewall ports for self-hosted LiveKit WebRTC calls: `80/tcp`, `443/tcp` (HTTPS + `/relay` + `/sfu`), `7881/tcp` (WebRTC TCP fallback), `3478/udp` (built-in TURN), `30000-30100/udp` (TURN relay), and `50000-50100/udp` (WebRTC media).
 
 ---
 

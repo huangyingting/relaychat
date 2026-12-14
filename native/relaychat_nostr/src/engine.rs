@@ -1006,13 +1006,17 @@ impl RelayChatEngine {
                     .trim()
                     .strip_prefix("__relaychat_mls_resync_v1__:")
             {
-                self.handle_inbound_mls_resync_request(
-                    account_id,
-                    &my_pubkey_hex,
-                    &sender_hex,
-                    resync_json,
-                )
-                .await;
+                let now_s = Timestamp::now().as_secs();
+                // Ignore stale replayed resync requests (>5 min old) so NIP-59 48h overlap never churns epochs.
+                if now_s.saturating_sub(rumor.created_at.as_secs()) <= 300 {
+                    self.handle_inbound_mls_resync_request(
+                        account_id,
+                        &my_pubkey_hex,
+                        &sender_hex,
+                        resync_json,
+                    )
+                    .await;
+                }
                 return Ok(());
             }
 
@@ -3662,7 +3666,7 @@ impl RelayChatEngine {
             }),
         );
 
-        let mut prepared = encrypt_and_upload_attachment(
+        let mut prepared = match encrypt_and_upload_attachment(
             &self.store,
             account_id,
             signer.as_ref(),
@@ -3670,7 +3674,25 @@ impl RelayChatEngine {
             Path::new(file_path),
             mime_type,
         )
-        .await?;
+        .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.events.emit(
+                    account_id,
+                    acct.session_generation,
+                    "attachmentProgress",
+                    json!({
+                        "conversation_id": conversation_id,
+                        "client_id": client_id,
+                        "direction": "upload",
+                        "state": "failed",
+                        "percent": 100,
+                    }),
+                );
+                return Err(err);
+            }
+        };
         if prepared.descriptor.thumbnail_b64.is_none()
             && let Some(raw_thumb) = thumbnail_b64.map(str::trim)
             && !raw_thumb.is_empty()
@@ -4034,14 +4056,26 @@ impl RelayChatEngine {
             "attachmentProgress",
             json!({"attachment_id": attachment_id, "direction": "download", "state": "downloading", "percent": 25}),
         );
-        let view = download_and_decrypt_attachment(
+        let view = match download_and_decrypt_attachment(
             &self.store,
             account_id,
             signer.as_ref(),
             &endpoints.blossom_url,
             attachment_id,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.events.emit(
+                    account_id,
+                    acct.session_generation,
+                    "attachmentProgress",
+                    json!({"attachment_id": attachment_id, "direction": "download", "state": "failed", "percent": 100}),
+                );
+                return Err(err);
+            }
+        };
         self.events.emit(
             account_id,
             acct.session_generation,
@@ -4334,12 +4368,20 @@ impl RelayChatEngine {
                 }
                 existing.local_addr
             } else {
-                let socket = Arc::new(
-                    UdpSocket::bind("127.0.0.1:0")
+                let raw_socket = match UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(s) => s,
+                    Err(_) => UdpSocket::bind("127.0.0.1:0")
                         .await
                         .map_err(|_| EngineError::InvalidRelay)?,
-                );
-                let local_addr = socket.local_addr().map_err(|_| EngineError::InvalidRelay)?;
+                };
+                let socket = Arc::new(raw_socket);
+                let bound_addr = socket.local_addr().map_err(|_| EngineError::InvalidRelay)?;
+                // Expose 127.0.0.1:<port> for local same-host peer helpers while listening on 0.0.0.0:<port> for Wi-Fi LAN peers.
+                let local_addr = if bound_addr.ip().is_unspecified() {
+                    SocketAddr::from(([127, 0, 0, 1], bound_addr.port()))
+                } else {
+                    bound_addr
+                };
                 let mut parsed_peers = Vec::new();
                 for s in peer_udp_addrs {
                     if parsed_peers.len() >= MAX_UDP_MESH_PEERS {
@@ -6581,9 +6623,6 @@ impl RelayChatEngine {
         {
             return;
         }
-        let _ = self
-            .store
-            .put_setting(account_id, &rl_key, &now.to_string());
 
         let Ok((_, commits, welcome_env)) = self.mls.resync_member_in_group(
             &self.store,
@@ -6595,6 +6634,9 @@ impl RelayChatEngine {
         ) else {
             return;
         };
+        let _ = self
+            .store
+            .put_setting(account_id, &rl_key, &now.to_string());
         let Some((client, keys)) = self.get_connected_nostr(account_id).await else {
             return;
         };

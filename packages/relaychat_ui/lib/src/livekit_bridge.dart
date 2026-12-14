@@ -27,6 +27,7 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
   bool _connecting = false;
   bool _connected = false;
   bool _disposed = false;
+  String? _failedCallId;
   String? _statusNote;
 
   void _safeNotify() {
@@ -37,6 +38,7 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
 
   bool get isConnected => _connected;
   bool get isConnecting => _connecting;
+  String? get failedCallId => _failedCallId;
   String? get statusNote => _statusNote;
   lk.CameraPosition get cameraPosition => _cameraPosition;
 
@@ -59,7 +61,10 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
     for (final p in room.remoteParticipants.values) {
       for (final pub in p.videoTrackPublications) {
         final track = pub.track;
-        if (track is lk.RemoteVideoTrack && !pub.muted) {
+        // Never render unencrypted tracks in mandatory E2EE calls.
+        if (track is lk.RemoteVideoTrack &&
+            !pub.muted &&
+            pub.encryptionType != lk.EncryptionType.kNone) {
           out.add((identity: p.identity, track: track));
         }
       }
@@ -87,19 +92,38 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
     return 'relaychat-sframe-v1:${call.callId}:${call.keyEpoch}:${call.keyFingerprint}:$cap';
   }
 
-  Future<void> syncCall(CallSessionView? call) async {
+  Future<void> syncCall(
+    CallSessionView? call, {
+    bool proxyActive = false,
+  }) async {
     if (!enabled || _disposed) return;
     _desiredCall = call;
+    // Block direct WebRTC SFU connections when Tor/SOCKS5 proxy is configured to prevent IP leaks.
+    if (proxyActive) {
+      if (_room != null || _activeCallId != null || _connecting) {
+        await disconnect();
+      }
+      if (call != null) {
+        _failedCallId = call.callId;
+        _statusNote = 'LiveKit blocked while SOCKS5/Tor proxy is active';
+        _safeNotify();
+      }
+      return;
+    }
     if (call == null ||
         !isConnectableSfuUrl(call.sfuUrl) ||
         (call.joinToken?.trim().isEmpty ?? true)) {
-      if (_room != null || _activeCallId != null || _connecting) {
+      if (_room != null ||
+          _activeCallId != null ||
+          _connecting ||
+          _failedCallId != null) {
         await disconnect();
       }
       return;
     }
 
     if (_activeCallId != call.callId) {
+      if (_failedCallId == call.callId) return;
       await _connect(call);
       return;
     }
@@ -172,14 +196,21 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
 
     lk.Room? localRoom;
     lk.EventsListener<lk.RoomEvent>? localListener;
+    lk.BaseKeyProvider? localKp;
     try {
       final idx = call.keyEpoch % 16;
       final kp = await lk.BaseKeyProvider.create(
         sharedKey: true,
         discardFrameWhenCryptorNotReady: true,
       );
+      localKp = kp;
       await kp.setSharedKey(deriveEpochKeyMaterial(call), keyIndex: idx);
-      if (gen != _connectGen || _disposed) return;
+      if (gen != _connectGen || _disposed) {
+        try {
+          await kp.keyProvider.dispose();
+        } catch (_) {}
+        return;
+      }
 
       final room = lk.Room(
         roomOptions: lk.RoomOptions(
@@ -195,10 +226,25 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
         ..on<lk.RoomDisconnectedEvent>((_) {
           if (gen != _connectGen || _disposed) return;
           _connected = false;
+          _activeCallId = null;
           _statusNote = 'SFU disconnected';
           _safeNotify();
         })
-        ..on<lk.TrackSubscribedEvent>((_) => _safeNotify())
+        ..on<lk.TrackPublishedEvent>((ev) {
+          if (gen != _connectGen || _disposed) return;
+          // Mandatory E2EE: only subscribe to tracks explicitly advertising encryption.
+          if (ev.publication.encryptionType != lk.EncryptionType.kNone) {
+            unawaited(ev.publication.subscribe().catchError((_) {}));
+          }
+        })
+        ..on<lk.TrackSubscribedEvent>((ev) {
+          if (gen != _connectGen || _disposed) return;
+          if (ev.publication.encryptionType == lk.EncryptionType.kNone) {
+            unawaited(ev.publication.unsubscribe().catchError((_) {}));
+            return;
+          }
+          _safeNotify();
+        })
         ..on<lk.TrackUnsubscribedEvent>((_) => _safeNotify())
         ..on<lk.LocalTrackPublishedEvent>((_) => _safeNotify())
         ..on<lk.LocalTrackUnpublishedEvent>((_) => _safeNotify())
@@ -209,7 +255,13 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
       _room = room;
       _listener = listener;
 
-      await room.connect(url, token).timeout(const Duration(seconds: 8));
+      await room
+          .connect(
+            url,
+            token,
+            connectOptions: const lk.ConnectOptions(autoSubscribe: false),
+          )
+          .timeout(const Duration(seconds: 8));
       if (gen != _connectGen || _disposed) {
         await listener.dispose();
         try {
@@ -218,21 +270,39 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
         try {
           await room.dispose();
         } catch (_) {}
+        try {
+          await kp.keyProvider.dispose();
+        } catch (_) {}
         return;
       }
       _connected = true;
       _connecting = false;
+      _failedCallId = null;
       _statusNote = 'LiveKit E2EE Connected';
       await room.e2eeManager?.setKeyIndex(idx);
-      final latest = (_desiredCall?.callId == call.callId)
+      // Subscribe only to already-published E2EE remote tracks.
+      for (final p in room.remoteParticipants.values) {
+        for (final pub in p.trackPublications.values) {
+          if (pub.encryptionType != lk.EncryptionType.kNone &&
+              !pub.subscribed) {
+            unawaited(pub.subscribe().catchError((_) {}));
+          }
+        }
+      }
+      final latestForMic = (_desiredCall?.callId == call.callId)
           ? _desiredCall!
           : call;
-      _lastMuted = latest.muted;
-      _lastCamera = latest.cameraEnabled;
+      _lastMuted = latestForMic.muted;
       await room.localParticipant
-          ?.setMicrophoneEnabled(!latest.muted)
+          ?.setMicrophoneEnabled(!latestForMic.muted)
           .catchError((_) => null);
-      if (latest.cameraEnabled) {
+      if (gen != _connectGen || _disposed) return;
+      // Re-read desired state AFTER await so disabling camera mid-connect never publishes video.
+      final latestForCam = (_desiredCall?.callId == call.callId)
+          ? _desiredCall!
+          : call;
+      _lastCamera = latestForCam.cameraEnabled;
+      if (latestForCam.cameraEnabled) {
         await room.localParticipant
             ?.setCameraEnabled(
               true,
@@ -242,14 +312,21 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
             )
             .catchError((_) => null);
       }
-      if (latest.keyEpoch != _lastKeyEpoch) {
-        await _applyLiveState(latest);
+      final latestFinal = (_desiredCall?.callId == call.callId)
+          ? _desiredCall!
+          : call;
+      if (latestFinal.keyEpoch != _lastKeyEpoch ||
+          latestFinal.muted != _lastMuted ||
+          latestFinal.cameraEnabled != _lastCamera) {
+        await _applyLiveState(latestFinal);
       }
       _safeNotify();
     } catch (_) {
       if (gen == _connectGen) {
         _connecting = false;
         _connected = false;
+        _activeCallId = null;
+        _failedCallId = call.callId;
         _statusNote = 'SFrame Fallback';
         await _disposeRoom();
         _safeNotify();
@@ -265,6 +342,11 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
             await localRoom.dispose();
           } catch (_) {}
         }
+        if (localKp != null) {
+          try {
+            await localKp.keyProvider.dispose();
+          } catch (_) {}
+        }
       }
     }
   }
@@ -272,6 +354,7 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
   Future<void> disconnect() async {
     _connectGen++;
     _activeCallId = null;
+    _failedCallId = null;
     _connecting = false;
     _connected = false;
     _statusNote = null;
@@ -287,6 +370,7 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
     }
     final r = _room;
     _room = null;
+    final kp = _keyProvider;
     _keyProvider = null;
     if (r != null) {
       try {
@@ -294,6 +378,11 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
       } catch (_) {}
       try {
         await r.dispose();
+      } catch (_) {}
+    }
+    if (kp != null) {
+      try {
+        await kp.keyProvider.dispose();
       } catch (_) {}
     }
   }

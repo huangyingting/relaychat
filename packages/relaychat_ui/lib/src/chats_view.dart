@@ -145,10 +145,37 @@ class _ChatsViewState extends State<ChatsView> {
   Future<void> _handleDroppedFile(String filePath) async {
     if (!mounted) return;
     final ctrl = widget.store.controller;
+    final targetAccountId = ctrl.activeAccount?.accountId;
     final conv = ctrl.selectedConversation;
-    if (conv == null || !conv.supportsAttachments || ctrl.busy) return;
+    if (targetAccountId == null ||
+        conv == null ||
+        !conv.supportsAttachments ||
+        ctrl.busy) {
+      return;
+    }
+    final targetConvId = conv.conversationId;
     final consented = await _ensurePublicBroadcastConsent(conv);
-    if (!consented || !mounted) return;
+    if (!consented ||
+        !mounted ||
+        ctrl.activeAccount?.accountId != targetAccountId ||
+        ctrl.isAccountLocked ||
+        ctrl.selectedConversationId != targetConvId) {
+      return;
+    }
+    await _compressAndSendAttachment(
+      filePath: filePath,
+      targetAccountId: targetAccountId,
+      targetConvId: targetConvId,
+    );
+  }
+
+  Future<void> _compressAndSendAttachment({
+    required String filePath,
+    required String targetAccountId,
+    required String targetConvId,
+    String? fallbackMime,
+  }) async {
+    final ctrl = widget.store.controller;
     final lower = filePath.toLowerCase();
     final isCompressibleImage =
         lower.endsWith('.jpg') ||
@@ -174,7 +201,7 @@ class _ChatsViewState extends State<ChatsView> {
         ? 'image/webp'
         : effLower.endsWith('.pdf')
         ? 'application/pdf'
-        : 'application/octet-stream';
+        : (fallbackMime ?? 'application/octet-stream');
     String? thumbB64;
     if (mime.startsWith('image/')) {
       thumbB64 = await widget.store.mediaBridge.makeImageThumbnail(
@@ -182,6 +209,14 @@ class _ChatsViewState extends State<ChatsView> {
       );
     }
     try {
+      // Re-verify account & conversation after async compression/thumbnailing so
+      // switching chats mid-processing can never send a file to the wrong recipient.
+      if (!mounted ||
+          ctrl.activeAccount?.accountId != targetAccountId ||
+          ctrl.isAccountLocked ||
+          ctrl.selectedConversationId != targetConvId) {
+        return;
+      }
       await ctrl.sendEncryptedAttachment(
         filePath: effectivePath,
         mimeType: mime,
@@ -655,9 +690,11 @@ class _ChatsViewState extends State<ChatsView> {
         !ctrl.isAccountLocked &&
         ctrl.selectedConversationId == conv.conversationId) {
       inferMime(filePath);
-      await ctrl.sendEncryptedAttachment(
+      await _compressAndSendAttachment(
         filePath: filePath,
-        mimeType: detectedMime,
+        targetAccountId: targetAccountId,
+        targetConvId: conv.conversationId,
+        fallbackMime: detectedMime,
       );
     }
   }

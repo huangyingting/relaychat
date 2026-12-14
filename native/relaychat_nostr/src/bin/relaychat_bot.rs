@@ -382,6 +382,16 @@ async fn handle_conn(
         card.request_id = final_id.clone();
         approval_req_id = Some(final_id);
     }
+    if is_approval && approval_req_id.is_none() {
+        write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({"error": "action_card_required"}),
+        )
+        .await;
+        return;
+    }
     let text_opt = format_webhook_message(&payload);
     let has_image = payload
         .image_base64
@@ -458,7 +468,13 @@ async fn handle_conn(
             .file_name
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.contains(['/', '\\']))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && !s.contains("..")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            })
             .map(str::to_owned)
             .unwrap_or_else(|| format!("snapshot.{ext}"));
         let tmp_dir = engine.store.data_dir().join("bot_tmp");
@@ -691,14 +707,22 @@ async fn main() {
         .await
         .expect("bind relaychat-bot HTTP listener");
     eprintln!("relaychat-bot listening on http://{listen} (bot pubkey: {bot_pubkey})");
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(16));
     loop {
         if let Ok((stream, _)) = listener.accept().await {
+            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let eng = engine.clone();
             let aid = account_id.clone();
             let bpk = bot_pubkey.clone();
             let tok = auth_token.clone();
             let rec = default_recipient.clone();
-            tokio::spawn(handle_conn(stream, eng, aid, bpk, tok, rec));
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_conn(stream, eng, aid, bpk, tok, rec).await;
+            });
         }
     }
 }

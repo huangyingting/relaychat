@@ -345,7 +345,29 @@ impl Server {
             cfg.livekit_secret = hex::encode(rnd);
         }
         if cfg.at_rest_master_key == [0u8; 32] {
-            rand::thread_rng().fill_bytes(&mut cfg.at_rest_master_key);
+            // Persist a stable 0600 master key inside blob_dir so restarts never orphan stored push tokens.
+            let key_path = cfg.blob_dir.join(".master_key");
+            if let Ok(raw) = std::fs::read(&key_path)
+                && raw.len() == 32
+            {
+                cfg.at_rest_master_key.copy_from_slice(&raw);
+            } else {
+                rand::thread_rng().fill_bytes(&mut cfg.at_rest_master_key);
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                if let Ok(mut f) = opts.open(&key_path) {
+                    let _ = std::io::Write::write_all(&mut f, &cfg.at_rest_master_key);
+                } else if let Ok(raw) = std::fs::read(&key_path)
+                    && raw.len() == 32
+                {
+                    cfg.at_rest_master_key.copy_from_slice(&raw);
+                }
+            }
         }
         if cfg.bootstrap_relays.is_empty() {
             cfg.bootstrap_relays = vec![
@@ -2377,8 +2399,36 @@ async fn handle_refresh_session(
             )
             .unwrap_or(0);
         if n != 1 {
+            // Re-check idempotency transactionally before treating concurrent rotation as a replay!
+            let idem_row: Option<(Vec<u8>, Vec<u8>, u16)> = tx
+                .query_row(
+                    "SELECT request_digest, response_cipher, response_status
+                     FROM service_idempotency
+                     WHERE user_id = ?1 AND device_id = ?2 AND operation = 'refreshSession'
+                       AND idempotency_key = ?3 AND expires_at > ?4",
+                    params![&user_id, &device_id, &idem_key, &now_sql],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .unwrap_or(None);
             drop(tx);
             drop(conn);
+            if let Some((stored_digest, cipher, status)) = idem_row {
+                if !constant_time_eq(&stored_digest, &req_digest) {
+                    return api_error(
+                        StatusCode::CONFLICT,
+                        "idempotency_conflict",
+                        "idempotency conflict",
+                        false,
+                    );
+                }
+                if let Ok(plain) =
+                    open_gcm(&srv.cfg.at_rest_master_key, idem_aad.as_bytes(), &cipher)
+                {
+                    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                    return json_bytes_response(code, plain, None);
+                }
+            }
             let _ = srv.revoke_session_family(now, &family_id);
             return api_error(
                 StatusCode::CONFLICT,

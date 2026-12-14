@@ -1673,6 +1673,10 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 || name.starts_with("group_announcement:")
                 || matches!(name.as_str(), "privacy.dm_policy" | "privacy.nip13_min_pow")
             {
+                let now_secs = nostr_sdk::prelude::Timestamp::now().as_secs().to_string();
+                let _ = inst
+                    .store
+                    .put_setting(&account_id, &format!("sync_ts:{name}"), &now_secs);
                 let inst_clone = inst.clone();
                 let aid_clone = account_id.clone();
                 let sync_msg = json!({"kind": "setting", "name": name, "value": value});

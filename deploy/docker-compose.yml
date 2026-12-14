@@ -22,8 +22,13 @@ services:
       RELAYCHATD_SFU_URL: "${RELAYCHATD_SFU_URL:-wss://localhost/sfu}"
       RELAYCHATD_LIVEKIT_API_URL: "${RELAYCHATD_LIVEKIT_API_URL:-http://livekit:7880}"
       RELAYCHATD_LIVEKIT_KEY: "${RELAYCHATD_LIVEKIT_KEY:-relaychat-livekit}"
-      RELAYCHATD_LIVEKIT_SECRET: "${RELAYCHATD_LIVEKIT_SECRET:-change-me-livekit-secret-min-32-chars}"
+      RELAYCHATD_LIVEKIT_SECRET: "${RELAYCHATD_LIVEKIT_SECRET:?Set RELAYCHATD_LIVEKIT_SECRET in deploy/.env (openssl rand -hex 32)}"
       RELAYCHATD_MASTER_KEY_HEX: "${RELAYCHATD_MASTER_KEY_HEX:-}"
+      RELAYCHATD_FCM_ENDPOINT: "${RELAYCHATD_FCM_ENDPOINT:-}"
+      RELAYCHATD_FCM_TOKEN: "${RELAYCHATD_FCM_TOKEN:-}"
+      RELAYCHATD_APNS_ENDPOINT: "${RELAYCHATD_APNS_ENDPOINT:-}"
+      RELAYCHATD_APNS_TOKEN: "${RELAYCHATD_APNS_TOKEN:-}"
+      RELAYCHATD_APNS_TOPIC: "${RELAYCHATD_APNS_TOPIC:-}"
       RELAYCHATD_RELAYS: "${RELAYCHATD_RELAYS:-wss://relay.damus.io,wss://nos.lol}"
       RELAYCHATD_RATE_LIMIT_RPS: "${RELAYCHATD_RATE_LIMIT_RPS:-200}"
       RELAYCHATD_RATE_LIMIT_BURST: "${RELAYCHATD_RATE_LIMIT_BURST:-400}"
@@ -51,13 +56,14 @@ services:
       - no-new-privileges:true
     command: ["--config", "/etc/livekit.yaml"]
     environment:
-      LIVEKIT_KEYS: "${RELAYCHATD_LIVEKIT_KEY:-relaychat-livekit}: ${RELAYCHATD_LIVEKIT_SECRET:-change-me-livekit-secret-min-32-chars}"
+      LIVEKIT_KEYS: "${RELAYCHATD_LIVEKIT_KEY:-relaychat-livekit}: ${RELAYCHATD_LIVEKIT_SECRET:?Set RELAYCHATD_LIVEKIT_SECRET in deploy/.env (openssl rand -hex 32)}"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     ports:
       - "${LIVEKIT_BIND_IP:-127.0.0.1}:${LIVEKIT_HTTP_PORT:-7880}:7880"
       - "7881:7881/tcp"
       - "3478:3478/udp"
+      - "30000-30100:30000-30100/udp"
       - "50000-50100:50000-50100/udp"
 
   # Optional built-in private Nostr relay for turnkey 1-command self-hosting

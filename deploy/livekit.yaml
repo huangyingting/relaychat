@@ -15,6 +15,8 @@ rtc:
 turn:
   enabled: true
   udp_port: 3478
+  relay_range_start: 30000
+  relay_range_end: 30100
 
 room:
   auto_create: true

@@ -482,7 +482,7 @@ class RelayChatMediaHostBridge {
         ]);
         if (gen != _linuxCallAudioGen) {
           play.kill();
-          await stopCallAudioStream();
+          rec.kill();
           return false;
         }
         unawaited(play.stdout.drain<void>().catchError((_) {}));
@@ -1155,6 +1155,8 @@ class RelayChatStore extends ChangeNotifier {
   StreamSubscription<void>? _wakeSub;
   final Set<String> _discoveredNsdPeers = <String>{};
   String? _lastRegisteredUpKey;
+  String? _lastObservedServiceUrl;
+  String? _pendingUpEndpoint;
   bool _upRegistrationInFlight = false;
   String? _lastSyncedCallId;
   String? _lastActiveCallId;
@@ -1257,10 +1259,11 @@ class RelayChatStore extends ChangeNotifier {
 
   void _onUnifiedPushEndpointChanged(String endpoint) {
     final ep = endpoint.trim();
+    if (ep.isEmpty) return;
+    _pendingUpEndpoint = ep;
     final acct = controller.activeAccount;
     final svcUrl = controller.endpoints.serviceUrl.trim();
-    if (ep.isEmpty ||
-        acct == null ||
+    if (acct == null ||
         controller.isAccountLocked ||
         svcUrl.isEmpty ||
         _upRegistrationInFlight) {
@@ -1288,6 +1291,10 @@ class RelayChatStore extends ChangeNotifier {
     final acct = controller.activeAccount;
     final svcUrl = controller.endpoints.serviceUrl.trim();
     if (acct == null || controller.isAccountLocked || svcUrl.isEmpty) return;
+    if (_pendingUpEndpoint != null && _pendingUpEndpoint!.isNotEmpty) {
+      _onUnifiedPushEndpointChanged(_pendingUpEndpoint!);
+      return;
+    }
     unawaited(
       mediaBridge.getUnifiedPushEndpoint().then((ep) {
         if (ep != null && ep.isNotEmpty) {
@@ -1378,10 +1385,13 @@ class RelayChatStore extends ChangeNotifier {
     }
     if (wtRaw == '0' || wtRaw == '1') {
       final v = wtRaw == '1';
+      unawaited(mediaBridge.setWalkieTalkiePtt(v));
       if (v != _walkieTalkieEnabled) {
         _walkieTalkieEnabled = v;
         changed = true;
       }
+    } else {
+      unawaited(mediaBridge.setWalkieTalkiePtt(_walkieTalkieEnabled));
     }
     if (themeRaw != null && themeRaw.isNotEmpty) {
       final parsed = switch (themeRaw) {
@@ -1430,18 +1440,24 @@ class RelayChatStore extends ChangeNotifier {
     final acct = controller.activeAccount;
     if (acct == null || controller.isAccountLocked) {
       unawaited(mediaBridge.stopAudioPlayback());
+      unawaited(mediaBridge.setWalkieTalkiePtt(false));
       if (_lastUnreadCount != 0) {
         _lastUnreadCount = 0;
         unawaited(mediaBridge.setUnreadBadge(0));
       }
     } else {
+      final curSvcUrl = controller.endpoints.serviceUrl.trim();
       if (_prefsLoadedForAccountId != acct.accountId) {
         _prefsLoadedForAccountId = acct.accountId;
         _userStatus = null;
         _avatarPath = null;
         _lastRegisteredUpKey = null;
+        _lastObservedServiceUrl = curSvcUrl;
         _discoveredNsdPeers.clear();
         unawaited(_loadPersistedPreferences(acct.accountId));
+        _reconcileUnifiedPush();
+      } else if (curSvcUrl != _lastObservedServiceUrl) {
+        _lastObservedServiceUrl = curSvcUrl;
         _reconcileUnifiedPush();
       }
       final unread = controller.totalUnreadCount;
@@ -1477,11 +1493,14 @@ class RelayChatStore extends ChangeNotifier {
         ? controller.activeCall
         : null;
     final activeCallId = activeCall?.callId;
+    final proxyActive = controller.proxyUrl.trim().isNotEmpty;
     final usingLiveKitSfu =
         activeCall != null &&
+        !proxyActive &&
+        livekitBridge.failedCallId != activeCall.callId &&
         RelayChatLiveKitBridge.isConnectableSfuUrl(activeCall.sfuUrl) &&
         (activeCall.joinToken?.trim().isNotEmpty ?? false);
-    unawaited(livekitBridge.syncCall(activeCall));
+    unawaited(livekitBridge.syncCall(activeCall, proxyActive: proxyActive));
     if (controller.receivedMeshCallFramesCount < _lastPlayedRxCount) {
       _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
     }

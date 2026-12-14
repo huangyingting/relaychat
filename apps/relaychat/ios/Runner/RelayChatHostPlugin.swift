@@ -1,5 +1,6 @@
 import AVFoundation
 import CallKit
+import CoreLocation
 import Flutter
 import LocalAuthentication
 import Security
@@ -291,6 +292,9 @@ final class RelayChatHostPlugin: NSObject,
 
         case "getOrCreateVaultKek":
             result(getOrCreateKeychainVaultKek())
+
+        case "getOfflineLocation":
+            result(readIosOfflineLocation())
 
         case "startCallAudioStream":
             let callId = (args?["call_id"] as? String) ?? ""
@@ -754,6 +758,30 @@ final class RelayChatHostPlugin: NSObject,
     }
 
     // MARK: - Keychain Vault KEK (#11) & Full-Duplex Call Audio (#7)
+
+    private func readIosOfflineLocation() -> [String: Any]? {
+        let mgr = CLLocationManager()
+        let status: CLAuthorizationStatus
+        if #available(iOS 14.0, *) {
+            status = mgr.authorizationStatus
+        } else {
+            status = CLLocationManager.authorizationStatus()
+        }
+        if status == .notDetermined {
+            mgr.requestWhenInUseAuthorization()
+            return nil
+        }
+        guard status == .authorizedWhenInUse || status == .authorizedAlways,
+              let loc = mgr.location,
+              abs(loc.timestamp.timeIntervalSinceNow) <= 600.0
+        else { return nil }
+        return [
+            "lat": loc.coordinate.latitude,
+            "lon": loc.coordinate.longitude,
+            "accuracy_m": max(0.0, loc.horizontalAccuracy),
+            "age_s": Int(max(0.0, -loc.timestamp.timeIntervalSinceNow)),
+        ]
+    }
 
     private func getOrCreateKeychainVaultKek() -> String? {
         let query: [String: Any] = [

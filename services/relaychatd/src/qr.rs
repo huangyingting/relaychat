@@ -163,7 +163,7 @@ pub fn encode_matrix(text: &str) -> Result<Vec<Vec<bool>>, &'static str> {
 pub fn render_terminal(text: &str) -> Result<String, &'static str> {
     let mods = encode_matrix(text)?;
     let size = mods.len();
-    const QUIET: usize = 2;
+    const QUIET: usize = 4;
     let total = size + QUIET * 2;
     let is_dark = |r: usize, c: usize| -> bool {
         if r < QUIET || c < QUIET || r >= size + QUIET || c >= size + QUIET {

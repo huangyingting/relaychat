@@ -197,7 +197,7 @@ async fn auxiliary_sessions_devices_prefs_unifiedpush_and_replay_revocation() {
     assert_eq!(ok_cas.status().as_u16(), 200);
     assert_eq!(ok_cas.headers().get("etag").unwrap(), "\"2\"");
 
-    // 4. Register UnifiedPush endpoint & dispatch wake push
+    // 4. Register UnifiedPush endpoint (with RFC 3339 +08:00 timezone offset) & dispatch wake push
     let up_url = format!("http://{up_addr}/up/abc1234567890");
     let reg = client
         .post(format!("{base}/v1/devices/{device_id}/push"))
@@ -207,7 +207,7 @@ async fn auxiliary_sessions_devices_prefs_unifiedpush_and_replay_revocation() {
             "provider": "unifiedpush",
             "token": up_url,
             "consent": true,
-            "consented_at": "2026-04-15T00:00:00Z",
+            "consented_at": "2026-04-15T08:00:00+08:00",
         }))
         .send()
         .await

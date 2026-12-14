@@ -36,13 +36,15 @@ pub fn tls_client_config() -> rustls::ClientConfig {
     ensure_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+    let mut cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("valid TLS versions")
     .with_root_certificates(roots)
-    .with_no_client_auth()
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -108,7 +110,37 @@ pub fn parse_rfc3339_utc(raw: &str) -> Option<i64> {
     let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + (doe as i64) - 719_468;
-    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+    let mut ts = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    // Parse optional fractional seconds and mandatory UTC 'Z' or [+-]HH:MM timezone offset.
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    if rest.eq_ignore_ascii_case("Z") {
+        Some(ts)
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        let offset_secs = oh * 3600 + om * 60;
+        if rest.as_bytes()[0] == b'+' {
+            ts -= offset_secs;
+        } else {
+            ts += offset_secs;
+        }
+        Some(ts)
+    } else {
+        None
+    }
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {

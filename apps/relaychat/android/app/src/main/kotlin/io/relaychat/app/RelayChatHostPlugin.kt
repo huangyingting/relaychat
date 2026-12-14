@@ -163,6 +163,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private var pendingBiometricResult: MethodChannel.Result? = null
     private var pendingBiometricAccountId: String? = null
     private var pendingPermResult: MethodChannel.Result? = null
+    private var pendingPermScope: String? = null
     private var initialDeepLink: String? = null
 
     fun setInitialDeepLink(uri: String) {
@@ -183,8 +184,15 @@ class RelayChatHostPlugin(private val activity: Activity) {
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
         if (requestCode != REQ_RUNTIME_PERMS) return false
         val cb = pendingPermResult ?: return false
+        val scope = pendingPermScope
         pendingPermResult = null
-        val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        pendingPermScope = null
+        val granted = if (scope == "location") {
+            // Either fine OR approximate (coarse) location suffices for offline GPS coordinates.
+            grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+        } else {
+            grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        }
         cb.success(granted)
         return true
     }
@@ -728,6 +736,15 @@ class RelayChatHostPlugin(private val activity: Activity) {
             }
             else -> emptyList()
         }
+        if (scope == "location") {
+            val hasAny = needed.any {
+                activity.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+            }
+            if (hasAny) {
+                result.success(true)
+                return
+            }
+        }
         val missing = needed.filter {
             activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
@@ -740,10 +757,12 @@ class RelayChatHostPlugin(private val activity: Activity) {
             return
         }
         pendingPermResult = result
+        pendingPermScope = scope
         try {
             activity.requestPermissions(missing.toTypedArray(), REQ_RUNTIME_PERMS)
         } catch (_: Exception) {
             pendingPermResult = null
+            pendingPermScope = null
             result.success(false)
         }
     }
@@ -1485,19 +1504,31 @@ class RelayChatHostPlugin(private val activity: Activity) {
             LocationManager.NETWORK_PROVIDER,
             LocationManager.PASSIVE_PROVIDER
         )
+        val nowMs = System.currentTimeMillis()
+        val maxAgeMs = 10L * 60L * 1000L // Reject cached fixes older than 10 minutes for SOS safety.
         var best: Location? = null
         for (p in providers) {
             val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
-            if (best == null || loc.accuracy < best.accuracy) {
+            val ageMs = (nowMs - loc.time).coerceAtLeast(0L)
+            if (ageMs > maxAgeMs) continue
+            if (best == null) {
                 best = loc
+            } else {
+                val bestAgeMs = (nowMs - best.time).coerceAtLeast(0L)
+                // Prefer significantly fresher fixes (>2m newer); otherwise prefer higher accuracy.
+                if (bestAgeMs - ageMs > 120_000L || (kotlin.math.abs(bestAgeMs - ageMs) <= 120_000L && loc.accuracy < best.accuracy)) {
+                    best = loc
+                }
             }
         }
         val chosen = best ?: return null
+        val chosenAgeSecs = ((nowMs - chosen.time).coerceAtLeast(0L) / 1000L)
         return mapOf(
             "lat" to chosen.latitude,
             "lon" to chosen.longitude,
             "altitude" to chosen.altitude,
-            "accuracy" to chosen.accuracy.toDouble()
+            "accuracy_m" to chosen.accuracy.toDouble(),
+            "age_s" to chosenAgeSecs
         )
     }
 
