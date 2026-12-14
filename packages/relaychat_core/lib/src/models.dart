@@ -814,9 +814,70 @@ class ProvisioningBundle {
     ).toString();
   }
 
+  static bool _isBlockedPrivateHost(String host) {
+    final clean = host.trim().toLowerCase().replaceAll(RegExp(r'^\[|\]$'), '');
+    if (clean.isEmpty) return true;
+    if (clean == 'localhost' || clean == '127.0.0.1' || clean == '::1') {
+      return false;
+    }
+    if (clean.endsWith('.local') || clean.endsWith('.internal')) {
+      return true;
+    }
+    final parts = clean.split('.');
+    if (parts.length == 4) {
+      final octets = parts.map(int.tryParse).toList(growable: false);
+      if (octets.every((o) => o != null && o >= 0 && o <= 255)) {
+        final a = octets[0]!;
+        final b = octets[1]!;
+        if (a == 0 ||
+            a == 10 ||
+            a == 127 ||
+            (a == 169 && b == 254) ||
+            (a == 172 && b >= 16 && b <= 31) ||
+            (a == 192 && b == 168) ||
+            (a == 100 && (b & 0xC0) == 0x40) ||
+            a >= 224) {
+          return true;
+        }
+      }
+    }
+    if (clean.contains(':')) {
+      // Block link-local fe80::/10, ULA fc00::/7, unspecified ::, multicast ff00::/8
+      if (clean == '::' ||
+          clean.startsWith('fe8') ||
+          clean.startsWith('fe9') ||
+          clean.startsWith('fea') ||
+          clean.startsWith('feb') ||
+          clean.startsWith('fc') ||
+          clean.startsWith('fd') ||
+          clean.startsWith('ff')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool _hasControlChars(String s) {
+    for (var i = 0; i < s.length; i++) {
+      final c = s.codeUnitAt(i);
+      if (c < 0x20 || c == 0x7F) return true;
+    }
+    return false;
+  }
+
   static bool _isSafeRelayUrl(String raw) {
-    final uri = Uri.tryParse(raw.trim());
-    if (uri == null || uri.host.isEmpty) return false;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.length > 512 || _hasControlChars(trimmed)) {
+      return false;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasFragment ||
+        _isBlockedPrivateHost(uri.host)) {
+      return false;
+    }
     if (uri.scheme == 'wss') return true;
     return uri.scheme == 'ws' &&
         (uri.host == '127.0.0.1' || uri.host == 'localhost' || uri.host == '::1');
@@ -825,8 +886,15 @@ class ProvisioningBundle {
   static bool _isSafeHttpUrl(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return true;
+    if (trimmed.length > 512 || _hasControlChars(trimmed)) return false;
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || uri.host.isEmpty) return false;
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasFragment ||
+        _isBlockedPrivateHost(uri.host)) {
+      return false;
+    }
     if (uri.scheme == 'https') return true;
     return uri.scheme == 'http' &&
         (uri.host == '127.0.0.1' || uri.host == 'localhost' || uri.host == '::1');

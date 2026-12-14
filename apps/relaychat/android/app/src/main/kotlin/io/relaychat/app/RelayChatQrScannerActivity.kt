@@ -54,6 +54,7 @@ class RelayChatQrScannerActivity : Activity() {
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    private var previewSurface: Surface? = null
     private var previewBuilder: CaptureRequest.Builder? = null
     private var torchEnabled = false
     private val finishedWithResult = AtomicBoolean(false)
@@ -201,7 +202,10 @@ class RelayChatQrScannerActivity : Activity() {
                     openCamera()
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    closeCamera()
+                    return true
+                }
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
         }
@@ -236,16 +240,45 @@ class RelayChatQrScannerActivity : Activity() {
                         lastDecodeMs = now
                         val yPlane = img.planes[0]
                         val buf = yPlane.buffer
-                        val bytes = ByteArray(buf.remaining())
-                        buf.get(bytes)
+                        val width = img.width
+                        val height = img.height
+                        val rowStride = yPlane.rowStride
+                        val pixelStride = yPlane.pixelStride
+                        val yData = ByteArray(width * height)
+                        if (pixelStride == 1 && rowStride == width && buf.remaining() >= yData.size) {
+                            buf.get(yData, 0, yData.size)
+                        } else {
+                            val rowBuf = ByteArray(rowStride)
+                            for (row in 0 until height) {
+                                val rem = buf.remaining()
+                                if (rem <= 0) break
+                                val toRead = if (row == height - 1) {
+                                    minOf(rem, (width - 1) * pixelStride + 1)
+                                } else {
+                                    minOf(rem, rowStride)
+                                }
+                                buf.get(rowBuf, 0, toRead)
+                                val dstOffset = row * width
+                                if (pixelStride == 1) {
+                                    System.arraycopy(rowBuf, 0, yData, dstOffset, minOf(width, toRead))
+                                } else {
+                                    for (col in 0 until width) {
+                                        val srcIdx = col * pixelStride
+                                        if (srcIdx < toRead) {
+                                            yData[dstOffset + col] = rowBuf[srcIdx]
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         val source = PlanarYUVLuminanceSource(
-                            bytes,
-                            yPlane.rowStride,
-                            img.height,
+                            yData,
+                            width,
+                            height,
                             0,
                             0,
-                            img.width.coerceAtMost(yPlane.rowStride),
-                            img.height,
+                            width,
+                            height,
                             false
                         )
                         val bitmap = BinaryBitmap(HybridBinarizer(source))
@@ -267,6 +300,10 @@ class RelayChatQrScannerActivity : Activity() {
 
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
+                    if (isFinishing || isDestroyed) {
+                        device.close()
+                        return
+                    }
                     cameraDevice = device
                     startPreviewSession(device)
                 }
@@ -292,18 +329,20 @@ class RelayChatQrScannerActivity : Activity() {
     private fun startPreviewSession(device: CameraDevice) {
         val st = textureView.surfaceTexture ?: return
         st.setDefaultBufferSize(1280, 720)
-        val previewSurface = Surface(st)
+        previewSurface?.release()
+        val surface = Surface(st)
+        previewSurface = surface
         val readerSurface = imageReader?.surface ?: return
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewSurface)
+                addTarget(surface)
                 addTarget(readerSurface)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             }
             previewBuilder = builder
             @Suppress("DEPRECATION")
             device.createCaptureSession(
-                listOf(previewSurface, readerSurface),
+                listOf(surface, readerSurface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
@@ -343,11 +382,23 @@ class RelayChatQrScannerActivity : Activity() {
         }
     }
 
-    override fun onDestroy() {
+    private fun closeCamera() {
         runCatching { captureSession?.close() }
+        captureSession = null
         runCatching { cameraDevice?.close() }
+        cameraDevice = null
         runCatching { imageReader?.close() }
+        imageReader = null
+        runCatching { previewSurface?.release() }
+        previewSurface = null
+        previewBuilder = null
         cameraThread?.quitSafely()
+        cameraThread = null
+        cameraHandler = null
+    }
+
+    override fun onDestroy() {
+        closeCamera()
         super.onDestroy()
     }
 }

@@ -35,6 +35,9 @@ final class RelayChatHostPlugin: NSObject,
     CXProviderDelegate
 {
     private weak var rootController: UIViewController?
+    private var mediaChannel: FlutterMethodChannel?
+    private var initialDeepLink: String?
+    private var initialDeepLinkConsumed: Bool = false
     private var audioPlayer: AVAudioPlayer?
     private var audioRecorder: AVAudioRecorder?
     private var activeVoiceTempUrl: URL?
@@ -107,8 +110,9 @@ final class RelayChatHostPlugin: NSObject,
 
     static func register(with messenger: FlutterBinaryMessenger, rootController: UIViewController?) -> RelayChatHostPlugin {
         let instance = RelayChatHostPlugin(rootController: rootController)
-        FlutterMethodChannel(name: "io.relaychat.media/host", binaryMessenger: messenger)
-            .setMethodCallHandler(instance.handleMedia)
+        let mediaCh = FlutterMethodChannel(name: "io.relaychat.media/host", binaryMessenger: messenger)
+        mediaCh.setMethodCallHandler(instance.handleMedia)
+        instance.mediaChannel = mediaCh
         FlutterMethodChannel(name: "io.relaychat.media/scanner", binaryMessenger: messenger)
             .setMethodCallHandler(instance.handleScanner)
         FlutterMethodChannel(name: "io.relaychat.security/biometrics", binaryMessenger: messenger)
@@ -118,6 +122,24 @@ final class RelayChatHostPlugin: NSObject,
         FlutterEventChannel(name: "io.relaychat.rtc/callkit_events", binaryMessenger: messenger)
             .setStreamHandler(instance)
         return instance
+    }
+
+    func dispatchDeepLink(_ uri: String) {
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("relaychat://"), trimmed.count <= 4096 else {
+            return
+        }
+        if !initialDeepLinkConsumed {
+            initialDeepLink = trimmed
+            return
+        }
+        if let ch = mediaChannel {
+            DispatchQueue.main.async {
+                ch.invokeMethod("deepLinkReceived", arguments: ["uri": trimmed])
+            }
+        } else {
+            initialDeepLink = trimmed
+        }
     }
 
     func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
@@ -216,8 +238,10 @@ final class RelayChatHostPlugin: NSObject,
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
-                audioPlayer = try AVAudioPlayer(contentsOf: fileUrl)
-                audioPlayer?.play()
+                let player = try AVAudioPlayer(contentsOf: fileUrl)
+                player.enableRate = true
+                player.play()
+                audioPlayer = player
                 result(true)
             } catch {
                 result(FlutterError(code: "playback_failed", message: error.localizedDescription, details: nil))
@@ -227,6 +251,51 @@ final class RelayChatHostPlugin: NSObject,
             audioPlayer?.stop()
             audioPlayer = nil
             result(true)
+
+        case "setPlaybackSpeed":
+            let speed = Float(min(max((args?["speed"] as? Double) ?? 1.0, 0.5), 2.5))
+            audioPlayer?.enableRate = true
+            audioPlayer?.rate = speed
+            result(true)
+
+        case "seekAudio":
+            let posMs = max((args?["position_ms"] as? Int) ?? 0, 0)
+            if let player = audioPlayer {
+                let target = min(TimeInterval(posMs) / 1000.0, max(player.duration, 0))
+                player.currentTime = target
+            }
+            result(true)
+
+        case "setAudioRoute":
+            let route = (args?["route"] as? String) ?? "speaker"
+            let session = AVAudioSession.sharedInstance()
+            if route == "reset" {
+                try? session.overrideOutputAudioPort(.none)
+                try? session.setCategory(.ambient, mode: .default)
+            } else if route == "speaker" {
+                try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+                try? session.overrideOutputAudioPort(.speaker)
+            } else {
+                try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+                try? session.overrideOutputAudioPort(.none)
+            }
+            result(true)
+
+        case "getInitialDeepLink":
+            initialDeepLinkConsumed = true
+            let link = initialDeepLink
+            initialDeepLink = nil
+            result(link)
+
+        case "requestPermissions":
+            let scope = (args?["scope"] as? String) ?? "bluetooth"
+            if scope == "microphone" {
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    DispatchQueue.main.async { result(granted) }
+                }
+            } else {
+                result(true)
+            }
 
         default:
             result(FlutterMethodNotImplemented)

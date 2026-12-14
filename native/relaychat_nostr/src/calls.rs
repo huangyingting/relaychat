@@ -101,6 +101,28 @@ pub(crate) fn is_loopback_http_host(host: &str) -> bool {
 }
 
 pub(crate) async fn http_client_for(base: &str) -> Result<reqwest::Client, EngineError> {
+    let fallback = crate::active_socks5_proxy().map(|(u, _)| u);
+    http_client_for_with_proxy(base, fallback.as_deref()).await
+}
+
+pub(crate) async fn http_client_for_account(
+    store: &ClientStore,
+    account_id: &str,
+    base: &str,
+) -> Result<reqwest::Client, EngineError> {
+    let account_proxy = store
+        .get_setting(account_id, "endpoint_proxy_url")
+        .ok()
+        .flatten()
+        .and_then(|raw| crate::engine::parse_socks5_proxy_addr(&raw).ok().flatten())
+        .map(|addr| format!("socks5h://{addr}"));
+    http_client_for_with_proxy(base, account_proxy.as_deref()).await
+}
+
+async fn http_client_for_with_proxy(
+    base: &str,
+    proxy_url_opt: Option<&str>,
+) -> Result<reqwest::Client, EngineError> {
     let trimmed = base.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
         return Err(EngineError::InvalidRelay);
@@ -124,8 +146,7 @@ pub(crate) async fn http_client_for(base: &str) -> Result<reqwest::Client, Engin
     let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
     let port = parsed.port_or_known_default().unwrap_or(default_port);
 
-    let active_proxy = crate::active_socks5_proxy();
-    let use_remote_proxy = active_proxy.is_some() && !is_loopback;
+    let use_remote_proxy = proxy_url_opt.is_some() && !is_loopback;
     let mut safe_addrs: Vec<std::net::SocketAddr> = Vec::new();
     let is_ip_literal = clean_host.parse::<std::net::IpAddr>().is_ok();
     if use_remote_proxy {
@@ -163,7 +184,7 @@ pub(crate) async fn http_client_for(base: &str) -> Result<reqwest::Client, Engin
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20));
-    if let Some((ref proxy_url, _)) = active_proxy
+    if let Some(proxy_url) = proxy_url_opt
         && use_remote_proxy
     {
         let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| EngineError::InvalidRelay)?;
@@ -453,7 +474,7 @@ impl CallSubsystem {
             let create_auth =
                 build_nip98_authorization_for_signer(&signer, &create_url, "POST", &create_body)
                     .await?;
-            let http = http_client_for(base).await?;
+            let http = http_client_for_account(store, account_id, base).await?;
             let create_resp = http
                 .post(&create_url)
                 .header("Authorization", create_auth)
@@ -593,7 +614,7 @@ impl CallSubsystem {
                 .as_deref()
                 .ok_or(EngineError::InvalidRequest)?;
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = http_client_for(base).await?;
+            let http = http_client_for_account(store, account_id, base).await?;
 
             // Fetch current call state/revision first.
             let get_url = format!("{base}/v1/calls/{call_id}");
@@ -862,7 +883,7 @@ impl CallSubsystem {
             && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = http_client_for(base).await?;
+            let http = http_client_for_account(store, account_id, base).await?;
             if end_for_all {
                 let url = format!("{base}/v1/calls/{call_id}");
                 let auth =
@@ -1358,7 +1379,7 @@ impl CallSubsystem {
             && let Ok(Some(signer)) = store.account_nostr_signer(account_id)
         {
             let base = endpoints.call_url.trim().trim_end_matches('/');
-            let http = http_client_for(base).await?;
+            let http = http_client_for_account(store, account_id, base).await?;
 
             // Fetch current call state (`invitees`, `revision`) first.
             let get_url = format!("{base}/v1/calls/{call_id}");
@@ -1508,7 +1529,7 @@ pub async fn register_device_with_auxiliary(
     let nostr_pk_hex = signer.public_key().to_hex();
     let device_pub_b64 = store.device_public_b64(account_id)?;
     let device_sk = secrets.device_ed25519_secret()?;
-    let http = http_client_for(base).await?;
+    let http = http_client_for_account(store, account_id, base).await?;
 
     // Step 1: Anonymous rate-limited challenge (`POST /v1/sessions/challenges`)
     let challenge_url = format!("{base}/v1/sessions/challenges");

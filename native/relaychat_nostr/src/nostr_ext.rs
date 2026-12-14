@@ -62,6 +62,14 @@ pub struct ParsedBunkerUri {
     pub secret: Option<String>,
 }
 
+impl Drop for ParsedBunkerUri {
+    fn drop(&mut self) {
+        if let Some(ref mut sec) = self.secret {
+            zeroize::Zeroize::zeroize(sec);
+        }
+    }
+}
+
 /// Unified Nostr signing & NIP-59 GiftWrap abstraction supporting both local keys (`nsec`)
 /// and zero-key-exposure NIP-46 remote bunker signers (`bunker://`).
 #[derive(Debug, Clone)]
@@ -71,6 +79,7 @@ pub enum AccountNostrSigner {
         user_pubkey: PublicKey,
         client_keys: Keys,
         bunker: ParsedBunkerUri,
+        proxy_addr: Option<std::net::SocketAddr>,
     },
 }
 
@@ -110,14 +119,16 @@ impl AccountNostrSigner {
                 user_pubkey,
                 client_keys,
                 bunker,
+                proxy_addr,
             } => {
                 let unsigned = builder.finalize_unsigned(*user_pubkey);
-                let signed_json = nip46_rpc_call(
+                let signed_json = nip46_rpc_call_with_proxy(
                     client_keys,
                     bunker,
                     "sign_event",
                     vec![unsigned.as_json()],
                     6000,
+                    *proxy_addr,
                 )
                 .await?;
                 let ev = Event::from_json(&signed_json).map_err(|_| EngineError::CryptoFailure)?;
@@ -153,29 +164,32 @@ impl AccountNostrSigner {
                 user_pubkey,
                 client_keys,
                 bunker,
+                proxy_addr,
             } => {
                 if rumor.pubkey != *user_pubkey {
                     return Err(EngineError::CryptoFailure);
                 }
                 let rumor_json = rumor.as_json();
-                let seal_cipher = nip46_rpc_call(
+                let seal_cipher = nip46_rpc_call_with_proxy(
                     client_keys,
                     bunker,
                     "nip44_encrypt",
                     vec![recipient.to_hex(), rumor_json],
                     6000,
+                    *proxy_addr,
                 )
                 .await?;
                 let seal_ts = nip59_random_timestamp();
                 let seal_unsigned = EventBuilder::new(Kind::Seal, seal_cipher)
                     .custom_created_at(seal_ts)
                     .finalize_unsigned(*user_pubkey);
-                let signed_seal_json = nip46_rpc_call(
+                let signed_seal_json = nip46_rpc_call_with_proxy(
                     client_keys,
                     bunker,
                     "sign_event",
                     vec![seal_unsigned.as_json()],
                     6000,
+                    *proxy_addr,
                 )
                 .await?;
                 let seal =
@@ -235,17 +249,19 @@ impl AccountNostrSigner {
             Self::Nip46 {
                 client_keys,
                 bunker,
+                proxy_addr,
                 ..
             } => {
-                let sj = nip46_rpc_call(
+                let sj = nip46_rpc_call_with_proxy(
                     client_keys,
                     bunker,
                     "nip44_decrypt",
                     vec![event.pubkey.to_hex(), event.content.clone()],
                     6000,
+                    *proxy_addr,
                 )
                 .await?;
-                (sj, Some((client_keys, bunker)))
+                (sj, Some((client_keys, bunker, *proxy_addr)))
             }
         };
         if seal_json.len() > crate::session::MAX_EVENT_BYTES {
@@ -269,13 +285,14 @@ impl AccountNostrSigner {
                 nip44::decrypt(keys.secret_key(), &seal.pubkey, &seal.content)
                     .map_err(|_| EngineError::CryptoFailure)?
             }
-            (_, Some((client_keys, bunker))) => {
-                nip46_rpc_call(
+            (_, Some((client_keys, bunker, proxy_addr))) => {
+                nip46_rpc_call_with_proxy(
                     client_keys,
                     bunker,
                     "nip44_decrypt",
                     vec![seal.pubkey.to_hex(), seal.content.clone()],
                     6000,
+                    proxy_addr,
                 )
                 .await?
             }
@@ -968,6 +985,21 @@ pub fn parse_bunker_uri(uri: &str) -> Result<ParsedBunkerUri, EngineError> {
                 if let Some(norm) = normalize_nostr_relay_url(v.trim())
                     && !relays.contains(&norm)
                 {
+                    if let Ok(ru) = Url::parse(&norm)
+                        && let Some(host) = ru.host_str()
+                    {
+                        let bare = host.trim_start_matches('[').trim_end_matches(']');
+                        if bare.to_ascii_lowercase().ends_with(".local")
+                            || bare.to_ascii_lowercase().ends_with(".internal")
+                        {
+                            return Err(EngineError::InvalidRelay);
+                        }
+                        if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+                            && is_ssrf_blocked_ip(ip, true)
+                        {
+                            return Err(EngineError::InvalidRelay);
+                        }
+                    }
                     if relays.len() >= 8 {
                         return Err(EngineError::ResourceLimit);
                     }
@@ -1015,10 +1047,22 @@ pub async fn nip46_rpc_call(
     params: Vec<String>,
     timeout_ms: u64,
 ) -> Result<String, EngineError> {
+    let fallback_proxy = crate::active_socks5_proxy().map(|(_, addr)| addr);
+    nip46_rpc_call_with_proxy(client_keys, bunker, method, params, timeout_ms, fallback_proxy).await
+}
+
+pub async fn nip46_rpc_call_with_proxy(
+    client_keys: &Keys,
+    bunker: &ParsedBunkerUri,
+    method: &str,
+    params: Vec<String>,
+    timeout_ms: u64,
+    proxy_addr: Option<std::net::SocketAddr>,
+) -> Result<String, EngineError> {
     let mut cb = Client::builder()
         .authenticator(SignerAuthenticator::new(client_keys.clone()));
-    if let Some((_, proxy_addr)) = crate::active_socks5_proxy() {
-        cb = cb.proxy(nostr_sdk::proxy::Proxy::all(proxy_addr));
+    if let Some(addr) = proxy_addr {
+        cb = cb.proxy(nostr_sdk::proxy::Proxy::all(addr));
     }
     let client = cb.build();
     for r in &bunker.relays {
@@ -1046,16 +1090,18 @@ pub async fn nip46_rpc_call(
         let _ = client.subscribe(sub_filter).await;
 
         let req_id = Uuid::new_v4().to_string();
-        let req_json = serde_json::to_string(&Nip46RpcRequest {
-            id: req_id.clone(),
-            method: method.to_owned(),
-            params,
-        })
-        .map_err(|_| EngineError::InvalidRequest)?;
+        let req_json = zeroize::Zeroizing::new(
+            serde_json::to_string(&Nip46RpcRequest {
+                id: req_id.clone(),
+                method: method.to_owned(),
+                params,
+            })
+            .map_err(|_| EngineError::InvalidRequest)?,
+        );
         let encrypted = nip44::encrypt(
             client_keys.secret_key(),
             &bunker.remote_signer_pubkey,
-            &req_json,
+            req_json.as_str(),
             nip44::Version::V2,
         )
         .map_err(|_| EngineError::CryptoFailure)?;
@@ -1107,10 +1153,11 @@ pub async fn nip46_rpc_call(
                         client_keys.secret_key(),
                         &bunker.remote_signer_pubkey,
                         &event.content,
-                    ) else {
+                    )
+                    .map(zeroize::Zeroizing::new) else {
                         continue;
                     };
-                    let Ok(rpc_res) = serde_json::from_str::<Nip46RpcResponse>(&plain) else {
+                    let Ok(rpc_res) = serde_json::from_str::<Nip46RpcResponse>(plain.as_str()) else {
                         continue;
                     };
                     if rpc_res.id != req_id {
@@ -1155,7 +1202,7 @@ pub async fn nip46_connect_bunker(
     Ok((
         user_pk.to_hex(),
         client_keys.secret_key().to_secret_hex(),
-        bunker.relays,
+        bunker.relays.clone(),
     ))
 }
 

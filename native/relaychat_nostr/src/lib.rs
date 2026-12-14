@@ -108,6 +108,18 @@ mod tls_tests {
             )
             .await
             .expect("send text");
+        // Disappearing message must NEVER be exported permanently into device-pairing backfill
+        let _ = eng_a
+            .send_text_in_conversation(
+                &acct.account_id,
+                &conv.conversation_id,
+                "cid-ephemeral-1",
+                "Burn after reading secret",
+                None,
+                Some(60),
+            )
+            .await
+            .expect("send ephemeral");
 
         let snap = eng_a.snapshot(&acct.account_id).await.expect("snapshot");
         assert_eq!(snap["relay_health"]["status"], "offline");
@@ -121,7 +133,7 @@ mod tls_tests {
             .accept_device_pairing(None, &token)
             .await
             .expect("accept pairing");
-        assert!(accepted["backfilled_messages"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(accepted["backfilled_messages"].as_u64(), Some(1));
     }
 
     #[test]
@@ -250,6 +262,61 @@ mod tls_tests {
             .into_iter()
             .find(|c| c.conversation_id == conv.conversation_id)
             .expect("saved conv");
-        assert_eq!(saved.title, "Saved Messages");
+        assert!(saved.title == "Saved Messages");
+    }
+
+    #[test]
+    fn backup_restore_preserves_tor_proxy_setting() {
+        let eng_a = RelayChatEngine::open(None).expect("open A");
+        let acct = eng_a
+            .store
+            .create_local_account(Some("TorUser"))
+            .expect("create");
+        eng_a
+            .store
+            .put_setting(&acct.account_id, "endpoint_proxy_url", "socks5h://127.0.0.1:9050")
+            .expect("put proxy");
+        let (bundle, _) = eng_a
+            .store
+            .export_backup(&acct.account_id, "strong-backup-passphrase")
+            .expect("export");
+        let eng_b = RelayChatEngine::open(None).expect("open B");
+        let restored = eng_b
+            .store
+            .restore_backup("strong-backup-passphrase", &bundle)
+            .expect("restore");
+        let proxy = eng_b
+            .store
+            .get_setting(&restored.account_id, "endpoint_proxy_url")
+            .expect("get proxy");
+        assert_eq!(proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
+    }
+
+    #[test]
+    fn round2_jpeg_drops_vendor_app5_dedups_orientation_and_bunker_rejects_ssrf() {
+        // Vendor APP5 maker note (0xE5) must be stripped while APP0 JFIF (0xE0) stays
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0]);
+        jpeg.extend_from_slice(&[0xFF, 0xE5, 0x00, 0x08, b'M', b'A', b'K', b'E', b'R', b'!']);
+        jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xAA, 0xBB, 0xFF, 0xD9]);
+        let cleaned = crate::media::strip_image_metadata("image/jpeg", &jpeg).expect("stripped");
+        assert!(cleaned.windows(4).any(|w| w == b"JFIF"));
+        assert!(!cleaned.windows(5).any(|w| w == b"MAKER"));
+
+        // Bunker URI SSRF guard rejects cloud metadata & private RFC1918 IPs
+        let pk = "a".repeat(64);
+        assert!(
+            crate::nostr_ext::parse_bunker_uri(&format!(
+                "bunker://{pk}?relay=wss://169.254.169.254/relay"
+            ))
+            .is_err()
+        );
+        assert!(
+            crate::nostr_ext::parse_bunker_uri(&format!(
+                "bunker://{pk}?relay=wss://10.0.0.5/relay"
+            ))
+            .is_err()
+        );
     }
 }

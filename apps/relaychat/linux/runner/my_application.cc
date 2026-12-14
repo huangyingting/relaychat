@@ -37,8 +37,14 @@ static bool has_dotdot_segment(const gchar* s) {
 static bool is_valid_account_key(const gchar* s) {
   if (s == nullptr) return false;
   size_t len = strlen(s);
-  if (len == 0 || len > 128) return false;
-  return has_no_control_chars(s);
+  if (len == 0 || len > 128 || s[0] == '-') return false;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+    if (!ok) return false;
+  }
+  return true;
 }
 
 static gchar* find_bundled_icon_path() {
@@ -196,7 +202,7 @@ static void security_biometrics_method_call_cb(FlMethodChannel* channel,
     g_autoptr(FlValue) val =
         pin != nullptr ? fl_value_new_string(pin) : fl_value_new_null();
     if (pin != nullptr) {
-      memset(pin, 0, strlen(pin));
+      explicit_bzero(pin, strlen(pin));
     }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "clearPin") == 0) {
@@ -560,10 +566,7 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
-
+  g_clear_pointer(&g_initial_deep_link, g_free);
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
 

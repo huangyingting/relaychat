@@ -20,7 +20,22 @@ import UIKit
                 rootController: controller
             )
         }
+        if let url = launchOptions?[.url] as? URL {
+            hostPlugin?.dispatchDeepLink(url.absoluteString)
+        }
         return ok
+    }
+
+    override func application(
+        _ app: UIApplication,
+        open url: URL,
+        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+    ) -> Bool {
+        if url.scheme?.lowercased() == "relaychat" {
+            hostPlugin?.dispatchDeepLink(url.absoluteString)
+            return true
+        }
+        return super.application(app, open: url, options: options)
     }
 
     override func applicationWillResignActive(_ application: UIApplication) {

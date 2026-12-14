@@ -811,6 +811,9 @@ class RelayChatController {
         .where((c) => c.kind == 'direct' && acct.ownsExternalId(c.externalId))
         .firstOrNull;
     if (existing != null) {
+      if (existing.archived) {
+        await archiveConversation(existing.conversationId, archived: false);
+      }
       await selectConversation(existing.conversationId);
       return existing;
     }
@@ -828,11 +831,41 @@ class RelayChatController {
     return conv;
   }
 
+  static bool _isIpLiteralOrLocalhost(String host) {
+    final clean = host.trim().toLowerCase().replaceAll(RegExp(r'^\[|\]$'), '');
+    if (clean == 'localhost') return true;
+    final v4 = clean.split('.');
+    if (v4.length == 4) {
+      return v4.every((seg) {
+        final n = int.tryParse(seg);
+        return n != null && n >= 0 && n <= 255;
+      });
+    }
+    if (clean.contains(':')) {
+      return RegExp(r'^[0-9a-f:.]+$').hasMatch(clean);
+    }
+    return false;
+  }
+
   static bool isValidSocks5ProxyUrl(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return true;
+    if (trimmed.length > 256) return false;
+    for (var i = 0; i < trimmed.length; i++) {
+      final c = trimmed.codeUnitAt(i);
+      if (c < 0x20 || c == 0x7F) return false;
+    }
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || uri.host.isEmpty || !uri.hasPort || uri.port <= 0) {
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        !(uri.path.isEmpty || uri.path == '/') ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        !uri.hasPort ||
+        uri.port <= 0 ||
+        uri.port > 65535 ||
+        !_isIpLiteralOrLocalhost(uri.host)) {
       return false;
     }
     return uri.scheme == 'socks5' || uri.scheme == 'socks5h';
@@ -1186,6 +1219,19 @@ class RelayChatController {
         targetId: messageId,
       );
       if (_isCurrentSession(acct)) {
+        if (_pinnedMessages[convId] == messageId) {
+          _pinnedMessages.remove(convId);
+          unawaited(
+            gateway
+                .putSetting(
+                  accountId: acct.accountId,
+                  sessionGeneration: acct.sessionGeneration,
+                  name: 'pinned_msg:$convId',
+                  value: '',
+                )
+                .catchError((_) => 0),
+          );
+        }
         await _loadConversationDetails(acct, convId);
       }
     });

@@ -100,6 +100,7 @@ pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<(), EngineE
 async fn validate_and_build_pinned_blossom_client(
     candidate_url: &str,
     configured_origins: &[String],
+    account_proxy_url: Option<&str>,
 ) -> Result<(Url, reqwest::Client, bool), EngineError> {
     let parsed = Url::parse(candidate_url.trim()).map_err(|_| EngineError::InvalidRequest)?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -118,8 +119,7 @@ async fn validate_and_build_pinned_blossom_client(
     let port = parsed.port_or_known_default().unwrap_or(default_port);
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
 
-    let active_proxy = crate::active_socks5_proxy();
-    let use_remote_proxy = active_proxy.is_some()
+    let use_remote_proxy = account_proxy_url.is_some()
         && !crate::calls::is_loopback_http_host(host);
     let mut safe_addrs: Vec<SocketAddr> = Vec::new();
     let mut all_loopback = true;
@@ -173,7 +173,7 @@ async fn validate_and_build_pinned_blossom_client(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(25));
-    if let Some((ref proxy_url, _)) = active_proxy
+    if let Some(proxy_url) = account_proxy_url
         && use_remote_proxy
     {
         let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| EngineError::InvalidRelay)?;
@@ -407,6 +407,7 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&bytes[0..2]); // SOI (FF D8)
     let mut pos = 2usize;
     let mut stripped_any = false;
+    let mut emitted_orientation = false;
     while pos + 1 < bytes.len() {
         if bytes[pos] != 0xFF {
             return None;
@@ -445,17 +446,20 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
         if seg_len < 2 || pos + seg_len > bytes.len() {
             return None;
         }
-        // Preserve APP14 (0xEE Adobe color-transform) while dropping EXIF/GPS/XMP/ICC/IPTC/comments.
-        // If EXIF APP1 carries a non-default Orientation (2..=8), emit a sterile minimal APP1 with ONLY tag 0x0112.
-        let drop_marker = matches!(marker, 0xE1 | 0xE2 | 0xEC | 0xED | 0xFE);
+        // Preserve APP0 (0xE0 JFIF) and APP14 (0xEE Adobe color-transform) while dropping
+        // EXIF/GPS/XMP/ICC/IPTC/vendor maker-notes (APP1..APP13, APP15) and COM (0xFE).
+        // If EXIF APP1 carries a non-default Orientation (2..=8), emit a sterile minimal APP1 once.
+        let drop_marker = matches!(marker, 0xE1..=0xED | 0xEF | 0xFE);
         if drop_marker {
             stripped_any = true;
             if marker == 0xE1
+                && !emitted_orientation
                 && let Some(orient) = extract_exif_orientation(&bytes[pos + 2..pos + seg_len])
                 && (2..=8).contains(&orient)
             {
                 let minimal = build_minimal_orientation_app1(orient);
                 out.extend_from_slice(&minimal);
+                emitted_orientation = true;
             }
         } else {
             out.push(0xFF);
@@ -618,6 +622,12 @@ pub async fn encrypt_and_upload_attachment(
             .unwrap_or_else(|_| format!("file://{}", cipher_path.display()))
     } else {
         let signer = nostr_signer.ok_or(EngineError::InvalidRequest)?;
+        let account_proxy = store
+            .get_setting(account_id, "endpoint_proxy_url")
+            .ok()
+            .flatten()
+            .and_then(|raw| crate::engine::parse_socks5_proxy_addr(&raw).ok().flatten())
+            .map(|addr| format!("socks5h://{addr}"));
         let configured_origins: Vec<String> = mirrors
             .iter()
             .filter_map(|m| server_origin_string(m).ok())
@@ -633,10 +643,13 @@ pub async fn encrypt_and_upload_attachment(
                 }
             };
             let upload_url = format!("{base}/upload");
-            let (_, http, _) =
-                match validate_and_build_pinned_blossom_client(&upload_url, &configured_origins)
-                    .await
-                {
+            let (_, http, _) = match validate_and_build_pinned_blossom_client(
+                &upload_url,
+                &configured_origins,
+                account_proxy.as_deref(),
+            )
+            .await
+            {
                     Ok(v) => v,
                     Err(e) => {
                         last_err = e;
@@ -851,13 +864,22 @@ pub async fn download_and_decrypt_attachment(
                 candidate_urls.push(mirror_url);
             }
         }
+        let account_proxy = store
+            .get_setting(account_id, "endpoint_proxy_url")
+            .ok()
+            .flatten()
+            .and_then(|raw| crate::engine::parse_socks5_proxy_addr(&raw).ok().flatten())
+            .map(|addr| format!("socks5h://{addr}"));
         let mut fetched = None;
         let mut saw_ssrf_or_size_err: Option<EngineError> = None;
         for candidate in candidate_urls {
-            let (parsed_url, http, is_trusted_origin) =
-                match validate_and_build_pinned_blossom_client(&candidate, &configured_origins)
-                    .await
-                {
+            let (parsed_url, http, is_trusted_origin) = match validate_and_build_pinned_blossom_client(
+                &candidate,
+                &configured_origins,
+                account_proxy.as_deref(),
+            )
+            .await
+            {
                     Ok(v) => v,
                     Err(e) => {
                         saw_ssrf_or_size_err.get_or_insert(e);
@@ -956,6 +978,22 @@ pub async fn delete_remote_blossom_blob(
     blossom_url: &str,
     ciphertext_sha256: &str,
 ) -> Result<(), EngineError> {
+    let fallback_proxy = crate::active_socks5_proxy().map(|(u, _)| u);
+    delete_remote_blossom_blob_with_proxy(
+        nostr_signer,
+        blossom_url,
+        ciphertext_sha256,
+        fallback_proxy.as_deref(),
+    )
+    .await
+}
+
+async fn delete_remote_blossom_blob_with_proxy(
+    nostr_signer: &AccountNostrSigner,
+    blossom_url: &str,
+    ciphertext_sha256: &str,
+    account_proxy_url: Option<&str>,
+) -> Result<(), EngineError> {
     let clean_sha = ciphertext_sha256.trim();
     if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(EngineError::InvalidRequest);
@@ -973,8 +1011,12 @@ pub async fn delete_remote_blossom_blob(
     for base in mirrors {
         let origin = server_origin_string(base)?;
         let delete_url = format!("{base}/{clean_sha}");
-        let (parsed_url, http, _) =
-            validate_and_build_pinned_blossom_client(&delete_url, &configured_origins).await?;
+        let (parsed_url, http, _) = validate_and_build_pinned_blossom_client(
+            &delete_url,
+            &configured_origins,
+            account_proxy_url,
+        )
+        .await?;
         let auth =
             build_bud11_authorization_for_signer(nostr_signer, &origin, "delete", clean_sha, 120)
                 .await?;
@@ -1015,7 +1057,19 @@ pub async fn delete_attachment_everywhere(
     } else if !blossom_url.trim().is_empty()
         && let Some(signer) = nostr_signer
     {
-        delete_remote_blossom_blob(signer, blossom_url, &desc.ciphertext_sha256).await?;
+        let account_proxy = store
+            .get_setting(account_id, "endpoint_proxy_url")
+            .ok()
+            .flatten()
+            .and_then(|raw| crate::engine::parse_socks5_proxy_addr(&raw).ok().flatten())
+            .map(|addr| format!("socks5h://{addr}"));
+        delete_remote_blossom_blob_with_proxy(
+            signer,
+            blossom_url,
+            &desc.ciphertext_sha256,
+            account_proxy.as_deref(),
+        )
+        .await?;
     }
     store.mark_attachment_deleted(account_id, attachment_id)
 }

@@ -153,8 +153,17 @@ class _ChatsViewState extends State<ChatsView> {
     final conv = ctrl.selectedConversation;
     if (conv == null || !conv.supportsAttachments || ctrl.busy) return;
     final pastedPath = await widget.store.mediaBridge.pasteClipboardImageFile();
-    if (pastedPath != null && mounted) {
-      await _handleDroppedFile(pastedPath);
+    if (pastedPath != null) {
+      try {
+        if (mounted) {
+          await _handleDroppedFile(pastedPath);
+        }
+      } finally {
+        try {
+          final f = File(pastedPath);
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+      }
     }
   }
 
@@ -693,13 +702,19 @@ class _ChatsViewState extends State<ChatsView> {
     if (path == null) return;
     final totalMs = (att.durationMs ?? 1800).clamp(400, 60000);
     final startPosMs = (totalMs * startFraction.clamp(0.0, 0.95)).round();
-    if (_playingAttachmentId != att.attachmentId) {
-      unawaited(widget.store.mediaBridge.playAudioFile(path));
-    }
-    if (startPosMs > 0) {
-      unawaited(widget.store.mediaBridge.seekAudio(startPosMs));
-    }
-    unawaited(widget.store.mediaBridge.setPlaybackSpeed(_voicePlaybackSpeed));
+    final needsPlay = _playingAttachmentId != att.attachmentId;
+    final targetSpeed = _voicePlaybackSpeed;
+    unawaited(() async {
+      if (needsPlay) {
+        await widget.store.mediaBridge.playAudioFile(path);
+      }
+      if (startPosMs > 0) {
+        await widget.store.mediaBridge.seekAudio(startPosMs);
+      }
+      if (targetSpeed != 1.0) {
+        await widget.store.mediaBridge.setPlaybackSpeed(targetSpeed);
+      }
+    }());
     _voicePlaybackTimer?.cancel();
     var posMs = startPosMs.toDouble();
     var lastTickAt = DateTime.now();
@@ -818,36 +833,47 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                   )
                 else
-                  for (final att in activeList.take(30))
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: WeChatFileTypeBadge(
-                        fileName: att.fileName,
-                        isImage: att.isImage,
-                        size: 36,
-                      ),
-                      title: Text(
-                        att.fileName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text(WeChatFormatters.formatBytes(att.bytes)),
-                      trailing: att.isImage && att.isDownloaded
-                          ? OutlinedButton(
-                              onPressed: () {
-                                Navigator.pop(ctx);
-                                unawaited(_openImageLightbox(att));
-                              },
-                              child: Text(s.t('查看', 'View')),
-                            )
-                          : att.isAudio && att.isDownloaded
-                          ? OutlinedButton(
-                              onPressed: () => _startVoicePlayback(att),
-                              child: Text(s.t('播放', 'Play')),
-                            )
-                          : null,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 320),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: activeList.length.clamp(0, 30),
+                      itemBuilder: (ctx, i) {
+                        final att = activeList[i];
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: WeChatFileTypeBadge(
+                            fileName: att.fileName,
+                            isImage: att.isImage,
+                            size: 36,
+                          ),
+                          title: Text(
+                            att.fileName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            WeChatFormatters.formatBytes(att.bytes),
+                          ),
+                          trailing: att.isImage && att.isDownloaded
+                              ? OutlinedButton(
+                                  onPressed: () {
+                                    Navigator.pop(ctx);
+                                    unawaited(_openImageLightbox(att));
+                                  },
+                                  child: Text(s.t('查看', 'View')),
+                                )
+                              : att.isAudio && att.isDownloaded
+                              ? OutlinedButton(
+                                  onPressed: () => _startVoicePlayback(att),
+                                  child: Text(s.t('播放', 'Play')),
+                                )
+                              : null,
+                        );
+                      },
                     ),
+                  ),
               ],
             ),
             actions: [
@@ -923,6 +949,8 @@ class _ChatsViewState extends State<ChatsView> {
   static final RegExp _richTokenRe = RegExp(
     r'(https://[^\s<>\u0000-\u001F]+|`[^`\n]+`|\*\*[^*\n]+\*\*)',
   );
+  static final RegExp _bidiRunesRe = RegExp(r'[\u202A-\u202E\u2066-\u2069]');
+  static final RegExp _trailingUrlPunctRe = RegExp(r'''[.,)!?;:'"》）】]+$''');
 
   Widget _buildRichMessageText(
     BuildContext context,
@@ -946,26 +974,42 @@ class _ChatsViewState extends State<ChatsView> {
       }
       final tok = m.group(0)!;
       if (tok.startsWith('https://')) {
-        spans.add(
-          WidgetSpan(
-            alignment: PlaceholderAlignment.baseline,
-            baseline: TextBaseline.alphabetic,
-            child: GestureDetector(
-              onTap: () => unawaited(_confirmExternalLink(tok)),
-              child: Text(
-                tok,
-                style: TextStyle(
-                  fontSize: 15,
-                  height: 1.4,
-                  color: outgoing && pal.isDark
-                      ? const Color(0xFFD6F9E5)
-                      : WeChatColors.linkBlue,
-                  decoration: TextDecoration.underline,
+        final trailingMatch = _trailingUrlPunctRe.firstMatch(tok);
+        final rawUrl = trailingMatch == null
+            ? tok
+            : tok.substring(0, trailingMatch.start);
+        final trailingPunct = trailingMatch?.group(0) ?? '';
+        final safeUrl = rawUrl.replaceAll(_bidiRunesRe, '');
+        final parsedUri = Uri.tryParse(safeUrl);
+        if (parsedUri != null &&
+            parsedUri.scheme == 'https' &&
+            parsedUri.host.isNotEmpty) {
+          spans.add(
+            WidgetSpan(
+              alignment: PlaceholderAlignment.baseline,
+              baseline: TextBaseline.alphabetic,
+              child: GestureDetector(
+                onTap: () => unawaited(_confirmExternalLink(safeUrl)),
+                child: Text(
+                  safeUrl,
+                  style: TextStyle(
+                    fontSize: 15,
+                    height: 1.4,
+                    color: outgoing && pal.isDark
+                        ? const Color(0xFFD6F9E5)
+                        : WeChatColors.linkBlue,
+                    decoration: TextDecoration.underline,
+                  ),
                 ),
               ),
             ),
-          ),
-        );
+          );
+        } else {
+          spans.add(TextSpan(text: rawUrl));
+        }
+        if (trailingPunct.isNotEmpty) {
+          spans.add(TextSpan(text: trailingPunct));
+        }
       } else if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
         spans.add(
           WidgetSpan(
@@ -5301,42 +5345,53 @@ class _ChatsViewState extends State<ChatsView> {
           Flexible(
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: waveWidth),
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTapDown: hasLocalFile
-                    ? (details) {
-                        final frac = (details.localPosition.dx / waveWidth)
-                            .clamp(0.0, 0.95);
-                        _startVoicePlayback(att, startFraction: frac);
-                      }
-                    : null,
-                child: SizedBox(
-                  width: waveWidth,
-                  height: 22,
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      for (var i = 0; i < bars.length; i++)
-                        Expanded(
-                          child: Container(
-                            margin: const EdgeInsets.symmetric(horizontal: 1),
-                            height: 4 + (bars[i].clamp(5, 100) * 0.14),
-                            decoration: BoxDecoration(
-                              color:
-                                  isPlaying &&
-                                      ((i + 1) / bars.length) <=
-                                          _voicePlaybackProgress
-                                  ? (outgoing
-                                        ? voiceFg
-                                        : WeChatColors.brandGreen)
-                                  : voiceFg.withValues(alpha: 0.45),
-                              borderRadius: BorderRadius.circular(2),
+              child: LayoutBuilder(
+                builder: (context, waveConstraints) {
+                  final actualW =
+                      waveConstraints.maxWidth.isFinite &&
+                          waveConstraints.maxWidth > 0
+                      ? waveConstraints.maxWidth
+                      : waveWidth;
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapDown: hasLocalFile
+                        ? (details) {
+                            final frac = (details.localPosition.dx / actualW)
+                                .clamp(0.0, 0.95);
+                            _startVoicePlayback(att, startFraction: frac);
+                          }
+                        : null,
+                    child: SizedBox(
+                      width: actualW,
+                      height: 22,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          for (var i = 0; i < bars.length; i++)
+                            Expanded(
+                              child: Container(
+                                margin: const EdgeInsets.symmetric(
+                                  horizontal: 1,
+                                ),
+                                height: 4 + (bars[i].clamp(5, 100) * 0.14),
+                                decoration: BoxDecoration(
+                                  color:
+                                      isPlaying &&
+                                          ((i + 1) / bars.length) <=
+                                              _voicePlaybackProgress
+                                      ? (outgoing
+                                            ? voiceFg
+                                            : WeChatColors.brandGreen)
+                                      : voiceFg.withValues(alpha: 0.45),
+                                  borderRadius: BorderRadius.circular(2),
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
               ),
             ),
           ),

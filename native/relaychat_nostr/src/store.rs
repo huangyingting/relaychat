@@ -1025,26 +1025,36 @@ impl ClientStore {
             expected.copy_from_slice(&verifier_vec);
             let computed = hash_pin_argon2id(provided, &salt)?;
             if !constant_time_eq_32(&computed, &expected) {
-                let next_fails = failed_attempts.saturating_add(1);
-                let cooldown_ms: u64 = match next_fails {
-                    0..=4 => 0,
-                    5 => 5_000,
-                    6 => 15_000,
-                    7 => 60_000,
-                    _ => 300_000,
-                };
-                let next_until = if cooldown_ms > 0 {
-                    now.saturating_add(cooldown_ms) as i64
-                } else {
-                    0
-                };
                 if let Ok(conn) = self.conn.lock() {
                     let _ = conn.execute(
                         "UPDATE engine_account_locks
-                         SET failed_attempts = ?1, locked_until_ms = ?2
-                         WHERE account_id = ?3",
-                        params![next_fails, next_until, account_id],
+                         SET failed_attempts = failed_attempts + 1
+                         WHERE account_id = ?1",
+                        params![account_id],
                     );
+                    let actual_fails: i64 = conn
+                        .query_row(
+                            "SELECT failed_attempts FROM engine_account_locks WHERE account_id = ?1",
+                            params![account_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(failed_attempts.saturating_add(1));
+                    let cooldown_ms: u64 = match actual_fails {
+                        0..=4 => 0,
+                        5 => 5_000,
+                        6 => 15_000,
+                        7 => 60_000,
+                        _ => 300_000,
+                    };
+                    if cooldown_ms > 0 {
+                        let next_until = now_ms().saturating_add(cooldown_ms) as i64;
+                        let _ = conn.execute(
+                            "UPDATE engine_account_locks
+                             SET locked_until_ms = MAX(locked_until_ms, ?1)
+                             WHERE account_id = ?2",
+                            params![next_until, account_id],
+                        );
+                    }
                 }
                 return Err(EngineError::CryptoFailure);
             }
@@ -1081,10 +1091,16 @@ impl ClientStore {
             let client_keys =
                 Keys::new(SecretKey::from_hex(csec).map_err(|_| EngineError::CryptoFailure)?);
             let bunker = crate::nostr_ext::parse_bunker_uri(buri)?;
+            let proxy_addr = self
+                .get_setting(account_id, "endpoint_proxy_url")
+                .ok()
+                .flatten()
+                .and_then(|raw| crate::engine::parse_socks5_proxy_addr(&raw).ok().flatten());
             return Ok(Some(crate::nostr_ext::AccountNostrSigner::Nip46 {
                 user_pubkey,
                 client_keys,
                 bunker,
+                proxy_addr,
             }));
         }
         Ok(None)
@@ -1411,6 +1427,7 @@ impl ClientStore {
             "profile.about",
             "profile.picture",
             "mesh.courier_enabled",
+            "endpoint_proxy_url",
         ] {
             if let Ok(Some(val)) = self.get_setting(account_id, key)
                 && !val.is_empty()
@@ -1471,6 +1488,9 @@ impl ClientStore {
         }
         if let Some(ref buri) = bundle.bunker_uri {
             let _ = crate::nostr_ext::parse_bunker_uri(buri)?;
+        }
+        if let Some(ref csec) = bundle.nip46_client_secret_hex {
+            let _ = SecretKey::from_hex(csec.trim()).map_err(|_| EngineError::InvalidRequest)?;
         }
         let mut noise = Zeroizing::new([0u8; 32]);
         let noise_vec = Zeroizing::new(
@@ -1612,8 +1632,14 @@ impl ClientStore {
                             | "profile.about"
                             | "profile.picture"
                             | "mesh.courier_enabled"
+                            | "endpoint_proxy_url"
                     )
                 {
+                    if k == "endpoint_proxy_url"
+                        && crate::engine::parse_socks5_proxy_addr(v).is_err()
+                    {
+                        continue;
+                    }
                     let _ = self.put_setting(&restored.account_id, k, v);
                 }
             }

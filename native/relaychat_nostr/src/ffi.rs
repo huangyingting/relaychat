@@ -1548,6 +1548,13 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             name,
             value,
         } => {
+            if name.trim().is_empty()
+                || name.len() > 128
+                || name.chars().any(char::is_control)
+                || value.len() > 65_536
+            {
+                return Err(EngineError::InvalidRequest);
+            }
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             let parsed_proxy = if name == "endpoint_proxy_url" {
@@ -2139,6 +2146,8 @@ fn allows_large_engine_payload(bytes: &[u8]) -> bool {
             | "attachments.sendVoiceNote"
             | "accounts_restore"
             | "accounts.restore"
+            | "devices_pair_accept"
+            | "devices.pairAccept"
             | "calls_encrypt_frame"
             | "calls.encryptFrame"
             | "calls_decrypt_frame"

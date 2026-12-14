@@ -1023,12 +1023,32 @@ void main() {
       expect(saved, isNotNull);
       expect(saved!.pinned || ctrl.allConversations.any((c) => c.conversationId == saved.conversationId && c.pinned), isTrue);
 
+      // Reject private RFC1918/metadata IPs & embedded credentials in ProvisioningBundle
+      expect(
+        ProvisioningBundle.tryParse(
+          'relaychat://provision?service=https://169.254.169.254',
+        ),
+        isNull,
+      );
+      expect(
+        ProvisioningBundle.tryParse(
+          'relaychat://provision?relays=wss://user:pass@relay.example.org',
+        ),
+        isNull,
+      );
+
       await ctrl.sendComposerText('Important pinned note');
       final firstMsg = ctrl.timelineFor(saved.conversationId).first;
       await ctrl.setPinnedMessage(saved.conversationId, firstMsg.messageId);
       expect(ctrl.pinnedMessageFor(saved.conversationId)?.messageId, firstMsg.messageId);
 
+      // Redacting the pinned message automatically clears the pinned banner entry
+      await ctrl.redactMessage(firstMsg.messageId);
+      expect(ctrl.pinnedMessageFor(saved.conversationId), isNull);
+
       expect(await ctrl.saveProxyUrl('http://127.0.0.1:8080'), isFalse);
+      expect(await ctrl.saveProxyUrl('socks5h://u:p@127.0.0.1:9050'), isFalse);
+      expect(await ctrl.saveProxyUrl('socks5h://127.0.0.1:9050/path'), isFalse);
       expect(await ctrl.saveProxyUrl('socks5h://127.0.0.1:9050'), isTrue);
       expect(ctrl.proxyUrl, 'socks5h://127.0.0.1:9050');
 

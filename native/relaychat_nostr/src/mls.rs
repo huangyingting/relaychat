@@ -1218,6 +1218,9 @@ impl Drop for DevicePairingPayload {
         if let Some(ref mut csec) = self.nip46_client_secret_hex {
             csec.zeroize();
         }
+        for item in &mut self.recent_history {
+            item.text.zeroize();
+        }
     }
 }
 
@@ -1256,7 +1259,7 @@ impl MarmotEngine {
         let mut recent_history = Vec::new();
         if include_account_keys && let Ok(convs) = store.list_conversations(account_id, false) {
             let mut total_bytes = 0usize;
-            for conv in convs.into_iter().take(8) {
+            for conv in convs.into_iter().filter(|c| c.plane != "marmot").take(8) {
                 if recent_history.len() >= 20 || total_bytes >= 12_288 {
                     break;
                 }
@@ -1265,7 +1268,7 @@ impl MarmotEngine {
                         if recent_history.len() >= 20 || total_bytes >= 12_288 {
                             break;
                         }
-                        if msg.content_state != "available" {
+                        if msg.content_state != "available" || msg.expires_at_ms.is_some() {
                             continue;
                         }
                         let Some(body) = msg.decrypted_body else {
@@ -1509,7 +1512,21 @@ impl MarmotEngine {
         )?;
         let mut backfilled_messages = 0usize;
         for item in payload.recent_history.iter().take(40) {
-            if item.text.trim().is_empty() || item.text.len() > 2048 {
+            if item.text.trim().is_empty()
+                || item.text.len() > 2048
+                || !matches!(item.plane.as_str(), "nostr" | "relaymesh" | "bitchat")
+                || !matches!(
+                    item.crypto_suite.as_str(),
+                    "nip17" | "noise" | "bitchat" | "public"
+                )
+                || !matches!(item.kind.as_str(), "direct" | "channel" | "group")
+                || item.external_id.trim().is_empty()
+                || item.external_id.len() > 256
+                || item.external_id.chars().any(char::is_control)
+                || item.sender_external_id.trim().is_empty()
+                || item.sender_external_id.len() > 256
+                || item.sender_external_id.chars().any(char::is_control)
+            {
                 continue;
             }
             let privacy = if item.crypto_suite == "public" {

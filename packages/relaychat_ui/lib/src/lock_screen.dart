@@ -157,8 +157,9 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                         boxShadow: pal.cardShadow,
                       ),
                       child: WeChatAvatar(
-                        label: acct?.title ?? '微联',
+                        label: acct?.title ?? s.t('微联', 'RelayChat'),
                         seed: acct?.accountId,
+                        imagePath: widget.store.avatarPath,
                         size: 74,
                       ),
                     ),
@@ -235,7 +236,10 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                   key: const Key('pin-cooldown-banner'),
                                   padding: const EdgeInsets.only(bottom: 12),
                                   child: Text(
-                                    '密码多次输入有误，请等待 ${cooldownSec}s 后再试',
+                                    s.t(
+                                      '密码多次输入有误，请等待 ${cooldownSec}s 后再试',
+                                      'Too many failed attempts. Wait ${cooldownSec}s before retrying.',
+                                    ),
                                     textAlign: TextAlign.center,
                                     style: const TextStyle(
                                       color: WeChatColors.unreadRed,

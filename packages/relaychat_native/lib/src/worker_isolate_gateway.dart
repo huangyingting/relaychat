@@ -282,6 +282,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   static const Set<String> _largePayloadCommands = {
     'attachments_send_voice_note',
     'accounts_restore',
+    'devices_pair_accept',
     'calls_encrypt_frame',
     'calls_decrypt_frame',
     'calls_send_mesh_frame',

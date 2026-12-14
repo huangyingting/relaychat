@@ -4186,12 +4186,15 @@ impl RelayChatEngine {
                     let aid_disc = account_id.to_owned();
                     Some(tokio::spawn(async move {
                         let mcast_dest = SocketAddr::from((LAN_MCAST_GROUP, LAN_MCAST_PORT));
-                        let std_sock = match std::net::UdpSocket::bind(("0.0.0.0", 0)) {
+                        let std_sock = match std::net::UdpSocket::bind(("0.0.0.0", LAN_MCAST_PORT))
+                            .or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", 0)))
+                        {
                             Ok(s) => s,
                             Err(_) => return,
                         };
                         let _ = std_sock.set_nonblocking(true);
                         let _ = std_sock.set_multicast_loop_v4(false);
+                        let _ = std_sock.set_multicast_ttl_v4(1);
                         let _ = std_sock.join_multicast_v4(
                             &LAN_MCAST_GROUP,
                             &std::net::Ipv4Addr::UNSPECIFIED,
@@ -4217,10 +4220,17 @@ impl RelayChatEngine {
                                     }
                                     let Some(fp_tag) = parts.next() else { continue; };
                                     let Some(port_s) = parts.next() else { continue; };
-                                    if fp_tag == my_fp_tag || fp_tag.len() < 8 {
+                                    if parts.next().is_some()
+                                        || fp_tag == my_fp_tag
+                                        || !(8..=32).contains(&fp_tag.len())
+                                        || !fp_tag.bytes().all(|b| b.is_ascii_hexdigit())
+                                    {
                                         continue;
                                     }
                                     let Ok(peer_port) = port_s.parse::<u16>() else { continue; };
+                                    if peer_port == 0 {
+                                        continue;
+                                    }
                                     let candidate = SocketAddr::new(src.ip(), peer_port);
                                     if !is_valid_udp_peer(&candidate) {
                                         continue;

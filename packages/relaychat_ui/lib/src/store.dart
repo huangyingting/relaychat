@@ -822,8 +822,14 @@ class RelayChatStore extends ChangeNotifier {
   RelayChatStrings get strings =>
       RelayChatStrings.forPreference(_localePreference);
   bool get screenPrivacyEnabled => _screenPrivacyEnabled;
-  String? get userStatus => _userStatus;
-  String? get avatarPath => _avatarPath;
+  String? get userStatus =>
+      controller.activeAccount?.accountId == _prefsLoadedForAccountId
+      ? _userStatus
+      : null;
+  String? get avatarPath =>
+      controller.activeAccount?.accountId == _prefsLoadedForAccountId
+      ? _avatarPath
+      : null;
 
   void _syncNativeDarkTheme(ThemeMode mode) {
     final platformDark =

@@ -142,6 +142,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private var interactiveRecordBuffer: ByteArrayOutputStream? = null
     private var interactiveRecordSampleRate = 16_000
     private var interactiveRecordStartMs = 0L
+    private var interactiveRecordingThreadRunning = false
     private var pendingStopRecordResult: MethodChannel.Result? = null
     private val recordLock = Any()
 
@@ -305,24 +306,30 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     result.error("forbidden", "Audio path outside app sandbox", null)
                     return
                 }
+                var mp: MediaPlayer? = null
                 try {
                     mediaPlayer?.release()
-                    mediaPlayer = MediaPlayer().apply {
-                        setOnCompletionListener { mp ->
-                            mp.release()
-                            if (mediaPlayer === mp) mediaPlayer = null
+                    mediaPlayer = null
+                    val player = MediaPlayer()
+                    mp = player
+                    player.apply {
+                        setOnCompletionListener { p ->
+                            p.release()
+                            if (mediaPlayer === p) mediaPlayer = null
                         }
-                        setOnErrorListener { mp, _, _ ->
-                            mp.release()
-                            if (mediaPlayer === mp) mediaPlayer = null
+                        setOnErrorListener { p, _, _ ->
+                            p.release()
+                            if (mediaPlayer === p) mediaPlayer = null
                             true
                         }
                         setDataSource(canonTarget.absolutePath)
                         prepare()
                         start()
                     }
+                    mediaPlayer = player
                     result.success(true)
                 } catch (e: Exception) {
+                    runCatching { mp?.release() }
                     result.error("playback_failed", e.message, null)
                 }
             }
@@ -399,9 +406,12 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
     @SuppressLint("MissingPermission")
     private fun startInteractiveVoiceRecording(sampleRate: Int, result: MethodChannel.Result) {
-        if (!interactiveRecordingActive.compareAndSet(false, true)) {
-            result.success(false)
-            return
+        synchronized(recordLock) {
+            if (interactiveRecordingThreadRunning || !interactiveRecordingActive.compareAndSet(false, true)) {
+                result.success(false)
+                return
+            }
+            interactiveRecordingThreadRunning = true
         }
         interactiveRecordingCancel.set(false)
         interactiveRecordingLevelPermille.set(0)
@@ -414,8 +424,17 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBuf <= 0) {
-                interactiveRecordingActive.set(false)
-                activity.runOnUiThread { result.success(false) }
+                val staleCb: MethodChannel.Result?
+                synchronized(recordLock) {
+                    interactiveRecordingActive.set(false)
+                    interactiveRecordingThreadRunning = false
+                    staleCb = pendingStopRecordResult
+                    pendingStopRecordResult = null
+                }
+                activity.runOnUiThread {
+                    result.success(false)
+                    staleCb?.success(null)
+                }
                 return@execute
             }
             var recorder: AudioRecord? = null
@@ -423,6 +442,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
             synchronized(recordLock) { interactiveRecordBuffer = out }
             val chunk = ByteArray(minBuf)
             val maxBytes = sampleRate * 2 * 60
+            var stopCbToDeliver: MethodChannel.Result? = null
+            var stopPayloadToDeliver: Map<String, Any>? = null
             try {
                 recorder = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -432,7 +453,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     minBuf * 2
                 )
                 if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                    interactiveRecordingActive.set(false)
                     activity.runOnUiThread { result.success(false) }
                     return@execute
                 }
@@ -458,55 +478,51 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val cancelled = interactiveRecordingCancel.get()
                 val rawPcm = out.toByteArray()
                 val elapsedMs = (System.currentTimeMillis() - interactiveRecordStartMs).toInt().coerceIn(300, 60_000)
-                val cb: MethodChannel.Result?
-                synchronized(recordLock) {
-                    cb = pendingStopRecordResult
-                    pendingStopRecordResult = null
-                    interactiveRecordBuffer = null
+                if (!cancelled && rawPcm.isNotEmpty()) {
+                    val b64 = Base64.encodeToString(rawPcm, Base64.NO_WRAP)
+                    stopPayloadToDeliver = mapOf("pcm_base64" to b64, "duration_ms" to elapsedMs)
                 }
-                if (cb != null) {
-                    if (cancelled || rawPcm.isEmpty()) {
-                        rawPcm.fill(0)
-                        activity.runOnUiThread { cb.success(null) }
-                    } else {
-                        val b64 = Base64.encodeToString(rawPcm, Base64.NO_WRAP)
-                        rawPcm.fill(0)
-                        activity.runOnUiThread {
-                            cb.success(mapOf("pcm_base64" to b64, "duration_ms" to elapsedMs))
-                        }
-                    }
-                } else {
-                    rawPcm.fill(0)
-                }
+                rawPcm.fill(0)
             } catch (_: Exception) {
-                val cb: MethodChannel.Result?
-                synchronized(recordLock) {
-                    cb = pendingStopRecordResult
-                    pendingStopRecordResult = null
-                    interactiveRecordBuffer = null
-                }
-                if (cb != null) {
-                    activity.runOnUiThread { cb.success(null) }
-                }
+                stopPayloadToDeliver = null
             } finally {
                 chunk.fill(0)
-                interactiveRecordingActive.set(false)
+                runCatching { recorder?.release() }
                 interactiveRecordingLevelPermille.set(0)
-                recorder?.release()
+                synchronized(recordLock) {
+                    interactiveRecordingActive.set(false)
+                    interactiveRecordingThreadRunning = false
+                    stopCbToDeliver = pendingStopRecordResult
+                    pendingStopRecordResult = null
+                    interactiveRecordBuffer = null
+                }
+                val finalCb = stopCbToDeliver
+                if (finalCb != null) {
+                    val payload = stopPayloadToDeliver
+                    activity.runOnUiThread { finalCb.success(payload) }
+                }
             }
         }
     }
 
     private fun stopInteractiveVoiceRecording(cancel: Boolean, result: MethodChannel.Result) {
-        if (!interactiveRecordingActive.get()) {
-            result.success(null)
-            return
-        }
         interactiveRecordingCancel.set(cancel)
+        val prevCb: MethodChannel.Result?
+        val running: Boolean
         synchronized(recordLock) {
-            pendingStopRecordResult = result
+            running = interactiveRecordingThreadRunning
+            if (running) {
+                prevCb = pendingStopRecordResult
+                pendingStopRecordResult = result
+            } else {
+                prevCb = null
+            }
         }
         interactiveRecordingActive.set(false)
+        prevCb?.success(null)
+        if (!running) {
+            result.success(null)
+        }
     }
 
     private fun requestRuntimePermissions(scope: String, result: MethodChannel.Result) {

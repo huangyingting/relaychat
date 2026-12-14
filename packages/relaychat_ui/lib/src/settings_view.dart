@@ -1203,10 +1203,12 @@ class _SettingsViewState extends State<SettingsView> {
                       Clipboard.setData(
                         ClipboardData(text: _exportedProvisionUri!),
                       );
-                      showCopiedToast('已复制服务器配置链接');
+                      showCopiedToast(
+                        s.t('已复制服务器配置链接', 'Provisioning URI copied'),
+                      );
                     },
                     icon: const Icon(Icons.copy_rounded, size: 15),
-                    label: const Text('复制配置链接'),
+                    label: Text(s.t('复制配置链接', 'Copy Provisioning Link')),
                   ),
                 ],
               ),

@@ -121,6 +121,12 @@ func sanitizeRequestHost(raw string) string {
 		}
 		return trimmed
 	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		if net.ParseIP(trimmed[1:len(trimmed)-1]) != nil {
+			return trimmed
+		}
+		return "localhost"
+	}
 	if strings.Contains(trimmed, ":") {
 		return "localhost"
 	}
@@ -197,6 +203,7 @@ type Server struct {
 	mux        *http.ServeMux
 	rlMu       sync.Mutex
 	rlBuckets  map[string]*ipBucket
+	blobMu     sync.Mutex
 }
 
 func New(store *db.Store, cfg Config) (*Server, error) {
@@ -573,9 +580,9 @@ func (s *Server) ProvisionURI(origin string) string {
 	if len(s.cfg.BootstrapRelays) > 0 {
 		q.Set("relays", strings.Join(s.cfg.BootstrapRelays, ","))
 	}
-	base := strings.TrimSpace(origin)
+	base := strings.TrimRight(strings.TrimSpace(origin), "/")
 	if base == "" {
-		base = strings.TrimSpace(s.cfg.PublicBaseURL)
+		base = strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
 	}
 	if base != "" {
 		q.Set("service", base)
@@ -586,6 +593,7 @@ func (s *Server) ProvisionURI(origin string) string {
 }
 
 func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	origin := s.serverOrigin(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"provision_uri": s.ProvisionURI(origin),
@@ -2937,27 +2945,39 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "close blob failed", true)
 		return
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		_ = os.Remove(tmpName)
-		writeError(w, http.StatusInternalServerError, "internal_error", "commit blob failed", true)
-		return
-	}
 	uploadedUnix := s.now().Unix()
 	mime := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if mime == "" || len(mime) > 128 || hasControlChars(mime) {
 		mime = "application/octet-stream"
 	}
+
+	s.blobMu.Lock()
+	_, existedBefore := os.Lstat(dest)
+	if err := os.Rename(tmpName, dest); err != nil {
+		s.blobMu.Unlock()
+		_ = os.Remove(tmpName)
+		writeError(w, http.StatusInternalServerError, "internal_error", "commit blob failed", true)
+		return
+	}
 	tx, err := s.store.Begin()
 	if err != nil {
+		if existedBefore != nil {
+			_ = os.Remove(dest)
+		}
+		s.blobMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "internal_error", "tx failed", true)
 		return
 	}
-	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`
 		INSERT INTO blossom_blobs(sha256, uploader_pubkey, size_bytes, mime_type, uploaded_unix)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(sha256) DO NOTHING`,
 		actualSHA, ev.PubKey, len(raw), mime, uploadedUnix); err != nil {
+		_ = tx.Rollback()
+		if existedBefore != nil {
+			_ = os.Remove(dest)
+		}
+		s.blobMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "internal_error", "record blob metadata failed", true)
 		return
 	}
@@ -2966,13 +2986,24 @@ func (s *Server) handleBlossomUpload(w http.ResponseWriter, r *http.Request) {
 		VALUES (?, ?, ?)
 		ON CONFLICT(sha256, uploader_pubkey) DO UPDATE SET uploaded_unix = excluded.uploaded_unix`,
 		actualSHA, ev.PubKey, uploadedUnix); err != nil {
+		_ = tx.Rollback()
+		if existedBefore != nil {
+			_ = os.Remove(dest)
+		}
+		s.blobMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "internal_error", "record blob owner failed", true)
 		return
 	}
 	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
+		if existedBefore != nil {
+			_ = os.Remove(dest)
+		}
+		s.blobMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "internal_error", "commit blob metadata failed", true)
 		return
 	}
+	s.blobMu.Unlock()
 
 	blobURL := s.serverOrigin(r) + "/" + actualSHA
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -3172,6 +3203,8 @@ func (s *Server) handleBlossomDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "not found", false)
 		return
 	}
+	s.blobMu.Lock()
+	defer s.blobMu.Unlock()
 	tx, err := s.store.Begin()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "tx failed", true)
