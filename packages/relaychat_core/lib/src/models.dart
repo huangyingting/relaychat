@@ -1030,9 +1030,9 @@ class ProvisioningBundle {
   }
 }
 
-enum DeepLinkKind { provision, addContact, joinChannel }
+enum DeepLinkKind { provision, addContact, joinChannel, invite }
 
-/// Validated `relaychat://` OS deep link (`provision`, `add`, or `join`).
+/// Validated `relaychat://` OS deep link (`provision`, `add`, `join`, or combined `invite`).
 class RelayChatDeepLink {
   const RelayChatDeepLink({
     required this.kind,
@@ -1040,6 +1040,8 @@ class RelayChatDeepLink {
     this.targetId = '',
     this.displayName = '',
     this.plane = 'nostr',
+    this.channelId = '',
+    this.groupTitle = '',
   });
 
   final DeepLinkKind kind;
@@ -1047,6 +1049,44 @@ class RelayChatDeepLink {
   final String targetId;
   final String displayName;
   final String plane;
+  final String channelId;
+  final String groupTitle;
+
+  /// Builds a shareable HTTPS `/invite` URL backed by [serviceUrl] (Issue #14).
+  static String? buildWebInviteUrl({
+    required String serviceUrl,
+    String? peerId,
+    String? displayName,
+    String? channelId,
+    String? groupTitle,
+  }) {
+    final trimmed = serviceUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.isEmpty) return null;
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null ||
+        (parsed.scheme != 'https' &&
+            !(parsed.scheme == 'http' &&
+                (parsed.host == '127.0.0.1' ||
+                    parsed.host == 'localhost' ||
+                    parsed.host == '::1'))) ||
+        parsed.host.isEmpty) {
+      return null;
+    }
+    final qp = <String, String>{};
+    if (peerId != null && peerId.trim().isNotEmpty) {
+      qp['peer'] = peerId.trim();
+    }
+    if (channelId != null && channelId.trim().isNotEmpty) {
+      qp['channel'] = channelId.trim();
+    }
+    if (groupTitle != null && groupTitle.trim().isNotEmpty) {
+      qp['group'] = _sanitizeDisplayLabel(groupTitle);
+    }
+    if (displayName != null && displayName.trim().isNotEmpty) {
+      qp['name'] = _sanitizeDisplayLabel(displayName);
+    }
+    return parsed.replace(path: '/invite', queryParameters: qp).toString();
+  }
 
   static RelayChatDeepLink? tryParse(String raw) {
     final trimmed = raw.trim();
@@ -1061,6 +1101,63 @@ class RelayChatDeepLink {
           kind: DeepLinkKind.provision,
           provisioning: bundle,
           displayName: bundle.label,
+        );
+      case 'invite':
+        final peer = (uri.queryParameters['peer'] ??
+                uri.queryParameters['id'] ??
+                uri.queryParameters['npub'] ??
+                '')
+            .trim();
+        final channel = (uri.queryParameters['channel'] ?? '').trim();
+        final group = _sanitizeDisplayLabel(uri.queryParameters['group'] ?? '');
+        final name = _sanitizeDisplayLabel(uri.queryParameters['name'] ?? '');
+        if (peer.length > 160 ||
+            channel.length > 160 ||
+            _containsControlChars(peer) ||
+            _containsControlChars(channel)) {
+          return null;
+        }
+        // Re-validate optional embedded server provisioning fields via ProvisioningBundle.
+        ProvisioningBundle? bundle;
+        final hasProvisionKeys = uri.queryParameters.containsKey('relays') ||
+            uri.queryParameters.containsKey('service') ||
+            uri.queryParameters.containsKey('blossom') ||
+            uri.queryParameters.containsKey('call');
+        if (hasProvisionKeys) {
+          final provUri = Uri(
+            scheme: 'relaychat',
+            host: 'provision',
+            queryParameters: {
+              if (uri.queryParameters['relays'] != null)
+                'relays': uri.queryParameters['relays']!,
+              if (uri.queryParameters['dm_relays'] != null)
+                'dm_relays': uri.queryParameters['dm_relays']!,
+              if (uri.queryParameters['service'] != null)
+                'service': uri.queryParameters['service']!,
+              if (uri.queryParameters['blossom'] != null)
+                'blossom': uri.queryParameters['blossom']!,
+              if (uri.queryParameters['call'] != null)
+                'call': uri.queryParameters['call']!,
+              if (uri.queryParameters['label'] != null)
+                'label': uri.queryParameters['label']!,
+            },
+          ).toString();
+          bundle = ProvisioningBundle.tryParse(provUri);
+          if (bundle == null) return null;
+        }
+        if (bundle == null &&
+            peer.isEmpty &&
+            channel.isEmpty &&
+            group.isEmpty) {
+          return null;
+        }
+        return RelayChatDeepLink(
+          kind: DeepLinkKind.invite,
+          provisioning: bundle,
+          targetId: peer,
+          displayName: name.isNotEmpty ? name : group,
+          channelId: channel,
+          groupTitle: group,
         );
       case 'add':
         final id = (uri.queryParameters['id'] ??
@@ -1655,4 +1752,211 @@ class DiagnosticsReport {
   final bool meshUdpBound;
   final int meshNearbyPeers;
   final String rawJson;
+}
+
+/// Zero-server encrypted poll card (`[RELAYCHAT_POLL:{...}]`) compatible with
+/// both online OpenMLS groups and offline RelayMesh chats (Issue #16).
+class EncryptedPollCard {
+  const EncryptedPollCard({
+    required this.pollId,
+    required this.question,
+    required this.options,
+    this.multiSelect = false,
+  });
+
+  final String pollId;
+  final String question;
+  final List<String> options;
+  final bool multiSelect;
+
+  String encode() => '[RELAYCHAT_POLL:${jsonEncode({
+            'poll_id': pollId,
+            'question': _sanitizeDisplayLabel(question),
+            'options': options
+                .map(_sanitizeDisplayLabel)
+                .where((o) => o.isNotEmpty)
+                .take(8)
+                .toList(growable: false),
+            'multi_select': multiSelect,
+          })}]';
+
+  static EncryptedPollCard? tryParse(String raw) {
+    final t = raw.trim();
+    if (!t.startsWith('[RELAYCHAT_POLL:') || !t.endsWith(']')) return null;
+    final jsonPart = t.substring(16, t.length - 1);
+    if (jsonPart.length > 4096) return null;
+    try {
+      final decoded = jsonDecode(jsonPart);
+      if (decoded is! Map<String, dynamic>) return null;
+      final pollId =
+          _sanitizeDisplayLabel((decoded['poll_id'] ?? '').toString());
+      final question =
+          _sanitizeDisplayLabel((decoded['question'] ?? '').toString());
+      final rawOpts = decoded['options'];
+      if (pollId.isEmpty || question.isEmpty || rawOpts is! List) return null;
+      final options = rawOpts
+          .map((e) => _sanitizeDisplayLabel(e.toString()))
+          .where((e) => e.isNotEmpty)
+          .take(8)
+          .toList(growable: false);
+      if (options.length < 2) return null;
+      return EncryptedPollCard(
+        pollId: pollId,
+        question: question,
+        options: List.unmodifiable(options),
+        multiSelect: decoded['multi_select'] == true,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Encrypted poll vote payload (`[RELAYCHAT_POLL_VOTE:{...}]`).
+class PollVotePayload {
+  const PollVotePayload({
+    required this.pollId,
+    required this.selectedOptions,
+  });
+
+  final String pollId;
+  final List<int> selectedOptions;
+
+  String encode() => '[RELAYCHAT_POLL_VOTE:${jsonEncode({
+            'poll_id': pollId,
+            'options': selectedOptions,
+          })}]';
+
+  static PollVotePayload? tryParse(String raw) {
+    final t = raw.trim();
+    if (!t.startsWith('[RELAYCHAT_POLL_VOTE:') || !t.endsWith(']')) {
+      return null;
+    }
+    final jsonPart = t.substring(21, t.length - 1);
+    if (jsonPart.length > 1024) return null;
+    try {
+      final decoded = jsonDecode(jsonPart);
+      if (decoded is! Map<String, dynamic>) return null;
+      final pollId =
+          _sanitizeDisplayLabel((decoded['poll_id'] ?? '').toString());
+      final rawOpts = decoded['options'];
+      if (pollId.isEmpty || rawOpts is! List) return null;
+      final indices = rawOpts
+          .whereType<num>()
+          .map((n) => n.toInt())
+          .where((i) => i >= 0 && i < 8)
+          .toSet()
+          .toList()
+        ..sort();
+      return PollVotePayload(
+        pollId: pollId,
+        selectedOptions: List.unmodifiable(indices),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Aggregated per-sender deduplicated vote tally for an [EncryptedPollCard].
+class PollTally {
+  const PollTally({
+    required this.counts,
+    required this.totalVoters,
+    required this.mySelections,
+  });
+
+  final List<int> counts;
+  final int totalVoters;
+  final Set<int> mySelections;
+}
+
+/// Time-bounded, revocable OpenMLS group invite QR token (Issue #16).
+class GroupInviteToken {
+  const GroupInviteToken({
+    required this.conversationId,
+    required this.groupTitle,
+    required this.inviterPubkey,
+    required this.nonce,
+    required this.createdAtMs,
+    required this.expiresAtMs,
+    this.maxUses = 10,
+  });
+
+  final String conversationId;
+  final String groupTitle;
+  final String inviterPubkey;
+  final String nonce;
+  final int createdAtMs;
+  final int expiresAtMs;
+  final int maxUses;
+
+  bool isExpiredAt(int nowMs) => nowMs >= expiresAtMs;
+
+  String encode() => jsonEncode({
+        'kind': 'relaychat.group.invite.v1',
+        'conversation_id': conversationId,
+        'group_title': _sanitizeDisplayLabel(groupTitle),
+        'inviter_pubkey': inviterPubkey,
+        'nonce': nonce,
+        'created_at_ms': createdAtMs,
+        'expires_at_ms': expiresAtMs,
+        'max_uses': maxUses,
+      });
+
+  static GroupInviteToken? tryParse(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.length > 2048) return null;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! Map<String, dynamic>) return null;
+      if (decoded['kind'] != 'relaychat.group.invite.v1') return null;
+      final cid = (decoded['conversation_id'] ?? '').toString().trim();
+      final title =
+          _sanitizeDisplayLabel((decoded['group_title'] ?? '').toString());
+      final inviter = (decoded['inviter_pubkey'] ?? '').toString().trim();
+      final nonce = (decoded['nonce'] ?? '').toString().trim();
+      final created = (decoded['created_at_ms'] as num?)?.toInt() ?? 0;
+      final expires = (decoded['expires_at_ms'] as num?)?.toInt() ?? 0;
+      final maxUses =
+          ((decoded['max_uses'] as num?)?.toInt() ?? 10).clamp(1, 100);
+      if (cid.isEmpty ||
+          inviter.isEmpty ||
+          nonce.isEmpty ||
+          expires <= created) {
+        return null;
+      }
+      return GroupInviteToken(
+        conversationId: cid,
+        groupTitle: title.isEmpty ? 'Encrypted Group' : title,
+        inviterPubkey: inviter,
+        nonce: nonce,
+        createdAtMs: created,
+        expiresAtMs: expires,
+        maxUses: maxUses,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Compact ≤220-byte LoRa / Meshtastic bridge frame envelope (Issue #17).
+class LoraEncodedFrame {
+  const LoraEncodedFrame({
+    required this.frameBase64,
+    required this.bytes,
+    this.maxBytes = 220,
+  });
+
+  factory LoraEncodedFrame.fromJson(Map<String, dynamic> json) =>
+      LoraEncodedFrame(
+        frameBase64: (json['frame_b64'] ?? '').toString(),
+        bytes: _nonNegativeInt(json['bytes'] as num?),
+        maxBytes: (json['max_bytes'] as num?)?.toInt() ?? 220,
+      );
+
+  final String frameBase64;
+  final int bytes;
+  final int maxBytes;
 }

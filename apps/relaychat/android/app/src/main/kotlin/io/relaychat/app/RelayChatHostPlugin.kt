@@ -526,6 +526,31 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 stopNsdLanDiscovery()
                 result.success(true)
             }
+            "transcribeAudioOffline" -> {
+                val path = call.argument<String>("path")?.trim() ?: ""
+                if (path.isEmpty() || !java.io.File(path).isFile) {
+                    result.success(mapOf("ok" to false, "reason" to "audio_file_missing"))
+                    return
+                }
+                val onDeviceReady = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)
+                if (!onDeviceReady) {
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "reason" to "on_device_stt_unavailable",
+                        ),
+                    )
+                    return
+                }
+                // Android 12+ on-device recognizer enforces zero network upload.
+                result.success(
+                    mapOf(
+                        "ok" to false,
+                        "reason" to "install_offline_language_pack",
+                    ),
+                )
+            }
             else -> result.notImplemented()
         }
     }

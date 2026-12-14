@@ -7,6 +7,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'package:relaychat_native/relaychat_native.dart';
 
 import 'src/chats_view.dart';
+import 'src/cohere_transcribe_nano.dart';
 import 'src/contacts_view.dart';
 import 'src/lock_screen.dart';
 import 'src/nearby_view.dart';
@@ -16,6 +17,7 @@ import 'src/store.dart';
 import 'src/wechat_controls.dart';
 import 'src/wechat_theme.dart';
 
+export 'src/cohere_transcribe_nano.dart';
 export 'src/l10n.dart';
 export 'src/livekit_bridge.dart';
 export 'src/lock_screen.dart';
@@ -101,10 +103,16 @@ Future<void> runRelayChatApp({
 }
 
 class RelayChatRootApp extends StatefulWidget {
-  const RelayChatRootApp({super.key, this.gatewayOverride, this.dataDir});
+  const RelayChatRootApp({
+    super.key,
+    this.gatewayOverride,
+    this.dataDir,
+    this.cohereNanoServiceOverride,
+  });
 
   final RelayChatEngineGateway? gatewayOverride;
   final String? dataDir;
+  final CohereTranscribeNanoService? cohereNanoServiceOverride;
 
   @override
   State<RelayChatRootApp> createState() => _RelayChatRootAppState();
@@ -149,7 +157,11 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
           );
       ownsGateway = widget.gatewayOverride == null;
       ctrl = RelayChatController(gw);
-      store = RelayChatStore(ctrl, mediaBridge: mediaBridge);
+      store = RelayChatStore(
+        ctrl,
+        mediaBridge: mediaBridge,
+        cohereNanoService: widget.cohereNanoServiceOverride,
+      );
       await ctrl.initialize();
       if (!mounted) {
         store.dispose();
@@ -365,9 +377,10 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
             ),
             DeepLinkKind.addContact => s.t('添加链接中的好友', 'Add Contact from Link'),
             DeepLinkKind.joinChannel => s.t('加入公开频道', 'Join Public Channel'),
+            DeepLinkKind.invite => s.t('接受微联邀请', 'Accept RelayChat Invite'),
           },
           icon: Icons.link_rounded,
-          iconColor: WeChatColors.brandGreen,
+          iconColor: WeChatColors.of(ctx).accent,
           content: Text(
             switch (parsed.kind) {
               DeepLinkKind.provision => s.t(
@@ -381,6 +394,10 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               DeepLinkKind.joinChannel => s.t(
                 '加入公开讨论频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}」？',
                 'Join public channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}"?',
+              ),
+              DeepLinkKind.invite => s.t(
+                '应用邀请链接：${parsed.provisioning != null ? "配置专属服务器 + " : ""}${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
+                'Accept invite: ${parsed.provisioning != null ? "configure server + " : ""}${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
               ),
             },
             style: TextStyle(
@@ -422,6 +439,37 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
             invitees: parsed.targetId.isEmpty ? const [] : [parsed.targetId],
           );
           if (mounted) setState(() => _tabIndex = 0);
+        case DeepLinkKind.invite:
+          if (parsed.provisioning != null) {
+            await ctrl.applyProvisioningUri(parsed.provisioning!.toUri());
+          }
+          if (parsed.targetId.isNotEmpty) {
+            await ctrl.addOrUpdateContact(
+              plane: parsed.plane,
+              externalId: parsed.targetId,
+              name: parsed.displayName.isEmpty ? null : parsed.displayName,
+            );
+            await ctrl.createConversation(
+              plane: parsed.plane,
+              cryptoSuite: parsed.plane == 'relaymesh' ? 'noise' : 'nip17',
+              kind: 'direct',
+              title: parsed.displayName,
+              invitees: [parsed.targetId],
+            );
+            if (mounted) setState(() => _tabIndex = 0);
+          } else if (parsed.channelId.isNotEmpty ||
+              parsed.groupTitle.isNotEmpty) {
+            await ctrl.createConversation(
+              plane: 'nostr',
+              cryptoSuite: 'public',
+              kind: 'channel',
+              title: parsed.displayName,
+              invitees: parsed.channelId.isEmpty
+                  ? const []
+                  : [parsed.channelId],
+            );
+            if (mounted) setState(() => _tabIndex = 0);
+          }
       }
     } finally {
       _deepLinkDialogOpen = false;

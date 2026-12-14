@@ -239,6 +239,19 @@ abstract interface class RelayChatEngineGateway {
 
   Future<List<String>> drainGattFrames();
 
+  Future<LoraEncodedFrame> encodeLoraFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String text,
+    int hopTtl = 3,
+  });
+
+  Future<MessageItem?> ingestLoraFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String frameBase64,
+  });
+
   // === Contacts & Trust ===
   Future<List<PeerSummary>> listPeers({
     required String accountId,

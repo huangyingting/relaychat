@@ -2211,6 +2211,79 @@ impl RelayChatEngine {
         Ok(())
     }
 
+    pub fn encode_lora_frame_for_account(
+        &self,
+        account_id: &str,
+        text: &str,
+        hop_ttl: u8,
+    ) -> Result<Vec<u8>, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        crate::mesh::encode_lora_frame(&acct.mesh_fingerprint, text, hop_ttl)
+    }
+
+    pub fn ingest_lora_frame_for_account(
+        &self,
+        account_id: &str,
+        raw: &[u8],
+    ) -> Result<Option<crate::store::MessageViewDto>, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let decoded = crate::mesh::decode_lora_frame(raw)?;
+        let sender_fp = format!("{:0<64}", decoded.sender_short_hex);
+        if !self.store.mark_mesh_seen(
+            account_id,
+            "relaymesh",
+            &sender_fp,
+            &decoded.packet_id_hex,
+            600_000,
+        )? {
+            return Ok(None);
+        }
+        let _ = self.store.upsert_peer(
+            account_id,
+            "relaymesh",
+            &sender_fp,
+            Some(&sender_fp),
+            Some(&format!("LoRa-{}", &decoded.sender_short_hex[..6])),
+            None,
+        )?;
+        let conv = self.store.upsert_conversation(
+            account_id,
+            "relaymesh",
+            "relaymesh:broadcast",
+            "public",
+            "channel",
+            "public",
+            "附近大家聊",
+        )?;
+        let msg = self.store.insert_or_get_message(
+            account_id,
+            "relaymesh",
+            &conv.conversation_id,
+            Some(&decoded.packet_id_hex),
+            Some(&decoded.packet_id_hex),
+            &sender_fp,
+            "text",
+            Some(&MessageBodyEnvelope {
+                text: decoded.text,
+                reply_to: None,
+                reactions: Default::default(),
+                edited: false,
+            }),
+            "available",
+            None,
+            now_ms(),
+            None,
+            "delivered",
+        )?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "timelineChanged",
+            json!({"conversation_id": conv.conversation_id, "message": msg}),
+        );
+        Ok(Some(msg))
+    }
+
     pub async fn modify_marmot_membership(
         self: &Arc<Self>,
         account_id: &str,
@@ -2228,7 +2301,59 @@ impl RelayChatEngine {
             return Err(EngineError::InvalidRequest);
         }
         let endpoints = self.store.get_endpoints(account_id)?;
+        let require_admin = || -> Result<(), EngineError> {
+            let participants = self.store.list_participants(account_id, conversation_id)?;
+            let is_privileged = |role: &str| matches!(role, "owner" | "moderator" | "admin");
+            let has_explicit_admin = participants.iter().any(|p| is_privileged(&p.role));
+            if !has_explicit_admin {
+                return Ok(());
+            }
+            let my_is_admin = participants
+                .iter()
+                .any(|p| p.external_id.eq_ignore_ascii_case(my_pk) && is_privileged(&p.role));
+            if my_is_admin {
+                Ok(())
+            } else {
+                Err(EngineError::PermissionRequired)
+            }
+        };
         match action {
+            "promote" | "demote" => {
+                require_admin()?;
+                let target_pk = parse_peer(peer_or_keypackage)?.to_hex();
+                let participants = self.store.list_participants(account_id, conversation_id)?;
+                let target = participants
+                    .iter()
+                    .find(|p| p.external_id.eq_ignore_ascii_case(&target_pk))
+                    .ok_or(EngineError::InvalidRecipient)?;
+                if action == "demote" && target.role == "owner" {
+                    return Err(EngineError::PermissionRequired);
+                }
+                let next_role = if action == "promote" {
+                    "moderator"
+                } else {
+                    "member"
+                };
+                self.store.upsert_participant(
+                    account_id,
+                    "marmot",
+                    conversation_id,
+                    &target_pk,
+                    "join",
+                    next_role,
+                )?;
+                let updated_members = self.store.list_participants(account_id, conversation_id)?;
+                self.events.emit(
+                    account_id,
+                    acct.session_generation,
+                    "timelineChanged",
+                    json!({
+                        "conversation_id": conversation_id,
+                        "reason": format!("marmot_role_{action}"),
+                        "members": updated_members,
+                    }),
+                );
+            }
             "add" => {
                 let kp_b64 =
                     if peer_or_keypackage.len() == 64 || peer_or_keypackage.starts_with("npub1") {
@@ -2288,6 +2413,7 @@ impl RelayChatEngine {
                 );
             }
             "remove" => {
+                require_admin()?;
                 let target_pk = parse_peer(peer_or_keypackage)?.to_hex();
                 let (new_epoch, commit_b64) = self.mls.remove_member_from_group(
                     &self.store,

@@ -1540,53 +1540,139 @@ async fn handle_invite_landing(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let origin = srv.server_origin(&headers);
-    let id = q.get("id").map(|s| s.trim()).unwrap_or("");
-    let raw_name = q.get("name").map(|s| s.trim()).unwrap_or("");
-    let name = if raw_name.len() <= 80 && !has_control_chars(raw_name) {
-        raw_name
-    } else {
-        ""
+    let sanitize_param = |key: &str, max_len: usize| -> String {
+        q.get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.len() <= max_len && !has_control_chars(s))
+            .unwrap_or("")
+            .to_owned()
     };
-    let (deep_link, heading, subtitle) =
-        if !id.is_empty() && id.len() <= 160 && !has_control_chars(id) {
-            let mut u = Url::parse("relaychat://add").expect("valid static uri");
-            {
-                let mut qp = u.query_pairs_mut();
-                qp.append_pair("id", id);
-                if !name.is_empty() {
-                    qp.append_pair("name", name);
-                }
+    let legacy_id = sanitize_param("id", 160);
+    let peer = sanitize_param("peer", 160);
+    let channel = sanitize_param("channel", 160);
+    let group = sanitize_param("group", 80);
+    let name = sanitize_param("name", 80);
+
+    let build_combined_invite = |target_peer: &str, target_channel: &str, target_group: &str| {
+        let mut u = Url::parse("relaychat://invite").expect("valid static uri");
+        {
+            let mut qp = u.query_pairs_mut();
+            if !srv.cfg.bootstrap_relays.is_empty() {
+                qp.append_pair("relays", &srv.cfg.bootstrap_relays.join(","));
             }
-            let h = if !name.is_empty() {
-                format!("Connect with {}", html_escape(name))
-            } else {
-                "Add Contact on RelayChat".to_owned()
-            };
-            (
-                u.to_string(),
-                h,
-                "End-to-end encrypted messaging with zero phone number required.",
-            )
+            if !origin.is_empty() {
+                qp.append_pair("service", &origin);
+                qp.append_pair("blossom", &origin);
+                qp.append_pair("call", &origin);
+            }
+            if !target_peer.is_empty() {
+                qp.append_pair("peer", target_peer);
+            }
+            if !target_channel.is_empty() {
+                qp.append_pair("channel", target_channel);
+            }
+            if !target_group.is_empty() {
+                qp.append_pair("group", target_group);
+            }
+            if !name.is_empty() {
+                qp.append_pair("name", &name);
+            }
+        }
+        u.to_string()
+    };
+
+    let (deep_link, secondary_link, badge_label, heading, subtitle) = if !peer.is_empty() {
+        let combined = build_combined_invite(&peer, "", "");
+        let h = if !name.is_empty() {
+            format!("{} invites you on RelayChat", html_escape(&name))
         } else {
-            (
-                srv.provision_uri(&origin),
-                "Join Private RelayChat Server".to_owned(),
-                "One tap configures private relays, encrypted media storage, and calling.",
-            )
+            "Connect on RelayChat".to_owned()
         };
+        (
+            combined,
+            None,
+            "PRIVATE E2EE INVITE".to_owned(),
+            h,
+            "One tap configures this server and adds your friend — zero phone number or email required.",
+        )
+    } else if !channel.is_empty() || !group.is_empty() {
+        let combined = build_combined_invite("", &channel, &group);
+        let label = if !group.is_empty() {
+            &group
+        } else if !name.is_empty() {
+            &name
+        } else {
+            &channel
+        };
+        (
+            combined,
+            None,
+            "GROUP / CHANNEL INVITE".to_owned(),
+            format!("Join {} on RelayChat", html_escape(label)),
+            "One tap configures private relays and opens this encrypted channel or group.",
+        )
+    } else if !legacy_id.is_empty() {
+        let mut u = Url::parse("relaychat://add").expect("valid static uri");
+        {
+            let mut qp = u.query_pairs_mut();
+            qp.append_pair("id", &legacy_id);
+            if !name.is_empty() {
+                qp.append_pair("name", &name);
+            }
+        }
+        let h = if !name.is_empty() {
+            format!("Connect with {}", html_escape(&name))
+        } else {
+            "Add Contact on RelayChat".to_owned()
+        };
+        (
+            u.to_string(),
+            Some(build_combined_invite(&legacy_id, "", "")),
+            "DIRECT CONTACT INVITE".to_owned(),
+            h,
+            "End-to-end encrypted messaging with zero phone number required.",
+        )
+    } else {
+        (
+            srv.provision_uri(&origin),
+            None,
+            "SOVEREIGN SERVER PROVISIONING".to_owned(),
+            "Join Private RelayChat Server".to_owned(),
+            "One tap configures private relays, encrypted media storage, and calling.",
+        )
+    };
+
     let escaped_link = html_escape(&deep_link);
+    let escaped_origin = html_escape(&origin);
+    let secondary_html = match secondary_link {
+        Some(sec) => {
+            let esc = html_escape(&sec);
+            format!(
+                "<p class=\"sub\">New to this server? <a class=\"alt\" href=\"{esc}\">Configure server &amp; add contact</a></p>"
+            )
+        }
+        None => String::new(),
+    };
     let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>RelayChat Invite</title>\
-         <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0F1216;color:#EEF1F4;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}}\
-         .card{{max-width:420px;width:100%;background:#181D24;border:1px solid #2A323D;border-radius:20px;padding:28px;text-align:center}}\
-         h1{{font-size:22px;margin:0 0 10px}}p{{color:#9BA6B2;font-size:14px;line-height:1.5;margin:0 0 22px}}\
-         .btn{{display:inline-block;background:#07C160;color:#fff;text-decoration:none;font-weight:600;padding:12px 24px;border-radius:12px}}\
-         code{{display:block;margin-top:18px;padding:10px;background:#0F1216;border-radius:10px;font-size:11px;word-break:break-all;color:#A8F0C6}}</style>\
-         </head><body><div class=\"card\"><h1>{heading}</h1><p>{subtitle}</p>\
+         <style>body{{font-family:Inter,system-ui,-apple-system,sans-serif;background:#F6F6F4;color:#171A19;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}}\
+         @media (prefers-color-scheme:dark){{body{{background:#111313;color:#E9ECEB}}.card{{background:#1B1E1E;border-color:#2E3434}}p,.meta{{color:#8F9997}}code{{background:#111313;color:#5EEAD4;border-color:#272C2C}}.dl{{color:#5EEAD4}}}}\
+         .card{{max-width:440px;width:100%;background:#FFFFFF;border:1px solid #E4E3DD;border-radius:12px;padding:28px;text-align:center}}\
+         .badge{{display:inline-block;font-size:11px;font-weight:600;letter-spacing:0.6px;color:#0F766E;background:#DDF2EE;padding:4px 10px;border-radius:6px;margin-bottom:14px}}\
+         h1{{font-size:21px;font-weight:600;margin:0 0 8px;letter-spacing:-0.3px}}p{{color:#676D6B;font-size:14px;line-height:1.5;margin:0 0 20px}}\
+         .btn{{display:inline-block;background:#0F766E;color:#fff;text-decoration:none;font-weight:600;padding:12px 24px;border-radius:8px}}\
+         .sub{{margin:14px 0 0;font-size:12.5px}}.alt,.dl{{color:#0F766E;text-decoration:none;font-weight:500}}\
+         code{{display:block;margin-top:16px;padding:10px 12px;background:#F6F6F4;border:1px solid #E6E5E0;border-radius:8px;font-family:ui-monospace,monospace;font-size:11px;word-break:break-all;color:#0B5D57;text-align:left}}\
+         .meta{{margin-top:16px;font-size:12px;color:#676D6B}}</style>\
+         </head><body><div class=\"card\"><div class=\"badge\">{badge_label}</div>\
+         <h1>{heading}</h1><p>{subtitle}</p>\
          <a class=\"btn\" href=\"{escaped_link}\">Open in RelayChat</a>\
-         <code>{escaped_link}</code></div></body></html>"
+         {secondary_html}\
+         <code>{escaped_link}</code>\
+         <div class=\"meta\">Server: {escaped_origin} · <a class=\"dl\" href=\"https://github.com/huangyingting/relaychat/releases\">Download RelayChat</a></div>\
+         </div></body></html>"
     );
     Response::builder()
         .status(StatusCode::OK)

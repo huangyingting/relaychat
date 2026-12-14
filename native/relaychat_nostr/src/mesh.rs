@@ -4261,6 +4261,95 @@ impl MeshSubsystem {
     }
 }
 
+/// Maximum LoRa / Meshtastic on-air frame budget (strict airtime & MTU cap).
+pub const LORA_MAX_FRAME_BYTES: usize = 220;
+const LORA_HEADER_BYTES: usize = 20;
+const LORA_MAGIC: [u8; 2] = *b"RL";
+const LORA_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedLoraFrame {
+    pub hop_ttl: u8,
+    pub packet_id_hex: String,
+    pub sender_short_hex: String,
+    pub text: String,
+}
+
+/// Encodes a compact ≤220-byte RelayMesh LoRa tunnel frame suitable for
+/// Meshtastic / BLE-serial LoRa bridges (2–15 km off-grid text, SOS, or location).
+pub fn encode_lora_frame(
+    sender_fingerprint_hex: &str,
+    text: &str,
+    hop_ttl: u8,
+) -> Result<Vec<u8>, EngineError> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err(EngineError::EmptyMessage);
+    }
+    if clean
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(EngineError::InvalidRequest);
+    }
+    let body = clean.as_bytes();
+    if LORA_HEADER_BYTES + body.len() > LORA_MAX_FRAME_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    let fp_bytes =
+        hex::decode(sender_fingerprint_hex.trim()).map_err(|_| EngineError::InvalidRequest)?;
+    if fp_bytes.len() < 8 {
+        return Err(EngineError::InvalidRequest);
+    }
+    use rand::RngCore;
+    let mut pkt_id = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut pkt_id);
+    let ttl = hop_ttl.clamp(1, MAX_MESH_HOPS);
+
+    let mut out = Vec::with_capacity(LORA_HEADER_BYTES + body.len());
+    out.extend_from_slice(&LORA_MAGIC);
+    out.push(LORA_VERSION);
+    out.push(ttl);
+    out.extend_from_slice(&pkt_id);
+    out.extend_from_slice(&fp_bytes[..8]);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Decodes and validates a compact ≤220-byte LoRa bridge frame.
+pub fn decode_lora_frame(raw: &[u8]) -> Result<DecodedLoraFrame, EngineError> {
+    if raw.len() <= LORA_HEADER_BYTES {
+        return Err(EngineError::InvalidRequest);
+    }
+    if raw.len() > LORA_MAX_FRAME_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    if raw[0..2] != LORA_MAGIC || raw[2] != LORA_VERSION {
+        return Err(EngineError::InvalidRequest);
+    }
+    let hop_ttl = raw[3];
+    if hop_ttl == 0 || hop_ttl > MAX_MESH_HOPS {
+        return Err(EngineError::InvalidRequest);
+    }
+    let packet_id_hex = hex::encode(&raw[4..12]);
+    let sender_short_hex = hex::encode(&raw[12..20]);
+    let text =
+        std::str::from_utf8(&raw[LORA_HEADER_BYTES..]).map_err(|_| EngineError::InvalidRequest)?;
+    if text.trim().is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(EngineError::InvalidRequest);
+    }
+    Ok(DecodedLoraFrame {
+        hop_ttl,
+        packet_id_hex,
+        sender_short_hex,
+        text: text.to_owned(),
+    })
+}
+
 fn persist_mesh_inline_attachment(
     store: &ClientStore,
     account_id: &str,

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'cohere_transcribe_nano.dart';
 import 'qr_code_view.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
@@ -288,6 +289,44 @@ class _SettingsViewState extends State<SettingsView> {
                                   color: Theme.of(context)
                                       .colorScheme
                                       .secondary,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Tooltip(
+                              message: s.t('复制专属邀请链接', 'Copy Invite Link'),
+                              child: InkWell(
+                                key: const Key('me-copy-invite-link-btn'),
+                                borderRadius: BorderRadius.circular(6),
+                                onTap: () {
+                                  final link =
+                                      RelayChatDeepLink.buildWebInviteUrl(
+                                        serviceUrl: ctrl.endpoints.serviceUrl,
+                                        peerId: copyableId,
+                                        displayName: acct.title,
+                                      ) ??
+                                      Uri(
+                                        scheme: 'relaychat',
+                                        host: 'add',
+                                        queryParameters: <String, String>{
+                                          'id': copyableId,
+                                          if (acct.title.trim().isNotEmpty)
+                                            'name': acct.title.trim(),
+                                        },
+                                      ).toString();
+                                  WeChatPlatform.selectionHaptic();
+                                  Clipboard.setData(ClipboardData(text: link));
+                                  showCopiedToast(
+                                    s.t('已复制邀请链接', 'Invite link copied'),
+                                  );
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.all(4),
+                                  child: Icon(
+                                    Icons.share_outlined,
+                                    size: 14.5,
+                                    color: pal.accent,
+                                  ),
                                 ),
                               ),
                             ),
@@ -1175,6 +1214,60 @@ class _SettingsViewState extends State<SettingsView> {
             '自定义消息与通话服务器（普通用户保持默认即可）',
             style: TextStyle(fontSize: 13, color: WeChatColors.textSecondary),
           ),
+          const SizedBox(height: 10),
+          Container(
+            key: const Key('settings-cohere-nano-card'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: pal.surfaceSubtle,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: pal.cardBorder, width: 0.7),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.graphic_eq_rounded, size: 18, color: pal.accent),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        s.t(
+                          '端侧离线语音转文字 · Cohere Transcribe 2.0 Nano',
+                          'Offline Voice-to-Text · Cohere Transcribe 2.0 Nano',
+                        ),
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: pal.textPrimary,
+                        ),
+                      ),
+                      Text(
+                        '${CohereTranscribeNanoSpec.fileName} (${CohereTranscribeNanoSpec.sizeLabel} · ${CohereTranscribeNanoSpec.runtimeEngine} · 零云端上传)',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: pal.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (WeChatPlatform.isDesktop()) ...[
+            const SizedBox(height: 8),
+            WeChatSwitchRow(
+              key: const Key('settings-tray-switch'),
+              title: s.t('关闭窗口最小化到后台', 'Minimize to Tray on Close'),
+              subtitle: s.t(
+                '关闭桌面主窗口时保持后台在线并同步标题未读数',
+                'Keep encrypted sync alive in background when closing window',
+              ),
+              value: widget.store.minimizeToTray,
+              onChanged: widget.store.setMinimizeToTray,
+            ),
+          ],
           const SizedBox(height: 12),
           TextField(
             key: const Key('settings-relays'),

@@ -10,6 +10,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 
 import 'livekit_bridge.dart';
 
+import 'cohere_transcribe_nano.dart';
 import 'l10n.dart';
 import 'ui_asset_cache.dart';
 import 'wechat_theme.dart';
@@ -51,6 +52,22 @@ class RelayMeshBleHostBridge {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  /// Issue #17: Starts or stops Android Wi-Fi Direct P2P discovery for
+  /// high-bandwidth offline media/voice transport alongside BLE GATT.
+  Future<bool> setWifiDirectEnabled(bool enabled) async {
+    if (!isSupportedMobilePlatform) return false;
+    try {
+      return await _control.invokeMethod<bool>(
+            enabled ? 'startWifiDirect' : 'stopWifiDirect',
+          ) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 
@@ -213,6 +230,17 @@ class RelayChatMediaHostBridge {
   Stream<String> get unifiedPushEndpoints =>
       _unifiedPushEndpointController.stream;
   Stream<void> get wakeSyncRequests => _wakeSyncController.stream;
+
+  @visibleForTesting
+  void emitDeepLink(String uri) {
+    final clean = uri.trim();
+    if (clean.isEmpty || _deepLinksController.isClosed) return;
+    if (_deepLinksController.hasListener) {
+      _deepLinksController.add(clean);
+    } else {
+      _bufferedDeepLink = clean;
+    }
+  }
 
   void bindIncomingHostEvents() {
     if (_incomingHandlerBound || !_hasNativeMediaChannel) return;
@@ -1089,6 +1117,81 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  /// Issue #15: Configures desktop minimize-to-tray persistence on window close.
+  Future<void> setMinimizeToTray({required bool enabled}) async {
+    if (kIsWeb ||
+        Platform.environment.containsKey('FLUTTER_TEST') ||
+        !Platform.isLinux) {
+      return;
+    }
+    try {
+      await _media.invokeMethod<bool>('setMinimizeToTray', {
+        'enabled': enabled,
+      });
+    } on MissingPluginException {
+      // Ignore on hosts without tray bridge.
+    } on PlatformException {
+      // Ignore transient host errors.
+    }
+  }
+
+  Future<void> updateTrayStatus({
+    required int unread,
+    required bool locked,
+  }) async {
+    if (kIsWeb ||
+        Platform.environment.containsKey('FLUTTER_TEST') ||
+        !Platform.isLinux) {
+      return;
+    }
+    try {
+      await _media.invokeMethod<bool>('updateTrayStatus', {
+        'unread': unread,
+        'locked': locked,
+      });
+    } on MissingPluginException {
+      // Ignore on hosts without tray bridge.
+    } on PlatformException {
+      // Ignore transient host errors.
+    }
+  }
+
+  /// Issue #18: 100% local offline voice-to-text transcription powered by
+  /// Cohere Transcribe 2.0 Nano (Q5_K GGUF via `crispasr`) on desktop and
+  /// strict on-device speech recognition fallback on iOS/Android.
+  Future<OfflineTranscriptResult> transcribeAudioOffline(
+    String wavPath, {
+    String? locale,
+    CohereTranscribeNanoService? cohereNano,
+  }) async {
+    final nano = cohereNano ?? CohereTranscribeNanoService();
+    final nanoResult = await nano.transcribeWavFile(wavPath, locale: locale);
+    if (nanoResult.ok) return nanoResult;
+    if (_hasMobileHostPlugin) {
+      try {
+        final raw = await _media.invokeMapMethod<String, dynamic>(
+          'transcribeAudioOffline',
+          {'path': wavPath, 'locale': ?locale},
+        );
+        if (raw != null && raw['ok'] == true) {
+          final text = (raw['text'] ?? '').toString().trim();
+          if (text.isNotEmpty) {
+            return OfflineTranscriptResult(
+              ok: true,
+              text: text,
+              backend: 'os-on-device-stt',
+            );
+          }
+        }
+      } on MissingPluginException {
+        // Fall through to Cohere Nano status reason below.
+      } on PlatformException {
+        // Fall through to Cohere Nano status reason below.
+      }
+    }
+    return nanoResult;
+  }
+
   Future<void> syncIncomingCallSystemUi(
     IncomingCallInvitation? invite, {
     String? dismissedCallId,
@@ -1220,10 +1323,12 @@ class RelayChatStore extends ChangeNotifier {
     RelayChatMediaHostBridge? mediaBridge,
     RelayChatLiveKitBridge? livekitBridge,
     UiAssetCache? assetCache,
+    CohereTranscribeNanoService? cohereNanoService,
   }) : bleBridge = bleBridge ?? RelayMeshBleHostBridge(controller),
        mediaBridge = mediaBridge ?? RelayChatMediaHostBridge(),
        livekitBridge = livekitBridge ?? RelayChatLiveKitBridge(),
-       assetCache = assetCache ?? UiAssetCache.shared {
+       assetCache = assetCache ?? UiAssetCache.shared,
+       cohereNanoService = cohereNanoService ?? CohereTranscribeNanoService() {
     _lastAccountRev = controller.accountRev;
     _lastConversationsRev = controller.conversationsRev;
     _lastTimelineRev = controller.timelineRev;
@@ -1258,6 +1363,7 @@ class RelayChatStore extends ChangeNotifier {
   final RelayChatMediaHostBridge mediaBridge;
   final RelayChatLiveKitBridge livekitBridge;
   final UiAssetCache assetCache;
+  final CohereTranscribeNanoService cohereNanoService;
 
   final ValueNotifier<ThemeMode> _themeModeNotifier = ValueNotifier<ThemeMode>(
     ThemeMode.light,
@@ -1346,6 +1452,8 @@ class RelayChatStore extends ChangeNotifier {
   bool _screenPrivacyEnabled = true;
   String _imageQuality = 'standard'; // 'standard' | 'original'
   bool _walkieTalkieEnabled = false;
+  bool _minimizeToTray = false;
+  bool _wifiDirectEnabled = false;
   String? _userStatus;
   String? _avatarPath;
 
@@ -1357,6 +1465,8 @@ class RelayChatStore extends ChangeNotifier {
   bool get screenPrivacyEnabled => _screenPrivacyEnabled;
   String get imageQuality => _imageQuality;
   bool get walkieTalkieEnabled => _walkieTalkieEnabled;
+  bool get minimizeToTray => _minimizeToTray;
+  bool get wifiDirectEnabled => _wifiDirectEnabled;
   int get callSframeTxCount => _callSframeTxCount;
   int get callSframeRxCount => controller.receivedMeshCallFramesCount;
   String? get userStatus =>
@@ -1498,6 +1608,46 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setMinimizeToTray(bool enabled) {
+    if (_minimizeToTray == enabled) return;
+    _minimizeToTray = enabled;
+    unawaited(mediaBridge.setMinimizeToTray(enabled: enabled));
+    unawaited(
+      controller.saveLocalSetting('ui_minimize_to_tray', enabled ? '1' : '0'),
+    );
+    _statusNotifier.value++;
+    notifyListeners();
+  }
+
+  Future<void> setWifiDirectEnabled(bool enabled) async {
+    _wifiDirectEnabled = enabled;
+    unawaited(bleBridge.setWifiDirectEnabled(enabled));
+    _meshPeersNotifier.value++;
+    _statusNotifier.value++;
+    notifyListeners();
+  }
+
+  Future<OfflineTranscriptResult> transcribeVoiceAttachment(
+    AttachmentSummary att,
+  ) async {
+    final path = att.localCachePath;
+    if (path == null || path.isEmpty) {
+      return const OfflineTranscriptResult(
+        ok: false,
+        reason: 'audio_file_missing',
+      );
+    }
+    final res = await mediaBridge.transcribeAudioOffline(
+      path,
+      locale: _localePreference,
+      cohereNano: cohereNanoService,
+    );
+    if (res.ok && res.text != null && res.text!.trim().isNotEmpty) {
+      await controller.saveAttachmentTranscript(att.attachmentId, res.text!);
+    }
+    return res;
+  }
+
   void _syncNativeDarkTheme(ThemeMode mode) {
     final platformDark =
         WidgetsBinding.instance.platformDispatcher.platformBrightness ==
@@ -1588,6 +1738,7 @@ class RelayChatStore extends ChangeNotifier {
       controller.loadLocalSetting('ui_image_quality'),
       controller.loadLocalSetting('ui_walkie_talkie'),
       controller.loadLocalSetting('ui_visual_style'),
+      controller.loadLocalSetting('ui_minimize_to_tray'),
     ]);
     final themeRaw = results[0];
     final localeRaw = results[1];
@@ -1597,11 +1748,20 @@ class RelayChatStore extends ChangeNotifier {
     final qualityRaw = results[5];
     final wtRaw = results[6];
     final styleRaw = results[7];
+    final trayRaw = results[8];
     if (controller.activeAccount?.accountId != accountId) return;
     var changed = false;
     var localeChanged = false;
     var avatarChanged = false;
     var walkieChanged = false;
+    if (trayRaw == '0' || trayRaw == '1') {
+      final v = trayRaw == '1';
+      unawaited(mediaBridge.setMinimizeToTray(enabled: v));
+      if (v != _minimizeToTray) {
+        _minimizeToTray = v;
+        changed = true;
+      }
+    }
     if (styleRaw != null && styleRaw.isNotEmpty) {
       final parsedStyle = RelayChatVisualStyle.fromStorageKey(styleRaw.trim());
       if (parsedStyle != _visualStyle) {
@@ -1763,6 +1923,7 @@ class RelayChatStore extends ChangeNotifier {
         final increased = unread > _lastUnreadCount;
         _lastUnreadCount = unread;
         unawaited(mediaBridge.setUnreadBadge(unread));
+        unawaited(mediaBridge.updateTrayStatus(unread: unread, locked: false));
         if (increased) {
           unawaited(
             mediaBridge.showMessageNotification(

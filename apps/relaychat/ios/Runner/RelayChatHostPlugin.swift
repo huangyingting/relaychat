@@ -4,6 +4,7 @@ import CoreLocation
 import Flutter
 import LocalAuthentication
 import Security
+import Speech
 import UIKit
 import UniformTypeIdentifiers
 
@@ -322,6 +323,49 @@ final class RelayChatHostPlugin: NSObject,
                 }
             } else {
                 result(true)
+            }
+
+        case "transcribeAudioOffline":
+            guard let path = (args?["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !path.isEmpty,
+                  FileManager.default.fileExists(atPath: path) else {
+                result(["ok": false, "reason": "audio_file_missing"])
+                return
+            }
+            let localeId = (args?["locale"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let recognizer = (localeId != nil && !localeId!.isEmpty)
+                ? SFSpeechRecognizer(locale: Locale(identifier: localeId!))
+                : SFSpeechRecognizer()
+            guard let rec = recognizer, rec.isAvailable, rec.supportsOnDeviceRecognition else {
+                result(["ok": false, "reason": "on_device_stt_unavailable"])
+                return
+            }
+            SFSpeechRecognizer.requestAuthorization { authStatus in
+                guard authStatus == .authorized else {
+                    DispatchQueue.main.async {
+                        result(["ok": false, "reason": "speech_permission_denied"])
+                    }
+                    return
+                }
+                let req = SFSpeechURLRecognitionRequest(url: URL(fileURLWithPath: path))
+                // Strictly enforce 100% on-device offline recognition — zero audio leaves the device.
+                req.requiresOnDeviceRecognition = true
+                req.shouldReportPartialResults = false
+                var responded = false
+                rec.recognitionTask(with: req) { res, err in
+                    guard !responded else { return }
+                    if let res = res, res.isFinal {
+                        responded = true
+                        DispatchQueue.main.async {
+                            result(["ok": true, "text": res.bestTranscription.formattedString])
+                        }
+                    } else if err != nil {
+                        responded = true
+                        DispatchQueue.main.async {
+                            result(["ok": false, "reason": "on_device_stt_failed"])
+                        }
+                    }
+                }
             }
 
         default:

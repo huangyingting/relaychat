@@ -80,6 +80,12 @@ class RelayChatController {
   final Map<String, String> _drafts = {};
   final Map<String, String> _groupAnnouncements = {};
   final Map<String, String> _pinnedMessages = {};
+  bool _unifiedDualPlaneEnabled = true;
+  final Map<String, Set<String>> _starredByConversation = {};
+  final Map<String, String> _contactAliases = {};
+  final Map<String, List<String>> _contactTags = {};
+  final Set<String> _revokedGroupInviteNonces = <String>{};
+  final Map<String, String> _voiceTranscripts = {};
   String _proxyUrl = '';
   String _dmPolicy = 'requests'; // 'requests' | 'everyone' | 'contacts_only'
   int _nip13MinPow = 0; // 0 | 8 | 12 | 16
@@ -311,6 +317,90 @@ class RelayChatController {
     return null;
   }
 
+  bool get unifiedDualPlaneEnabled => _unifiedDualPlaneEnabled;
+
+  void setUnifiedDualPlaneEnabled(bool enabled) {
+    if (_unifiedDualPlaneEnabled == enabled) return;
+    _unifiedDualPlaneEnabled = enabled;
+    unawaited(saveLocalSetting('ui.unified_dual_plane', enabled ? '1' : '0'));
+    _notify(
+      ControllerChangeTopics.conversations | ControllerChangeTopics.timeline,
+    );
+  }
+
+  /// Returns the effective timeline for [conversationId]: when dual-plane
+  /// unification is enabled, seamlessly merges Nostr + bound RelayMesh messages.
+  List<MessageItem> effectiveTimelineFor(String conversationId) =>
+      _unifiedDualPlaneEnabled
+          ? unifiedTimelineFor(conversationId)
+          : timelineFor(conversationId);
+
+  int unifiedUnreadCountFor(ConversationSummary conv) {
+    if (!_unifiedDualPlaneEnabled) return conv.unreadCount;
+    final linked = linkedCounterpartConversation(conv);
+    return conv.unreadCount + (linked?.unreadCount ?? 0);
+  }
+
+  int unifiedLastActivityMsFor(ConversationSummary conv) {
+    if (!_unifiedDualPlaneEnabled) return conv.lastActivityMs;
+    final linked = linkedCounterpartConversation(conv);
+    if (linked == null) return conv.lastActivityMs;
+    return linked.lastActivityMs > conv.lastActivityMs
+        ? linked.lastActivityMs
+        : conv.lastActivityMs;
+  }
+
+  // === Issue #13: Starred / Bookmarked messages ===
+  bool isMessageStarred(String messageId) {
+    for (final set in _starredByConversation.values) {
+      if (set.contains(messageId)) return true;
+    }
+    return false;
+  }
+
+  Set<String> get starredMessageIds => {
+        for (final set in _starredByConversation.values) ...set,
+      };
+
+  List<MessageItem> starredMessagesFor([String? conversationId]) {
+    final ids = conversationId == null
+        ? starredMessageIds
+        : (_starredByConversation[conversationId] ?? const <String>{});
+    if (ids.isEmpty) return const [];
+    final hits = <MessageItem>[];
+    final seen = <String>{};
+    final convIds =
+        conversationId == null ? _timelines.keys : <String>[conversationId];
+    for (final cid in convIds) {
+      for (final m in (_timelines[cid] ?? const <MessageItem>[])) {
+        if (ids.contains(m.messageId) &&
+            !m.isRedacted &&
+            seen.add(m.messageId)) {
+          hits.add(m);
+        }
+      }
+    }
+    hits.sort(_compareMessages);
+    return List.unmodifiable(hits);
+  }
+
+  // === Issue #15: Local private contact aliases & tags (never published) ===
+  String? contactAliasFor(String externalId) {
+    final v = _contactAliases[externalId.trim().toLowerCase()]?.trim();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  List<String> contactTagsFor(String externalId) => List.unmodifiable(
+      _contactTags[externalId.trim().toLowerCase()] ?? const []);
+
+  Set<String> get allContactTags => {
+        for (final tags in _contactTags.values) ...tags,
+      };
+
+  // === Issue #18: Encrypted local voice transcript cache ===
+  String? transcriptForAttachment(String attachmentId) =>
+      _voiceTranscripts[attachmentId];
+
   List<MessageItem> unifiedTimelineFor(String conversationId) {
     final base = _timelines[conversationId] ?? const <MessageItem>[];
     final conv = _conversations
@@ -381,8 +471,20 @@ class RelayChatController {
   String? get errorMessage => _errorMessage;
 
   List<ConversationSummary> get filteredConversations {
+    final hiddenSecondaryMeshIds = <String>{};
+    if (_unifiedDualPlaneEnabled && _planeFilter == 'all') {
+      for (final c in _conversations) {
+        if (c.plane == 'nostr' && c.kind == 'direct' && !c.archived) {
+          final linked = linkedCounterpartConversation(c);
+          if (linked != null && linked.plane == 'relaymesh') {
+            hiddenSecondaryMeshIds.add(linked.conversationId);
+          }
+        }
+      }
+    }
     final items = _conversations.where((c) {
       if (!_showArchived && c.archived) return false;
+      if (hiddenSecondaryMeshIds.contains(c.conversationId)) return false;
       if (_planeFilter == 'requests') {
         return isConversationMessageRequest(c);
       }
@@ -394,7 +496,8 @@ class RelayChatController {
     }).toList();
     items.sort((a, b) {
       if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
-      final cmp = b.lastActivityMs.compareTo(a.lastActivityMs);
+      final cmp =
+          unifiedLastActivityMsFor(b).compareTo(unifiedLastActivityMsFor(a));
       if (cmp != 0) return cmp;
       return a.conversationId.compareTo(b.conversationId);
     });
@@ -566,6 +669,12 @@ class RelayChatController {
     _drafts.clear();
     _groupAnnouncements.clear();
     _pinnedMessages.clear();
+    _starredByConversation.clear();
+    _contactAliases.clear();
+    _contactTags.clear();
+    _revokedGroupInviteNonces.clear();
+    _voiceTranscripts.clear();
+    _unifiedDualPlaneEnabled = true;
     _proxyUrl = '';
     _dmPolicy = 'requests';
     _nip13MinPow = 0;
@@ -1565,11 +1674,347 @@ class RelayChatController {
           _statusMessage = switch (action) {
             'add' => '已添加成员并推进 OpenMLS Epoch',
             'self_update' => '已完成 OpenMLS 自身叶子密钥前向轮换 (Self-Update)',
+            'promote' => '已将该成员设为群管理员',
+            'demote' => '已取消该成员群管理员权限',
             _ => '已移除成员并完成前向安全密钥棘轮更新',
           };
         }
       }
     });
+  }
+
+  /// Issue #13: Toggles starred/bookmarked status on a message (persisted in local encrypted SQLite).
+  Future<void> toggleStarMessage(
+      String conversationId, String messageId) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final set =
+        _starredByConversation.putIfAbsent(conversationId, () => <String>{});
+    final starred =
+        set.contains(messageId) ? !set.remove(messageId) : set.add(messageId);
+    if (set.isEmpty) _starredByConversation.remove(conversationId);
+    _statusMessage = starred ? '已收藏该消息' : '已取消收藏';
+    _notify(ControllerChangeTopics.timeline | ControllerChangeTopics.status);
+    final payload = jsonEncode({
+      for (final e in _starredByConversation.entries)
+        e.key: e.value.toList(growable: false),
+    });
+    await saveLocalSetting('starred_messages', payload);
+  }
+
+  /// Issue #13: Exports decrypted local conversation history as sanitized Markdown or JSON.
+  String exportConversationHistory(
+    String conversationId, {
+    String format = 'markdown',
+  }) {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return '';
+    final conv = _conversations
+        .where((c) => c.conversationId == conversationId)
+        .firstOrNull;
+    final messages = effectiveTimelineFor(conversationId);
+    if (format == 'json') {
+      return const JsonEncoder.withIndent('  ').convert({
+        'conversation_id': conversationId,
+        'title': conv?.displayTitle ?? conversationId,
+        'plane': conv?.plane ?? 'nostr',
+        'exported_at_ms': DateTime.now().millisecondsSinceEpoch,
+        'messages': [
+          for (final m in messages)
+            {
+              'message_id': m.messageId,
+              'plane': m.plane,
+              'sender':
+                  contactAliasFor(m.senderExternalId) ?? m.senderExternalId,
+              'created_at_ms': m.createdAtMs,
+              'delivery_state': m.deliveryState,
+              'starred': isMessageStarred(m.messageId),
+              'body': m.displayText,
+              if (m.attachments.isNotEmpty)
+                'attachments': [for (final a in m.attachments) a.fileName],
+            },
+        ],
+      });
+    }
+    final buf = StringBuffer()
+      ..writeln('# ${conv?.displayTitle ?? conversationId}')
+      ..writeln()
+      ..writeln('- Plane: `${conv?.plane ?? "nostr"}`')
+      ..writeln('- Messages: ${messages.length}')
+      ..writeln();
+    for (final m in messages) {
+      final ts =
+          DateTime.fromMillisecondsSinceEpoch(m.createdAtMs).toIso8601String();
+      final who = acct.ownsExternalId(m.senderExternalId)
+          ? (acct.title)
+          : (contactAliasFor(m.senderExternalId) ?? m.senderExternalId);
+      final star = isMessageStarred(m.messageId) ? ' ★' : '';
+      final body = m.displayText.replaceAll('\n', '\n  ');
+      buf.writeln('- **[$ts] $who**$star (`${m.plane}`): $body');
+      for (final a in m.attachments) {
+        buf.writeln('  - Attachment: `${a.fileName}` (${a.bytes} B)');
+      }
+    }
+    return buf.toString();
+  }
+
+  /// Issue #15: Saves private local alias and tags for a contact (never published to relays).
+  Future<void> setContactAliasAndTags(
+    String externalId, {
+    String? alias,
+    List<String>? tags,
+  }) async {
+    final acct = _activeAccount;
+    final key = externalId.trim().toLowerCase();
+    if (acct == null || acct.locked || key.isEmpty) return;
+    if (alias != null) {
+      final clean = alias.trim();
+      if (clean.isEmpty) {
+        _contactAliases.remove(key);
+      } else {
+        _contactAliases[key] =
+            clean.length > 64 ? clean.substring(0, 64) : clean;
+      }
+    }
+    if (tags != null) {
+      final cleanTags = tags
+          .map((t) => t.trim())
+          .where((t) => t.isNotEmpty)
+          .map((t) => t.length > 24 ? t.substring(0, 24) : t)
+          .toSet()
+          .take(8)
+          .toList(growable: false);
+      if (cleanTags.isEmpty) {
+        _contactTags.remove(key);
+      } else {
+        _contactTags[key] = cleanTags;
+      }
+    }
+    _statusMessage = '已更新本地私密备注与标签（仅保存在本机）';
+    _notify(
+      ControllerChangeTopics.meshPeers |
+          ControllerChangeTopics.conversations |
+          ControllerChangeTopics.timeline |
+          ControllerChangeTopics.status,
+    );
+    await Future.wait([
+      saveLocalSetting('contact_aliases', jsonEncode(_contactAliases)),
+      saveLocalSetting('contact_tags', jsonEncode(_contactTags)),
+    ]);
+  }
+
+  /// Issue #16: Sends a zero-server encrypted poll into the active conversation.
+  Future<void> sendEncryptedPoll({
+    required String question,
+    required List<String> options,
+    bool multiSelect = false,
+  }) async {
+    final cleanQ = question.trim();
+    final cleanOpts =
+        options.map((o) => o.trim()).where((o) => o.isNotEmpty).toList();
+    if (cleanQ.isEmpty || cleanOpts.length < 2) return;
+    final poll = EncryptedPollCard(
+      pollId: 'poll-${_generateClientId()}',
+      question: cleanQ,
+      options: cleanOpts,
+      multiSelect: multiSelect,
+    );
+    await sendComposerText(poll.encode());
+  }
+
+  /// Issue #16: Submits an encrypted vote for [pollId] in the active conversation.
+  Future<void> voteOnEncryptedPoll({
+    required String pollId,
+    required List<int> selectedOptions,
+  }) async {
+    if (pollId.trim().isEmpty || selectedOptions.isEmpty) return;
+    final vote = PollVotePayload(
+      pollId: pollId.trim(),
+      selectedOptions: selectedOptions,
+    );
+    await sendComposerText(vote.encode());
+  }
+
+  /// Issue #16: Aggregates deduplicated per-sender votes for [poll] (latest vote per sender wins).
+  PollTally tallyPollVotes(String conversationId, EncryptedPollCard poll) {
+    final timeline = effectiveTimelineFor(conversationId);
+    final latestBySender = <String, List<int>>{};
+    for (final m in timeline) {
+      if (m.isRedacted) continue;
+      final vote = PollVotePayload.tryParse(m.displayText);
+      if (vote == null || vote.pollId != poll.pollId) continue;
+      final valid = vote.selectedOptions
+          .where((i) => i >= 0 && i < poll.options.length)
+          .toList(growable: false);
+      if (valid.isEmpty) continue;
+      latestBySender[m.senderExternalId.toLowerCase()] =
+          poll.multiSelect ? valid : <int>[valid.first];
+    }
+    final counts = List<int>.filled(poll.options.length, 0);
+    final mySel = <int>{};
+    for (final e in latestBySender.entries) {
+      for (final idx in e.value) {
+        counts[idx]++;
+      }
+      if (_activeAccount?.ownsExternalId(e.key) ?? false) {
+        mySel.addAll(e.value);
+      }
+    }
+    return PollTally(
+      counts: List.unmodifiable(counts),
+      totalVoters: latestBySender.length,
+      mySelections: Set.unmodifiable(mySel),
+    );
+  }
+
+  /// Issue #16: Generates a time-bounded, revocable Group Invite QR token.
+  GroupInviteToken? createGroupInviteToken(
+    String conversationId, {
+    Duration ttl = const Duration(hours: 24),
+    int maxUses = 10,
+  }) {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    final conv = _conversations
+        .where((c) => c.conversationId == conversationId)
+        .firstOrNull;
+    if (conv == null) return null;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return GroupInviteToken(
+      conversationId: conv.conversationId,
+      groupTitle: conv.displayTitle,
+      inviterPubkey: acct.primaryExternalId,
+      nonce: _generateClientId(),
+      createdAtMs: now,
+      expiresAtMs: now + ttl.inMilliseconds,
+      maxUses: maxUses,
+    );
+  }
+
+  Future<void> revokeGroupInviteToken(String nonce) async {
+    final clean = nonce.trim();
+    if (clean.isEmpty) return;
+    _revokedGroupInviteNonces.add(clean);
+    _statusMessage = '已撤销该群邀请二维码';
+    _notify(ControllerChangeTopics.status);
+    await saveLocalSetting(
+      'revoked_group_invites',
+      jsonEncode(_revokedGroupInviteNonces.toList(growable: false)),
+    );
+  }
+
+  /// Validates a scanned/pasted group invite QR, deterministically rejecting
+  /// malformed, expired, or revoked tokens.
+  GroupInviteToken? validateGroupInviteToken(String rawJson, {int? nowMs}) {
+    final token = GroupInviteToken.tryParse(rawJson);
+    if (token == null) return null;
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (token.isExpiredAt(ts)) return null;
+    if (_revokedGroupInviteNonces.contains(token.nonce)) return null;
+    return token;
+  }
+
+  Future<bool> acceptGroupInviteToken(String rawJson) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return false;
+    final token = validateGroupInviteToken(rawJson);
+    if (token == null) {
+      _errorMessage = '群邀请二维码无效、已过期或已被撤销';
+      _notify(ControllerChangeTopics.status);
+      return false;
+    }
+    await publishMlsKeyPackage();
+    await gateway.upsertPeer(
+      accountId: acct.accountId,
+      sessionGeneration: acct.sessionGeneration,
+      plane: 'nostr',
+      externalId: token.inviterPubkey,
+      name: token.groupTitle,
+    );
+    _statusMessage = '已发布最新 OpenMLS KeyPackage 并向群主发起入群验证（${token.groupTitle}）';
+    _notify(ControllerChangeTopics.status);
+    return true;
+  }
+
+  /// Issue #17: Encodes a ≤220-byte compact LoRa bridge frame.
+  Future<LoraEncodedFrame?> encodeLoraMessage(
+    String text, {
+    int hopTtl = 3,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    LoraEncodedFrame? encoded;
+    await _runScoped(
+      'lora_encode',
+      () async {
+        encoded = await gateway.encodeLoraFrame(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          text: text,
+          hopTtl: hopTtl,
+        );
+        if (_isCurrentSession(acct) && encoded != null) {
+          _statusMessage =
+              '已编码 LoRa 紧凑帧（${encoded!.bytes}/${encoded!.maxBytes} B）';
+        }
+      },
+      topics: ControllerChangeTopics.meshPeers | ControllerChangeTopics.status,
+    );
+    return encoded;
+  }
+
+  /// Issue #17: Ingests a ≤220-byte LoRa bridge frame into the offline mesh timeline.
+  Future<MessageItem?> ingestLoraFrame(String frameBase64) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    MessageItem? ingested;
+    await _runScoped(
+      'lora_ingest',
+      () async {
+        ingested = await gateway.ingestLoraFrame(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          frameBase64: frameBase64,
+        );
+        if (_isCurrentSession(acct) && ingested != null) {
+          if (!_applyIncomingMessageDelta(acct, ingested!)) {
+            await _refreshSnapshotFor(acct);
+          }
+          _statusMessage = '已接收并解码 LoRa 远距离线消息';
+        }
+      },
+      topics: ControllerChangeTopics.timeline |
+          ControllerChangeTopics.conversations |
+          ControllerChangeTopics.meshPeers |
+          ControllerChangeTopics.status,
+    );
+    return ingested;
+  }
+
+  /// Issue #18: Loads or caches on-device offline voice transcripts inside local encrypted SQLite.
+  Future<String?> loadAttachmentTranscript(String attachmentId) async {
+    if (_voiceTranscripts.containsKey(attachmentId)) {
+      return _voiceTranscripts[attachmentId];
+    }
+    final saved = await loadLocalSetting('voice_transcript:$attachmentId');
+    if (saved != null && saved.trim().isNotEmpty) {
+      _voiceTranscripts[attachmentId] = saved.trim();
+      _notify(ControllerChangeTopics.timeline);
+      return _voiceTranscripts[attachmentId];
+    }
+    return null;
+  }
+
+  Future<void> saveAttachmentTranscript(
+    String attachmentId,
+    String text,
+  ) async {
+    final acct = _activeAccount;
+    final clean = text.trim();
+    if (acct == null || acct.locked || clean.isEmpty) return;
+    _voiceTranscripts[attachmentId] = clean;
+    _notify(ControllerChangeTopics.timeline);
+    await saveLocalSetting('voice_transcript:$attachmentId', clean);
   }
 
   String _senderExternalIdForPlane(AccountSummary acct, String plane) {
@@ -1621,17 +2066,65 @@ class RelayChatController {
       return;
     }
 
+    // Issue #12: Seamless Online ↔ Offline Auto-Failover for verified dual-plane peers.
+    // When relays are offline and BLE/LAN mesh is active, transparently route over
+    // RelayMesh Noise XX while enforcing cross-plane blocked/quarantined safety guards.
+    var effectiveConvId = convId;
+    var effectiveConv =
+        _conversations.where((c) => c.conversationId == convId).firstOrNull;
+    if (_unifiedDualPlaneEnabled &&
+        effectiveConv != null &&
+        effectiveConv.plane == 'nostr' &&
+        effectiveConv.kind == 'direct' &&
+        !_relayHealth.isConnected &&
+        _mesh.enabled) {
+      final binding = bindingForConversation(effectiveConv);
+      if (binding != null) {
+        final blockedOrQuarantined = _peers.any((p) {
+          final ext = p.externalId.toLowerCase();
+          final fp = (p.fingerprint ?? '').toLowerCase();
+          final matches = ext == binding.nostrPubkey.toLowerCase() ||
+              ext == binding.meshFingerprint.toLowerCase() ||
+              fp == binding.meshFingerprint.toLowerCase();
+          return matches && (p.trust == 'blocked' || p.isQuarantined);
+        });
+        if (!blockedOrQuarantined) {
+          var meshConv = linkedCounterpartConversation(effectiveConv);
+          if (meshConv == null) {
+            try {
+              meshConv = await gateway.createConversation(
+                accountId: acct.accountId,
+                sessionGeneration: acct.sessionGeneration,
+                plane: 'relaymesh',
+                cryptoSuite: 'noise',
+                kind: 'direct',
+                title: effectiveConv.displayTitle,
+                invitees: [binding.meshFingerprint],
+              );
+              if (_isCurrentSession(acct)) {
+                _upsertConversation(meshConv);
+              }
+            } catch (_) {
+              meshConv = null;
+            }
+          }
+          if (meshConv != null && _isCurrentSession(acct)) {
+            effectiveConv = meshConv;
+            effectiveConvId = meshConv.conversationId;
+          }
+        }
+      }
+    }
+
     // Optimistic insert: message appears immediately as `sending` while FFI
     // runs asynchronously on the command lane so the user can keep typing.
     final clientId = _generateClientId();
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final conv =
-        _conversations.where((c) => c.conversationId == convId).firstOrNull;
-    final plane = conv?.plane ?? 'nostr';
+    final plane = effectiveConv?.plane ?? 'nostr';
     final tempId = 'optimistic-$clientId';
     final optimistic = MessageItem(
       messageId: tempId,
-      conversationId: convId,
+      conversationId: effectiveConvId,
       plane: plane,
       clientId: clientId,
       senderExternalId: _senderExternalIdForPlane(acct, plane),
@@ -1645,9 +2138,9 @@ class RelayChatController {
     );
     _replyingTo = null;
     _errorMessage = null;
-    _upsertTimelineMessage(convId, optimistic);
+    _upsertTimelineMessage(effectiveConvId, optimistic);
     _patchConversation(
-      convId,
+      effectiveConvId,
       (c) => c.copyWith(
         lastActivityMs: nowMs > c.lastActivityMs ? nowMs : c.lastActivityMs,
       ),
@@ -1663,7 +2156,7 @@ class RelayChatController {
       final receipt = await gateway.sendTextMessage(
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
-        conversationId: convId,
+        conversationId: effectiveConvId,
         clientId: clientId,
         text: text,
         replyTo: replying?.messageId,
@@ -1672,7 +2165,7 @@ class RelayChatController {
       if (_isCurrentSession(acct)) {
         // Reconcile optimistic placeholder if `timelineChanged` hasn't already
         // replaced it with the canonical persisted MessageItem.
-        _reconcileOptimisticReceipt(convId, clientId, tempId, receipt);
+        _reconcileOptimisticReceipt(effectiveConvId, clientId, tempId, receipt);
       }
     } on MessagingException catch (error) {
       if (error.failure == MessagingFailure.accountLocked &&
@@ -1684,10 +2177,10 @@ class RelayChatController {
                 error.failure == MessagingFailure.identityChanged ||
                 error.failure == MessagingFailure.invalidRequest;
         if (permanentReject) {
-          _removeMessageByClientId(convId, clientId);
+          _removeMessageByClientId(effectiveConvId, clientId);
         } else {
           _patchMessageByClientId(
-            convId,
+            effectiveConvId,
             clientId,
             (m) => m.copyWith(deliveryState: 'failed'),
           );
@@ -1697,7 +2190,7 @@ class RelayChatController {
     } catch (error) {
       if (_isCurrentSession(acct)) {
         _patchMessageByClientId(
-          convId,
+          effectiveConvId,
           clientId,
           (m) => m.copyWith(deliveryState: 'failed'),
         );
@@ -2949,6 +3442,41 @@ class RelayChatController {
             sessionGeneration: acct.sessionGeneration,
           )
           .catchError((Object _) => _hasDuressPin),
+      gateway
+          .getSetting(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            name: 'starred_messages',
+          )
+          .catchError((Object _) => null),
+      gateway
+          .getSetting(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            name: 'contact_aliases',
+          )
+          .catchError((Object _) => null),
+      gateway
+          .getSetting(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            name: 'contact_tags',
+          )
+          .catchError((Object _) => null),
+      gateway
+          .getSetting(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            name: 'revoked_group_invites',
+          )
+          .catchError((Object _) => null),
+      gateway
+          .getSetting(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            name: 'ui.unified_dual_plane',
+          )
+          .catchError((Object _) => null),
     ]);
 
     final snap = results[0]! as EngineStateSnapshot;
@@ -2958,6 +3486,11 @@ class RelayChatController {
     final savedPolicy = results[4] as String?;
     final savedPow = results[5] as String?;
     final duress = results[6]! as bool;
+    final savedStarred = results[7] as String?;
+    final savedAliases = results[8] as String?;
+    final savedTags = results[9] as String?;
+    final savedRevokedInvites = results[10] as String?;
+    final savedUnified = results[11] as String?;
 
     if (!_isCurrentSession(acct)) return;
     final allConvs = archivedConvs ?? snap.conversations;
@@ -2982,6 +3515,64 @@ class RelayChatController {
       _nip13MinPow = (int.tryParse(savedPow.trim()) ?? 0).clamp(0, 24);
     }
     _hasDuressPin = duress;
+    if (savedUnified == '0' || savedUnified == '1') {
+      _unifiedDualPlaneEnabled = savedUnified == '1';
+    }
+    if (savedStarred != null && savedStarred.trim().isNotEmpty) {
+      try {
+        final m = jsonDecode(savedStarred);
+        if (m is Map<String, dynamic>) {
+          _starredByConversation.clear();
+          for (final e in m.entries) {
+            if (e.value is List) {
+              final ids = (e.value as List).map((x) => x.toString()).toSet();
+              if (ids.isNotEmpty) _starredByConversation[e.key] = ids;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    if (savedAliases != null && savedAliases.trim().isNotEmpty) {
+      try {
+        final m = jsonDecode(savedAliases);
+        if (m is Map<String, dynamic>) {
+          _contactAliases
+            ..clear()
+            ..addEntries(
+              m.entries
+                  .map((e) => MapEntry(e.key.toLowerCase(), e.value.toString()))
+                  .where((e) => e.value.trim().isNotEmpty),
+            );
+        }
+      } catch (_) {}
+    }
+    if (savedTags != null && savedTags.trim().isNotEmpty) {
+      try {
+        final m = jsonDecode(savedTags);
+        if (m is Map<String, dynamic>) {
+          _contactTags.clear();
+          for (final e in m.entries) {
+            if (e.value is List) {
+              final list = (e.value as List)
+                  .map((x) => x.toString().trim())
+                  .where((x) => x.isNotEmpty)
+                  .toList(growable: false);
+              if (list.isNotEmpty) _contactTags[e.key.toLowerCase()] = list;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    if (savedRevokedInvites != null && savedRevokedInvites.trim().isNotEmpty) {
+      try {
+        final list = jsonDecode(savedRevokedInvites);
+        if (list is List) {
+          _revokedGroupInviteNonces
+            ..clear()
+            ..addAll(list.map((e) => e.toString()));
+        }
+      } catch (_) {}
+    }
 
     final missingGroups = allConvs
         .where(
@@ -3842,6 +4433,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   final List<List<String>> wakePushLog = <List<String>>[];
   bool simulateOfflineQueue = false;
   int _seq = 1;
+  int _msgSeq = 0;
 
   @override
   Stream<BridgeEvent> get events => _events.stream;
@@ -4112,6 +4704,9 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
               .any((c) => c.conversationId == call.conversationId))
           .toList(growable: false),
       sequence: _seq,
+      relayHealth: simulateOfflineQueue
+          ? const RelayHealth(connected: 0, total: 1, status: 'offline')
+          : const RelayHealth(connected: 1, total: 1, status: 'connected'),
     );
   }
 
@@ -4254,16 +4849,47 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     );
     list[idx] = updated;
     final members = (_members[conversationId] ?? const []).toList();
+    bool isPrivileged(String role) =>
+        role == 'owner' || role == 'moderator' || role == 'admin';
+    if (action == 'remove' || action == 'promote' || action == 'demote') {
+      final hasExplicitAdmin = members.any((m) => isPrivileged(m.role));
+      if (hasExplicitAdmin &&
+          !members.any((m) =>
+              acct.ownsExternalId(m.externalId) && isPrivileged(m.role))) {
+        throw const MessagingException(
+          MessagingFailure.permissionRequired,
+          'admin_role_required',
+        );
+      }
+    }
     if (action == 'add' && peer.isNotEmpty) {
       members.add(ParticipantSummary(
         peerId: 'peer-$peer',
         externalId: peer,
-        membership: 'active',
+        membership: 'join',
         role: 'member',
         trust: 'unverified',
       ));
     } else if (action == 'remove') {
       members.removeWhere((m) => m.externalId == peer);
+    } else if (action == 'promote' || action == 'demote') {
+      final idxMember = members.indexWhere((m) => m.externalId == peer);
+      if (idxMember != -1) {
+        final cur = members[idxMember];
+        if (action == 'demote' && cur.role == 'owner') {
+          throw const MessagingException(
+            MessagingFailure.permissionRequired,
+            'cannot_demote_owner',
+          );
+        }
+        members[idxMember] = ParticipantSummary(
+          peerId: cur.peerId,
+          externalId: cur.externalId,
+          membership: cur.membership,
+          role: action == 'promote' ? 'moderator' : 'member',
+          trust: cur.trust,
+        );
+      }
     }
     _members[conversationId] = members;
     return OperationReceipt(
@@ -4356,11 +4982,12 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       }
     }
     final state = simulateOfflineQueue ? 'queued' : 'accepted';
+    final msgNum = ++_msgSeq;
     final msg = MessageItem(
-      messageId: 'msg-${list.length + 1}',
+      messageId: 'msg-$msgNum',
       conversationId: conversationId,
       plane: conv?.plane ?? 'nostr',
-      providerEventId: 'evt-${list.length + 1}',
+      providerEventId: 'evt-$msgNum',
       clientId: clientId,
       senderExternalId: acct.primaryExternalId,
       kind: 'text',
@@ -4423,11 +5050,12 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
         .where((c) => c.conversationId == conversationId)
         .firstOrNull;
     final now = DateTime.now().millisecondsSinceEpoch;
+    final msgNum = ++_msgSeq;
     final msg = MessageItem(
-      messageId: 'msg-${list.length + 1}',
+      messageId: 'msg-$msgNum',
       conversationId: conversationId,
       plane: conv?.plane ?? 'nostr',
-      providerEventId: 'evt-peer-${list.length + 1}',
+      providerEventId: 'evt-peer-$msgNum',
       clientId: 'cid-peer-${list.length + 1}',
       senderExternalId: senderExternalId,
       kind: 'text',
@@ -4745,7 +5373,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final list = _peers.putIfAbsent(accountId, () => []);
     list.removeWhere((p) => p.externalId == fp);
     list.add(peer);
-    final nostrPub = decoded['nostr_public_key'] as String?;
+    final nostrPub =
+        (decoded['nostr_public_key'] ?? decoded['nostr_pubkey']) as String?;
     if (consentNostrBinding && nostrPub != null && nostrPub.isNotEmpty) {
       final bindings = _identityBindings.putIfAbsent(accountId, () => []);
       final bindingId = 'bind-$nostrPub-$fp';
@@ -4768,8 +5397,118 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String frameBase64,
   }) async {}
 
+  final Set<String> _seenLoraIds = <String>{};
+
   @override
   Future<List<String>> drainGattFrames() async => const [];
+
+  @override
+  Future<LoraEncodedFrame> encodeLoraFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String text,
+    int hopTtl = 3,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    final clean = text.trim();
+    if (clean.isEmpty) {
+      throw const MessagingException(MessagingFailure.emptyMessage);
+    }
+    final body = utf8.encode(clean);
+    if (20 + body.length > 220) {
+      throw const MessagingException(
+        MessagingFailure.payloadTooLarge,
+        'LoRa frame exceeds 220-byte MTU',
+      );
+    }
+    final pktId = List<int>.generate(
+      8,
+      (i) => (DateTime.now().microsecondsSinceEpoch + i * 31) & 0xff,
+    );
+    final fpHex = acct.meshFingerprint.padRight(16, '0').substring(0, 16);
+    final fpBytes = <int>[
+      for (var i = 0; i < 16; i += 2)
+        int.tryParse(fpHex.substring(i, i + 2), radix: 16) ?? 0,
+    ];
+    final frame = <int>[
+      0x52, // 'R'
+      0x4C, // 'L'
+      1, // version
+      hopTtl.clamp(1, 7),
+      ...pktId,
+      ...fpBytes,
+      ...body,
+    ];
+    return LoraEncodedFrame(
+      frameBase64: base64Encode(frame),
+      bytes: frame.length,
+      maxBytes: 220,
+    );
+  }
+
+  @override
+  Future<MessageItem?> ingestLoraFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String frameBase64,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    final raw = base64Decode(frameBase64.trim());
+    if (raw.length <= 20) {
+      throw const MessagingException(MessagingFailure.invalidRequest);
+    }
+    if (raw.length > 220) {
+      throw const MessagingException(MessagingFailure.payloadTooLarge);
+    }
+    if (raw[0] != 0x52 || raw[1] != 0x4C || raw[2] != 1) {
+      throw const MessagingException(MessagingFailure.invalidRequest);
+    }
+    final pktId = raw
+        .sublist(4, 12)
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    if (!_seenLoraIds.add('$accountId:$pktId')) return null;
+    final senderShort = raw
+        .sublist(12, 20)
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final senderFp = senderShort.padRight(64, '0');
+    final text = utf8.decode(raw.sublist(20));
+    final convs =
+        _conversations.putIfAbsent(accountId, () => <ConversationSummary>[]);
+    var conv = convs
+        .where((c) => c.plane == 'relaymesh' && c.kind == 'channel')
+        .firstOrNull;
+    conv ??= await createConversation(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      plane: 'relaymesh',
+      cryptoSuite: 'public',
+      kind: 'channel',
+      title: '附近大家聊',
+    );
+    final list =
+        _messages.putIfAbsent(conv.conversationId, () => <MessageItem>[]);
+    final msg = MessageItem(
+      messageId: 'lora-${list.length + 1}',
+      conversationId: conv.conversationId,
+      plane: 'relaymesh',
+      providerEventId: pktId,
+      clientId: pktId,
+      senderExternalId: senderFp,
+      kind: 'text',
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      contentState: 'decrypted',
+      deliveryState: 'delivered',
+      decryptedBody: text,
+    );
+    list.add(msg);
+    _emit(acct, 'timelineChanged', {
+      'conversation_id': conv.conversationId,
+      'message': msg.toJson(),
+    });
+    return msg;
+  }
 
   @override
   Future<List<PeerSummary>> listPeers({

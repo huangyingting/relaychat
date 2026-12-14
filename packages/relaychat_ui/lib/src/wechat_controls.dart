@@ -1024,7 +1024,7 @@ class _WeChatPopupMenuState<T> extends State<WeChatPopupMenu<T>> {
               screenSize: overlayBox.size,
               minWidth: widget.minWidth,
               maxWidth: 248,
-              maxHeight: 380,
+              maxHeight: 520,
               alignRight: widget.alignRight,
               childBuilder: (ctx) => _WeChatMenuPopoverCard<T>(
                 items: items,

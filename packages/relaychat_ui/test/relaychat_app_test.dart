@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:relaychat_ui/relaychat_app.dart';
+import 'package:relaychat_ui/src/chats_view.dart';
 
 void main() {
   testWidgets(
@@ -2981,6 +2983,346 @@ void main() {
       expect(callTicks, beforeCall);
     },
   );
+
+  testWidgets(
+    'Issues #12-#18 UI journey: unified dual-plane, star/export, invite link, alias/tags, polls/roles/QR, Coded PHY/Wi-Fi Direct/LoRa, and Cohere Nano voice-to-text',
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final tempDir = Directory.systemTemp.createTempSync('rc_ui_v12_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      final wavFile = File('${tempDir.path}/note.wav')
+        ..writeAsBytesSync(Uint8List.fromList([82, 73, 70, 70, 0, 0, 0, 0]));
+
+      final fakeNano = _FakeCohereTranscribeNanoService(
+        transcript: '已到达山顶大本营，信号正常',
+      );
+      final gw = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(
+        RelayChatRootApp(
+          gatewayOverride: gw,
+          cohereNanoServiceOverride: fakeNano,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Create account
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'Alice',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      final chatsView = tester.widget<ChatsView>(find.byType(ChatsView));
+      final store = chatsView.store;
+      final ctrl = store.controller;
+      final acct = ctrl.activeAccount!;
+
+      // #12: Pair Nostr DM + RelayMesh DM for Bob and verify unified failover + Mesh badge
+      final bobNostr = 'a' * 64;
+      final bobMesh = 'b' * 64;
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: bobNostr,
+        name: 'Bob',
+      );
+      await gw.verifyMeshQr(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        qrJson: jsonEncode({
+          'peer_pubkey': bobMesh,
+          'mesh_fingerprint': bobMesh,
+          'nostr_pubkey': bobNostr,
+          'name': 'Bob',
+        }),
+        consentNostrBinding: true,
+      );
+      await ctrl.configureMesh(mode: 'balanced');
+      final nostrDm = await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Bob',
+        invitees: [bobNostr],
+      );
+      await ctrl.selectConversation(nostrDm!.conversationId);
+      await tester.pumpAndSettle();
+
+      // Send online message, then flip offline and trigger auto-Mesh failover
+      await ctrl.sendComposerText('Online check-in');
+      gw.simulateOfflineQueue = true;
+      await ctrl.refreshAll();
+      await ctrl.sendComposerText('Offline trail update');
+      gw.simulateOfflineQueue = false;
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Offline trail update'), findsWidgets);
+      expect(find.text('Mesh'), findsOneWidget);
+
+      // #13: Star a message, open Starred dialog, and open Markdown/JSON Export dialog
+      final firstMsg = ctrl.effectiveTimelineFor(nostrDm.conversationId).first;
+      await ctrl.toggleStarMessage(nostrDm.conversationId, firstMsg.messageId);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(Key('msg-starred-icon-${firstMsg.messageId}')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-starred-item')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('starred-messages-dialog')), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('conv-more-menu-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('conv-export-item')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('export-history-dialog')), findsOneWidget);
+      expect(find.textContaining('Online check-in'), findsWidgets);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+
+      // #18: Send voice attachment and transcribe via local Cohere Transcribe 2.0 Nano (crispasr)
+      await ctrl.sendEncryptedAttachment(
+        filePath: wavFile.path,
+        mimeType: 'audio/wav',
+      );
+      await tester.pumpAndSettle();
+      final voiceAtt = ctrl
+          .effectiveTimelineFor(nostrDm.conversationId)
+          .expand((m) => m.attachments)
+          .firstWhere((a) => a.isAudio);
+      await tester.tap(
+        find.byKey(Key('transcribe-voice-${voiceAtt.attachmentId}')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(Key('voice-transcript-${voiceAtt.attachmentId}')),
+        findsOneWidget,
+      );
+      expect(find.text('已到达山顶大本营，信号正常'), findsOneWidget);
+      expect(fakeNano.calls, 1);
+
+      // #16: Create an Encrypted Poll via + tray and vote on option 0
+      await tester.tap(find.byKey(const Key('toggle-plus-panel-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('plus-action-poll')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('poll-question-input')),
+        '明早几点出发？',
+      );
+      await tester.enterText(
+        find.byKey(const Key('poll-option-1-input')),
+        '07:00',
+      );
+      await tester.enterText(
+        find.byKey(const Key('poll-option-2-input')),
+        '08:30',
+      );
+      await tester.tap(find.byKey(const Key('poll-confirm-send-btn')));
+      await tester.pumpAndSettle();
+
+      final pollMsg = ctrl
+          .effectiveTimelineFor(nostrDm.conversationId)
+          .firstWhere((m) => EncryptedPollCard.tryParse(m.displayText) != null);
+      final pollCard = EncryptedPollCard.tryParse(pollMsg.displayText)!;
+      expect(find.byKey(Key('poll-card-${pollCard.pollId}')), findsOneWidget);
+      await tester.tap(find.byKey(Key('poll-opt-${pollCard.pollId}-0')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<Text>(find.byKey(Key('poll-count-${pollCard.pollId}-0')))
+            .data,
+        '1',
+      );
+
+      // #16: Group role promote/demote + 24h timed group invite QR
+      final groupConv = await ctrl.createConversation(
+        plane: 'marmot',
+        cryptoSuite: 'mls',
+        kind: 'group',
+        title: 'Trail Ops',
+        invitees: [bobNostr],
+      );
+      await ctrl.selectConversation(groupConv!.conversationId);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('mls-inspector-btn')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(Key('group-role-toggle-$bobNostr')),
+      );
+      await tester.tap(find.byKey(Key('group-role-toggle-$bobNostr')));
+      await tester.pumpAndSettle();
+      expect(find.text('管理员'), findsWidgets);
+
+      await tester.ensureVisible(
+        find.byKey(const Key('group-invite-token-btn')),
+      );
+      await tester.tap(find.byKey(const Key('group-invite-token-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('group-invite-qr-card')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('group-invite-revoke-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('group-invite-qr-card')), findsNothing);
+
+      // #15: Contacts private alias & tags + tag filter pill
+      await tester.tap(find.byKey(const Key('nav-tab-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Bob').first);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('contact-edit-alias-btn')),
+      );
+      await tester.tap(find.byKey(const Key('contact-edit-alias-btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('contact-alias-edit-input')),
+        '老王队长',
+      );
+      await tester.enterText(
+        find.byKey(const Key('contact-tags-edit-input')),
+        '户外队, 核心',
+      );
+      await tester.tap(find.byKey(const Key('contact-alias-tags-save-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('备注：老王队长'), findsOneWidget);
+      expect(find.byKey(const Key('contacts-tag-filter-户外队')), findsOneWidget);
+
+      // #15 & #17: Discover -> Nearby RSSI Radar, BLE 5.0 Coded PHY, Wi-Fi Direct, LoRa <=220B panel
+      await tester.tap(find.byKey(const Key('nav-tab-2')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('nearby-rssi-radar-card')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('discover-advanced-toggle')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('mesh-wifi-direct-switch')),
+      );
+      expect(find.byKey(const Key('mesh-wifi-direct-switch')), findsOneWidget);
+      expect(find.byKey(const Key('mesh-lora-bridge-panel')), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const Key('lora-encode-sample-btn')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('lora-encode-sample-btn')));
+      await tester.pumpAndSettle();
+
+      // #14 & #15 & #18: Settings -> Copy Invite Link + Network panel (Cohere Nano + Tray switch)
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('me-copy-invite-link-btn')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings-cohere-nano-card')), findsOneWidget);
+      expect(
+        find.textContaining('cohere-transcribe-2-nano-q5_k.gguf'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('settings-tray-switch')), findsOneWidget);
+
+      // #14: Deliver combined relaychat://invite deep link
+      final carolPk = 'c' * 64;
+      store.mediaBridge.emitDeepLink(
+        'relaychat://invite?relays=wss://relaychat.genisisiq.com/relay&service=https://relaychat.genisisiq.com&peer=$carolPk&name=Carol',
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('deeplink-confirm-dialog')), findsOneWidget);
+      expect(find.text('接受微联邀请'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('deeplink-confirm-btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.peers.any((p) => p.externalId == carolPk), isTrue);
+    },
+  );
+
+  test(
+    'CohereTranscribeNanoService (#18): loopback CrispASR multipart transcription, non-loopback rejection, and language normalization',
+    () async {
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      final tempDir = await Directory.systemTemp.createTemp('rc_cohere_');
+      addTearDown(() async {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      final wav = File('${tempDir.path}/sample.wav')
+        ..writeAsBytesSync(Uint8List.fromList([82, 73, 70, 70, 1, 2, 3, 4]));
+
+      // 1. Real loopback CrispASR HTTP server transcription
+      final mockCrisp = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => mockCrisp.close(force: true));
+      String? capturedMultipart;
+      mockCrisp.listen((req) async {
+        capturedMultipart = await utf8.decoder.bind(req).join();
+        req.response.statusCode = 200;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'text': '已到达山顶大本营，信号正常'}));
+        await req.response.close();
+      });
+
+      final localNano = CohereTranscribeNanoService(
+        loopbackServerUrl: 'http://127.0.0.1:${mockCrisp.port}',
+      );
+      final okRes = await localNano.transcribeWavFile(
+        wav.path,
+        locale: 'zh-CN',
+      );
+      expect(okRes.ok, isTrue);
+      expect(okRes.text, '已到达山顶大本营，信号正常');
+      expect(capturedMultipart, contains('cohere-transcribe-2.0-nano'));
+      expect(capturedMultipart, contains('name="language"'));
+      expect(capturedMultipart, contains('zh'));
+
+      // 2. Security invariant: non-loopback URLs must be rejected (zero cloud upload).
+      final evilService = CohereTranscribeNanoService(
+        loopbackServerUrl: 'https://cloud.example.com',
+        customModelPaths: ['${tempDir.path}/none.gguf'],
+      );
+      final rejected = await evilService.transcribeWavFile(wav.path);
+      expect(rejected.ok, isFalse);
+      expect(rejected.reason, 'non_loopback_server_rejected');
+
+      expect(CohereTranscribeNanoService.normalizeLanguageCode('zh-CN'), 'zh');
+      expect(CohereTranscribeNanoService.normalizeLanguageCode('en_US'), 'en');
+      expect(
+        CohereTranscribeNanoService.normalizeLanguageCode('system'),
+        'auto',
+      );
+      expect(
+        CohereTranscribeNanoSpec.fileName,
+        'cohere-transcribe-2-nano-q5_k.gguf',
+      );
+      expect(CohereTranscribeNanoSpec.runtimeEngine, 'crispasr');
+    },
+  );
+}
+
+class _FakeCohereTranscribeNanoService extends CohereTranscribeNanoService {
+  _FakeCohereTranscribeNanoService({required this.transcript});
+
+  final String transcript;
+  int calls = 0;
+
+  @override
+  Future<OfflineTranscriptResult> transcribeWavFile(
+    String wavPath, {
+    String? locale,
+  }) async {
+    calls += 1;
+    return OfflineTranscriptResult(
+      ok: true,
+      text: transcript,
+      backend: 'cohere-transcribe-2.0-nano',
+    );
+  }
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

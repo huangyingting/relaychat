@@ -320,6 +320,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     'mesh_list_bindings',
     'mesh_ingest_gatt_frame',
     'mesh_drain_gatt_frames',
+    'mesh_encode_lora_frame',
+    'mesh_ingest_lora_frame',
     'devices_list_local',
     'calls_encrypt_frame',
     'calls_decrypt_frame',
@@ -1331,6 +1333,37 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   Future<List<String>> drainGattFrames() async {
     final list = await _invoke('mesh_drain_gatt_frames') as List<dynamic>;
     return list.map((e) => e.toString()).toList(growable: false);
+  }
+
+  @override
+  Future<LoraEncodedFrame> encodeLoraFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String text,
+    int hopTtl = 3,
+  }) async {
+    final res = await _invoke('mesh_encode_lora_frame', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'text': text,
+      'hop_ttl': hopTtl,
+    });
+    return LoraEncodedFrame.fromJson(res as Map<String, dynamic>);
+  }
+
+  @override
+  Future<MessageItem?> ingestLoraFrame({
+    required String accountId,
+    required int sessionGeneration,
+    required String frameBase64,
+  }) async {
+    final res = await _invoke('mesh_ingest_lora_frame', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'frame_b64': frameBase64,
+    }) as Map<String, dynamic>;
+    final msg = res['message'];
+    return msg is Map<String, dynamic> ? MessageItem.fromJson(msg) : null;
   }
 
   // === Contacts & Trust ===

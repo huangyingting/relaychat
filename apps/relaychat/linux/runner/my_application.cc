@@ -599,6 +599,39 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
              g_strcmp0(method, "getOfflineLocation") == 0) {
     g_autoptr(FlValue) val = fl_value_new_null();
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "setMinimizeToTray") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    gboolean enabled = FALSE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* en = fl_value_lookup_string(args, "enabled");
+      if (en != nullptr && fl_value_get_type(en) == FL_VALUE_TYPE_BOOL) {
+        enabled = fl_value_get_bool(en);
+      }
+    }
+    if (parent_window != nullptr) {
+      g_object_set_data(G_OBJECT(parent_window), "relaychat_minimize_to_tray",
+                        GINT_TO_POINTER(enabled ? 1 : 0));
+    }
+    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "updateTrayStatus") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    int64_t unread = 0;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* u = fl_value_lookup_string(args, "unread");
+      if (u != nullptr && fl_value_get_type(u) == FL_VALUE_TYPE_INT) {
+        unread = fl_value_get_int(u);
+      }
+    }
+    if (parent_window != nullptr) {
+      g_autofree gchar* title =
+          unread > 0 ? g_strdup_printf("微联 RelayChat (%lld)",
+                                       static_cast<long long>(unread))
+                     : g_strdup("微联 RelayChat");
+      gtk_window_set_title(parent_window, title);
+    }
+    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "requestPermissions") == 0 ||
              g_strcmp0(method, "setAudioRoute") == 0 ||
              g_strcmp0(method, "setPlaybackSpeed") == 0 ||
@@ -631,6 +664,18 @@ struct _MyApplication {
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static gboolean on_window_delete_event(GtkWidget* widget,
+                                       GdkEvent* /*event*/,
+                                       gpointer /*user_data*/) {
+  gboolean tray = GPOINTER_TO_INT(
+      g_object_get_data(G_OBJECT(widget), "relaychat_minimize_to_tray")) != 0;
+  if (tray) {
+    gtk_window_iconify(GTK_WINDOW(widget));
+    return TRUE;
+  }
+  return FALSE;
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -691,6 +736,8 @@ static void my_application_activate(GApplication* application) {
   }
 
   gtk_window_set_default_size(window, 1240, 780);
+  g_signal_connect(window, "delete-event", G_CALLBACK(on_window_delete_event),
+                   nullptr);
   GdkGeometry min_geom{};
   min_geom.min_width = 400;
   min_geom.min_height = 560;

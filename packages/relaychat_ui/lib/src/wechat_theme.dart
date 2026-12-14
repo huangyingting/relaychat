@@ -1691,6 +1691,13 @@ abstract final class WeChatFormatters {
               ? '[Approval] ${actionCard.title}'
               : '[审批] ${actionCard.title}';
         }
+        final poll = EncryptedPollCard.tryParse(body);
+        if (poll != null) {
+          return isEnglish ? '[Poll] ${poll.question}' : '[投票] ${poll.question}';
+        }
+        if (PollVotePayload.tryParse(body) != null) {
+          return isEnglish ? '[Voted in poll]' : '[参与了投票]';
+        }
         return body;
       }
     }

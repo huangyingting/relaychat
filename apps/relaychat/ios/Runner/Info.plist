@@ -30,6 +30,8 @@
     <string>RelayChat 使用面容 ID 解锁本地 Argon2id 加密主密钥保险箱。</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>RelayChat 仅在您主动点击离线定位或发送 SOS 求救时读取一次 GPS 坐标，绝不在后台追踪位置。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>RelayChat 仅在您主动点击语音消息“转文字”时使用 100% 本机离线语音识别，绝不上传任何音频。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

@@ -735,4 +735,127 @@ mod tls_tests {
         eng_c.shutdown().await;
         n_eng.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn v11_v12_openmls_admin_roles_and_lora_220b_bridge_framing() {
+        // 1. Issue #16: OpenMLS admin role enforcement & promote/demote
+        let eng = RelayChatEngine::open(None).expect("open");
+        let owner = eng
+            .store
+            .create_nostr_account(Some("Owner"), crate::store::EndpointConfig::default())
+            .expect("owner acct");
+        let owner_pk = owner.nostr_public_key.clone().unwrap();
+        let peer_b = "b".repeat(64);
+        let grp = eng
+            .create_conversation(
+                &owner.account_id,
+                "marmot",
+                "marmot",
+                "group",
+                "Admin Test Group",
+                &[],
+            )
+            .await
+            .expect("create grp");
+        eng.store
+            .upsert_participant(
+                &owner.account_id,
+                "marmot",
+                &grp.conversation_id,
+                &owner_pk,
+                "join",
+                "owner",
+            )
+            .unwrap();
+        eng.store
+            .upsert_participant(
+                &owner.account_id,
+                "marmot",
+                &grp.conversation_id,
+                &peer_b,
+                "join",
+                "member",
+            )
+            .unwrap();
+        // Owner can promote & demote member
+        eng.modify_marmot_membership(&owner.account_id, &grp.conversation_id, "promote", &peer_b)
+            .await
+            .expect("promote");
+        let members = eng
+            .store
+            .list_participants(&owner.account_id, &grp.conversation_id)
+            .unwrap();
+        assert_eq!(
+            members
+                .iter()
+                .find(|m| m.external_id == peer_b)
+                .unwrap()
+                .role,
+            "moderator"
+        );
+        eng.modify_marmot_membership(&owner.account_id, &grp.conversation_id, "demote", &peer_b)
+            .await
+            .expect("demote");
+
+        // Downgrading self to regular "member" while another peer is "owner" blocks remove & promote!
+        eng.store
+            .upsert_participant(
+                &owner.account_id,
+                "marmot",
+                &grp.conversation_id,
+                &owner_pk,
+                "join",
+                "member",
+            )
+            .unwrap();
+        eng.store
+            .upsert_participant(
+                &owner.account_id,
+                "marmot",
+                &grp.conversation_id,
+                &peer_b,
+                "join",
+                "owner",
+            )
+            .unwrap();
+        let denied = eng
+            .modify_marmot_membership(&owner.account_id, &grp.conversation_id, "remove", &peer_b)
+            .await;
+        assert_eq!(denied.unwrap_err(), EngineError::PermissionRequired);
+
+        // 2. Issue #17: LoRa ≤220-byte frame encoding, strict MTU enforcement, ingest & dedup
+        let frame = eng
+            .encode_lora_frame_for_account(&owner.account_id, "SOS: Base Camp 31.23,121.47", 5)
+            .expect("encode lora");
+        assert!(frame.len() <= crate::mesh::LORA_MAX_FRAME_BYTES);
+        let decoded = crate::mesh::decode_lora_frame(&frame).expect("decode lora");
+        assert_eq!(decoded.hop_ttl, 5);
+        assert_eq!(decoded.text, "SOS: Base Camp 31.23,121.47");
+
+        // Oversized (>220B total) payload rejected deterministically with PayloadTooLarge
+        let too_big = "X".repeat(205);
+        assert_eq!(
+            eng.encode_lora_frame_for_account(&owner.account_id, &too_big, 3),
+            Err(EngineError::PayloadTooLarge)
+        );
+
+        // Receiver ingests LoRa frame into nearby conversation once and deduplicates replay
+        let rx_eng = RelayChatEngine::open(None).expect("open rx");
+        let rx_acct = rx_eng.store.create_local_account(Some("RxNode")).unwrap();
+        let first = rx_eng
+            .ingest_lora_frame_for_account(&rx_acct.account_id, &frame)
+            .expect("ingest 1");
+        assert!(first.is_some());
+        assert_eq!(
+            first.unwrap().decrypted_body.as_deref(),
+            Some("SOS: Base Camp 31.23,121.47")
+        );
+        let replay = rx_eng
+            .ingest_lora_frame_for_account(&rx_acct.account_id, &frame)
+            .expect("ingest 2");
+        assert!(replay.is_none());
+
+        eng.shutdown().await;
+        rx_eng.shutdown().await;
+    }
 }

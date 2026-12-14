@@ -26,6 +26,7 @@ class ContactsView extends StatefulWidget {
 
 class _ContactsViewState extends State<ContactsView> {
   String _planeFilter = 'all';
+  String? _tagFilter;
   bool _showLookupBar = false;
   String? _selectedPeerId;
   String? _letterFilter;
@@ -38,6 +39,84 @@ class _ContactsViewState extends State<ContactsView> {
     _nip05Ctrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _openEditAliasAndTagsDialog(PeerSummary peer) async {
+    final ctrl = widget.store.controller;
+    final saved = await showDialog<(String, List<String>)?>(
+      context: context,
+      builder: (ctx) =>
+          DialogResourceScope<(TextEditingController, TextEditingController)>(
+            create: () => (
+              TextEditingController(
+                text: ctrl.contactAliasFor(peer.externalId) ?? '',
+              ),
+              TextEditingController(
+                text: ctrl.contactTagsFor(peer.externalId).join(', '),
+              ),
+            ),
+            dispose: (r) {
+              r.$1.dispose();
+              r.$2.dispose();
+            },
+            builder: (ctx, ctrls) {
+              final (aliasCtrl, tagsCtrl) = ctrls;
+              return WeChatDialog(
+                key: const Key('contact-alias-tags-dialog'),
+                title: '私密备注与标签',
+                icon: Icons.label_outline_rounded,
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      key: const Key('contact-alias-edit-input'),
+                      controller: aliasCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '本地备注名（仅保存在本机加密库，不上传中继）',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('contact-tags-edit-input'),
+                      controller: tagsCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '标签（逗号分隔，如：户外队, 核心）',
+                        isDense: true,
+                      ),
+                    ),
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    key: const Key('contact-alias-tags-save-btn'),
+                    onPressed: () {
+                      final tags = tagsCtrl.text
+                          .split(RegExp(r'[,，]+'))
+                          .map((e) => e.trim())
+                          .where((e) => e.isNotEmpty)
+                          .toList(growable: false);
+                      Navigator.pop(ctx, (aliasCtrl.text, tags));
+                    },
+                    child: const Text('保存'),
+                  ),
+                ],
+              );
+            },
+          ),
+    );
+    if (saved != null && mounted) {
+      await ctrl.setContactAliasAndTags(
+        peer.externalId,
+        alias: saved.$1,
+        tags: saved.$2,
+      );
+    }
   }
 
   Future<void> _openAddContactDialog() async {
@@ -532,6 +611,64 @@ class _ContactsViewState extends State<ContactsView> {
                             ),
                           ],
                         ),
+                        const SizedBox(height: 10),
+                        Builder(
+                          builder: (context) {
+                            final alias = ctrl.contactAliasFor(peer.externalId);
+                            final tags = ctrl.contactTagsFor(peer.externalId);
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (alias != null || tags.isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 8),
+                                    child: Wrap(
+                                      spacing: 6,
+                                      runSpacing: 4,
+                                      children: [
+                                        if (alias != null)
+                                          Chip(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            label: Text(
+                                              '备注：$alias',
+                                              style: const TextStyle(
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                          ),
+                                        for (final tag in tags)
+                                          Chip(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            label: Text(
+                                              '#$tag',
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: TextButton.icon(
+                                    key: const Key('contact-edit-alias-btn'),
+                                    onPressed: () => unawaited(
+                                      _openEditAliasAndTagsDialog(peer),
+                                    ),
+                                    icon: const Icon(
+                                      Icons.label_outline_rounded,
+                                      size: 16,
+                                    ),
+                                    label: const Text('编辑本地备注与标签'),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
                     ],
                   ),
                 ),
@@ -560,11 +697,16 @@ class _ContactsViewState extends State<ContactsView> {
     if (activeAcctId != _lastAccountId) {
       _lastAccountId = activeAcctId;
       _planeFilter = 'all';
+      _tagFilter = null;
       _showLookupBar = false;
       _selectedPeerId = null;
       _letterFilter = null;
       _nip05Ctrl.clear();
       _searchCtrl.clear();
+    }
+    final allTags = ctrl.allContactTags;
+    if (_tagFilter != null && !allTags.contains(_tagFilter)) {
+      _tagFilter = null;
     }
     final basePeers = switch (_planeFilter) {
       'all' => ctrl.peers,
@@ -574,16 +716,26 @@ class _ContactsViewState extends State<ContactsView> {
             .where((p) => p.plane == _planeFilter)
             .toList(growable: false),
     };
-
-    final query = _searchCtrl.text.trim().toLowerCase();
-    final filteredBase = query.isEmpty
+    final tagFilteredPeers = _tagFilter == null
         ? basePeers
         : basePeers
               .where(
-                (p) =>
-                    p.displayName.toLowerCase().contains(query) ||
-                    p.externalId.toLowerCase().contains(query),
+                (p) => ctrl.contactTagsFor(p.externalId).contains(_tagFilter),
               )
+              .toList(growable: false);
+
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final filteredBase = query.isEmpty
+        ? tagFilteredPeers
+        : tagFilteredPeers
+              .where((p) {
+                final alias = ctrl.contactAliasFor(p.externalId) ?? '';
+                final tags = ctrl.contactTagsFor(p.externalId).join(' ');
+                return p.displayName.toLowerCase().contains(query) ||
+                    p.externalId.toLowerCase().contains(query) ||
+                    alias.toLowerCase().contains(query) ||
+                    tags.toLowerCase().contains(query);
+              })
               .toList(growable: false);
 
     final sortedPeers = [...filteredBase]
@@ -926,19 +1078,24 @@ class _ContactsViewState extends State<ContactsView> {
                             'All (${ctrl.peers.length})',
                           ),
                           selected:
-                              _planeFilter == 'all' && _letterFilter == null,
+                              _planeFilter == 'all' &&
+                              _letterFilter == null &&
+                              _tagFilter == null,
                           onTap: () => setState(() {
                             _planeFilter = 'all';
                             _letterFilter = null;
+                            _tagFilter = null;
                           }),
                         ),
                         const SizedBox(width: 6),
                         WeChatFilterPill(
                           label: s.t('附近认识', 'Nearby'),
-                          selected: _planeFilter == 'relaymesh',
+                          selected:
+                              _planeFilter == 'relaymesh' && _tagFilter == null,
                           onTap: () => setState(() {
                             _planeFilter = 'relaymesh';
                             _letterFilter = null;
+                            _tagFilter = null;
                           }),
                         ),
                         const SizedBox(width: 6),
@@ -948,12 +1105,26 @@ class _ContactsViewState extends State<ContactsView> {
                             '黑名单 (${ctrl.blockedPeers.length})',
                             'Blocked (${ctrl.blockedPeers.length})',
                           ),
-                          selected: _planeFilter == 'blocked',
+                          selected:
+                              _planeFilter == 'blocked' && _tagFilter == null,
                           onTap: () => setState(() {
                             _planeFilter = 'blocked';
                             _letterFilter = null;
+                            _tagFilter = null;
                           }),
                         ),
+                        for (final tag in allTags) ...[
+                          const SizedBox(width: 6),
+                          WeChatFilterPill(
+                            key: Key('contacts-tag-filter-$tag'),
+                            label: '#$tag',
+                            selected: _tagFilter == tag,
+                            onTap: () => setState(() {
+                              _tagFilter = _tagFilter == tag ? null : tag;
+                              _letterFilter = null;
+                            }),
+                          ),
+                        ],
                       ],
                     ),
                   ),

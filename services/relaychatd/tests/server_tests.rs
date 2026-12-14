@@ -672,5 +672,36 @@ async fn hardening_rfc3339_dates_short_secret_blossom_length_and_call_idempotenc
         .unwrap();
     assert_eq!(u_resp.status().as_u16(), 400);
 
+    // 6. Issue #14: Personalized /invite?peer=... and /invite?group=... emit combined
+    //    auto-provisioning relaychat://invite?... URIs with strict XSS escaping.
+    let peer_pk = alice.public_key().to_hex();
+    let peer_inv = client
+        .get(format!(
+            "{base}/invite?peer={peer_pk}&name=Alice+%3Cb%3EXSS%3C/b%3E"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(peer_inv.contains("relaychat://invite?"));
+    assert!(peer_inv.contains(&format!("peer={peer_pk}")));
+    assert!(peer_inv.contains("service="));
+    assert!(!peer_inv.contains("<b>XSS</b>"));
+    assert!(peer_inv.contains("&lt;b&gt;XSS&lt;/b&gt;"));
+
+    let group_inv = client
+        .get(format!("{base}/invite?channel=chan-123&group=OutdoorSquad"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(group_inv.contains("relaychat://invite?"));
+    assert!(group_inv.contains("channel=chan-123"));
+    assert!(group_inv.contains("Join OutdoorSquad on RelayChat"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

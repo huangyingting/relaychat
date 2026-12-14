@@ -540,6 +540,14 @@ void main() {
       'realtime',
     );
     expect(
+      WorkerIsolateEngineGateway.laneForCommand('mesh_encode_lora_frame'),
+      'realtime',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('mesh_ingest_lora_frame'),
+      'realtime',
+    );
+    expect(
       WorkerIsolateEngineGateway.laneForCommand('messages_send_text'),
       'command',
     );

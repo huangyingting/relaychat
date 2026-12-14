@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:test/test.dart';
@@ -1460,6 +1461,185 @@ void main() {
           .firstWhere((m) => m.decryptedBody == 'Retry Me');
       expect(retried.deliveryState, 'accepted');
       expect(retried.messageId.startsWith('optimistic-'), isFalse);
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
+
+  test(
+    'v1.1/v1.2 issues #12-#18: auto-failover dual-plane send, starred/export, invite deep link, local aliases/tags, polls & group invite expiry/revocation, LoRa 220B framing, and encrypted voice transcript cache',
+    () async {
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+      final acct = ctrl.activeAccount!;
+
+      // #14: Combined relaychat://invite deep link & web invite URL builder
+      final invLink = RelayChatDeepLink.tryParse(
+        'relaychat://invite?relays=wss://relaychat.genisisiq.com/relay&service=https://relaychat.genisisiq.com&peer=${'b' * 64}&name=Bob',
+      );
+      expect(invLink?.kind, DeepLinkKind.invite);
+      expect(invLink?.targetId, 'b' * 64);
+      expect(invLink?.displayName, 'Bob');
+      expect(
+          invLink?.provisioning?.serviceUrl, 'https://relaychat.genisisiq.com');
+      expect(
+        RelayChatDeepLink.buildWebInviteUrl(
+          serviceUrl: 'https://relaychat.genisisiq.com/',
+          peerId: 'b' * 64,
+          displayName: 'Bob',
+        ),
+        'https://relaychat.genisisiq.com/invite?peer=${'b' * 64}&name=Bob',
+      );
+
+      // #12: Dual-plane binding + unified inbox coalescing + online -> offline RelayMesh auto-failover
+      final bobPubkey = 'b' * 64;
+      final bobMeshFp = 'f' * 64;
+      final nostrDm = await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Bob',
+        invitees: [bobPubkey],
+      );
+      await gw.verifyMeshQr(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        qrJson: jsonEncode({
+          'peer_pubkey': bobMeshFp,
+          'mesh_fingerprint': bobMeshFp,
+          'nostr_pubkey': bobPubkey,
+          'name': 'Bob',
+        }),
+        consentNostrBinding: true,
+      );
+      await ctrl.configureMesh(mode: 'balanced');
+      await ctrl.selectConversation(nostrDm!.conversationId);
+
+      // Online send uses Nostr plane
+      await ctrl.sendComposerText('Hello online');
+      expect(
+        ctrl.effectiveTimelineFor(nostrDm.conversationId).last.plane,
+        'nostr',
+      );
+
+      // Go offline -> relays disconnected while mesh active -> auto-failover to RelayMesh!
+      gw.simulateOfflineQueue = true;
+      await ctrl.refreshAll();
+      await ctrl.sendComposerText('Hello auto-failover mesh');
+      final unified = ctrl.effectiveTimelineFor(nostrDm.conversationId);
+      expect(
+        unified.any((m) =>
+            m.decryptedBody == 'Hello auto-failover mesh' &&
+            m.plane == 'relaymesh'),
+        isTrue,
+      );
+      // Unified inbox hides duplicate secondary relaymesh row under 'all' filter
+      expect(
+        ctrl.filteredConversations.where((c) => c.title == 'Bob').length,
+        1,
+      );
+      gw.simulateOfflineQueue = false;
+      await ctrl.refreshAll();
+
+      // #13: Starred/bookmarked messages + sanitized Markdown & JSON export
+      final targetMsg = ctrl.effectiveTimelineFor(nostrDm.conversationId).first;
+      await ctrl.toggleStarMessage(
+          targetMsg.conversationId, targetMsg.messageId);
+      expect(ctrl.isMessageStarred(targetMsg.messageId), isTrue);
+      expect(ctrl.starredMessagesFor().length, 1);
+      final mdExport = ctrl.exportConversationHistory(
+        nostrDm.conversationId,
+        format: 'markdown',
+      );
+      expect(mdExport, contains('Hello online'));
+      expect(mdExport, contains('★'));
+      final jsonExport = ctrl.exportConversationHistory(
+        nostrDm.conversationId,
+        format: 'json',
+      );
+      expect(jsonDecode(jsonExport)['messages'], isA<List<dynamic>>());
+
+      // #15: Local private contact aliases & tags (persisted locally, purged on lock)
+      await ctrl.setContactAliasAndTags(
+        bobPubkey,
+        alias: '鲍勃（户外领队）',
+        tags: ['户外队', '核心'],
+      );
+      expect(ctrl.contactAliasFor(bobPubkey), '鲍勃（户外领队）');
+      expect(ctrl.contactTagsFor(bobPubkey), containsAll(['户外队', '核心']));
+      expect(ctrl.allContactTags, contains('户外队'));
+
+      // #16: Encrypted Group Polls (deduplicated per-sender tally) + Expiring & Revocable Group Invite QR
+      final grp = await ctrl.createConversation(
+        plane: 'marmot',
+        cryptoSuite: 'marmot',
+        kind: 'group',
+        title: 'Trail Squad',
+        invitees: [bobPubkey],
+      );
+      await ctrl.selectConversation(grp!.conversationId);
+      await ctrl.sendEncryptedPoll(
+        question: '周末徒步路线？',
+        options: ['东线山脊', '西线峡谷'],
+      );
+      final pollMsg = ctrl.timelineFor(grp.conversationId).last;
+      final poll = EncryptedPollCard.tryParse(pollMsg.displayText);
+      expect(poll, isNotNull);
+      await ctrl
+          .voteOnEncryptedPoll(pollId: poll!.pollId, selectedOptions: [0]);
+      // Change own vote to option 1 -> latest vote per sender wins (still 1 voter!)
+      await ctrl.voteOnEncryptedPoll(pollId: poll.pollId, selectedOptions: [1]);
+      await gw.simulateIncomingMessage(
+        accountId: acct.accountId,
+        conversationId: grp.conversationId,
+        senderExternalId: bobPubkey,
+        text:
+            PollVotePayload(pollId: poll.pollId, selectedOptions: [1]).encode(),
+      );
+      final tally = ctrl.tallyPollVotes(grp.conversationId, poll);
+      expect(tally.totalVoters, 2);
+      expect(tally.counts, [0, 2]);
+      expect(tally.mySelections, {1});
+
+      final invToken = ctrl.createGroupInviteToken(grp.conversationId)!;
+      expect(ctrl.validateGroupInviteToken(invToken.encode()), isNotNull);
+      // Expired token rejected deterministically
+      expect(
+        ctrl.validateGroupInviteToken(
+          invToken.encode(),
+          nowMs: invToken.expiresAtMs + 1,
+        ),
+        isNull,
+      );
+      // Revoked token rejected deterministically
+      await ctrl.revokeGroupInviteToken(invToken.nonce);
+      expect(ctrl.validateGroupInviteToken(invToken.encode()), isNull);
+
+      // #17: LoRa ≤220B frame encoding, ingest, dedup, and MTU rejection
+      final lora = await ctrl.encodeLoraMessage('LoRa Ridge OK', hopTtl: 4);
+      expect(lora, isNotNull);
+      expect(lora!.bytes, lessThanOrEqualTo(220));
+      final ingested = await ctrl.ingestLoraFrame(lora.frameBase64);
+      expect(ingested?.decryptedBody, 'LoRa Ridge OK');
+      // Replay frame ignored cleanly
+      final dup = await ctrl.ingestLoraFrame(lora.frameBase64);
+      expect(dup, isNull);
+      // Oversized payload fails cleanly
+      final tooLarge = await ctrl.encodeLoraMessage('Z' * 210);
+      expect(tooLarge, isNull);
+      expect(ctrl.errorMessage, isNotNull);
+
+      // #18: Encrypted local voice transcript cache + vault lock purge
+      await ctrl.saveAttachmentTranscript('att-voice-9', '已到达山顶营地');
+      expect(ctrl.transcriptForAttachment('att-voice-9'), '已到达山顶营地');
+      await ctrl.setPinCode('1234');
+      await ctrl.lockCurrentAccount();
+      expect(ctrl.transcriptForAttachment('att-voice-9'), isNull);
+      expect(ctrl.starredMessageIds, isEmpty);
+      expect(ctrl.contactAliasFor(bobPubkey), isNull);
 
       await ctrl.dispose();
       await gw.close();

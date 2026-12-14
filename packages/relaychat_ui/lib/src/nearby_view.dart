@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -688,9 +690,90 @@ class _NearbyViewState extends State<NearbyView> {
       ),
     );
 
+    final liveRssiEntries = widget.store.bleBridge.peerRssi.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
     final nearbyPeopleGroup = WeChatCellGroup(
       header: '身边的人 (${meshPeers.length})',
       children: [
+        if (mesh.enabled || liveRssiEntries.isNotEmpty)
+          Container(
+            key: const Key('nearby-rssi-radar-card'),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+            decoration: BoxDecoration(
+              color: pal.surfaceSubtle,
+              border: Border(
+                bottom: BorderSide(color: pal.divider, width: 0.6),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.radar_rounded,
+                      size: 16,
+                      color: mesh.enabled ? pal.accent : pal.textSecondary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        mesh.enabled
+                            ? '实时近场信号雷达 · ${mesh.mode == 'long_range' ? 'BLE 5.0 Coded PHY (100–400m)' : 'BLE / LAN 发现中'}'
+                            : '最近发现的近场信号 (${liveRssiEntries.length})',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: pal.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (liveRssiEntries.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final entry in liveRssiEntries.take(6))
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pal.surface,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: pal.cardBorder,
+                              width: 0.6,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _RssiSignalBars(rssi: entry.value),
+                              const SizedBox(width: 5),
+                              Text(
+                                '${WeChatFormatters.shortId(entry.key)} · ${entry.value} dBm',
+                                style: WeChatTypography.mono(
+                                  fontSize: 11,
+                                  color: pal.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
         if (meshPeers.isEmpty)
           const Padding(
             padding: EdgeInsets.symmetric(horizontal: 16, vertical: 22),
@@ -849,6 +932,11 @@ class _NearbyViewState extends State<NearbyView> {
                   label: '户外应急',
                   icon: Icons.sos_rounded,
                 ),
+                WeChatSegmentOption(
+                  value: 'long_range',
+                  label: '长距',
+                  icon: Icons.cell_tower_rounded,
+                ),
               ],
               selected: mesh.enabled ? mesh.mode : 'off',
               onChanged: ctrl.busy
@@ -860,6 +948,20 @@ class _NearbyViewState extends State<NearbyView> {
             ),
           ),
           const SizedBox(height: 12),
+          WeChatSwitchRow(
+            key: const Key('mesh-wifi-direct-switch'),
+            title: 'Wi-Fi Direct / P2P 高带宽通道',
+            subtitle: '附近传大图/语音时优先通过直连 Wi-Fi（空旷 ~100–200m，无需路由器）',
+            value: widget.store.wifiDirectEnabled,
+            onChanged: ctrl.busy
+                ? null
+                : (v) => unawaited(widget.store.setWifiDirectEnabled(v)),
+          ),
+          const Divider(
+            height: 12,
+            thickness: 0.6,
+            color: WeChatColors.divider,
+          ),
           WeChatSwitchRow(
             key: const Key('mesh-courier-switch'),
             title: '顺路帮忙捎带离线消息',
@@ -916,6 +1018,71 @@ class _NearbyViewState extends State<NearbyView> {
                   ),
                 ),
             ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            key: const Key('mesh-lora-bridge-panel'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: pal.surfaceSubtle,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: pal.cardBorder, width: 0.7),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.podcasts_rounded,
+                      size: 16,
+                      color: pal.meshAmber,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'LoRa / Meshtastic 远距离桥接（≤220B · 2–15 km）',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: pal.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '将精简文本、SOS 或离线坐标打包为 ≤220 字节紧凑帧，经外接 LoRa 电台透传至数公里外节点。',
+                  style: TextStyle(fontSize: 12, color: pal.textSecondary),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    OutlinedButton.icon(
+                      key: const Key('lora-encode-sample-btn'),
+                      onPressed: () async {
+                        final encoded = await ctrl.encodeLoraMessage(
+                          'RelayChat LoRa Beacon OK',
+                          hopTtl: 4,
+                        );
+                        if (encoded != null) {
+                          await Clipboard.setData(
+                            ClipboardData(text: encoded.frameBase64),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.upload_rounded, size: 15),
+                      label: const Text('编码并复制 LoRa 测试帧'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ],
       ),

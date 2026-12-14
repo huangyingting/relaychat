@@ -328,6 +328,22 @@ enum Request {
     MeshDrainGattFrames {
         engine_handle: u64,
     },
+    MeshEncodeLoraFrame {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        text: String,
+        #[serde(default)]
+        hop_ttl: Option<u8>,
+    },
+    MeshIngestLoraFrame {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        frame_b64: String,
+    },
     PeersList {
         engine_handle: u64,
         account_id: String,
@@ -1431,6 +1447,43 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             inst.ingest_mesh_frame(&account_id, source_tag, &raw)
                 .await?;
             Ok(json!({}))
+        }
+        Request::MeshEncodeLoraFrame {
+            engine_handle,
+            account_id,
+            session_generation,
+            text,
+            hop_ttl,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let bytes = inst.encode_lora_frame_for_account(
+                &account_id,
+                &text,
+                hop_ttl.unwrap_or(crate::mesh::DEFAULT_MESH_HOPS),
+            )?;
+            Ok(json!({
+                "frame_b64": BASE64_STD.encode(&bytes),
+                "bytes": bytes.len(),
+                "max_bytes": crate::mesh::LORA_MAX_FRAME_BYTES,
+            }))
+        }
+        Request::MeshIngestLoraFrame {
+            engine_handle,
+            account_id,
+            session_generation,
+            frame_b64,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let raw = BASE64_STD
+                .decode(frame_b64.trim())
+                .map_err(|_| EngineError::InvalidRequest)?;
+            let msg = inst.ingest_lora_frame_for_account(&account_id, &raw)?;
+            Ok(json!({
+                "ingested": msg.is_some(),
+                "message": msg,
+            }))
         }
         Request::MeshDrainGattFrames { engine_handle } => {
             let inst = engine(engine_handle)?;

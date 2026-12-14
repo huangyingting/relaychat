@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Context
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -83,6 +85,43 @@ class RelayMeshBlePlugin(private val context: Context) :
     private val sessionSalt = ByteArray(16).also { SecureRandom().nextBytes(it) }
     private var scanning = false
     private var advertising = false
+    private var codedPhyActive = false
+    private var extendedAdvCallback: AdvertisingSetCallback? = null
+    private var wifiP2pManager: WifiP2pManager? = null
+    private var wifiP2pChannel: WifiP2pManager.Channel? = null
+    private var wifiDirectActive = false
+
+    private fun isCodedPhySupported(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (adapter?.isLeCodedPhySupported == true)
+
+    private fun startWifiDirectDiscovery(): Boolean {
+        val mgr = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager ?: return false
+        wifiP2pManager = mgr
+        val ch = wifiP2pChannel ?: mgr.initialize(context, Looper.getMainLooper(), null)
+        wifiP2pChannel = ch ?: return false
+        runCatching {
+            mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    wifiDirectActive = true
+                }
+                override fun onFailure(reason: Int) {
+                    wifiDirectActive = false
+                }
+            })
+        }
+        wifiDirectActive = true
+        return true
+    }
+
+    private fun stopWifiDirectDiscovery() {
+        val mgr = wifiP2pManager
+        val ch = wifiP2pChannel
+        if (mgr != null && ch != null) {
+            runCatching { mgr.stopPeerDiscovery(ch, null) }
+        }
+        wifiDirectActive = false
+    }
 
     private fun peerSourceTag(address: String?): String {
         if (address.isNullOrEmpty()) return "ble-peer"
@@ -152,9 +191,20 @@ class RelayMeshBlePlugin(private val context: Context) :
                         "state" to state,
                         "advertising" to advertising,
                         "scanning" to scanning,
+                        "coded_phy_supported" to isCodedPhySupported(),
+                        "coded_phy_active" to codedPhyActive,
+                        "wifi_direct_supported" to (context.getSystemService(Context.WIFI_P2P_SERVICE) != null),
+                        "wifi_direct_active" to wifiDirectActive,
                         "connected_peers" to (connectedCentrals.size + clientGatts.size)
                     )
                 )
+            }
+            "startWifiDirect" -> {
+                result.success(startWifiDirectDiscovery())
+            }
+            "stopWifiDirect" -> {
+                stopWifiDirectDiscovery()
+                result.success(true)
             }
             "broadcastFrame" -> {
                 val b64 = call.argument<String>("frame_b64")
@@ -274,13 +324,9 @@ class RelayMeshBlePlugin(private val context: Context) :
         }
         val advMode = when (mode) {
             "foreground" -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
-            "emergency" -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
+            "emergency", "long_range" -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
             else -> AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
         }
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(advMode)
-            .setConnectable(true)
-            .build()
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
@@ -290,6 +336,41 @@ class RelayMeshBlePlugin(private val context: Context) :
         val scanResponse = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(BITCHAT_SERVICE_UUID))
+            .build()
+
+        // Issue #17: Enable BLE 5.0 Coded PHY (Long Range, 200-400m outdoor single hop)
+        // on Android 8+ when supported and requested by long_range/emergency modes.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            isCodedPhySupported() &&
+            (mode == "long_range" || mode == "emergency")
+        ) {
+            extendedAdvCallback?.let { cb ->
+                runCatching { advertiser.stopAdvertisingSet(cb) }
+            }
+            val extParams = AdvertisingSetParameters.Builder()
+                .setLegacyMode(false)
+                .setConnectable(true)
+                .setScannable(false)
+                .setPrimaryPhy(BluetoothDevice.PHY_LE_CODED)
+                .setSecondaryPhy(BluetoothDevice.PHY_LE_CODED)
+                .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
+                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+                .build()
+            val cb = object : AdvertisingSetCallback() {}
+            extendedAdvCallback = cb
+            runCatching {
+                advertiser.startAdvertisingSet(extParams, data, null, null, null, cb)
+                codedPhyActive = true
+            }.onFailure {
+                codedPhyActive = false
+            }
+        } else {
+            codedPhyActive = false
+        }
+
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(advMode)
+            .setConnectable(true)
             .build()
         advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback)
         advertising = true
@@ -303,7 +384,7 @@ class RelayMeshBlePlugin(private val context: Context) :
         }
         val scanMode = when (mode) {
             "foreground" -> ScanSettings.SCAN_MODE_LOW_LATENCY
-            "emergency" -> ScanSettings.SCAN_MODE_BALANCED
+            "emergency", "long_range" -> ScanSettings.SCAN_MODE_BALANCED
             else -> ScanSettings.SCAN_MODE_LOW_POWER
         }
         val meshFilter = ScanFilter.Builder()
@@ -312,10 +393,14 @@ class RelayMeshBlePlugin(private val context: Context) :
         val bitchatFilter = ScanFilter.Builder()
             .setServiceUuid(ParcelUuid(BITCHAT_SERVICE_UUID))
             .build()
-        val settings = ScanSettings.Builder()
+        val settingsBuilder = ScanSettings.Builder()
             .setScanMode(scanMode)
-            .build()
-        scanner.startScan(listOf(meshFilter, bitchatFilter), settings, scanCallback)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isCodedPhySupported()) {
+            settingsBuilder
+                .setLegacy(false)
+                .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+        }
+        scanner.startScan(listOf(meshFilter, bitchatFilter), settingsBuilder.build(), scanCallback)
         scanning = true
     }
 
