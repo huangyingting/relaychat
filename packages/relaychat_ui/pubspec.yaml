@@ -17,6 +17,7 @@ dependencies:
     path: ../relaychat_core
   relaychat_native:
     path: ../relaychat_native
+  xml: ^7.2.0
 
 dev_dependencies:
   flutter_test:

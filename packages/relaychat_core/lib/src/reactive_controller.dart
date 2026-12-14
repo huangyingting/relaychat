@@ -1847,10 +1847,10 @@ class RelayChatController {
     await saveLocalSetting('starred_messages', payload);
   }
 
-  Future<String> exportFullHistory(
+  Future<List<MessageItem>> readHistory(
     String conversationId, {
-    required String format,
     required bool Function() cancelled,
+    bool attachmentsOnly = false,
   }) async {
     final acct = _activeAccount;
     if (acct == null || acct.locked) throw StateError('Locked');
@@ -1884,6 +1884,9 @@ class RelayChatController {
           throw StateError('Export cancelled');
         }
         for (final m in page.items) {
+          if (attachmentsOnly && (m.isRedacted || m.attachments.isEmpty)) {
+            continue;
+          }
           messages[(id, m.messageId)] = m;
         }
         if (!page.hasMore) break;
@@ -1893,7 +1896,20 @@ class RelayChatController {
         }
       } while (true);
     }
-    final items = messages.values.toList();
+    return messages.values.toList();
+  }
+
+  Future<String> exportFullHistory(
+    String conversationId, {
+    required String format,
+    required bool Function() cancelled,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) throw StateError('Locked');
+    _indexConversations();
+    final conv = _byConversationId[conversationId];
+    if (conv == null) throw StateError('Conversation unavailable');
+    final items = await readHistory(conversationId, cancelled: cancelled);
     final aliases = Map<String, String>.of(_contactAliases);
     final stars = starredMessageIds;
     final result = await _renderExport(

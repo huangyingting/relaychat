@@ -11,8 +11,34 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:relaychat_ui/relaychat_app.dart';
 import 'package:relaychat_ui/src/chats_view.dart';
+import 'package:relaychat_ui/src/offline_gpx.dart';
 
 void main() {
+  test(
+    'GPX import handles namespace, waypoint labels and invalid coordinates',
+    () {
+      final source = OfflineGpx.waypoint(
+        const OfflineLocationCard(
+          latitude: -1,
+          longitude: 2,
+          label: 'A & B <camp>',
+        ),
+      );
+      expect(OfflineGpx.parse(source).single.label, 'A & B <camp>');
+      final track = OfflineGpx.parse(
+        '<gpx><trk><trkseg><trkpt lat="1" lon="2"/></trkseg></trk></gpx>',
+      );
+      expect(track.single.longitude, 2);
+      expect(
+        () => OfflineGpx.parse('<gpx><wpt lat="NaN" lon="0"/></gpx>'),
+        throwsFormatException,
+      );
+      expect(
+        () => OfflineGpx.parse('<!DOCTYPE gpx><gpx/>'),
+        throwsFormatException,
+      );
+    },
+  );
   testWidgets('Mesh PTT only sends during a press and always respects mute', (
     tester,
   ) async {
@@ -2761,7 +2787,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('plus-action-location')));
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('send-location-dialog')), findsNothing);
+      await tester.tap(find.byKey(const Key('confirm-public-broadcast-btn')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('send-location-dialog')), findsOneWidget);
+      expect(find.byKey(const Key('location-gpx-import')), findsOneWidget);
       await tester.enterText(
         find.byKey(const Key('location-lat-input')),
         '31.2304',

@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 import 'cohere_transcribe_nano.dart';
+import 'offline_gpx.dart';
 import 'qr_code_view.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
@@ -1562,33 +1563,72 @@ class _ChatsViewState extends State<ChatsView> {
 
   Future<void> _openMediaGalleryDialog(ConversationSummary conv) async {
     final s = widget.store.strings;
-    final messages = widget.store.controller.effectiveTimelineFor(
-      conv.conversationId,
-    );
+    final ctrl = widget.store.controller;
+    bool cancelled() =>
+        !mounted ||
+        ctrl.isAccountLocked ||
+        ctrl.selectedConversationId != conv.conversationId;
+    final List<MessageItem> messages;
+    try {
+      messages = await ctrl.readHistory(
+        conv.conversationId,
+        attachmentsOnly: true,
+        cancelled: cancelled,
+      );
+    } catch (_) {
+      if (mounted && !cancelled()) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(s.t('无法读取媒体记录', 'Unable to load media history')),
+          ),
+        );
+      }
+      return;
+    }
+    if (!mounted || cancelled()) return;
+    messages.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
     final allAtts = <AttachmentSummary>[
       for (final m in messages)
         if (!m.isRedacted) ...m.attachments,
     ];
-    final images = allAtts.where((a) => a.isImage).toList(growable: false);
-    final audios = allAtts.where((a) => a.isAudio).toList(growable: false);
-    final files = allAtts
-        .where((a) => !a.isImage && !a.isAudio)
-        .toList(growable: false);
+    final localBytes = {
+      for (final a in allAtts)
+        if (a.isDownloaded) a.localCachePath: a.bytes,
+    }.values.fold<int>(0, (a, b) => a + b);
+    var query = '';
     var tab = 'images';
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) {
           final pal = WeChatColors.of(ctx);
+          final results = allAtts.where(
+            (a) => a.fileName.toLowerCase().contains(query),
+          );
+          final images = results.where((a) => a.isImage).toList();
+          final audios = results.where((a) => a.isAudio).toList();
+          final videos = results
+              .where((a) => a.mimeType.startsWith('video/'))
+              .toList();
+          final files = results
+              .where(
+                (a) =>
+                    !a.isImage &&
+                    !a.isAudio &&
+                    !a.mimeType.startsWith('video/'),
+              )
+              .toList();
           final activeList = switch (tab) {
             'audio' => audios,
+            'video' => videos,
             'files' => files,
             _ => images,
           };
           return WeChatDialog(
             key: const Key('chat-media-gallery-dialog'),
             title: s.t('媒体与文件', 'Media & Files'),
-            subtitle: conv.displayTitle,
+            subtitle:
+                '${ctrl.displayTitleForConversation(conv)} · ${s.t('已下载约', 'Downloaded ~')} ${WeChatFormatters.formatBytes(localBytes)}',
             icon: Icons.photo_library_outlined,
             iconColor: WeChatColors.blueAccent,
             maxWidth: 480,
@@ -1596,10 +1636,26 @@ class _ChatsViewState extends State<ChatsView> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                TextField(
+                  key: const Key('gallery-filter'),
+                  decoration: InputDecoration(
+                    hintText: s.t('按文件名筛选', 'Filter by filename'),
+                    isDense: true,
+                  ),
+                  onChanged: (v) =>
+                      setModalState(() => query = v.trim().toLowerCase()),
+                ),
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: WeChatSegmentedControl<String>(
                     options: [
+                      WeChatSegmentOption(
+                        value: 'video',
+                        label: s.t(
+                          '视频 (${videos.length})',
+                          'Video (${videos.length})',
+                        ),
+                      ),
                       WeChatSegmentOption(
                         value: 'images',
                         label: s.t(
@@ -1648,65 +1704,68 @@ class _ChatsViewState extends State<ChatsView> {
                       itemCount: activeList.length,
                       itemBuilder: (ctx, i) {
                         final att = activeList[i];
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: WeChatFileTypeBadge(
-                            fileName: att.fileName,
-                            isImage: att.isImage,
-                            size: 36,
-                          ),
-                          title: Text(
-                            att.fileName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Text(
-                            WeChatFormatters.formatBytes(att.bytes),
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (att.isDownloaded &&
-                                  att.localCachePath != null)
-                                IconButton(
-                                  key: Key('export-att-${att.attachmentId}'),
-                                  tooltip: s.t('保存到下载', 'Save to Downloads'),
-                                  icon: const Icon(
-                                    Icons.save_alt_rounded,
-                                    size: 18,
-                                  ),
-                                  onPressed: () async {
-                                    final out = await widget.store.mediaBridge
-                                        .exportFileToDownloads(
-                                          att.localCachePath!,
-                                          att.fileName,
-                                        );
-                                    if (ctx.mounted && out != null) {
-                                      ScaffoldMessenger.of(ctx).showSnackBar(
-                                        SnackBar(
-                                          content: Text(
-                                            s.t('已导出：$out', 'Saved: $out'),
+                        return Material(
+                          color: Colors.transparent,
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: WeChatFileTypeBadge(
+                              fileName: att.fileName,
+                              isImage: att.isImage,
+                              size: 36,
+                            ),
+                            title: Text(
+                              att.fileName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              WeChatFormatters.formatBytes(att.bytes),
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (att.isDownloaded &&
+                                    att.localCachePath != null)
+                                  IconButton(
+                                    key: Key('export-att-${att.attachmentId}'),
+                                    tooltip: s.t('保存到下载', 'Save to Downloads'),
+                                    icon: const Icon(
+                                      Icons.save_alt_rounded,
+                                      size: 18,
+                                    ),
+                                    onPressed: () async {
+                                      final out = await widget.store.mediaBridge
+                                          .exportFileToDownloads(
+                                            att.localCachePath!,
+                                            att.fileName,
+                                          );
+                                      if (ctx.mounted && out != null) {
+                                        ScaffoldMessenger.of(ctx).showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              s.t('已导出：$out', 'Saved: $out'),
+                                            ),
                                           ),
-                                        ),
-                                      );
-                                    }
-                                  },
-                                ),
-                              if (att.isImage && att.isDownloaded)
-                                OutlinedButton(
-                                  onPressed: () {
-                                    Navigator.pop(ctx);
-                                    unawaited(_openImageLightbox(att));
-                                  },
-                                  child: Text(s.t('查看', 'View')),
-                                )
-                              else if (att.isAudio && att.isDownloaded)
-                                OutlinedButton(
-                                  onPressed: () => _startVoicePlayback(att),
-                                  child: Text(s.t('播放', 'Play')),
-                                ),
-                            ],
+                                        );
+                                      }
+                                    },
+                                  ),
+                                if (att.isImage && att.isDownloaded)
+                                  OutlinedButton(
+                                    onPressed: () {
+                                      Navigator.pop(ctx);
+                                      unawaited(_openImageLightbox(att));
+                                    },
+                                    child: Text(s.t('查看', 'View')),
+                                  )
+                                else if (att.isAudio && att.isDownloaded)
+                                  OutlinedButton(
+                                    onPressed: () => _startVoicePlayback(att),
+                                    child: Text(s.t('播放', 'Play')),
+                                  ),
+                              ],
+                            ),
                           ),
                         );
                       },
@@ -1793,9 +1852,67 @@ class _ChatsViewState extends State<ChatsView> {
   static final RegExp _bidiRunesRe = RegExp(r'[\u202A-\u202E\u2066-\u2069]');
   static final RegExp _trailingUrlPunctRe = RegExp(r'''[.,)!?;:'"》）】]+$''');
 
+  Future<OfflineLocationCard?> _pickGpx() async {
+    final s = widget.store.strings;
+    final path = await widget.store.mediaBridge.pickAttachmentFile();
+    if (path == null || !mounted) return null;
+    try {
+      final points = await OfflineGpx.read(path);
+      if (!mounted || widget.store.controller.isAccountLocked) return null;
+      return await showDialog<OfflineLocationCard>(
+        context: context,
+        builder: (ctx) => WeChatDialog(
+          title: s.t('选择轨迹点', 'Select GPX point'),
+          icon: Icons.route_outlined,
+          content: SizedBox(
+            width: 380,
+            height: 300,
+            child: ListView.builder(
+              itemCount: points.length,
+              itemBuilder: (_, i) {
+                final p = points[i];
+                return TextButton(
+                  onPressed: () => Navigator.pop(ctx, p),
+                  child: Text('${i + 1}. ${p.label} ${p.formattedCoords}'),
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+          ],
+        ),
+      );
+    } on Exception {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              s.t(
+                '无法读取 GPX（最多 4 MiB，2 万个点）',
+                'Invalid GPX (max 4 MiB, 20,000 points)',
+              ),
+            ),
+          ),
+        );
+      }
+      return null;
+    }
+  }
+
   Future<void> _openSendLocationDialog() async {
     final s = widget.store.strings;
     final ctrl = widget.store.controller;
+    final target = ctrl.selectedConversation;
+    final account = ctrl.activeAccount;
+    if (target == null ||
+        !await _ensurePublicBroadcastConsent(target) ||
+        !mounted) {
+      return;
+    }
     final payload = await showDialog<(double, double, String)?>(
       context: context,
       builder: (ctx) =>
@@ -1875,6 +1992,18 @@ class _ChatsViewState extends State<ChatsView> {
                       ],
                     ),
                     const SizedBox(height: 6),
+                    TextButton.icon(
+                      key: const Key('location-gpx-import'),
+                      onPressed: () async {
+                        final point = await _pickGpx();
+                        if (point == null || !ctx.mounted) return;
+                        latCtrl.text = point.latitude.toString();
+                        lonCtrl.text = point.longitude.toString();
+                        labelCtrl.text = point.label;
+                      },
+                      icon: const Icon(Icons.route_outlined, size: 16),
+                      label: Text(s.t('从 GPX 选择坐标', 'Choose from GPX')),
+                    ),
                     Align(
                       alignment: Alignment.centerLeft,
                       child: TextButton.icon(
@@ -1948,7 +2077,13 @@ class _ChatsViewState extends State<ChatsView> {
             },
           ),
     );
-    if (payload == null || !mounted) return;
+    if (payload == null ||
+        !mounted ||
+        ctrl.isAccountLocked ||
+        ctrl.activeAccount?.accountId != account?.accountId ||
+        ctrl.selectedConversationId != target.conversationId) {
+      return;
+    }
     await ctrl.sendOfflineLocationCard(
       lat: payload.$1,
       lon: payload.$2,
@@ -2294,6 +2429,11 @@ class _ChatsViewState extends State<ChatsView> {
                       ClipboardData(text: loc.formattedCoords),
                     ),
                     child: Icon(Icons.copy_rounded, size: 14, color: textColor),
+                  ),
+                  TextButton(
+                    onPressed: () => widget.store.mediaBridge
+                        .copySensitiveToClipboard(OfflineGpx.waypoint(loc)),
+                    child: Text(s.t('复制 GPX', 'Copy GPX')),
                   ),
                 ],
               ),
@@ -4481,7 +4621,28 @@ class _ChatsViewState extends State<ChatsView> {
     final messages = inChatQuery.isEmpty
         ? rawMessages
         : rawMessages
-              .where((m) => m.displayText.toLowerCase().contains(inChatQuery))
+              .where(
+                (m) =>
+                    m.displayText.toLowerCase().contains(inChatQuery) ||
+                    ctrl
+                        .displayNameForPeer(m.senderExternalId)
+                        .toLowerCase()
+                        .contains(inChatQuery) ||
+                    DateTime.fromMillisecondsSinceEpoch(m.createdAtMs)
+                        .toIso8601String()
+                        .split('T')
+                        .first
+                        .contains(inChatQuery) ||
+                    m.attachments.any(
+                      (a) =>
+                          a.fileName.toLowerCase().contains(inChatQuery) ||
+                          (ctrl
+                                  .transcriptForAttachment(a.attachmentId)
+                                  ?.toLowerCase()
+                                  .contains(inChatQuery) ??
+                              false),
+                    ),
+              )
               .toList(growable: false);
     _syncTtlCountdownTimer(rawMessages.any((m) => m.expiresAtMs != null));
     final pinnedMsg = ctrl.pinnedMessageFor(conv.conversationId);
