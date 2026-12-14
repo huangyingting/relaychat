@@ -3221,7 +3221,10 @@ void main() {
       expect(find.byKey(const Key('me-copy-invite-link-btn')), findsOneWidget);
       await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('settings-cohere-nano-card')), findsOneWidget);
+      expect(
+        find.byKey(const Key('settings-cohere-nano-card')),
+        findsOneWidget,
+      );
       expect(
         find.textContaining('cohere-transcribe-2-nano-q5_k.gguf'),
         findsOneWidget,
@@ -3242,67 +3245,58 @@ void main() {
     },
   );
 
-  test(
-    'CohereTranscribeNanoService (#18): loopback CrispASR multipart transcription, non-loopback rejection, and language normalization',
-    () async {
-      final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
-      addTearDown(() => HttpOverrides.global = prevOverrides);
+  test('CohereTranscribeNanoService (#18): loopback CrispASR multipart transcription, non-loopback rejection, and language normalization', () async {
+    final prevOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevOverrides);
 
-      final tempDir = await Directory.systemTemp.createTemp('rc_cohere_');
-      addTearDown(() async {
-        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
-      });
-      final wav = File('${tempDir.path}/sample.wav')
-        ..writeAsBytesSync(Uint8List.fromList([82, 73, 70, 70, 1, 2, 3, 4]));
+    final tempDir = await Directory.systemTemp.createTemp('rc_cohere_');
+    addTearDown(() async {
+      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+    });
+    final wav = File('${tempDir.path}/sample.wav')
+      ..writeAsBytesSync(Uint8List.fromList([82, 73, 70, 70, 1, 2, 3, 4]));
 
-      // 1. Real loopback CrispASR HTTP server transcription
-      final mockCrisp = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => mockCrisp.close(force: true));
-      String? capturedMultipart;
-      mockCrisp.listen((req) async {
-        capturedMultipart = await utf8.decoder.bind(req).join();
-        req.response.statusCode = 200;
-        req.response.headers.contentType = ContentType.json;
-        req.response.write(jsonEncode({'text': '已到达山顶大本营，信号正常'}));
-        await req.response.close();
-      });
+    // 1. Real loopback CrispASR HTTP server transcription
+    final mockCrisp = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => mockCrisp.close(force: true));
+    String? capturedMultipart;
+    mockCrisp.listen((req) async {
+      capturedMultipart = await utf8.decoder.bind(req).join();
+      req.response.statusCode = 200;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write(jsonEncode({'text': '已到达山顶大本营，信号正常'}));
+      await req.response.close();
+    });
 
-      final localNano = CohereTranscribeNanoService(
-        loopbackServerUrl: 'http://127.0.0.1:${mockCrisp.port}',
-      );
-      final okRes = await localNano.transcribeWavFile(
-        wav.path,
-        locale: 'zh-CN',
-      );
-      expect(okRes.ok, isTrue);
-      expect(okRes.text, '已到达山顶大本营，信号正常');
-      expect(capturedMultipart, contains('cohere-transcribe-2.0-nano'));
-      expect(capturedMultipart, contains('name="language"'));
-      expect(capturedMultipart, contains('zh'));
+    final localNano = CohereTranscribeNanoService(
+      loopbackServerUrl: 'http://127.0.0.1:${mockCrisp.port}',
+    );
+    final okRes = await localNano.transcribeWavFile(wav.path, locale: 'zh-CN');
+    expect(okRes.ok, isTrue);
+    expect(okRes.text, '已到达山顶大本营，信号正常');
+    expect(capturedMultipart, contains('cohere-transcribe-2.0-nano'));
+    expect(capturedMultipart, contains('name="language"'));
+    expect(capturedMultipart, contains('zh'));
 
-      // 2. Security invariant: non-loopback URLs must be rejected (zero cloud upload).
-      final evilService = CohereTranscribeNanoService(
-        loopbackServerUrl: 'https://cloud.example.com',
-        customModelPaths: ['${tempDir.path}/none.gguf'],
-      );
-      final rejected = await evilService.transcribeWavFile(wav.path);
-      expect(rejected.ok, isFalse);
-      expect(rejected.reason, 'non_loopback_server_rejected');
+    // 2. Security invariant: non-loopback URLs must be rejected (zero cloud upload).
+    final evilService = CohereTranscribeNanoService(
+      loopbackServerUrl: 'https://cloud.example.com',
+      customModelPaths: ['${tempDir.path}/none.gguf'],
+    );
+    final rejected = await evilService.transcribeWavFile(wav.path);
+    expect(rejected.ok, isFalse);
+    expect(rejected.reason, 'non_loopback_server_rejected');
 
-      expect(CohereTranscribeNanoService.normalizeLanguageCode('zh-CN'), 'zh');
-      expect(CohereTranscribeNanoService.normalizeLanguageCode('en_US'), 'en');
-      expect(
-        CohereTranscribeNanoService.normalizeLanguageCode('system'),
-        'auto',
-      );
-      expect(
-        CohereTranscribeNanoSpec.fileName,
-        'cohere-transcribe-2-nano-q5_k.gguf',
-      );
-      expect(CohereTranscribeNanoSpec.runtimeEngine, 'crispasr');
-    },
-  );
+    expect(CohereTranscribeNanoService.normalizeLanguageCode('zh-CN'), 'zh');
+    expect(CohereTranscribeNanoService.normalizeLanguageCode('en_US'), 'en');
+    expect(CohereTranscribeNanoService.normalizeLanguageCode('system'), 'auto');
+    expect(
+      CohereTranscribeNanoSpec.fileName,
+      'cohere-transcribe-2-nano-q5_k.gguf',
+    );
+    expect(CohereTranscribeNanoSpec.runtimeEngine, 'crispasr');
+  });
 }
 
 class _FakeCohereTranscribeNanoService extends CohereTranscribeNanoService {

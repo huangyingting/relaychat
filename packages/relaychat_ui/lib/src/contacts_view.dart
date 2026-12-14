@@ -611,64 +611,62 @@ class _ContactsViewState extends State<ContactsView> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 10),
-                        Builder(
-                          builder: (context) {
-                            final alias = ctrl.contactAliasFor(peer.externalId);
-                            final tags = ctrl.contactTagsFor(peer.externalId);
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (alias != null || tags.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(bottom: 8),
-                                    child: Wrap(
-                                      spacing: 6,
-                                      runSpacing: 4,
-                                      children: [
-                                        if (alias != null)
-                                          Chip(
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                            label: Text(
-                                              '备注：$alias',
-                                              style: const TextStyle(
-                                                fontSize: 12,
-                                              ),
+                      const SizedBox(height: 10),
+                      Builder(
+                        builder: (context) {
+                          final alias = ctrl.contactAliasFor(peer.externalId);
+                          final tags = ctrl.contactTagsFor(peer.externalId);
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (alias != null || tags.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    children: [
+                                      if (alias != null)
+                                        Chip(
+                                          visualDensity: VisualDensity.compact,
+                                          label: Text(
+                                            '备注：$alias',
+                                            style: const TextStyle(
+                                              fontSize: 12,
                                             ),
                                           ),
-                                        for (final tag in tags)
-                                          Chip(
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                            label: Text(
-                                              '#$tag',
-                                              style: const TextStyle(
-                                                fontSize: 11.5,
-                                              ),
+                                        ),
+                                      for (final tag in tags)
+                                        Chip(
+                                          visualDensity: VisualDensity.compact,
+                                          label: Text(
+                                            '#$tag',
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
                                             ),
                                           ),
-                                      ],
-                                    ),
-                                  ),
-                                Align(
-                                  alignment: Alignment.centerLeft,
-                                  child: TextButton.icon(
-                                    key: const Key('contact-edit-alias-btn'),
-                                    onPressed: () => unawaited(
-                                      _openEditAliasAndTagsDialog(peer),
-                                    ),
-                                    icon: const Icon(
-                                      Icons.label_outline_rounded,
-                                      size: 16,
-                                    ),
-                                    label: const Text('编辑本地备注与标签'),
+                                        ),
+                                    ],
                                   ),
                                 ),
-                              ],
-                            );
-                          },
-                        ),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: TextButton.icon(
+                                  key: const Key('contact-edit-alias-btn'),
+                                  onPressed: () => unawaited(
+                                    _openEditAliasAndTagsDialog(peer),
+                                  ),
+                                  icon: const Icon(
+                                    Icons.label_outline_rounded,
+                                    size: 16,
+                                  ),
+                                  label: const Text('编辑本地备注与标签'),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
                     ],
                   ),
                 ),

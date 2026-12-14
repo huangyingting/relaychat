@@ -146,7 +146,8 @@ class CohereTranscribeNanoService {
     final envPath = Platform.environment['RELAYCHAT_COHERE_NANO_MODEL']?.trim();
     if (envPath != null && envPath.isNotEmpty) out.add(envPath);
     out.addAll(customModelPaths);
-    final home = Platform.environment['HOME']?.trim() ??
+    final home =
+        Platform.environment['HOME']?.trim() ??
         Platform.environment['USERPROFILE']?.trim() ??
         '';
     if (home.isNotEmpty) {
@@ -197,7 +198,8 @@ class CohereTranscribeNanoService {
       try {
         final lib = ffi.DynamicLibrary.open(candidate);
         final hasShim = lib.providesSymbol('voxbar_crispasr_transcribe_pcm16');
-        final hasDirect = lib.providesSymbol('crispasr_session_open') &&
+        final hasDirect =
+            lib.providesSymbol('crispasr_session_open') &&
             lib.providesSymbol('crispasr_session_transcribe') &&
             lib.providesSymbol('crispasr_session_close');
         if (hasShim || hasDirect) return true;
@@ -290,9 +292,10 @@ class CohereTranscribeNanoService {
           if (lang != 'auto') ...['--language', lang],
           trimmed,
         ];
-        final proc = await Process.run(cliPath, args).timeout(
-          const Duration(seconds: 60),
-        );
+        final proc = await Process.run(
+          cliPath,
+          args,
+        ).timeout(const Duration(seconds: 60));
         if (proc.exitCode == 0) {
           final out = _extractTranscriptText(proc.stdout.toString());
           if (out.isNotEmpty) {

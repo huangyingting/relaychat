@@ -251,14 +251,11 @@ class _ChatsViewState extends State<ChatsView> {
                       key: const Key('poll-confirm-send-btn'),
                       onPressed: () {
                         final q = questionCtrl.text.trim();
-                        final opts = [
-                          opt1Ctrl.text,
-                          opt2Ctrl.text,
-                          opt3Ctrl.text,
-                        ]
-                            .map((e) => e.trim())
-                            .where((e) => e.isNotEmpty)
-                            .toList(growable: false);
+                        final opts =
+                            [opt1Ctrl.text, opt2Ctrl.text, opt3Ctrl.text]
+                                .map((e) => e.trim())
+                                .where((e) => e.isNotEmpty)
+                                .toList(growable: false);
                         if (q.isEmpty || opts.length < 2) return;
                         Navigator.pop(ctx, (q, opts, multiSelect));
                       },
@@ -296,9 +293,7 @@ class _ChatsViewState extends State<ChatsView> {
           ),
           icon: Icons.star_rounded,
           content: starred.isEmpty
-              ? Text(
-                  s.t('还没有收藏的消息，可在消息菜单中点击「收藏」。', 'No starred messages yet.'),
-                )
+              ? Text(s.t('还没有收藏的消息，可在消息菜单中点击「收藏」。', 'No starred messages yet.'))
               : ConstrainedBox(
                   constraints: const BoxConstraints(
                     maxHeight: 320,
@@ -2881,10 +2876,7 @@ class _ChatsViewState extends State<ChatsView> {
             ),
             child: Row(
               children: [
-                QrCodeView(
-                  data: _activeGroupInviteToken!.encode(),
-                  size: 84,
-                ),
+                QrCodeView(data: _activeGroupInviteToken!.encode(), size: 84),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -3937,9 +3929,9 @@ class _ChatsViewState extends State<ChatsView> {
     final dualBinding = ctrl.bindingForConversation(conv);
     final rawAllMessages =
         (ctrl.unifiedDualPlaneEnabled ||
-                (_showUnifiedTimeline && dualBinding != null))
-            ? ctrl.effectiveTimelineFor(conv.conversationId)
-            : ctrl.timelineFor(conv.conversationId);
+            (_showUnifiedTimeline && dualBinding != null))
+        ? ctrl.effectiveTimelineFor(conv.conversationId)
+        : ctrl.timelineFor(conv.conversationId);
     // Hide raw poll-vote JSON envelopes from timeline clutter; their tallies
     // aggregate live into each EncryptedPollCard bubble.
     final rawMessages = rawAllMessages
@@ -6885,242 +6877,243 @@ class _ChatsViewState extends State<ChatsView> {
               key: Key('voice-waveform-${att.attachmentId}'),
               mainAxisSize: MainAxisSize.min,
               children: [
-            Container(
-              width: 30,
-              height: 30,
-              decoration: BoxDecoration(
-                color: outgoing
-                    ? (pal.isDark
-                          ? Colors.white.withValues(alpha: 0.18)
-                          : const Color(0x22046E36))
-                    : pal.chipSelectedBg,
-                shape: BoxShape.circle,
-              ),
-              child: IconButton(
-                key: Key('play-voice-${att.attachmentId}'),
-                padding: EdgeInsets.zero,
-                tooltip: isPlaying
-                    ? '停止播放'
-                    : (hasLocalFile ? '播放语音' : '下载并播放语音'),
-                icon: Icon(
-                  isPlaying
-                      ? Icons.pause_rounded
-                      : (hasLocalFile
-                            ? Icons.play_arrow_rounded
-                            : Icons.download_rounded),
-                  size: 19,
-                  color: outgoing ? voiceFg : pal.accent,
-                ),
-                onPressed: isPlaying
-                    ? _stopVoicePlayback
-                    : hasLocalFile
-                    ? () => _startVoicePlayback(att)
-                    : () => ctrl.downloadAttachment(att.attachmentId),
-              ),
-            ),
-            if (hasLocalFile)
-              SizedBox(
-                width: 24,
-                height: 24,
-                child: IconButton(
-                  key: Key('stop-voice-${att.attachmentId}'),
-                  padding: EdgeInsets.zero,
-                  tooltip: '停止播放',
-                  icon: Icon(Icons.stop_rounded, size: 16, color: voiceFg),
-                  onPressed: _stopVoicePlayback,
-                ),
-              ),
-            const SizedBox(width: 6),
-            Flexible(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: waveWidth),
-                child: LayoutBuilder(
-                  builder: (context, waveConstraints) {
-                    final actualW =
-                        waveConstraints.maxWidth.isFinite &&
-                            waveConstraints.maxWidth > 0
-                        ? waveConstraints.maxWidth
-                        : waveWidth;
-                    return GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTapDown: hasLocalFile
-                          ? (details) {
-                              final frac = (details.localPosition.dx / actualW)
-                                  .clamp(0.0, 0.95);
-                              _startVoicePlayback(att, startFraction: frac);
-                            }
-                          : null,
-                      child: SizedBox(
-                        width: actualW,
-                        height: 22,
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            for (var i = 0; i < bars.length; i++)
-                              Expanded(
-                                child: Container(
-                                  margin: const EdgeInsets.symmetric(
-                                    horizontal: 1,
-                                  ),
-                                  height:
-                                      4 +
-                                      (((bars[i] / barScale) * 100).clamp(
-                                            5.0,
-                                            100.0,
-                                          ) *
-                                          0.14),
-                                  decoration: BoxDecoration(
-                                    color:
-                                        isPlaying &&
-                                            ((i + 1) / bars.length) <=
-                                                _voicePlaybackProgress
-                                        ? (outgoing ? voiceFg : pal.accent)
-                                        : voiceFg.withValues(alpha: 0.45),
-                                    borderRadius: BorderRadius.circular(2),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            if (isPlaying)
-              Padding(
-                padding: const EdgeInsets.only(right: 5),
-                child: InkWell(
-                  key: Key('voice-speed-btn-${att.attachmentId}'),
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: _cycleVoicePlaybackSpeed,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
-                      vertical: 1.5,
+                Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    color: outgoing
+                        ? (pal.isDark
+                              ? Colors.white.withValues(alpha: 0.18)
+                              : const Color(0x22046E36))
+                        : pal.chipSelectedBg,
+                    shape: BoxShape.circle,
+                  ),
+                  child: IconButton(
+                    key: Key('play-voice-${att.attachmentId}'),
+                    padding: EdgeInsets.zero,
+                    tooltip: isPlaying
+                        ? '停止播放'
+                        : (hasLocalFile ? '播放语音' : '下载并播放语音'),
+                    icon: Icon(
+                      isPlaying
+                          ? Icons.pause_rounded
+                          : (hasLocalFile
+                                ? Icons.play_arrow_rounded
+                                : Icons.download_rounded),
+                      size: 19,
+                      color: outgoing ? voiceFg : pal.accent,
                     ),
-                    decoration: BoxDecoration(
-                      color: voiceFg.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(8),
+                    onPressed: isPlaying
+                        ? _stopVoicePlayback
+                        : hasLocalFile
+                        ? () => _startVoicePlayback(att)
+                        : () => ctrl.downloadAttachment(att.attachmentId),
+                  ),
+                ),
+                if (hasLocalFile)
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: IconButton(
+                      key: Key('stop-voice-${att.attachmentId}'),
+                      padding: EdgeInsets.zero,
+                      tooltip: '停止播放',
+                      icon: Icon(Icons.stop_rounded, size: 16, color: voiceFg),
+                      onPressed: _stopVoicePlayback,
                     ),
-                    child: Text(
-                      _voicePlaybackSpeed == 1.0
-                          ? '1x'
-                          : _voicePlaybackSpeed == 1.5
-                          ? '1.5x'
-                          : '2x',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        color: voiceFg,
-                        fontFeatures: WeChatTypography.tabular,
-                      ),
+                  ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: waveWidth),
+                    child: LayoutBuilder(
+                      builder: (context, waveConstraints) {
+                        final actualW =
+                            waveConstraints.maxWidth.isFinite &&
+                                waveConstraints.maxWidth > 0
+                            ? waveConstraints.maxWidth
+                            : waveWidth;
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapDown: hasLocalFile
+                              ? (details) {
+                                  final frac =
+                                      (details.localPosition.dx / actualW)
+                                          .clamp(0.0, 0.95);
+                                  _startVoicePlayback(att, startFraction: frac);
+                                }
+                              : null,
+                          child: SizedBox(
+                            width: actualW,
+                            height: 22,
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                for (var i = 0; i < bars.length; i++)
+                                  Expanded(
+                                    child: Container(
+                                      margin: const EdgeInsets.symmetric(
+                                        horizontal: 1,
+                                      ),
+                                      height:
+                                          4 +
+                                          (((bars[i] / barScale) * 100).clamp(
+                                                5.0,
+                                                100.0,
+                                              ) *
+                                              0.14),
+                                      decoration: BoxDecoration(
+                                        color:
+                                            isPlaying &&
+                                                ((i + 1) / bars.length) <=
+                                                    _voicePlaybackProgress
+                                            ? (outgoing ? voiceFg : pal.accent)
+                                            : voiceFg.withValues(alpha: 0.45),
+                                        borderRadius: BorderRadius.circular(2),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
                 ),
-              ),
-            Text(
-              att.formattedDuration.isNotEmpty
-                  ? att.formattedDuration
-                  : WeChatFormatters.formatBytes(att.bytes),
-              key: Key('voice-duration-${att.attachmentId}'),
-              style: TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w500,
-                color: voiceFg,
-              ),
-            ),
-            if (hasLocalFile && cachedTranscript == null) ...[
-              const SizedBox(width: 4),
-              InkWell(
-                key: Key('transcribe-voice-${att.attachmentId}'),
-                borderRadius: BorderRadius.circular(5),
-                onTap: isTranscribing
-                    ? null
-                    : () async {
-                        setState(
-                          () => _transcribingAttachmentIds.add(
-                            att.attachmentId,
+                const SizedBox(width: 6),
+                if (isPlaying)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 5),
+                    child: InkWell(
+                      key: Key('voice-speed-btn-${att.attachmentId}'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: _cycleVoicePlaybackSpeed,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: voiceFg.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          _voicePlaybackSpeed == 1.0
+                              ? '1x'
+                              : _voicePlaybackSpeed == 1.5
+                              ? '1.5x'
+                              : '2x',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: voiceFg,
+                            fontFeatures: WeChatTypography.tabular,
                           ),
-                        );
-                        try {
-                          await widget.store.transcribeVoiceAttachment(att);
-                        } finally {
-                          if (mounted) {
+                        ),
+                      ),
+                    ),
+                  ),
+                Text(
+                  att.formattedDuration.isNotEmpty
+                      ? att.formattedDuration
+                      : WeChatFormatters.formatBytes(att.bytes),
+                  key: Key('voice-duration-${att.attachmentId}'),
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: voiceFg,
+                  ),
+                ),
+                if (hasLocalFile && cachedTranscript == null) ...[
+                  const SizedBox(width: 4),
+                  InkWell(
+                    key: Key('transcribe-voice-${att.attachmentId}'),
+                    borderRadius: BorderRadius.circular(5),
+                    onTap: isTranscribing
+                        ? null
+                        : () async {
                             setState(
-                              () => _transcribingAttachmentIds.remove(
+                              () => _transcribingAttachmentIds.add(
                                 att.attachmentId,
                               ),
                             );
-                          }
-                        }
-                      },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: voiceFg.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(5),
-                  ),
-                  child: Text(
-                    isTranscribing ? '转写中…' : '转文字',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: voiceFg,
+                            try {
+                              await widget.store.transcribeVoiceAttachment(att);
+                            } finally {
+                              if (mounted) {
+                                setState(
+                                  () => _transcribingAttachmentIds.remove(
+                                    att.attachmentId,
+                                  ),
+                                );
+                              }
+                            }
+                          },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: voiceFg.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        isTranscribing ? '转写中…' : '转文字',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: voiceFg,
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ),
-            ],
-            if (outgoing) ...[
-              const SizedBox(width: 4),
-              SizedBox(
-                width: 24,
-                height: 24,
-                child: IconButton(
-                  key: Key('delete-attachment-${att.attachmentId}'),
-                  padding: EdgeInsets.zero,
-                  tooltip: '删除语音文件',
-                  icon: Icon(
-                    Icons.delete_outline,
-                    size: 15,
-                    color: voiceFg.withValues(alpha: 0.72),
+                ],
+                if (outgoing) ...[
+                  const SizedBox(width: 4),
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: IconButton(
+                      key: Key('delete-attachment-${att.attachmentId}'),
+                      padding: EdgeInsets.zero,
+                      tooltip: '删除语音文件',
+                      icon: Icon(
+                        Icons.delete_outline,
+                        size: 15,
+                        color: voiceFg.withValues(alpha: 0.72),
+                      ),
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => ctrl.deleteRemoteAttachment(att.attachmentId),
+                    ),
                   ),
-                  onPressed: ctrl.busy
-                      ? null
-                      : () => ctrl.deleteRemoteAttachment(att.attachmentId),
+                ],
+              ],
+            ),
+            if (cachedTranscript != null && cachedTranscript.isNotEmpty)
+              Container(
+                key: Key('voice-transcript-${att.attachmentId}'),
+                margin: const EdgeInsets.only(top: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: pal.replyChipBg,
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  cachedTranscript,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: pal.textPrimary,
+                    height: 1.35,
+                  ),
                 ),
               ),
-            ],
           ],
         ),
-        if (cachedTranscript != null && cachedTranscript.isNotEmpty)
-          Container(
-            key: Key('voice-transcript-${att.attachmentId}'),
-            margin: const EdgeInsets.only(top: 6),
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-            decoration: BoxDecoration(
-              color: pal.replyChipBg,
-              borderRadius: BorderRadius.circular(5),
-            ),
-            child: Text(
-              cachedTranscript,
-              style: TextStyle(
-                fontSize: 12.5,
-                color: pal.textPrimary,
-                height: 1.35,
-              ),
-            ),
-          ),
-      ],
-    ),
-  );
-}
+      );
+    }
 
     return Container(
       margin: const EdgeInsets.only(top: 6),
