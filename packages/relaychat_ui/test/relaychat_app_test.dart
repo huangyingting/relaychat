@@ -2239,6 +2239,24 @@ void main() {
         Brightness.light,
       );
 
+      // Test live switching across all 3 signature visual styles (Pine Teal -> Cobalt -> Warm Paper -> Pine Teal)
+      await tester.tap(find.text('钴蓝'));
+      await tester.pumpAndSettle();
+      expect(
+        WeChatColors.of(tester.element(find.byType(RelayChatAdaptiveShell)))
+            .style,
+        RelayChatVisualStyle.signalCobalt,
+      );
+      await tester.tap(find.text('宣纸'));
+      await tester.pumpAndSettle();
+      expect(
+        WeChatColors.of(tester.element(find.byType(RelayChatAdaptiveShell)))
+            .style,
+        RelayChatVisualStyle.warmPaper,
+      );
+      await tester.tap(find.text('松墨'));
+      await tester.pumpAndSettle();
+
       // Resize to mobile portrait and verify inline Security panel renders above Devices cell
       await tester.binding.setSurfaceSize(const Size(412, 892));
       await tester.pumpAndSettle();
@@ -2248,6 +2266,11 @@ void main() {
       final securityPanelY = tester
           .getTopLeft(find.byKey(const Key('settings-pin-input')))
           .dy;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('me-devices-cell')),
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
       final devicesCellY = tester
           .getTopLeft(find.byKey(const Key('me-devices-cell')))
           .dy;

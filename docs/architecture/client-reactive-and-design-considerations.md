@@ -120,10 +120,10 @@ Wrapping the root `MaterialApp` (`relaychat_app.dart`) and `RelayChatAdaptiveShe
   - **Simplified Chinese Fallback (OS-Native, 0 MB bundled)**: `PingFang SC` (macOS/iOS), `HarmonyOS Sans SC` / `MiSans` / `Noto Sans CJK SC` (Android), `Microsoft YaHei UI` (Windows), and `Noto Sans CJK SC` / `Source Han Sans SC` / `WenQuanYi Micro Hei` (Linux).
 - **Why Explicit `'packages/relaychat_ui/<Family>'` Names Without `TextStyle(package: ...)`?**
   - Setting `package: 'relaychat_ui'` on `TextStyle` prefixes *every* string in `fontFamilyFallback`, which would break system `'PingFang SC'`, `'Noto Sans CJK SC'`, and system Emoji fallbacks. Explicit package-qualified constants keep bundled `Inter` and `JetBrainsMono` resolvable while preserving all OS-native CJK and Emoji fonts unprefixed.
-- **Shadow-Free WeChat 4.0 Flat Hierarchy**:
-  - Inline surfaces use zero drop shadows (`WeChatColors.cardShadow == const []`) and zero decorative gradients, relying on neutral WeChat gray separation (`#EDEDED` canvas / `#F5F5F5` chrome / `#FFFFFF` cards & incoming bubbles / `#95EC69` outgoing bubbles; neutral charcoal `#111111` / `#1E1E1E` / `#2C2C2C` / `#2BA245` in Dark Mode) plus `0.5–0.7px` dividers.
+- **Shadow-Free RelayChat Signature Visual System (`RelayChatVisualStyle` + `ThemeExtension<WeChatSurfaceColors>`)**:
+  - Three switchable flat identities × Light/Dark (6 curated themes persisted per account in SQLite `ui_visual_style`): **Pine Teal** (`#0F766E` / `#F6F6F4` default), **Signal Cobalt** (`#2563EB` / `#F7F8FA`), and **Warm Paper & Olive** (`#4A6B18` / `#F7F6F1`).
+  - Signature details: asymmetric `12/12/3/12 px` flat speech bubbles (zero shadows, zero gradients), theme-adaptive desktop navigation rail (`pal.railBg`), Signal Amber (`#D97706`) dual-plane markers distinguishing offline BLE/LAN mesh conversations from online encrypted chats, framed rounded composer islands, and flat neutral `5px` reply quote chips (`pal.replyChipBg`) with zero left-border arc artifacts.
   - Restrained `elevatedShadow` is reserved strictly for floating overlays (select dropdowns, popup menus, modal dialogs).
-  - Reply quotes render as authentic flat neutral gray `4px` chips (`#E1E1E1` / `#232323`) with zero left-border arc artifacts.
 
 ---
 

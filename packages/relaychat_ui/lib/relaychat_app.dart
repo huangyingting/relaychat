@@ -191,14 +191,14 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
 
   @override
   Widget build(BuildContext context) {
-    final lightTheme = buildWeChatTheme(brightness: Brightness.light);
-    final darkTheme = buildWeChatTheme(brightness: Brightness.dark);
-
-    Widget buildApp(ThemeMode mode) => MaterialApp(
+    Widget buildApp(ThemeMode mode, RelayChatVisualStyle style) => MaterialApp(
       title: '微联 RelayChat',
       debugShowCheckedModeBanner: false,
-      theme: lightTheme,
-      darkTheme: darkTheme,
+      theme: buildWeChatTheme(brightness: Brightness.light, visualStyle: style),
+      darkTheme: buildWeChatTheme(
+        brightness: Brightness.dark,
+        visualStyle: style,
+      ),
       themeMode: mode,
       scrollBehavior: const _RelayChatScrollBehavior(),
       home: _bootError != null
@@ -260,11 +260,14 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
     );
 
     if (_store == null) {
-      return buildApp(ThemeMode.light);
+      return buildApp(ThemeMode.light, RelayChatVisualStyle.pineTeal);
     }
-    return ValueListenableBuilder<ThemeMode>(
-      valueListenable: _store!.themeModeListenable,
-      builder: (context, mode, _) => buildApp(mode),
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        _store!.themeModeListenable,
+        _store!.visualStyleListenable,
+      ]),
+      builder: (context, _) => buildApp(_store!.themeMode, _store!.visualStyle),
     );
   }
 }
@@ -501,11 +504,12 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
       ),
     ];
 
+    final pal = WeChatColors.of(context);
     return Container(
       width: 68,
-      decoration: const BoxDecoration(
-        color: WeChatColors.desktopRailBg,
-        border: Border(right: BorderSide(color: Color(0xFF242424), width: 0.6)),
+      decoration: BoxDecoration(
+        color: pal.railBg,
+        border: Border(right: BorderSide(color: pal.railBorder, width: 0.7)),
       ),
       child: Material(
         color: Colors.transparent,
@@ -537,10 +541,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                           decoration: BoxDecoration(
                             color: statusDotColor,
                             shape: BoxShape.circle,
-                            border: Border.all(
-                              color: WeChatColors.desktopRailBg,
-                              width: 1.8,
-                            ),
+                            border: Border.all(color: pal.railBg, width: 1.8),
                           ),
                         ),
                       ),
@@ -552,119 +553,90 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               for (final (idx, icon, activeIcon, label, unread, dot) in items)
                 Padding(
                   padding: const EdgeInsets.symmetric(
-                    vertical: 4,
+                    vertical: 3,
                     horizontal: 6,
                   ),
                   child: InkWell(
                     key: Key('nav-tab-$idx'),
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(8),
                     onTap: () => setState(() => _tabIndex = idx),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 160),
-                      width: 60,
-                      height: 52,
+                    child: Container(
+                      width: 56,
+                      height: 50,
                       decoration: BoxDecoration(
                         color: _tabIndex == idx
-                            ? const Color(0x2607C160)
+                            ? pal.railActiveBg
                             : Colors.transparent,
-                        borderRadius: BorderRadius.circular(12),
-                        border: _tabIndex == idx
-                            ? Border.all(
-                                color: const Color(0x4014D26E),
-                                width: 0.8,
-                              )
-                            : null,
+                        borderRadius: BorderRadius.circular(8),
                       ),
-                      child: Stack(
-                        alignment: Alignment.center,
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          if (_tabIndex == idx)
-                            Positioned(
-                              left: 0,
-                              top: 13,
-                              bottom: 13,
-                              child: Container(
-                                width: 3,
-                                decoration: const BoxDecoration(
-                                  color: WeChatColors.brandGreenBright,
-                                  borderRadius: BorderRadius.horizontal(
-                                    right: Radius.circular(3),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
+                          Stack(
+                            clipBehavior: Clip.none,
                             children: [
-                              Stack(
-                                clipBehavior: Clip.none,
-                                children: [
-                                  Icon(
-                                    _tabIndex == idx ? activeIcon : icon,
-                                    size: 22,
-                                    color: _tabIndex == idx
-                                        ? WeChatColors.brandGreenBright
-                                        : WeChatColors.desktopRailIcon,
-                                  ),
-                                  if (unread > 0)
-                                    Positioned(
-                                      right: -8,
-                                      top: -5,
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 4,
-                                          vertical: 1,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: WeChatColors.unreadRed,
-                                          borderRadius: BorderRadius.circular(
-                                            8,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          unread > 99 ? '99+' : '$unread',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 10,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                    )
-                                  else if (dot)
-                                    Positioned(
-                                      right: -3,
-                                      top: -2,
-                                      child: Container(
-                                        width: 7,
-                                        height: 7,
-                                        decoration: BoxDecoration(
-                                          color: idx == 2
-                                              ? WeChatColors.brandGreenBright
-                                              : WeChatColors.unreadRed,
-                                          shape: BoxShape.circle,
-                                        ),
+                              Icon(
+                                _tabIndex == idx ? activeIcon : icon,
+                                size: 21.5,
+                                color: _tabIndex == idx
+                                    ? pal.accent
+                                    : pal.railIcon,
+                              ),
+                              if (unread > 0)
+                                Positioned(
+                                  right: -8,
+                                  top: -5,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: WeChatColors.unreadRed,
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Text(
+                                      unread > 99 ? '99+' : '$unread',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w600,
                                       ),
                                     ),
-                                ],
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                label,
-                                maxLines: 1,
-                                softWrap: false,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: _tabIndex == idx
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                  color: _tabIndex == idx
-                                      ? Colors.white
-                                      : WeChatColors.desktopRailIcon,
+                                  ),
+                                )
+                              else if (dot)
+                                Positioned(
+                                  right: -3,
+                                  top: -2,
+                                  child: Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: idx == 2
+                                          ? pal.meshAmber
+                                          : WeChatColors.unreadRed,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
                                 ),
-                              ),
                             ],
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            label,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: _tabIndex == idx
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: _tabIndex == idx
+                                  ? pal.accent
+                                  : pal.railIcon,
+                            ),
                           ),
                         ],
                       ),
@@ -688,7 +660,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                       ? Icons.light_mode_outlined
                       : Icons.dark_mode_outlined,
                   size: 20,
-                  color: WeChatColors.desktopRailIcon,
+                  color: pal.railIcon,
                 ),
               ),
               if (acct.hasPin)
@@ -696,22 +668,14 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                   key: const Key('appbar-lock-vault-btn'),
                   tooltip: s.lockScreen,
                   onPressed: ctrl.busy ? null : ctrl.lockCurrentAccount,
-                  icon: const Icon(
-                    Icons.lock_outline,
-                    size: 20,
-                    color: WeChatColors.desktopRailIcon,
-                  ),
+                  icon: Icon(Icons.lock_outline, size: 20, color: pal.railIcon),
                 ),
               IconButton(
                 tooltip: s.t('刷新消息', 'Refresh Messages'),
                 onPressed: (ctrl.busy || ctrl.isSyncing)
                     ? null
                     : ctrl.refreshAll,
-                icon: const Icon(
-                  Icons.sync,
-                  size: 20,
-                  color: WeChatColors.desktopRailIcon,
-                ),
+                icon: Icon(Icons.sync, size: 20, color: pal.railIcon),
               ),
             ],
           ),
@@ -804,7 +768,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                                   _tabIndex == idx ? activeIcon : icon,
                                   size: 23,
                                   color: _tabIndex == idx
-                                      ? WeChatColors.brandGreen
+                                      ? pal.accent
                                       : pal.textPrimary,
                                 ),
                                 if (unread > 0)

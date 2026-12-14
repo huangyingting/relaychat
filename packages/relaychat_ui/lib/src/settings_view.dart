@@ -140,6 +140,7 @@ class _SettingsViewState extends State<SettingsView> {
       widget.store.accountListenable,
       widget.store.statusListenable,
       widget.store.themeModeListenable,
+      widget.store.visualStyleListenable,
       widget.store.shellListenable,
       widget.store.meshPeersListenable,
       widget.store.conversationsListenable,
@@ -1694,7 +1695,54 @@ class _SettingsViewState extends State<SettingsView> {
             ],
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Divider(height: 0.6, thickness: 0.6, color: pal.divider),
+          ),
+          Row(
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: pal.accent,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: const Icon(
+                  Icons.palette_outlined,
+                  color: Colors.white,
+                  size: 16.5,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  s.t('主题风格', 'Style'),
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: pal.textPrimary,
+                  ),
+                ),
+              ),
+              Flexible(
+                flex: 0,
+                child: WeChatSegmentedControl<RelayChatVisualStyle>(
+                  key: const Key('me-visual-style-segmented'),
+                  options: [
+                    for (final st in RelayChatVisualStyle.values)
+                      WeChatSegmentOption<RelayChatVisualStyle>(
+                        value: st,
+                        label: st.shortLabel(isEnglish: s.isEnglish),
+                      ),
+                  ],
+                  selected: widget.store.visualStyle,
+                  onChanged: widget.store.setVisualStyle,
+                ),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
             child: Divider(height: 0.6, thickness: 0.6, color: pal.divider),
           ),
           Row(

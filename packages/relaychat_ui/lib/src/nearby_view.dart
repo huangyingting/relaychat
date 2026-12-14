@@ -405,17 +405,22 @@ class _NearbyViewState extends State<NearbyView> {
             margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             decoration: BoxDecoration(
-              color: pal.chipSelectedBg,
+              color: pal.isDark
+                  ? const Color(0xFF2A2112)
+                  : const Color(0xFFFFF7E6),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0x4007C160), width: 0.7),
+              border: Border.all(
+                color: pal.meshAmber.withValues(alpha: 0.45),
+                width: 0.7,
+              ),
             ),
             child: Row(
               children: [
                 Container(
                   width: 8,
                   height: 8,
-                  decoration: const BoxDecoration(
-                    color: WeChatColors.brandGreen,
+                  decoration: BoxDecoration(
+                    color: pal.meshAmber,
                     shape: BoxShape.circle,
                   ),
                 ),

@@ -3151,10 +3151,21 @@ class _ChatsViewState extends State<ChatsView> {
                                                       'conv-pinned-icon-${c.conversationId}',
                                                     ),
                                                     size: 13,
-                                                    color:
-                                                        WeChatColors.brandGreen,
+                                                    color: pal.accent,
                                                   ),
                                                   const SizedBox(width: 3),
+                                                ],
+                                                if (c.plane == 'relaymesh' ||
+                                                    c.plane == 'bitchat') ...[
+                                                  Container(
+                                                    width: 6,
+                                                    height: 6,
+                                                    decoration: BoxDecoration(
+                                                      color: pal.meshAmber,
+                                                      shape: BoxShape.circle,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 4),
                                                 ],
                                                 Expanded(
                                                   child: Text(
@@ -3468,20 +3479,31 @@ class _ChatsViewState extends State<ChatsView> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            conv.isPublicBroadcast
+                            (conv.plane == 'relaymesh' ||
+                                    conv.plane == 'bitchat')
+                                ? Icons.wifi_tethering_rounded
+                                : conv.isPublicBroadcast
                                 ? Icons.public_rounded
                                 : Icons.lock_rounded,
-                            size: 11,
-                            color: conv.isPublicBroadcast
+                            size: 11.5,
+                            color:
+                                (conv.plane == 'relaymesh' ||
+                                    conv.plane == 'bitchat')
+                                ? pal.meshAmber
+                                : conv.isPublicBroadcast
                                 ? pal.textSecondary
-                                : WeChatColors.brandGreen,
+                                : pal.accent,
                           ),
-                          const SizedBox(width: 3),
+                          const SizedBox(width: 4),
                           Text(
                             headerSubtitle,
                             style: TextStyle(
                               fontSize: 11,
-                              color: pal.textSecondary,
+                              color:
+                                  (conv.plane == 'relaymesh' ||
+                                      conv.plane == 'bitchat')
+                                  ? pal.meshAmber
+                                  : pal.textSecondary,
                             ),
                           ),
                         ],
@@ -3871,11 +3893,7 @@ class _ChatsViewState extends State<ChatsView> {
               ),
               child: Row(
                 children: [
-                  const Icon(
-                    Icons.push_pin_rounded,
-                    size: 14.5,
-                    color: WeChatColors.brandGreen,
-                  ),
+                  Icon(Icons.push_pin_rounded, size: 14.5, color: pal.accent),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -3917,11 +3935,7 @@ class _ChatsViewState extends State<ChatsView> {
               ),
               child: Row(
                 children: [
-                  const Icon(
-                    Icons.campaign_rounded,
-                    size: 16,
-                    color: WeChatColors.brandGreen,
-                  ),
+                  Icon(Icons.campaign_rounded, size: 16, color: pal.accent),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -4341,38 +4355,44 @@ class _ChatsViewState extends State<ChatsView> {
               ),
             ),
           Material(
-            color: pal.chromeBg,
-            child: Container(
-              decoration: BoxDecoration(
-                border: Border(top: BorderSide(color: pal.divider, width: 0.6)),
-              ),
-              child: SafeArea(
-                top: false,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ValueListenableBuilder<int>(
-                      valueListenable: widget.store.transfersListenable,
-                      builder: (context, _, _) {
-                        final pct = ctrl.activeUploadPercent;
-                        if (pct == null) return const SizedBox.shrink();
-                        return LinearProgressIndicator(
-                          key: const Key('attachment-upload-progress'),
-                          value: (pct / 100.0).clamp(0.05, 1.0),
-                          minHeight: 2.5,
-                          color: WeChatColors.brandGreen,
-                        );
-                      },
-                    ),
-                    Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          maxWidth: WeChatLayout.chatReadingMaxWidth,
-                        ),
-                        child: Padding(
+            color: pal.canvasBg,
+            child: SafeArea(
+              top: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ValueListenableBuilder<int>(
+                    valueListenable: widget.store.transfersListenable,
+                    builder: (context, _, _) {
+                      final pct = ctrl.activeUploadPercent;
+                      if (pct == null) return const SizedBox.shrink();
+                      return LinearProgressIndicator(
+                        key: const Key('attachment-upload-progress'),
+                        value: (pct / 100.0).clamp(0.05, 1.0),
+                        minHeight: 2.5,
+                        color: pal.accent,
+                      );
+                    },
+                  ),
+                  Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        maxWidth: WeChatLayout.chatReadingMaxWidth,
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+                        child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 9,
+                            horizontal: 8,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pal.surface,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: pal.cardBorder,
+                              width: 0.7,
+                            ),
                           ),
                           child: Builder(
                             builder: (context) {
@@ -4613,7 +4633,7 @@ class _ChatsViewState extends State<ChatsView> {
                                           backgroundColor:
                                               (ctrl.busy || overBitchatLimit)
                                               ? pal.surfaceSubtle
-                                              : WeChatColors.brandGreen,
+                                              : pal.accent,
                                           disabledBackgroundColor:
                                               pal.surfaceSubtle,
                                           foregroundColor: Colors.white,
@@ -4625,7 +4645,7 @@ class _ChatsViewState extends State<ChatsView> {
                                           ),
                                           shape: RoundedRectangleBorder(
                                             borderRadius: BorderRadius.circular(
-                                              6,
+                                              7,
                                             ),
                                           ),
                                         ),
@@ -4648,158 +4668,107 @@ class _ChatsViewState extends State<ChatsView> {
                         ),
                       ),
                     ),
-                    if (_showEmojiPanel)
-                      Container(
-                        key: const Key('composer-emoji-panel'),
-                        width: double.infinity,
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                        decoration: BoxDecoration(
-                          color: pal.chromeBg,
-                          border: Border(
-                            top: BorderSide(color: pal.divider, width: 0.7),
-                          ),
-                        ),
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final emoji in _commonWeChatEmojis)
-                              InkWell(
-                                key: Key('emoji-item-$emoji'),
-                                borderRadius: BorderRadius.circular(10),
-                                onTap: () {
-                                  WeChatPlatform.selectionHaptic();
-                                  final sel = _composerCtrl.selection;
-                                  final text = _composerCtrl.text;
-                                  if (sel.isValid && sel.start >= 0) {
-                                    final start = math
-                                        .min(sel.start, sel.end)
-                                        .clamp(0, text.length);
-                                    final end = math
-                                        .max(sel.start, sel.end)
-                                        .clamp(start, text.length);
-                                    final next = text.replaceRange(
-                                      start,
-                                      end,
-                                      emoji,
-                                    );
-                                    _composerCtrl.value = TextEditingValue(
-                                      text: next,
-                                      selection: TextSelection.collapsed(
-                                        offset: start + emoji.length,
-                                      ),
-                                    );
-                                  } else {
-                                    _composerCtrl.text = '$text$emoji';
-                                  }
-                                },
-                                child: Container(
-                                  width: 38,
-                                  height: 38,
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    emoji,
-                                    style: const TextStyle(fontSize: 22),
-                                  ),
-                                ),
-                              ),
-                          ],
+                  ),
+                  if (_showEmojiPanel)
+                    Container(
+                      key: const Key('composer-emoji-panel'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                      decoration: BoxDecoration(
+                        color: pal.chromeBg,
+                        border: Border(
+                          top: BorderSide(color: pal.divider, width: 0.7),
                         ),
                       ),
-                    if (_showPlusPanel)
-                      Container(
-                        key: const Key('composer-plus-panel'),
-                        width: double.infinity,
-                        padding: const EdgeInsets.fromLTRB(12, 18, 12, 20),
-                        decoration: BoxDecoration(
-                          color: pal.chromeBg,
-                          border: Border(
-                            top: BorderSide(color: pal.divider, width: 0.7),
-                          ),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final emoji in _commonWeChatEmojis)
+                            InkWell(
+                              key: Key('emoji-item-$emoji'),
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: () {
+                                WeChatPlatform.selectionHaptic();
+                                final sel = _composerCtrl.selection;
+                                final text = _composerCtrl.text;
+                                if (sel.isValid && sel.start >= 0) {
+                                  final start = math
+                                      .min(sel.start, sel.end)
+                                      .clamp(0, text.length);
+                                  final end = math
+                                      .max(sel.start, sel.end)
+                                      .clamp(start, text.length);
+                                  final next = text.replaceRange(
+                                    start,
+                                    end,
+                                    emoji,
+                                  );
+                                  _composerCtrl.value = TextEditingValue(
+                                    text: next,
+                                    selection: TextSelection.collapsed(
+                                      offset: start + emoji.length,
+                                    ),
+                                  );
+                                } else {
+                                  _composerCtrl.text = '$text$emoji';
+                                }
+                              },
+                              child: Container(
+                                width: 38,
+                                height: 38,
+                                alignment: Alignment.center,
+                                child: Text(
+                                  emoji,
+                                  style: const TextStyle(fontSize: 22),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  if (_showPlusPanel)
+                    Container(
+                      key: const Key('composer-plus-panel'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(12, 18, 12, 20),
+                      decoration: BoxDecoration(
+                        color: pal.chromeBg,
+                        border: Border(
+                          top: BorderSide(color: pal.divider, width: 0.7),
                         ),
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 640),
-                            child: GridView.count(
-                              crossAxisCount: showBack ? 4 : 6,
-                              shrinkWrap: true,
-                              physics: const NeverScrollableScrollPhysics(),
-                              mainAxisSpacing: 12,
-                              crossAxisSpacing: 6,
-                              childAspectRatio: showBack ? 0.86 : 1.0,
-                              children: [
-                                if (conv.supportsAttachments)
-                                  _buildPlusActionTile(
-                                    key: const Key('plus-action-file'),
-                                    icon: Icons.photo_library_outlined,
-                                    label: '相册 / 文件',
-                                    accentColor: WeChatColors.blueAccent,
-                                    onTap: ctrl.busy
-                                        ? null
-                                        : () {
-                                            setState(
-                                              () => _showPlusPanel = false,
-                                            );
-                                            _openSendAttachmentDialog();
-                                          },
-                                  ),
-                                if (conv.supportsAttachments)
-                                  _buildPlusActionTile(
-                                    key: const Key('plus-action-voice'),
-                                    icon: Icons.mic_none_rounded,
-                                    label: '语音消息',
-                                    accentColor: WeChatColors.brandGreen,
-                                    onTap: ctrl.busy
-                                        ? null
-                                        : () {
-                                            setState(
-                                              () => _showPlusPanel = false,
-                                            );
-                                            _recordAndSendVoiceNote();
-                                          },
-                                  ),
-                                if (conv.supportsCalls)
-                                  _buildPlusActionTile(
-                                    key: const Key('plus-action-audio-call'),
-                                    icon: Icons.call_outlined,
-                                    label: '语音通话',
-                                    accentColor: const Color(0xFF0FB981),
-                                    onTap: ctrl.busy
-                                        ? null
-                                        : () {
-                                            setState(
-                                              () => _showPlusPanel = false,
-                                            );
-                                            ctrl.startCall(
-                                              conversationId:
-                                                  conv.conversationId,
-                                              video: false,
-                                            );
-                                          },
-                                  ),
-                                if (conv.supportsCalls)
-                                  _buildPlusActionTile(
-                                    key: const Key('plus-action-video-call'),
-                                    icon: Icons.videocam_outlined,
-                                    label: '视频通话',
-                                    accentColor: const Color(0xFF6366F1),
-                                    onTap: ctrl.busy
-                                        ? null
-                                        : () {
-                                            setState(
-                                              () => _showPlusPanel = false,
-                                            );
-                                            ctrl.startCall(
-                                              conversationId:
-                                                  conv.conversationId,
-                                              video: true,
-                                            );
-                                          },
-                                  ),
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 640),
+                          child: GridView.count(
+                            crossAxisCount: showBack ? 4 : 6,
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            mainAxisSpacing: 12,
+                            crossAxisSpacing: 6,
+                            childAspectRatio: showBack ? 0.86 : 1.0,
+                            children: [
+                              if (conv.supportsAttachments)
                                 _buildPlusActionTile(
-                                  key: const Key('plus-action-location'),
-                                  icon: Icons.location_on_outlined,
-                                  label: s.t('位置坐标', 'Location'),
+                                  key: const Key('plus-action-file'),
+                                  icon: Icons.photo_library_outlined,
+                                  label: '相册 / 文件',
+                                  accentColor: WeChatColors.blueAccent,
+                                  onTap: ctrl.busy
+                                      ? null
+                                      : () {
+                                          setState(
+                                            () => _showPlusPanel = false,
+                                          );
+                                          _openSendAttachmentDialog();
+                                        },
+                                ),
+                              if (conv.supportsAttachments)
+                                _buildPlusActionTile(
+                                  key: const Key('plus-action-voice'),
+                                  icon: Icons.mic_none_rounded,
+                                  label: '语音消息',
                                   accentColor: WeChatColors.brandGreen,
                                   onTap: ctrl.busy
                                       ? null
@@ -4807,57 +4776,104 @@ class _ChatsViewState extends State<ChatsView> {
                                           setState(
                                             () => _showPlusPanel = false,
                                           );
-                                          unawaited(_openSendLocationDialog());
+                                          _recordAndSendVoiceNote();
                                         },
                                 ),
+                              if (conv.supportsCalls)
                                 _buildPlusActionTile(
-                                  key: const Key('plus-action-ttl'),
-                                  icon: ctrl.disappearingTtlMs != null
-                                      ? Icons.timer
-                                      : Icons.timer_outlined,
-                                  label: ctrl.disappearingTtlMs != null
-                                      ? '关闭定时销毁'
-                                      : '定时销毁',
-                                  accentColor: ctrl.disappearingTtlMs != null
-                                      ? WeChatColors.brandGreen
-                                      : WeChatColors.orangeAccent,
+                                  key: const Key('plus-action-audio-call'),
+                                  icon: Icons.call_outlined,
+                                  label: '语音通话',
+                                  accentColor: const Color(0xFF0FB981),
+                                  onTap: ctrl.busy
+                                      ? null
+                                      : () {
+                                          setState(
+                                            () => _showPlusPanel = false,
+                                          );
+                                          ctrl.startCall(
+                                            conversationId: conv.conversationId,
+                                            video: false,
+                                          );
+                                        },
+                                ),
+                              if (conv.supportsCalls)
+                                _buildPlusActionTile(
+                                  key: const Key('plus-action-video-call'),
+                                  icon: Icons.videocam_outlined,
+                                  label: '视频通话',
+                                  accentColor: const Color(0xFF6366F1),
+                                  onTap: ctrl.busy
+                                      ? null
+                                      : () {
+                                          setState(
+                                            () => _showPlusPanel = false,
+                                          );
+                                          ctrl.startCall(
+                                            conversationId: conv.conversationId,
+                                            video: true,
+                                          );
+                                        },
+                                ),
+                              _buildPlusActionTile(
+                                key: const Key('plus-action-location'),
+                                icon: Icons.location_on_outlined,
+                                label: s.t('位置坐标', 'Location'),
+                                accentColor: WeChatColors.brandGreen,
+                                onTap: ctrl.busy
+                                    ? null
+                                    : () {
+                                        setState(() => _showPlusPanel = false);
+                                        unawaited(_openSendLocationDialog());
+                                      },
+                              ),
+                              _buildPlusActionTile(
+                                key: const Key('plus-action-ttl'),
+                                icon: ctrl.disappearingTtlMs != null
+                                    ? Icons.timer
+                                    : Icons.timer_outlined,
+                                label: ctrl.disappearingTtlMs != null
+                                    ? '关闭定时销毁'
+                                    : '定时销毁',
+                                accentColor: ctrl.disappearingTtlMs != null
+                                    ? WeChatColors.brandGreen
+                                    : WeChatColors.orangeAccent,
+                                onTap: () {
+                                  ctrl.setDisappearingTtlMs(
+                                    ctrl.disappearingTtlMs == null
+                                        ? 300000
+                                        : null,
+                                  );
+                                },
+                              ),
+                              if (conv.isMarmotGroup)
+                                _buildPlusActionTile(
+                                  key: const Key('plus-action-group-info'),
+                                  icon: Icons.groups_outlined,
+                                  label: '群聊信息',
+                                  accentColor: const Color(0xFF4F46E5),
                                   onTap: () {
-                                    ctrl.setDisappearingTtlMs(
-                                      ctrl.disappearingTtlMs == null
-                                          ? 300000
-                                          : null,
-                                    );
+                                    setState(() => _showPlusPanel = false);
+                                    _openMlsInspector(conv, wide: !showBack);
+                                  },
+                                )
+                              else if (conv.supportsCalls)
+                                _buildPlusActionTile(
+                                  key: const Key('plus-action-join-room'),
+                                  icon: Icons.meeting_room_outlined,
+                                  label: '加入房间',
+                                  accentColor: const Color(0xFF0EA5E9),
+                                  onTap: () {
+                                    setState(() => _showPlusPanel = false);
+                                    _openJoinCallDialog(conv.conversationId);
                                   },
                                 ),
-                                if (conv.isMarmotGroup)
-                                  _buildPlusActionTile(
-                                    key: const Key('plus-action-group-info'),
-                                    icon: Icons.groups_outlined,
-                                    label: '群聊信息',
-                                    accentColor: const Color(0xFF4F46E5),
-                                    onTap: () {
-                                      setState(() => _showPlusPanel = false);
-                                      _openMlsInspector(conv, wide: !showBack);
-                                    },
-                                  )
-                                else if (conv.supportsCalls)
-                                  _buildPlusActionTile(
-                                    key: const Key('plus-action-join-room'),
-                                    icon: Icons.meeting_room_outlined,
-                                    label: '加入房间',
-                                    accentColor: const Color(0xFF0EA5E9),
-                                    onTap: () {
-                                      setState(() => _showPlusPanel = false);
-                                      _openJoinCallDialog(conv.conversationId);
-                                    },
-                                  ),
-                              ],
-                            ),
+                            ],
                           ),
                         ),
                       ),
-                  ],
-                ),
+                    ),
+                ],
               ),
             ),
           ),
@@ -4940,8 +4956,8 @@ class _ChatsViewState extends State<ChatsView> {
                   Container(
                     width: 28,
                     height: 28,
-                    decoration: const BoxDecoration(
-                      color: WeChatColors.brandGreen,
+                    decoration: BoxDecoration(
+                      color: WeChatColors.of(context).accent,
                       shape: BoxShape.circle,
                     ),
                     child: const Icon(
@@ -5580,14 +5596,14 @@ class _ChatsViewState extends State<ChatsView> {
                   child: contextMenuButton,
                 ),
               if (outgoing && msg.deliveryState == 'sending')
-                const Padding(
-                  padding: EdgeInsets.only(right: 6),
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
                   child: SizedBox(
                     width: 12,
                     height: 12,
                     child: CircularProgressIndicator(
                       strokeWidth: 1.6,
-                      color: WeChatColors.brandGreen,
+                      color: pal.accent,
                     ),
                   ),
                 )
@@ -5642,10 +5658,8 @@ class _ChatsViewState extends State<ChatsView> {
               margin: const EdgeInsets.only(top: 5),
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
               decoration: BoxDecoration(
-                color: pal.isDark
-                    ? const Color(0xFF232323)
-                    : const Color(0xFFE1E1E1),
-                borderRadius: BorderRadius.circular(4),
+                color: pal.replyChipBg,
+                borderRadius: BorderRadius.circular(5),
               ),
               child: Text(
                 quoted != null
@@ -6066,11 +6080,7 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                 )
               else
-                const Icon(
-                  Icons.check_circle_rounded,
-                  size: 15,
-                  color: WeChatColors.brandGreen,
-                ),
+                Icon(Icons.check_circle_rounded, size: 15, color: pal.accent),
               if (outgoing) ...[
                 const SizedBox(width: 6),
                 SizedBox(
@@ -6175,7 +6185,7 @@ class _ChatsViewState extends State<ChatsView> {
                             ? Icons.play_arrow_rounded
                             : Icons.download_rounded),
                   size: 19,
-                  color: outgoing ? voiceFg : WeChatColors.brandGreen,
+                  color: outgoing ? voiceFg : pal.accent,
                 ),
                 onPressed: isPlaying
                     ? _stopVoicePlayback
@@ -6240,9 +6250,7 @@ class _ChatsViewState extends State<ChatsView> {
                                         isPlaying &&
                                             ((i + 1) / bars.length) <=
                                                 _voicePlaybackProgress
-                                        ? (outgoing
-                                              ? voiceFg
-                                              : WeChatColors.brandGreen)
+                                        ? (outgoing ? voiceFg : pal.accent)
                                         : voiceFg.withValues(alpha: 0.45),
                                     borderRadius: BorderRadius.circular(2),
                                   ),

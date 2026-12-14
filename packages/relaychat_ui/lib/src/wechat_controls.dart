@@ -115,9 +115,9 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
     final current = _selectedOption;
     final interactive = widget.enabled && widget.onChanged != null;
     final borderColor = _open
-        ? WeChatColors.brandGreen
+        ? pal.accent
         : _hovered && interactive
-        ? (pal.isDark ? const Color(0xFF475569) : const Color(0xFFBFC9D6))
+        ? pal.textHint
         : pal.cardBorder;
 
     return GestureDetector(
@@ -186,14 +186,15 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                         width: 28,
                         height: 28,
                         decoration: BoxDecoration(
-                          color: (current!.iconColor ?? WeChatColors.brandGreen)
-                              .withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(8),
+                          color: (current!.iconColor ?? pal.accent).withValues(
+                            alpha: 0.14,
+                          ),
+                          borderRadius: BorderRadius.circular(6),
                         ),
                         child: Icon(
                           current.icon,
                           size: 16,
-                          color: current.iconColor ?? WeChatColors.brandGreen,
+                          color: current.iconColor ?? pal.accent,
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -242,9 +243,7 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                       child: Icon(
                         Icons.keyboard_arrow_down_rounded,
                         size: 20,
-                        color: _open
-                            ? WeChatColors.brandGreen
-                            : pal.textSecondary,
+                        color: _open ? pal.accent : pal.textSecondary,
                       ),
                     ),
                   ],
@@ -354,14 +353,15 @@ class _WeChatSelectOptionRowState<T> extends State<_WeChatSelectOptionRow<T>> {
                   width: 30,
                   height: 30,
                   decoration: BoxDecoration(
-                    color: (opt.iconColor ?? WeChatColors.brandGreen)
-                        .withValues(alpha: widget.selected ? 0.18 : 0.12),
-                    borderRadius: BorderRadius.circular(8),
+                    color: (opt.iconColor ?? pal.accent).withValues(
+                      alpha: widget.selected ? 0.18 : 0.12,
+                    ),
+                    borderRadius: BorderRadius.circular(6),
                   ),
                   child: Icon(
                     opt.icon,
                     size: 16.5,
-                    color: opt.iconColor ?? WeChatColors.brandGreen,
+                    color: opt.iconColor ?? pal.accent,
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -409,8 +409,8 @@ class _WeChatSelectOptionRowState<T> extends State<_WeChatSelectOptionRow<T>> {
                 Container(
                   width: 20,
                   height: 20,
-                  decoration: const BoxDecoration(
-                    color: WeChatColors.brandGreen,
+                  decoration: BoxDecoration(
+                    color: pal.accent,
                     shape: BoxShape.circle,
                   ),
                   child: const Icon(
@@ -463,7 +463,7 @@ class WeChatSwitch extends StatelessWidget {
               padding: const EdgeInsets.all(2.5),
               decoration: BoxDecoration(
                 color: value
-                    ? WeChatColors.brandGreen
+                    ? pal.accent
                     : (pal.isDark
                           ? const Color(0xFF3A3A3A)
                           : const Color(0xFFD8D8D8)),
@@ -600,11 +600,11 @@ class WeChatCheckbox extends StatelessWidget {
               width: 20,
               height: 20,
               decoration: BoxDecoration(
-                color: value ? WeChatColors.brandGreen : pal.surface,
+                color: value ? pal.accent : pal.surface,
                 borderRadius: BorderRadius.circular(4),
                 border: Border.all(
                   color: value
-                      ? WeChatColors.brandGreen
+                      ? pal.accent
                       : (pal.isDark
                             ? const Color(0xFF4D4D4D)
                             : const Color(0xFFC7C7C7)),
@@ -822,7 +822,7 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
                 Icon(
                   option.icon,
                   size: 14.5,
-                  color: selected ? WeChatColors.brandGreen : pal.textSecondary,
+                  color: selected ? pal.accent : pal.textSecondary,
                 ),
                 const SizedBox(width: 5),
               ],
@@ -905,7 +905,7 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(
                   color: widget.selected
-                      ? const Color(0x7007C160)
+                      ? pal.accent.withValues(alpha: 0.55)
                       : pal.cardBorder,
                   width: 0.8,
                 ),
@@ -1191,7 +1191,7 @@ class _WeChatMenuRowState<T> extends State<_WeChatMenuRow<T>> {
                   color: item.isDestructive
                       ? WeChatColors.unreadRed
                       : item.selected
-                      ? WeChatColors.brandGreen
+                      ? pal.accent
                       : pal.textSecondary,
                 ),
                 const SizedBox(width: 9),
@@ -1214,11 +1214,7 @@ class _WeChatMenuRowState<T> extends State<_WeChatMenuRow<T>> {
               ),
               if (item.selected) ...[
                 const SizedBox(width: 8),
-                const Icon(
-                  Icons.check_rounded,
-                  size: 16,
-                  color: WeChatColors.brandGreen,
-                ),
+                Icon(Icons.check_rounded, size: 16, color: pal.accent),
               ],
             ],
           ),

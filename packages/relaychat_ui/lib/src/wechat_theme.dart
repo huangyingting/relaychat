@@ -40,10 +40,72 @@ abstract final class WeChatPlatform {
   }
 }
 
-/// Adaptive Light / Dark surface palette resolved from the active [ThemeData].
-class WeChatSurfaceColors {
+/// RelayChat's three switchable, shadow-free signature visual identities.
+enum RelayChatVisualStyle {
+  /// Calm Pine Teal & soft stone canvas — secure encrypted radio aesthetic.
+  pineTeal('pine_teal', '静谧松墨', 'Pine Teal', '松墨', 'Pine', Color(0xFF0F766E)),
+
+  /// Modern Electric Cobalt & crisp neutral surfaces — international clarity.
+  signalCobalt(
+    'signal_cobalt',
+    '曜石信号',
+    'Signal Cobalt',
+    '钴蓝',
+    'Cobalt',
+    Color(0xFF2563EB),
+  ),
+
+  /// Warm Parchment & Deep Olive — calm editorial VoxBar-family aesthetic.
+  warmPaper(
+    'warm_paper',
+    '宣纸暖墨',
+    'Warm Paper',
+    '宣纸',
+    'Paper',
+    Color(0xFF4A6B18),
+  );
+
+  const RelayChatVisualStyle(
+    this.storageKey,
+    this.labelZh,
+    this.labelEn,
+    this.shortLabelZh,
+    this.shortLabelEn,
+    this.swatchColor,
+  );
+
+  final String storageKey;
+  final String labelZh;
+  final String labelEn;
+  final String shortLabelZh;
+  final String shortLabelEn;
+  final Color swatchColor;
+
+  String label({required bool isEnglish}) => isEnglish ? labelEn : labelZh;
+  String shortLabel({required bool isEnglish}) =>
+      isEnglish ? shortLabelEn : shortLabelZh;
+
+  static RelayChatVisualStyle fromStorageKey(String? raw) => switch (raw) {
+    'signal_cobalt' => RelayChatVisualStyle.signalCobalt,
+    'warm_paper' => RelayChatVisualStyle.warmPaper,
+    _ => RelayChatVisualStyle.pineTeal,
+  };
+}
+
+/// Adaptive Light / Dark surface & brand palette resolved via [ThemeExtension].
+@immutable
+class WeChatSurfaceColors extends ThemeExtension<WeChatSurfaceColors> {
   const WeChatSurfaceColors({
+    required this.style,
     required this.isDark,
+    required this.accent,
+    required this.accentDark,
+    required this.meshAmber,
+    required this.railBg,
+    required this.railBorder,
+    required this.railIcon,
+    required this.railActiveBg,
+    required this.replyChipBg,
     required this.canvasBg,
     required this.chromeBg,
     required this.surface,
@@ -72,7 +134,16 @@ class WeChatSurfaceColors {
     required this.elevatedShadow,
   });
 
+  final RelayChatVisualStyle style;
   final bool isDark;
+  final Color accent;
+  final Color accentDark;
+  final Color meshAmber;
+  final Color railBg;
+  final Color railBorder;
+  final Color railIcon;
+  final Color railActiveBg;
+  final Color replyChipBg;
   final Color canvasBg;
   final Color chromeBg;
   final Color surface;
@@ -100,67 +171,322 @@ class WeChatSurfaceColors {
   final List<BoxShadow> cardShadow;
   final List<BoxShadow> elevatedShadow;
 
-  static const WeChatSurfaceColors light = WeChatSurfaceColors(
+  static const Color _meshAmberLight = Color(0xFFD97706);
+  static const Color _meshAmberDark = Color(0xFFF59E0B);
+
+  static const List<BoxShadow> _lightPopoverShadow = <BoxShadow>[
+    BoxShadow(color: Color(0x14000000), blurRadius: 12, offset: Offset(0, 4)),
+  ];
+  static const List<BoxShadow> _darkPopoverShadow = <BoxShadow>[
+    BoxShadow(color: Color(0x40000000), blurRadius: 14, offset: Offset(0, 4)),
+  ];
+
+  // === 1. Pine Teal (静谧松墨 — Default Signature Identity) ===
+  static const WeChatSurfaceColors pineTealLight = WeChatSurfaceColors(
+    style: RelayChatVisualStyle.pineTeal,
     isDark: false,
-    canvasBg: WeChatColors.canvasBg,
-    chromeBg: WeChatColors.chromeBg,
-    surface: WeChatColors.cellBg,
-    surfaceSubtle: Color(0xFFF2F2F2),
+    accent: Color(0xFF0F766E),
+    accentDark: Color(0xFF0B5D57),
+    meshAmber: _meshAmberLight,
+    railBg: Color(0xFFEFEFEA),
+    railBorder: Color(0xFFE2E2DC),
+    railIcon: Color(0xFF6B706E),
+    railActiveBg: Color(0xFFDCEEEB),
+    replyChipBg: Color(0xFFE8E8E3),
+    canvasBg: Color(0xFFF6F6F4),
+    chromeBg: Color(0xFFFAFAF8),
+    surface: Color(0xFFFFFFFF),
+    surfaceSubtle: Color(0xFFF1F1EE),
     surfaceElevated: Color(0xFFFFFFFF),
-    divider: WeChatColors.divider,
-    cardBorder: WeChatColors.cardBorder,
-    textPrimary: WeChatColors.textPrimary,
-    textSecondary: WeChatColors.textSecondary,
-    textHint: WeChatColors.textHint,
-    listSelectedBg: WeChatColors.listSelectedBg,
-    pinnedRowBg: WeChatColors.pinnedRowBg,
-    incomingBubble: WeChatColors.incomingBubble,
-    outgoingBubbleTop: WeChatColors.outgoingBubble,
-    outgoingBubbleBottom: WeChatColors.outgoingBubble,
-    outgoingText: WeChatColors.textPrimary,
+    divider: Color(0xFFE6E5E0),
+    cardBorder: Color(0xFFE4E3DD),
+    textPrimary: Color(0xFF171A19),
+    textSecondary: Color(0xFF676D6B),
+    textHint: Color(0xFF9EA4A1),
+    listSelectedBg: Color(0xFFE8EFEA),
+    pinnedRowBg: Color(0xFFF3F4F1),
+    incomingBubble: Color(0xFFFFFFFF),
+    outgoingBubbleTop: Color(0xFFD8F0EA),
+    outgoingBubbleBottom: Color(0xFFD8F0EA),
+    outgoingText: Color(0xFF122B27),
     heroGradient: <Color>[Color(0xFFFFFFFF), Color(0xFFFFFFFF)],
-    backdropGradient: <Color>[Color(0xFFEDEDED), Color(0xFFEDEDED)],
-    chipBg: Color(0xFFF2F2F2),
-    chipSelectedBg: Color(0xFFE7F7EE),
-    chipSelectedText: WeChatColors.brandGreenDark,
+    backdropGradient: <Color>[Color(0xFFF6F6F4), Color(0xFFF6F6F4)],
+    chipBg: Color(0xFFF1F1EE),
+    chipSelectedBg: Color(0xFFDDF2EE),
+    chipSelectedText: Color(0xFF0B5D57),
     bannerErrorBg: Color(0xFFFFF1F0),
-    bannerWarnBg: Color(0xFFFFF8E6),
-    bannerWarnBorder: Color(0xFFFFD591),
-    cardShadow: WeChatColors.cardShadow,
-    elevatedShadow: WeChatColors.elevatedShadow,
+    bannerWarnBg: Color(0xFFFFF7E6),
+    bannerWarnBorder: Color(0xFFF3D19E),
+    cardShadow: <BoxShadow>[],
+    elevatedShadow: _lightPopoverShadow,
   );
 
-  static const WeChatSurfaceColors dark = WeChatSurfaceColors(
+  static const WeChatSurfaceColors pineTealDark = WeChatSurfaceColors(
+    style: RelayChatVisualStyle.pineTeal,
     isDark: true,
-    canvasBg: Color(0xFF111111),
-    chromeBg: Color(0xFF191919),
-    surface: Color(0xFF1E1E1E),
-    surfaceSubtle: Color(0xFF262626),
-    surfaceElevated: Color(0xFF282828),
-    divider: Color(0xFF2A2A2A),
-    cardBorder: Color(0xFF2F2F2F),
-    textPrimary: Color(0xFFE6E6E6),
-    textSecondary: Color(0xFF8C8C8C),
-    textHint: Color(0xFF5E5E5E),
-    listSelectedBg: Color(0xFF2A2A2A),
-    pinnedRowBg: Color(0xFF232323),
-    incomingBubble: Color(0xFF2C2C2C),
-    outgoingBubbleTop: Color(0xFF2BA245),
-    outgoingBubbleBottom: Color(0xFF2BA245),
-    outgoingText: Color(0xFFFFFFFF),
-    heroGradient: <Color>[Color(0xFF1E1E1E), Color(0xFF1E1E1E)],
-    backdropGradient: <Color>[Color(0xFF111111), Color(0xFF111111)],
-    chipBg: Color(0xFF262626),
-    chipSelectedBg: Color(0xFF193322),
-    chipSelectedText: Color(0xFF3BE389),
+    accent: Color(0xFF14B8A6),
+    accentDark: Color(0xFF0D9488),
+    meshAmber: _meshAmberDark,
+    railBg: Color(0xFF151717),
+    railBorder: Color(0xFF242828),
+    railIcon: Color(0xFF838C8B),
+    railActiveBg: Color(0xFF193230),
+    replyChipBg: Color(0xFF222626),
+    canvasBg: Color(0xFF111313),
+    chromeBg: Color(0xFF171919),
+    surface: Color(0xFF1B1E1E),
+    surfaceSubtle: Color(0xFF232727),
+    surfaceElevated: Color(0xFF262B2B),
+    divider: Color(0xFF272C2C),
+    cardBorder: Color(0xFF2E3434),
+    textPrimary: Color(0xFFE9ECEB),
+    textSecondary: Color(0xFF8F9997),
+    textHint: Color(0xFF5D6665),
+    listSelectedBg: Color(0xFF1D302E),
+    pinnedRowBg: Color(0xFF1F2323),
+    incomingBubble: Color(0xFF242828),
+    outgoingBubbleTop: Color(0xFF134E4A),
+    outgoingBubbleBottom: Color(0xFF134E4A),
+    outgoingText: Color(0xFFF0FDFA),
+    heroGradient: <Color>[Color(0xFF1B1E1E), Color(0xFF1B1E1E)],
+    backdropGradient: <Color>[Color(0xFF111313), Color(0xFF111313)],
+    chipBg: Color(0xFF232727),
+    chipSelectedBg: Color(0xFF163835),
+    chipSelectedText: Color(0xFF5EEAD4),
     bannerErrorBg: Color(0xFF2E1818),
-    bannerWarnBg: Color(0xFF2B2314),
+    bannerWarnBg: Color(0xFF2B2214),
     bannerWarnBorder: Color(0xFF5C471C),
     cardShadow: <BoxShadow>[],
-    elevatedShadow: <BoxShadow>[
-      BoxShadow(color: Color(0x40000000), blurRadius: 14, offset: Offset(0, 4)),
-    ],
+    elevatedShadow: _darkPopoverShadow,
   );
+
+  // === 2. Signal Cobalt (曜石信号 — Modern International Clarity) ===
+  static const WeChatSurfaceColors signalCobaltLight = WeChatSurfaceColors(
+    style: RelayChatVisualStyle.signalCobalt,
+    isDark: false,
+    accent: Color(0xFF2563EB),
+    accentDark: Color(0xFF1D4ED8),
+    meshAmber: _meshAmberLight,
+    railBg: Color(0xFFEEF1F6),
+    railBorder: Color(0xFFE0E5EE),
+    railIcon: Color(0xFF647084),
+    railActiveBg: Color(0xFFDCE8FD),
+    replyChipBg: Color(0xFFE8ECF2),
+    canvasBg: Color(0xFFF7F8FA),
+    chromeBg: Color(0xFFFBFCFD),
+    surface: Color(0xFFFFFFFF),
+    surfaceSubtle: Color(0xFFF0F2F6),
+    surfaceElevated: Color(0xFFFFFFFF),
+    divider: Color(0xFFE4E7EE),
+    cardBorder: Color(0xFFE2E6EE),
+    textPrimary: Color(0xFF141821),
+    textSecondary: Color(0xFF626C7D),
+    textHint: Color(0xFF9AA3B2),
+    listSelectedBg: Color(0xFFE8F0FE),
+    pinnedRowBg: Color(0xFFF2F5FA),
+    incomingBubble: Color(0xFFECEFF4),
+    outgoingBubbleTop: Color(0xFF2563EB),
+    outgoingBubbleBottom: Color(0xFF2563EB),
+    outgoingText: Color(0xFFFFFFFF),
+    heroGradient: <Color>[Color(0xFFFFFFFF), Color(0xFFFFFFFF)],
+    backdropGradient: <Color>[Color(0xFFF7F8FA), Color(0xFFF7F8FA)],
+    chipBg: Color(0xFFF0F2F6),
+    chipSelectedBg: Color(0xFFE4EDFE),
+    chipSelectedText: Color(0xFF1D4ED8),
+    bannerErrorBg: Color(0xFFFFF1F0),
+    bannerWarnBg: Color(0xFFFFF7E6),
+    bannerWarnBorder: Color(0xFFF3D19E),
+    cardShadow: <BoxShadow>[],
+    elevatedShadow: _lightPopoverShadow,
+  );
+
+  static const WeChatSurfaceColors signalCobaltDark = WeChatSurfaceColors(
+    style: RelayChatVisualStyle.signalCobalt,
+    isDark: true,
+    accent: Color(0xFF3B82F6),
+    accentDark: Color(0xFF2563EB),
+    meshAmber: _meshAmberDark,
+    railBg: Color(0xFF14171D),
+    railBorder: Color(0xFF232833),
+    railIcon: Color(0xFF818CA0),
+    railActiveBg: Color(0xFF1B2B4B),
+    replyChipBg: Color(0xFF212631),
+    canvasBg: Color(0xFF101217),
+    chromeBg: Color(0xFF151820),
+    surface: Color(0xFF1A1E27),
+    surfaceSubtle: Color(0xFF232834),
+    surfaceElevated: Color(0xFF262C3A),
+    divider: Color(0xFF262C38),
+    cardBorder: Color(0xFF2E3544),
+    textPrimary: Color(0xFFECEFF5),
+    textSecondary: Color(0xFF8E99AD),
+    textHint: Color(0xFF5D677B),
+    listSelectedBg: Color(0xFF1D2B47),
+    pinnedRowBg: Color(0xFF1E232E),
+    incomingBubble: Color(0xFF242A36),
+    outgoingBubbleTop: Color(0xFF2563EB),
+    outgoingBubbleBottom: Color(0xFF2563EB),
+    outgoingText: Color(0xFFFFFFFF),
+    heroGradient: <Color>[Color(0xFF1A1E27), Color(0xFF1A1E27)],
+    backdropGradient: <Color>[Color(0xFF101217), Color(0xFF101217)],
+    chipBg: Color(0xFF232834),
+    chipSelectedBg: Color(0xFF1B2C4E),
+    chipSelectedText: Color(0xFF93C5FD),
+    bannerErrorBg: Color(0xFF2E1818),
+    bannerWarnBg: Color(0xFF2B2214),
+    bannerWarnBorder: Color(0xFF5C471C),
+    cardShadow: <BoxShadow>[],
+    elevatedShadow: _darkPopoverShadow,
+  );
+
+  // === 3. Warm Paper & Olive (宣纸暖墨 — Calm Editorial / VoxBar Family) ===
+  static const WeChatSurfaceColors warmPaperLight = WeChatSurfaceColors(
+    style: RelayChatVisualStyle.warmPaper,
+    isDark: false,
+    accent: Color(0xFF4A6B18),
+    accentDark: Color(0xFF3A5412),
+    meshAmber: _meshAmberLight,
+    railBg: Color(0xFFEFEFE7),
+    railBorder: Color(0xFFE3E2D7),
+    railIcon: Color(0xFF706E64),
+    railActiveBg: Color(0xFFE3ECD2),
+    replyChipBg: Color(0xFFEAE8DF),
+    canvasBg: Color(0xFFF7F6F1),
+    chromeBg: Color(0xFFFAF9F5),
+    surface: Color(0xFFFFFFFF),
+    surfaceSubtle: Color(0xFFF1F0E9),
+    surfaceElevated: Color(0xFFFFFFFF),
+    divider: Color(0xFFE6E4DB),
+    cardBorder: Color(0xFFE4E2D8),
+    textPrimary: Color(0xFF1A1A17),
+    textSecondary: Color(0xFF66655C),
+    textHint: Color(0xFF9B998E),
+    listSelectedBg: Color(0xFFEAEFD9),
+    pinnedRowBg: Color(0xFFF3F2EB),
+    incomingBubble: Color(0xFFFFFFFF),
+    outgoingBubbleTop: Color(0xFFE6EED6),
+    outgoingBubbleBottom: Color(0xFFE6EED6),
+    outgoingText: Color(0xFF1E2B11),
+    heroGradient: <Color>[Color(0xFFFFFFFF), Color(0xFFFFFFFF)],
+    backdropGradient: <Color>[Color(0xFFF7F6F1), Color(0xFFF7F6F1)],
+    chipBg: Color(0xFFF1F0E9),
+    chipSelectedBg: Color(0xFFE6EED6),
+    chipSelectedText: Color(0xFF3A5412),
+    bannerErrorBg: Color(0xFFFFF1F0),
+    bannerWarnBg: Color(0xFFFFF7E6),
+    bannerWarnBorder: Color(0xFFF3D19E),
+    cardShadow: <BoxShadow>[],
+    elevatedShadow: _lightPopoverShadow,
+  );
+
+  static const WeChatSurfaceColors warmPaperDark = WeChatSurfaceColors(
+    style: RelayChatVisualStyle.warmPaper,
+    isDark: true,
+    accent: Color(0xFF8EB144),
+    accentDark: Color(0xFF749630),
+    meshAmber: _meshAmberDark,
+    railBg: Color(0xFF171714),
+    railBorder: Color(0xFF282823),
+    railIcon: Color(0xFF8B897E),
+    railActiveBg: Color(0xFF293319),
+    replyChipBg: Color(0xFF24241F),
+    canvasBg: Color(0xFF131311),
+    chromeBg: Color(0xFF181815),
+    surface: Color(0xFF1D1D1A),
+    surfaceSubtle: Color(0xFF252520),
+    surfaceElevated: Color(0xFF282822),
+    divider: Color(0xFF2B2B25),
+    cardBorder: Color(0xFF32322B),
+    textPrimary: Color(0xFFF0EFEA),
+    textSecondary: Color(0xFF98968B),
+    textHint: Color(0xFF66645B),
+    listSelectedBg: Color(0xFF28301B),
+    pinnedRowBg: Color(0xFF21211D),
+    incomingBubble: Color(0xFF262621),
+    outgoingBubbleTop: Color(0xFF2E4016),
+    outgoingBubbleBottom: Color(0xFF2E4016),
+    outgoingText: Color(0xFFF3F7EB),
+    heroGradient: <Color>[Color(0xFF1D1D1A), Color(0xFF1D1D1A)],
+    backdropGradient: <Color>[Color(0xFF131311), Color(0xFF131311)],
+    chipBg: Color(0xFF252520),
+    chipSelectedBg: Color(0xFF2A3618),
+    chipSelectedText: Color(0xFFB5D66B),
+    bannerErrorBg: Color(0xFF2E1818),
+    bannerWarnBg: Color(0xFF2B2214),
+    bannerWarnBorder: Color(0xFF5C471C),
+    cardShadow: <BoxShadow>[],
+    elevatedShadow: _darkPopoverShadow,
+  );
+
+  static const WeChatSurfaceColors light = pineTealLight;
+  static const WeChatSurfaceColors dark = pineTealDark;
+
+  static WeChatSurfaceColors forStyle(
+    RelayChatVisualStyle style,
+    Brightness brightness,
+  ) {
+    final isDark = brightness == Brightness.dark;
+    return switch (style) {
+      RelayChatVisualStyle.pineTeal => isDark ? pineTealDark : pineTealLight,
+      RelayChatVisualStyle.signalCobalt =>
+        isDark ? signalCobaltDark : signalCobaltLight,
+      RelayChatVisualStyle.warmPaper => isDark ? warmPaperDark : warmPaperLight,
+    };
+  }
+
+  @override
+  WeChatSurfaceColors copyWith({
+    RelayChatVisualStyle? style,
+    bool? isDark,
+    Color? accent,
+    Color? accentDark,
+  }) => WeChatSurfaceColors(
+    style: style ?? this.style,
+    isDark: isDark ?? this.isDark,
+    accent: accent ?? this.accent,
+    accentDark: accentDark ?? this.accentDark,
+    meshAmber: meshAmber,
+    railBg: railBg,
+    railBorder: railBorder,
+    railIcon: railIcon,
+    railActiveBg: railActiveBg,
+    replyChipBg: replyChipBg,
+    canvasBg: canvasBg,
+    chromeBg: chromeBg,
+    surface: surface,
+    surfaceSubtle: surfaceSubtle,
+    surfaceElevated: surfaceElevated,
+    divider: divider,
+    cardBorder: cardBorder,
+    textPrimary: textPrimary,
+    textSecondary: textSecondary,
+    textHint: textHint,
+    listSelectedBg: listSelectedBg,
+    pinnedRowBg: pinnedRowBg,
+    incomingBubble: incomingBubble,
+    outgoingBubbleTop: outgoingBubbleTop,
+    outgoingBubbleBottom: outgoingBubbleBottom,
+    outgoingText: outgoingText,
+    heroGradient: heroGradient,
+    backdropGradient: backdropGradient,
+    chipBg: chipBg,
+    chipSelectedBg: chipSelectedBg,
+    chipSelectedText: chipSelectedText,
+    bannerErrorBg: bannerErrorBg,
+    bannerWarnBg: bannerWarnBg,
+    bannerWarnBorder: bannerWarnBorder,
+    cardShadow: cardShadow,
+    elevatedShadow: elevatedShadow,
+  );
+
+  @override
+  WeChatSurfaceColors lerp(
+    covariant ThemeExtension<WeChatSurfaceColors>? other,
+    double t,
+  ) {
+    if (other is! WeChatSurfaceColors) return this;
+    return t < 0.5 ? this : other;
+  }
 }
 
 /// Lightweight Latin-first cross-platform typography tokens (SIL OFL 1.1).
@@ -237,36 +563,40 @@ abstract final class WeChatTypography {
 
 /// Refined flagship WeChat-inspired color palette, gradients, and elevation tokens.
 abstract final class WeChatColors {
-  static WeChatSurfaceColors of(BuildContext context) =>
-      Theme.of(context).brightness == Brightness.dark
-      ? WeChatSurfaceColors.dark
-      : WeChatSurfaceColors.light;
+  static WeChatSurfaceColors of(BuildContext context) {
+    final theme = Theme.of(context);
+    return theme.extension<WeChatSurfaceColors>() ??
+        (theme.brightness == Brightness.dark
+            ? WeChatSurfaceColors.dark
+            : WeChatSurfaceColors.light);
+  }
 
-  static const Color brandGreen = Color(0xFF07C160);
-  static const Color brandGreenBright = Color(0xFF07C160);
-  static const Color brandGreenDark = Color(0xFF06AD56);
-  static const Color outgoingBubble = Color(0xFF95EC69);
-  static const Color outgoingBubbleTop = Color(0xFF95EC69);
-  static const Color outgoingBubbleBottom = Color(0xFF95EC69);
+  static const Color brandGreen = Color(0xFF0F766E);
+  static const Color brandGreenBright = Color(0xFF14B8A6);
+  static const Color brandGreenDark = Color(0xFF0B5D57);
+  static const Color meshAmber = Color(0xFFD97706);
+  static const Color outgoingBubble = Color(0xFFD8F0EA);
+  static const Color outgoingBubbleTop = Color(0xFFD8F0EA);
+  static const Color outgoingBubbleBottom = Color(0xFFD8F0EA);
   static const Color incomingBubble = Color(0xFFFFFFFF);
-  static const Color canvasBg = Color(0xFFEDEDED);
-  static const Color chromeBg = Color(0xFFF5F5F5);
-  static const Color desktopRailBg = Color(0xFF2E2E2E);
-  static const Color desktopRailBgBottom = Color(0xFF2E2E2E);
-  static const Color desktopRailIcon = Color(0xFF999999);
-  static const Color listSelectedBg = Color(0xFFE5E5E5);
-  static const Color pinnedRowBg = Color(0xFFF2F2F2);
+  static const Color canvasBg = Color(0xFFF6F6F4);
+  static const Color chromeBg = Color(0xFFFAFAF8);
+  static const Color desktopRailBg = Color(0xFFEFEFEA);
+  static const Color desktopRailBgBottom = Color(0xFFEFEFEA);
+  static const Color desktopRailIcon = Color(0xFF6B706E);
+  static const Color listSelectedBg = Color(0xFFE8EFEA);
+  static const Color pinnedRowBg = Color(0xFFF3F4F1);
   static const Color cellBg = Color(0xFFFFFFFF);
-  static const Color divider = Color(0xFFE5E5E5);
-  static const Color cardBorder = Color(0xFFE5E5E5);
-  static const Color textPrimary = Color(0xFF191919);
-  static const Color textSecondary = Color(0xFF7F7F7F);
-  static const Color textHint = Color(0xFFB2B2B2);
-  static const Color unreadRed = Color(0xFFFA5151);
-  static const Color linkBlue = Color(0xFF576B95);
-  static const Color orangeAccent = Color(0xFFFA9D3B);
-  static const Color blueAccent = Color(0xFF10AEFF);
-  static const Color indigoAccent = Color(0xFF6467F0);
+  static const Color divider = Color(0xFFE6E5E0);
+  static const Color cardBorder = Color(0xFFE4E3DD);
+  static const Color textPrimary = Color(0xFF171A19);
+  static const Color textSecondary = Color(0xFF676D6B);
+  static const Color textHint = Color(0xFF9EA4A1);
+  static const Color unreadRed = Color(0xFFEA4335);
+  static const Color linkBlue = Color(0xFF3B669C);
+  static const Color orangeAccent = Color(0xFFD97706);
+  static const Color blueAccent = Color(0xFF2563EB);
+  static const Color indigoAccent = Color(0xFF5B5CE6);
 
   /// Flat WeChat 4.0 surface hierarchy: zero drop shadows on inline cards.
   static const List<BoxShadow> cardShadow = <BoxShadow>[];
@@ -348,9 +678,10 @@ ThemeData buildWeChatTheme({
   List<String>? fontFallback,
   TargetPlatform? targetPlatform,
   Brightness brightness = Brightness.light,
+  RelayChatVisualStyle visualStyle = RelayChatVisualStyle.pineTeal,
 }) {
   final isDark = brightness == Brightness.dark;
-  final pal = isDark ? WeChatSurfaceColors.dark : WeChatSurfaceColors.light;
+  final pal = WeChatSurfaceColors.forStyle(visualStyle, brightness);
   final primaryFont = WeChatTypography.primaryFontFamily(targetPlatform);
   final effectiveFallback = <String>[
     ...?fontFallback,
@@ -378,14 +709,12 @@ ThemeData buildWeChatTheme({
 
   final scheme =
       ColorScheme.fromSeed(
-        seedColor: WeChatColors.brandGreen,
+        seedColor: pal.accent,
         brightness: brightness,
       ).copyWith(
-        primary: WeChatColors.brandGreen,
+        primary: pal.accent,
         onPrimary: Colors.white,
-        primaryContainer: isDark
-            ? const Color(0xFF143323)
-            : WeChatColors.outgoingBubble,
+        primaryContainer: pal.chipSelectedBg,
         onPrimaryContainer: pal.textPrimary,
         secondary: isDark ? const Color(0xFF7FA6E0) : WeChatColors.linkBlue,
         surface: pal.surface,
@@ -406,6 +735,7 @@ ThemeData buildWeChatTheme({
     fontFamilyFallback: effectiveFallback,
     scaffoldBackgroundColor: pal.canvasBg,
     dividerColor: pal.divider,
+    extensions: <ThemeExtension<dynamic>>[pal],
   );
 
   final cjkTextTheme = base.textTheme
@@ -513,20 +843,20 @@ ThemeData buildWeChatTheme({
       color: pal.surface,
       elevation: 0,
       margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        backgroundColor: WeChatColors.brandGreen,
+        backgroundColor: pal.accent,
         foregroundColor: Colors.white,
         elevation: 0,
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         textStyle: cjkStyle(
           fontSize: 14.5,
           fontWeight: FontWeight.w600,
           height: 1.25,
-          letterSpacing: 0.12,
+          letterSpacing: 0.0,
           color: Colors.white,
         ),
       ),
@@ -537,12 +867,12 @@ ThemeData buildWeChatTheme({
         backgroundColor: pal.surface,
         side: BorderSide(color: pal.cardBorder),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         textStyle: cjkStyle(
           fontSize: 14,
           fontWeight: FontWeight.w500,
           height: 1.25,
-          letterSpacing: 0.08,
+          letterSpacing: 0.0,
         ),
       ),
     ),
@@ -550,12 +880,12 @@ ThemeData buildWeChatTheme({
       style: TextButton.styleFrom(
         foregroundColor: pal.textSecondary,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         textStyle: cjkStyle(
           fontSize: 14,
           fontWeight: FontWeight.w500,
           height: 1.25,
-          letterSpacing: 0.06,
+          letterSpacing: 0.0,
           color: pal.textSecondary,
         ),
       ),
@@ -563,7 +893,7 @@ ThemeData buildWeChatTheme({
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: pal.surfaceSubtle,
-      hoverColor: isDark ? const Color(0xFF26303E) : const Color(0xFFF1F4F8),
+      hoverColor: pal.surfaceElevated,
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       labelStyle: cjkStyle(
         fontSize: 13.5,
@@ -573,19 +903,16 @@ ThemeData buildWeChatTheme({
       ),
       hintStyle: cjkStyle(fontSize: 13.5, height: 1.35, color: pal.textHint),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(11),
+        borderRadius: BorderRadius.circular(8),
         borderSide: BorderSide(color: pal.cardBorder),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(11),
+        borderRadius: BorderRadius.circular(8),
         borderSide: BorderSide(color: pal.cardBorder),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(11),
-        borderSide: const BorderSide(
-          color: WeChatColors.brandGreen,
-          width: 1.5,
-        ),
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: pal.accent, width: 1.4),
       ),
     ),
     scrollbarTheme: ScrollbarThemeData(
@@ -602,8 +929,8 @@ ThemeData buildWeChatTheme({
       thumbColor: const WidgetStatePropertyAll<Color>(Colors.white),
       trackColor: WidgetStateProperty.resolveWith<Color>(
         (states) => states.contains(WidgetState.selected)
-            ? WeChatColors.brandGreen
-            : (isDark ? const Color(0xFF334155) : const Color(0xFFD5DCE4)),
+            ? pal.accent
+            : (isDark ? const Color(0xFF3A3A3A) : const Color(0xFFD8D8D8)),
       ),
       trackOutlineColor: const WidgetStatePropertyAll<Color>(
         Colors.transparent,
@@ -1057,7 +1384,7 @@ class WeChatCell extends StatelessWidget {
                   child: Icon(
                     Icons.chevron_right_rounded,
                     size: 20,
-                    color: expanded ? WeChatColors.brandGreen : pal.textHint,
+                    color: expanded ? pal.accent : pal.textHint,
                   ),
                 ),
               ],
@@ -1603,8 +1930,8 @@ class WeChatGroupMosaicAvatar extends StatelessWidget {
   }
 }
 
-/// Refined speech bubble with silky outgoing mint gradient, whisper-soft
-/// ambient shadow, crisp hairline edge, and signature side beak.
+/// RelayChat's signature flat asymmetric speech bubble (12 / 12 / 3 / 12 px),
+/// zero drop shadows and crisp hairline edge for instant brand recognition.
 class WeChatBubbleContainer extends StatelessWidget {
   const WeChatBubbleContainer({
     super.key,
@@ -1624,114 +1951,31 @@ class WeChatBubbleContainer extends StatelessWidget {
     final pal = WeChatColors.of(context);
     final fill =
         color ?? (outgoing ? pal.outgoingBubbleTop : pal.incomingBubble);
-    return CustomPaint(
-      painter: _WeChatBubblePainter(
-        outgoing: outgoing,
+    final borderRadius = outgoing
+        ? const BorderRadius.only(
+            topLeft: Radius.circular(12),
+            topRight: Radius.circular(12),
+            bottomLeft: Radius.circular(12),
+            bottomRight: Radius.circular(3),
+          )
+        : const BorderRadius.only(
+            topLeft: Radius.circular(12),
+            topRight: Radius.circular(12),
+            bottomLeft: Radius.circular(3),
+            bottomRight: Radius.circular(12),
+          );
+    return Container(
+      padding: padding,
+      decoration: BoxDecoration(
         color: fill,
-        useOutgoingGradient: outgoing && color == null,
-        outgoingTop: pal.outgoingBubbleTop,
-        outgoingBottom: pal.outgoingBubbleBottom,
-        strokeColor: outgoing && color == null
-            ? const Color(0x24059648)
-            : pal.cardBorder,
-        isDark: pal.isDark,
+        borderRadius: borderRadius,
+        border: (!outgoing && !pal.isDark && fill == pal.surface)
+            ? Border.all(color: pal.cardBorder, width: 0.6)
+            : null,
       ),
-      child: Padding(
-        padding: EdgeInsets.only(
-          left: outgoing ? 0 : 6,
-          right: outgoing ? 6 : 0,
-        ),
-        child: Padding(padding: padding, child: child),
-      ),
+      child: child,
     );
   }
-}
-
-class _WeChatBubblePainter extends CustomPainter {
-  const _WeChatBubblePainter({
-    required this.outgoing,
-    required this.color,
-    required this.useOutgoingGradient,
-    required this.outgoingTop,
-    required this.outgoingBottom,
-    required this.strokeColor,
-    required this.isDark,
-  });
-
-  final bool outgoing;
-  final Color color;
-  final bool useOutgoingGradient;
-  final Color outgoingTop;
-  final Color outgoingBottom;
-  final Color strokeColor;
-  final bool isDark;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const beakW = 5.5;
-    const radius = Radius.circular(5.5);
-    final bodyRect = outgoing
-        ? Rect.fromLTWH(
-            0,
-            0,
-            (size.width - beakW).clamp(0.0, size.width),
-            size.height,
-          )
-        : Rect.fromLTWH(
-            beakW,
-            0,
-            (size.width - beakW).clamp(0.0, size.width),
-            size.height,
-          );
-
-    final path = Path()..addRRect(RRect.fromRectAndRadius(bodyRect, radius));
-
-    if (size.height >= 26 && size.width > beakW + 6) {
-      final topY = 13.0.clamp(7.0, size.height - 13.0);
-      final beak = Path();
-      if (outgoing) {
-        final x = size.width - beakW;
-        beak
-          ..moveTo(x - 1.0, topY)
-          ..lineTo(size.width, topY + 5.0)
-          ..lineTo(x - 1.0, topY + 10.0)
-          ..close();
-      } else {
-        beak
-          ..moveTo(beakW + 1.0, topY)
-          ..lineTo(0, topY + 5.0)
-          ..lineTo(beakW + 1.0, topY + 10.0)
-          ..close();
-      }
-      path.addPath(beak, Offset.zero);
-    }
-
-    // Authentic flat WeChat speech bubble: crisp solid fill, zero drop shadow.
-    final fillPaint = Paint()
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = true
-      ..color = useOutgoingGradient ? outgoingTop : color;
-    canvas.drawPath(path, fillPaint);
-
-    if (!outgoing && !isDark) {
-      final strokePaint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.5
-        ..isAntiAlias = true
-        ..color = strokeColor;
-      canvas.drawRRect(RRect.fromRectAndRadius(bodyRect, radius), strokePaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _WeChatBubblePainter oldDelegate) =>
-      oldDelegate.outgoing != outgoing ||
-      oldDelegate.color != color ||
-      oldDelegate.useOutgoingGradient != useOutgoingGradient ||
-      oldDelegate.outgoingTop != outgoingTop ||
-      oldDelegate.outgoingBottom != outgoingBottom ||
-      oldDelegate.strokeColor != strokeColor ||
-      oldDelegate.isDark != isDark;
 }
 
 /// Color-coded gradient file badge (`PDF`, `DOC`, `XLS`, `PPT`, `ZIP`, `FILE`).

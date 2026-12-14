@@ -233,7 +233,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       width: 68,
                       height: 68,
                       decoration: BoxDecoration(
-                        color: WeChatColors.brandGreen,
+                        color: pal.accent,
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: const Icon(

@@ -126,7 +126,7 @@ Open **Me (`我`)** to view your profile card and manage appearance, security, d
 ![WeChat-Style Me Tab Profile Card, Theme/Language Switcher and Settings](screenshots/07-settings-relays-devices-backup.png)
 
 - **Profile Header & Status Pill**: Shows your avatar, nickname, friendly `wx_...` ID, and an interactive status pill (`🟢 在线`, `💻 工作中`, `☕ 休息一下`, `🏕 户外无网`).
-- **Appearance & Language (`外观主题` / `语言`)**: Switch seamlessly between **Light (`浅色`)**, **Dark (`深色`)**, and **System (`系统`)** themes (also accessible from the moon/sun icon on the bottom-left desktop rail) and toggle **简体中文 / English** on the fly.
+- **Appearance, Visual Style & Language (`外观主题` / `主题风格` / `语言`)**: Switch live between **Light / Dark / System** modes AND **3 switchable signature themes** — **Pine Teal (`松墨`)**, **Signal Cobalt (`钴蓝`)**, and **Warm Paper (`宣纸`)** (6 curated flat combinations total, persisted locally per account), plus instant **简体中文 / English** toggling.
 - **Account & Lock Security (`账号与锁屏安全`)**: Set a screen-lock PIN, optional **Duress PIN (`应急密码`)** for emergency vault lock/wipe, **DM Policy (`陌生人私信策略`)**, anti-spam Proof-of-Work, and screenshot/app-switcher privacy protection.
 - **Logged-in Devices (`登录设备管理`)**: Generate a QR code to sign in on your tablet or desktop, or sign out old devices remotely.
 - **Chat & Account Backup (`聊天与账号备份`)**: Export a password-protected backup bundle before switching phones.
@@ -157,9 +157,22 @@ RelayChat runs natively across **Android, iOS, Linux, macOS, and Windows**, adap
 
 ---
 
-## 10. Dark Mode, Offline Location Cards & Trust-Gated Approval Cards
+## 10. Signature Themes (Pine Teal · Signal Cobalt · Warm Paper), Dark Mode & Rich Cards
 
-RelayChat features a full **Native Dark Mode** calibrated for high legibility across chat bubbles, file cards, code spans, and structured field/operations cards:
+RelayChat combines WeChat's effortless ergonomics with its own **shadow-free, distinctive visual identity** — asymmetric `12/12/3/12 px` speech bubbles, theme-adaptive desktop navigation rail, Signal Amber (`#D97706`) offline-mesh indicators, and **3 switchable signature color palettes** (each supporting both Light and Dark modes) under **Me → Visual Style (`我 → 主题风格`)**:
+
+- **Pine Teal (`静谧松墨`, Default)**: Shown throughout Sections 1–9 above and in Dark Mode below.
+- **Signal Cobalt (`曜石信号`)**: Modern international cobalt-blue outgoing bubbles and crisp neutral surfaces.
+
+![Signal Cobalt Signature Theme](screenshots/11-theme-signal-cobalt.png)
+
+- **Warm Paper & Olive (`宣纸暖墨`)**: Warm editorial parchment canvas paired with deep olive accents for low-fatigue long reading.
+
+![Warm Paper and Olive Signature Theme](screenshots/12-theme-warm-paper.png)
+
+### Native Dark Mode, Offline Location Cards & Trust-Gated Approval Cards
+
+Every signature palette includes a matching **Native Dark Mode** calibrated for high legibility across chat bubbles, file cards, code spans, and structured field/operations cards:
 
 ![Native Dark Mode with Pinned Message, Rich Markdown, Voice Note, Offline Location Card and Approval Action Card](screenshots/10-dark-mode-rich-features.png)
 

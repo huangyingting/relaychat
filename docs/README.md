@@ -30,8 +30,8 @@ Use the role-based map below to jump straight to the guide you need. Every local
 ## Complete Documentation Map
 
 ### 1. End-User Guides (`docs/user-guide/`) — **Current**
-- [End-User Guide (English)](user-guide/README.md) — Walkthrough of the WeChat-style (`微联`) 4-tab UI (`消息 · 通讯录 · 发现 · 我`), optimistic messaging, Dark Mode, offline nearby mesh, Walkie-Talkie PTT, SOS & Location cards, 60-digit Safety Number, calls, and PIN/Duress/biometric lock with 10 high-DPI real-font screenshots.
-- [终端用户使用指南 (简体中文)](user-guide/README.zh-CN.md) — 完整中文图文使用手册（含 10 张高清实机字体截图）。
+- [End-User Guide (English)](user-guide/README.md) — Walkthrough of RelayChat's 4-tab UI (`消息 · 通讯录 · 发现 · 我`), 3 switchable signature themes (Pine Teal / Signal Cobalt / Warm Paper) × Light/Dark, optimistic messaging, offline nearby mesh, Walkie-Talkie PTT, SOS & Location cards, 60-digit Safety Number, calls, and PIN/Duress/biometric lock with 12 high-DPI real-font screenshots.
+- [终端用户使用指南 (简体中文)](user-guide/README.zh-CN.md) — 完整中文图文使用手册（含 12 张高清多主题截图）。
 
 ### 2. Developer & Release Engineering (`docs/developer/`) — **Current**
 - [Getting Started & Local Development](developer/getting-started.md) — Toolchain prerequisites, monorepo layout, local run workflows, and per-layer test/lint commands.

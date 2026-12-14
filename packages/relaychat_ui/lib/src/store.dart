@@ -12,6 +12,7 @@ import 'livekit_bridge.dart';
 
 import 'l10n.dart';
 import 'ui_asset_cache.dart';
+import 'wechat_theme.dart';
 
 /// Bridges Android (`BluetoothLeScanner` + `BluetoothGattServer`) and iOS
 /// (`CoreBluetooth`) host plugins to the Rust `RelayMesh v1` GATT frame pipes.
@@ -1261,6 +1262,8 @@ class RelayChatStore extends ChangeNotifier {
   final ValueNotifier<ThemeMode> _themeModeNotifier = ValueNotifier<ThemeMode>(
     ThemeMode.light,
   );
+  final ValueNotifier<RelayChatVisualStyle> _visualStyleNotifier =
+      ValueNotifier<RelayChatVisualStyle>(RelayChatVisualStyle.pineTeal);
   late final ValueNotifier<RelayChatShellSlice> _shellNotifier;
   final ValueNotifier<int> _accountNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _conversationsNotifier = ValueNotifier<int>(0);
@@ -1280,6 +1283,8 @@ class RelayChatStore extends ChangeNotifier {
 
   /// Fine-grained listenables for scoped widget rebuilds.
   ValueListenable<ThemeMode> get themeModeListenable => _themeModeNotifier;
+  ValueListenable<RelayChatVisualStyle> get visualStyleListenable =>
+      _visualStyleNotifier;
   ValueListenable<RelayChatShellSlice> get shellListenable => _shellNotifier;
   ValueListenable<int> get accountListenable => _accountNotifier;
   ValueListenable<int> get conversationsListenable => _conversationsNotifier;
@@ -1336,6 +1341,7 @@ class RelayChatStore extends ChangeNotifier {
   int _lastUnreadCount = 0;
 
   ThemeMode _themeMode = ThemeMode.light;
+  RelayChatVisualStyle _visualStyle = RelayChatVisualStyle.pineTeal;
   String _localePreference = 'zh';
   bool _screenPrivacyEnabled = true;
   String _imageQuality = 'standard'; // 'standard' | 'original'
@@ -1344,6 +1350,7 @@ class RelayChatStore extends ChangeNotifier {
   String? _avatarPath;
 
   ThemeMode get themeMode => _themeMode;
+  RelayChatVisualStyle get visualStyle => _visualStyle;
   String get localePreference => _localePreference;
   RelayChatStrings get strings =>
       RelayChatStrings.forPreference(_localePreference);
@@ -1518,6 +1525,15 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setVisualStyle(RelayChatVisualStyle style) {
+    if (_visualStyle == style) return;
+    _visualStyle = style;
+    _visualStyleNotifier.value = style;
+    unawaited(controller.saveLocalSetting('ui_visual_style', style.storageKey));
+    _statusNotifier.value++;
+    notifyListeners();
+  }
+
   void setLocalePreference(String pref) {
     if (_localePreference == pref) return;
     _localePreference = pref;
@@ -1571,6 +1587,7 @@ class RelayChatStore extends ChangeNotifier {
       controller.loadLocalSetting('ui_avatar_path'),
       controller.loadLocalSetting('ui_image_quality'),
       controller.loadLocalSetting('ui_walkie_talkie'),
+      controller.loadLocalSetting('ui_visual_style'),
     ]);
     final themeRaw = results[0];
     final localeRaw = results[1];
@@ -1579,11 +1596,20 @@ class RelayChatStore extends ChangeNotifier {
     final avatarRaw = results[4];
     final qualityRaw = results[5];
     final wtRaw = results[6];
+    final styleRaw = results[7];
     if (controller.activeAccount?.accountId != accountId) return;
     var changed = false;
     var localeChanged = false;
     var avatarChanged = false;
     var walkieChanged = false;
+    if (styleRaw != null && styleRaw.isNotEmpty) {
+      final parsedStyle = RelayChatVisualStyle.fromStorageKey(styleRaw.trim());
+      if (parsedStyle != _visualStyle) {
+        _visualStyle = parsedStyle;
+        _visualStyleNotifier.value = parsedStyle;
+        changed = true;
+      }
+    }
     if (qualityRaw == 'standard' || qualityRaw == 'original') {
       if (qualityRaw != _imageQuality) {
         _imageQuality = qualityRaw!;
@@ -1898,6 +1924,7 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(mediaBridge.stopNsdDiscovery());
     unawaited(bleBridge.stop());
     _themeModeNotifier.dispose();
+    _visualStyleNotifier.dispose();
     _shellNotifier.dispose();
     _accountNotifier.dispose();
     _conversationsNotifier.dispose();

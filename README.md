@@ -36,7 +36,7 @@ All documentation is organized systematically under [**`docs/README.md`**](docs/
 | Section | Documents | Status |
 | :--- | :--- | :--- |
 | **Documentation Hub** | [Master Index & Reading Map (`docs/README.md`)](docs/README.md) | Current |
-| **End-User Guides** | [English (`docs/user-guide/README.md`)](docs/user-guide/README.md) · [简体中文 (`docs/user-guide/README.zh-CN.md`)](docs/user-guide/README.zh-CN.md) (with 10 high-DPI screenshots) | Current |
+| **End-User Guides** | [English (`docs/user-guide/README.md`)](docs/user-guide/README.md) · [简体中文 (`docs/user-guide/README.zh-CN.md`)](docs/user-guide/README.zh-CN.md) (with 12 high-DPI screenshots across all 3 signature themes) | Current |
 | **Developer & Release** | [Getting Started (`docs/developer/getting-started.md`)](docs/developer/getting-started.md) · [Build & Release (`docs/developer/build-and-release.md`)](docs/developer/build-and-release.md) · [Client App (`apps/relaychat/README.md`)](apps/relaychat/README.md) | Current |
 | **Self-Hosting & Ops** | [Deployment & Operations (`docs/operations/deployment.md`)](docs/operations/deployment.md) | Current |
 | **System Architecture** | [English (`docs/architecture/system-architecture.md`)](docs/architecture/system-architecture.md) · [简体中文 (`docs/architecture/system-architecture.zh-CN.md`)](docs/architecture/system-architecture.zh-CN.md) · [Client Reactive Architecture & Design Considerations (`docs/architecture/client-reactive-and-design-considerations.md`)](docs/architecture/client-reactive-and-design-considerations.md) | Current |
