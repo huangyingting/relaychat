@@ -100,3 +100,23 @@ All flags in `services/relaychatd/src/main.rs` support environment-variable defa
 - [ ] Enable `RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH=true` if you want per-pubkey blob listings authenticated.
 - [ ] Restrict `RELAYCHATD_BIND_IP=127.0.0.1` so `relaychatd` is only reachable via the reverse proxy.
 - [ ] Back up the `relaychat_data` volume (SQLite WAL database + Blossom blobs + `.master_key`) on a regular schedule.
+
+---
+
+## 6. WebStack Single-Host VM & GitHub Actions Deployment (`.github/workflows/deploy-vm.yml`)
+
+For hosts managed by [WebStack](https://github.com/huangyingting/webstack) (native host Caddy with `/etc/caddy/sites/*.caddy` + `/data/apps/<app>` Docker Compose + Azure OIDC `webstack-deploy.yml@v1.0.0`):
+
+1. **Provision the VM app slot** (loopback ports only; host Caddy terminates HTTPS on `:443`):
+   ```sh
+   sudo /usr/local/sbin/webstack-create-app relaychat relaychat.genisisiq.com \
+     --container-port 8787 --host-port 10007
+   ```
+   Configure `/data/apps/relaychat/compose.yml` with a persistent `relaychat_data:/var/lib/relaychatd` volume, `/v1/healthz` healthcheck, and optional companion `nostr-rs-relay` container on `127.0.0.1:10008 -> 8080`, then route `/relay* -> 127.0.0.1:10008` and `/* -> 127.0.0.1:10007` in `/etc/caddy/sites/relaychat.caddy` (with `request_body { max_size 64MB }`).
+2. **Store runtime secrets in root-only `/data/apps/relaychat/app.env`** (`chmod 600`): set `RELAYCHATD_PUBLIC_URL`, `RELAYCHATD_RELAYS`, `RELAYCHATD_SFU_URL`, `RELAYCHATD_TRUST_PROXY=true`, and CSPRNG `RELAYCHATD_LIVEKIT_SECRET` + `RELAYCHATD_MASTER_KEY_HEX` (`openssl rand -hex 32`).
+3. **Enable automated GitHub Actions deploys**:
+   - Point DNS `A` record `relaychat.genisisiq.com` to the VM public IP.
+   - Add `huangyingting/relaychat` to the WebStack Terraform OIDC identity list and copy its `AZURE_CLIENT_ID` into the repository's GitHub `production` environment variables alongside `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, and `AZURE_VM_NAME`.
+   - Set repository variable `VM_DEPLOY_ENABLED=true` (and optional `VM_APP_NAME=relaychat`, `VM_APP_DOMAIN=relaychat.genisisiq.com`).
+   - Every successful `RelayChat checks` run on `main` (or manual `workflow_dispatch`) builds `deploy/Dockerfile.relaychatd`, pushes `ghcr.io/<owner>/relaychat:<commit_sha>`, and invokes `webstack-deploy` with automatic health-checked rollback.
+

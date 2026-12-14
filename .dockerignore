@@ -1,0 +1,9 @@
+# Keep Docker build context minimal for deploy/Dockerfile.relaychatd
+*
+!services/
+!services/relaychatd/
+!services/relaychatd/Cargo.toml
+!services/relaychatd/Cargo.lock
+!services/relaychatd/src/
+!services/relaychatd/src/**
+services/relaychatd/target/
