@@ -12,15 +12,16 @@ RelayChat adopts the familiar **4-tab WeChat layout (`消息 Chats · 通讯录 
 ## Table of Contents
 
 1. [One-Step Welcome: Enter Your Nickname & Start](#1-one-step-welcome-enter-your-nickname--start)
-2. [Chats (`消息`): WeChat Speech Bubbles, Voice Notes, Files & Groups](#2-chats-消息-wechat-speech-bubbles-voice-notes-files--groups)
+2. [Chats (`消息`): Instant Optimistic Messaging, Markdown, Voice, Files & Saved Messages](#2-chats-消息-instant-optimistic-messaging-markdown-voice-files--saved-messages)
 3. [Private Audio & Video Calls](#3-private-audio--video-calls)
-4. [Group Chat Info (`群聊信息`): Member Grid & Quick Invites](#4-group-chat-info-群聊信息-member-grid--quick-invites)
-5. [Discover (`发现`): One-Switch Offline Nearby Chat & Face-to-Face QR Card](#5-discover-发现-one-switch-offline-nearby-chat--face-to-face-qr-card)
-6. [Contacts (`通讯录`): Add Friends, Handle Lookup & Device-Change Alerts](#6-contacts-通讯录-add-friends-handle-lookup--device-change-alerts)
-7. [Me (`我`): Personal Card, Multi-Device QR Sync & Account Backup](#7-me-我-personal-card-multi-device-qr-sync--account-backup)
+4. [Group Chat Info (`群聊信息`): Announcements, Member Grid & Quick Invites](#4-group-chat-info-群聊信息-announcements-member-grid--quick-invites)
+5. [Discover (`发现`): Offline Nearby Mesh, Walkie-Talkie PTT, SOS Broadcast & QR Card](#5-discover-发现-offline-nearby-mesh-walkie-talkie-ptt-sos-broadcast--qr-card)
+6. [Contacts (`通讯录`): A–Z Directory, 60-Digit Safety Number & Device-Change Alerts](#6-contacts-通讯录-az-directory-60-digit-safety-number--device-change-alerts)
+7. [Me (`我`): Dark Mode, Language, Duress PIN, Tor Proxy, Devices & Backup](#7-me-我-dark-mode-language-duress-pin-tor-proxy-devices--backup)
 8. [Screen Lock PIN & Biometric Unlock](#8-screen-lock-pin--biometric-unlock)
 9. [Desktop & Mobile Adaptive WeChat Experience](#9-desktop--mobile-adaptive-wechat-experience)
-10. [Frequently Asked Questions (FAQ)](#10-frequently-asked-questions-faq)
+10. [Dark Mode, Offline Location Cards & Trust-Gated Approval Cards](#10-dark-mode-offline-location-cards--trust-gated-approval-cards)
+11. [Frequently Asked Questions (FAQ)](#11-frequently-asked-questions-faq)
 
 ---
 
@@ -39,25 +40,28 @@ Launching RelayChat for the first time requires no phone number, no SMS code, an
 
 ---
 
-## 2. Chats (`消息`): WeChat Speech Bubbles, Voice Notes, Files & Groups
+## 2. Chats (`消息`): Instant Optimistic Messaging, Markdown, Voice, Files & Saved Messages
 
-The **Chats (`消息`)** workspace uses authentic WeChat visual cues: a dark-charcoal left icon sidebar on desktop, a clean conversation list with rounded-square avatars and red unread badges, and a soft `#EDEDED` chat room with white incoming bubbles and `#95EC69` WeChat-green outgoing bubbles.
+The **Chats (`消息`)** workspace uses authentic WeChat visual cues paired with bundled **`Inter` + `Noto Sans SC` + `JetBrains Mono`** typography: a dark-charcoal left icon sidebar on desktop, a clean conversation list with rounded-square avatars and red unread badges, and a smooth non-blocking chat room with white incoming bubbles and `#95EC69` WeChat-green outgoing bubbles.
 
 ![PC WeChat Split-Screen Chat Workspace](screenshots/02-chats-multi-plane.png)
 
 ### Finding & Starting Chats
 
-- **Local Instant Search (`搜索聊天记录或联系人`)**: Searches your chat history locally on your device — zero search terms are ever sent to any server.
-- **Quick Filters & Folded Chats**: Filter by **All (`全部`)**, **Friends (`好友`)**, **Groups (`群聊`)**, **Nearby (`附近`)**, or view **Folded Chats (`折叠的聊天`)**.
+- **Local Instant Search & In-Chat Search (`搜索聊天记录或联系人`)**: Search globally across all decrypted history (`Ctrl/Cmd+F`) or filter inside a single conversation via the `···` header menu — zero search terms ever leave your device.
+- **Quick Filters, Message Requests & Folded Chats**: Filter by **All (`全部`)**, **Friends (`好友`)**, **Groups (`群聊`)**, **Nearby (`附近`)**, **Message Requests (`陌生人请求`)**, or **Folded Chats (`折叠`)**.
+- **Saved Messages (`文件传输助手`)**: Keep encrypted personal notes, links, and files synced to yourself (accessible from **Contacts → 文件传输助手**).
 - **New Chat (`+`)**: Tap `+` in the top-right of the chat list to message a friend, start a **Group Chat (`发起群聊`)**, join a **Public Channel (`公共频道`)**, or start a **Nearby Face-to-Face Chat (`附近面对面私聊`)**.
 
 ### Everyday Messaging Features
 
+- **Instant Non-Blocking Optimistic Sending**: Messages appear immediately as you type without locking the composer — you can fire off multiple consecutive messages, switch chats, or browse settings while uploads or syncs run in parallel. If a message fails during a network drop, a red retry icon appears beside that bubble for one-tap resend.
+- **Rich Markdown, Inline Code & Pinned Messages**: Supports `**bold**`, `*italic*`, `` `inline code` `` (rendered in crisp `JetBrains Mono`), safe link confirmation, **Pinned Message banners (`置顶消息`)**, `@mention` autocomplete, and **Multi-Select** batch forward/recall.
 - **Composite 4/9-Grid Group Avatars & Beaked Bubbles**: Group chats automatically synthesize WeChat's signature 4/9-grid mosaic avatar, paired with side-beaked white/`#95EC69` speech bubbles and centered 5-minute interval timestamps.
-- **Emoji Picker (`😊`) & Expandable `+` Action Tray**: Tap `😊` for quick emoji input, or tap `+` to expand the classic bottom action grid (**Album/Files · Voice Note · Audio Call · Video Call · Auto-Delete Timer · Group Info**).
-- **Proportional Voice Bars (`🎤`)**: Send voice notes rendered as sleek single-row proportional-width bars with animated waveforms.
-- **Standalone File Cards**: PDFs, documents, spreadsheets, and archives render as crisp white WeChat file cards with color-coded type badges and one-tap **Download (`下载`)**.
-- **Quote, React & Recall (`···`)**: Tap `···` beside any bubble to **Quote (`引用`)**, **React (`👍` / `🔥`)**, **Edit**, **Forward**, or **Recall** a message.
+- **Emoji Picker (`😊`) & Expandable `+` Action Tray**: Tap `😊` for quick emoji input, or tap `+` to expand the bottom action grid (**Album/Files · Voice Note · Offline Location · Audio Call · Video Call · Auto-Delete Timer · Group Info**).
+- **Proportional Voice Bars (`🎤`) & Hold-to-Talk**: Long-press the microphone to record (slide up to cancel), tap anywhere on a waveform to seek, and cycle playback speed (`1x → 1.5x → 2x`) directly on the bubble.
+- **Standalone File Cards & Media Gallery**: PDFs, images, spreadsheets, and archives render as clean file cards with color-coded badges and one-tap **Download (`下载`)**; open **Media & Files (`聊天媒体与文件`)** from the `···` menu to browse all shared photos and files in a grid.
+- **Quote, React, Pin & Recall (`···`)**: Tap `···` beside any bubble to **Quote (`引用`)**, **React (`👍` / `🔥`)**, **Pin (`置顶`)**, **Edit**, **Forward**, or **Recall** a message.
 
 ---
 
@@ -72,57 +76,61 @@ Click the **Voice Call (`📞`)** or **Video Call (`📹`)** icon in any direct 
 
 ---
 
-## 4. Group Chat Info (`群聊信息`): Member Grid & Quick Invites
+## 4. Group Chat Info (`群聊信息`): Announcements, Member Grid & Quick Invites
 
-Tap the **Group Info** icon in the top-right of any group chat to open the WeChat-style **Group Chat Info (`群聊信息`)** dialog:
+Tap the **Group Info** icon in the top-right of any group chat to open the persistent desktop right-hand **Group Chat Info (`群聊信息`)** drawer (or modal sheet on mobile):
 
-![WeChat-Style Group Chat Info Member Grid](screenshots/04-openmls-group-security.png)
+![WeChat-Style Group Chat Info Drawer and Announcement Banner](screenshots/04-openmls-group-security.png)
 
-- **Avatar Member Grid**: View every member's rounded-square avatar and nickname, tap the dashed **`+`** tile to invite friends, or remove members in one tap.
+- **Group Announcements (`群公告`) & Group Rename**: Publish pinned group announcements displayed directly beneath the chat header and rename groups anytime.
+- **Avatar Member Grid**: View every member's rounded-square avatar and nickname, tap **`+`** to invite friends, or remove members with automatic forward-secret key rotation.
 - **Leave Group (`退出群聊`)**: Cleanly exit the group at any time.
-- **Collapsed Security Details**: Forward-secret group encryption runs automatically in the background; advanced key refresh options stay tucked inside `安全详情`.
+- **Collapsed Security Details**: Forward-secret OpenMLS group encryption runs automatically in the background; manual key rotation (`Self-Update`) stays neatly tucked inside `安全详情`.
 
 ---
 
-## 5. Discover (`发现`): One-Switch Offline Nearby Chat & Face-to-Face QR Card
+## 5. Discover (`发现`): Offline Nearby Mesh, Walkie-Talkie PTT, SOS Broadcast & QR Card
 
 Switch to **Discover (`发现`)** to chat with people around you **even on an airplane, on a mountain trail, or during a network outage** using Bluetooth and local Wi-Fi:
 
-![Discover Tab: One-Switch Offline Nearby Chat and My QR Card](screenshots/05-nearby-mesh-bitchat.png)
+![Discover Tab: One-Switch Offline Nearby Chat, Walkie-Talkie, SOS and My QR Card](screenshots/05-nearby-mesh-bitchat.png)
 
-1. **One-Switch Nearby Chat (`附近无网畅聊`)**: Flip the green switch on — your device automatically discovers nearby friends with zero technical setup.
+1. **One-Switch Nearby Chat (`附近无网畅聊`)**: Flip the green switch on — your device automatically discovers nearby friends over BLE GATT and LAN UDP/mDNS with zero technical setup.
 2. **Nearby Public Lounge (`附近大家聊`)**: Jump into the local offline group room with people around you.
-3. **My Face-to-Face QR Card & Scanner**:
-   - Tap **My Face-to-Face QR Code (`我的面对面二维码`)** to display your personal QR business card;
-   - Friends nearby can tap **Scan Nearby Friend (`扫一扫加身边好友`)** to add and verify you in person.
-4. **More Offline Options (Collapsed)**: Power modes, store-and-forward courier relay, and BitChat compatibility remain available inside `更多无网连接选项` when needed.
+3. **Walkie-Talkie Auto-Play (`对讲机自动外放`)**: Toggle hands-free speaker auto-play for incoming voice notes — ideal for hiking teams, event crews, or field inspections.
+4. **SOS Emergency Broadcast (`发送 SOS 紧急求救广播`)**: Broadcast a signed multi-hop emergency distress message with optional GPS coordinates and accuracy to everyone in offline radio range.
+5. **My Face-to-Face QR Card & Scanner**:
+   - Tap **My Face-to-Face QR Code (`我的面对面二维码`)** to display your ISO/IEC 18004 QR business card (linking your offline and online identities);
+   - Friends nearby can tap **Scan Nearby Friend (`扫一扫加身边好友`)** to verify and connect in person.
+6. **More Offline Options (Collapsed)**: Power modes, store-and-forward courier relay, and BitChat compatibility remain available inside `更多无网连接选项` when needed.
 
 ---
 
-## 6. Contacts (`通讯录`): Add Friends, Handle Lookup & Device-Change Alerts
+## 6. Contacts (`通讯录`): A–Z Directory, 60-Digit Safety Number & Device-Change Alerts
 
-Open **Contacts (`通讯录`)** to manage friends and start conversations in one tap:
+Open **Contacts (`通讯录`)** to manage friends, verify identities, and start conversations in one tap:
 
-![WeChat-Style Contacts List and Device-Change Safety Prompt](screenshots/06-contacts-trust-quarantine.png)
+![WeChat-Style Contacts List, 60-Digit Safety Number and Device-Change Safety Prompt](screenshots/06-contacts-trust-quarantine.png)
 
-- **A–Z Directory, Quick-Index Gutter & Personal Business Card**: Friends are grouped alphabetically (`A–Z #`) with a right-hand quick-jump index bar; on desktop, selecting any contact displays their WeChat-style **Personal Business Card** with one-click **Message (`发消息`)** and **Voice Call (`语音通话`)** actions.
-- **New Friends & Handle Lookup**: Add friends by short `wx_...` ID, face-to-face QR scan, or human-readable `name@domain.com` addresses.
-- **Cloud Contact Sync (`云端通讯录同步`)**: Back up or restore your contact list with one click.
+- **A–Z Directory, Quick-Index Gutter & Personal Business Card**: Friends are grouped alphabetically (`A–Z #`) with a right-hand quick-jump index bar; on desktop, selecting any contact displays their **Personal Business Card** with one-click **Message (`发消息`)** and **Voice Call (`语音通话`)** actions.
+- **60-Digit Voice Safety Number (`语音核验安全码`)**: Displayed in monospaced `JetBrains Mono` digits on each verified contact's card so you can compare codes aloud over a call or in person.
+- **Saved Messages, New Friends & Handle Lookup**: Jump to **Saved Messages (`文件传输助手`)**, add friends by short `wx_...` ID, face-to-face QR scan, or human-readable `name@domain.com` NIP-05 addresses, and sync/backup your contact list.
 - **Device-Change Safety Reminder**: If a previously verified friend switches to an unrecognized device key, RelayChat displays a clear yellow safety card at the top and pauses messages to them until you tap **Confirm It's Them (`确认是本人`)**.
 
 ---
 
-## 7. Me (`我`): Personal Card, Multi-Device QR Sync & Account Backup
+## 7. Me (`我`): Dark Mode, Language, Duress PIN, Tor Proxy, Devices & Backup
 
-Open **Me (`我`)** to view your profile card and manage security, devices, and backups:
+Open **Me (`我`)** to view your profile card and manage appearance, security, devices, and backups:
 
-![WeChat-Style Me Tab Profile Card and Clean Cell Groups](screenshots/07-settings-relays-devices-backup.png)
+![WeChat-Style Me Tab Profile Card, Theme/Language Switcher and Settings](screenshots/07-settings-relays-devices-backup.png)
 
-- **Profile Header & Status Pill**: Shows your avatar, nickname, friendly `wx_...` ID, and an interactive WeChat 8.0-style status pill (`🟢 在线`, `💻 工作中`, `☕ 休息一下`, `🏕 户外无网`).
-- **Account & Lock Security (`账号与锁屏安全`)**: Set a screen-lock PIN and enable screenshot/app-switcher privacy protection.
+- **Profile Header & Status Pill**: Shows your avatar, nickname, friendly `wx_...` ID, and an interactive status pill (`🟢 在线`, `💻 工作中`, `☕ 休息一下`, `🏕 户外无网`).
+- **Appearance & Language (`外观主题` / `语言`)**: Switch seamlessly between **Light (`浅色`)**, **Dark (`深色`)**, and **System (`系统`)** themes (also accessible from the moon/sun icon on the bottom-left desktop rail) and toggle **简体中文 / English** on the fly.
+- **Account & Lock Security (`账号与锁屏安全`)**: Set a screen-lock PIN, optional **Duress PIN (`应急密码`)** for emergency vault lock/wipe, **DM Policy (`陌生人私信策略`)**, anti-spam Proof-of-Work, and screenshot/app-switcher privacy protection.
 - **Logged-in Devices (`登录设备管理`)**: Generate a QR code to sign in on your tablet or desktop, or sign out old devices remotely.
-- **Chat & Account Backup (`聊天与账号备份`)**: Export a password-protected backup code before switching phones.
-- **Network & Server Settings (`网络与服务器设置（高级）`)**: Collapsed by default with automatic connection enabled.
+- **Chat & Account Backup (`聊天与账号备份`)**: Export a password-protected backup bundle before switching phones.
+- **Network & Server Settings (`网络与服务器`, Advanced)**: Configure custom relays, **1-scan Server Provisioning QR**, **Tor / SOCKS5 Proxy + Self-Test**, image compression quality, UnifiedPush wakeups, and one-tap **Connection Diagnostics**.
 
 ---
 
@@ -149,7 +157,18 @@ RelayChat runs natively across **Android, iOS, Linux, macOS, and Windows**, adap
 
 ---
 
-## 10. Frequently Asked Questions (FAQ)
+## 10. Dark Mode, Offline Location Cards & Trust-Gated Approval Cards
+
+RelayChat features a full **Native Dark Mode** calibrated for high legibility across chat bubbles, file cards, code spans, and structured field/operations cards:
+
+![Native Dark Mode with Pinned Message, Rich Markdown, Voice Note, Offline Location Card and Approval Action Card](screenshots/10-dark-mode-rich-features.png)
+
+- **Offline Location Cards (`离线位置卡片`)**: Share GPS latitude, longitude, elevation, and a readable rendezvous label without contacting any external map API — works identically over internet relays and zero-internet BLE Mesh.
+- **Trust-Gated Approval Action Cards (`审批动作卡片`)**: Teams and automated bots (such as `relaychat_bot`) can send structured Approve/Reject cards directly in encrypted chats. To prevent phishing, interactive action buttons are **automatically enabled only for verified/pinned contacts (or yourself)** and locked for unknown senders.
+
+---
+
+## 11. Frequently Asked Questions (FAQ)
 
 ### Q1: What if a message shows "Pending" or "Retry"?
 - Your phone is temporarily offline. Messages are safely queued on your device and sent automatically as soon as internet or nearby Bluetooth connectivity returns, or you can tap **Retry (`重试`)** on the bubble.

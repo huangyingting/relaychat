@@ -1,7 +1,7 @@
 # RelayChat 系统架构与详细设计说明书
 
 > **文档总览**：[全部文档目录](../README.md) · **语言切换**：[English](system-architecture.md) | **简体中文**  
-> **关联文档**：[终端用户图文使用手册](../user-guide/README.zh-CN.md) · [开发者入门指南](../developer/getting-started.md) · [安全模型与审计总结](../security/audit-summary.md)
+> **关联文档**：[客户端响应式架构与设计权衡 (EN)](client-reactive-and-design-considerations.md) · [终端用户图文使用手册](../user-guide/README.zh-CN.md) · [开发者入门指南](../developer/getting-started.md) · [自托管与部署指南](../operations/deployment.md) · [安全模型与审计总结](../security/audit-summary.md)
 
 ---
 
@@ -14,8 +14,8 @@
 1. **零知识主权身份（Self-Sovereign Identity）**：用户身份完全由客户端自持密钥定义（在线平面使用 **secp256k1**，离线近场平面使用 **Ed25519 / X25519**），彻底摆脱手机号、邮箱与中心化账号目录依赖。
 2. **有网全球中继 + 无网近场 Mesh 无缝协同**：有互联网时通过 **Nostr 中继网络**（`NIP-17/44/59` 私聊、`OpenMLS` 群聊、`NIP-28` 公共频道）全球互通；断网、飞行模式或灾害现场自动切换至 **`RelayMesh v1`（Noise XX）** 与 **`BitChat v1`**，通过蓝牙低功耗（BLE GATT）、Wi-Fi Direct / MultipeerConnectivity 与局域网 UDP 实现零网络多跳通信。
 3. **单一内存安全密码学内核（Rust Core）**：100% 的加解密算法、二进制帧编解码、OpenMLS 棘轮树演进、防重放校验与加密 SQLite 持久化均收敛在单一 **Rust** 原生引擎（`native/relaychat_nostr`）中，彻底消除多端重复实现带来的安全偏差。
-4. **零卡顿三隔离域客户端并发模型**：Flutter 主 UI Isolate 绝不执行磁盘 I/O、密码学哈希或同步 FFI 调用；独立常驻的 **Dart Worker Isolate**（`packages/relaychat_native`）专职承载 C-ABI 跨语言调用与事件轮询，配合原生宿主桥接插件（Kotlin / Swift / C++）驱动系统硬件密钥库、蓝牙射频与 16 kHz 低延迟音频流。
-5. **零明文不可信中继与可选辅助服务**：无论是外部 Nostr 中继、Blossom 媒体对象存储、LiveKit WebRTC SFU 转发节点，还是可选自建的 Go 辅助唤醒服务（`services/relaychatd`），在架构上均被视为**不可信基础设施**，永远无法接触消息明文或用户私钥。
+4. **无阻塞 5-Isolate / 4 通道并发与细粒度响应式 UI**：Flutter 主 UI Isolate 零同步磁盘 I/O、零 `build()` 重复 Base64 解码与零阻塞 FFI；`WorkerIsolateEngineGateway` 将跨语言调用拆分为 **Command / Media / Sync / Realtime 四条并行通道** + 独立 **EventPump 推送 Isolate**，`RelayChatController` 执行**内存增量 Patch 与乐观并发发送**，并按领域修订号精准驱动 `RelayChatStore` 的细粒度 `ValueNotifier` 切片（详见 [客户端响应式架构与设计权衡](client-reactive-and-design-considerations.md)）。
+5. **零明文不可信中继与纯 Rust 可选辅助服务**：无论是外部 Nostr 中继、Blossom 媒体对象存储、LiveKit WebRTC SFU 转发节点，还是可选自建的纯 **Rust** 辅助服务（`services/relaychatd`，`axum` + 内置 SQLite WAL），在架构上均被视为**不可信基础设施**，永远无法接触消息明文或用户私钥。
 
 ![RelayChat 全栈系统架构与密码学数据流图](system-architecture.svg)
 
@@ -26,44 +26,50 @@
 | 路径 | 技术栈 | 核心职责 |
 | :--- | :--- | :--- |
 | `native/relaychat_nostr/` | **Rust `1.100+` (`edition = "2024"`, `cdylib` + `staticlib`)** | 核心密码学与协议引擎：完整实现 Nostr（`NIP-00/02/05/17/28/42/44/46/49/59/65/98`）、Marmot（`openmls 0.9.2` RFC 9420, `kind 443/444/445`）、`RelayMesh v1`（`Noise XX` + CBOR + 512 GATT 分片 + 离线信使）、`BitChat v1`（`13B/14B` + `LZ4`）、Blossom `AES-256-GCM` 媒体加解密、实时通话 `AES-256-GCM` SFrame 媒体棘轮、加密 SQLite 存储与 C-ABI 接口。 |
-| `packages/relaychat_core/` | **Dart `3.14+`** | 纯领域模型、ISO 18004 二维码编码器（`QrCodeMatrix`）、统一错误码分类、`RelayChatEngineGateway` 抽象契约、带代数围栏的 `RelayChatController` 响应式状态机，以及内存仿真网关 `InMemoryMultiPlaneGateway`。 |
-| `packages/relaychat_native/` | **Dart `dart:ffi` + 三后台 `Isolate`** | 跨平台动态库加载器、C-ABI 指针安全绑定，以及后台常驻 `WorkerIsolateEngineGateway`（命令通道 `relaychat-ffi-worker` + 实时媒体查询通道 `relaychat-ffi-realtime` + 零轮询阻塞推送通道 `relaychat-event-pump`）。 |
-| `packages/relaychat_ui/` | **Flutter `3.50+` (微信风格 UI)** | 微信风格（`微联`）零门槛客户端组件库（`消息 · 通讯录 · 发现 · 我` 四栏导航、桌面端 `#2E2E2E` 侧边栏、移动端全屏沉浸式聊天、`#95EC69` 气泡、渐进式隐藏专业密码学细节、一键昵称注册、二维码名片、好友换机安全提醒、16kHz 语音波形播放、锁屏密码与生物识别解锁）。 |
+| `packages/relaychat_core/` | **Dart `3.14+`** | 纯领域模型、ISO 18004 二维码编码器（`QrCodeMatrix`）、统一错误码分类、`RelayChatEngineGateway` 抽象契约、增量 Patch + 乐观发送 `RelayChatController`（带 `ControllerChangeTopics` 修订号与代数围栏），以及内存仿真网关 `InMemoryMultiPlaneGateway`。 |
+| `packages/relaychat_native/` | **Dart `dart:ffi` + 五后台 `Isolate`** | 跨平台动态库加载器、C-ABI 指针安全绑定，以及后台常驻 `WorkerIsolateEngineGateway`（四条并行工作通道：`relaychat-ffi-command` / `media` / `sync` / `realtime` + 零轮询阻塞推送通道 `relaychat-event-pump`）。 |
+| `packages/relaychat_ui/` | **Flutter `3.50+` (微信风格 UI)** | 微信风格（`微联`）零门槛客户端组件库：细粒度 `ValueNotifier` 切片（`RelayChatShellSlice` / `timeline` / `calls` / `transfers` 等）、零同步 I/O `UiAssetCache`、`RepaintBoundary` 隔离、全平台内嵌 SIL OFL 1.1 字体栈（`Inter` + `NotoSansSC` + `JetBrainsMono`）、原生深色模式与中英双语切换、语音波形播放、锁屏/应急密码与原生宿主桥接。 |
 | `apps/relaychat/` | **Flutter + Kotlin + Swift + C++** | 多平台可发布宿主工程（`io.relaychat.app`）：覆盖 Android（`RelayMeshBlePlugin.kt`、`RelayChatHostPlugin.kt`、`RelayChatConnectionService.kt`）、iOS（`RelayMeshBlePlugin.swift`、`RelayChatHostPlugin.swift`）、Linux、macOS 与 Windows 桌面端。 |
-| `services/relaychatd/` | **Go `1.27+` (SQLite WAL + PostgreSQL `pgx/v5`)** | 可选自托管零明文辅助守护进程：`NIP-98` 签名鉴权、`Ed25519` JWS 访问令牌与一次性刷新令牌轮换、盲推送唤醒（`POST /v1/push/wake` APNs/FCM）、Blossom 密文存储网关、LiveKit `HS256` JoinGrant + `Ed25519` 通话准入控制与脱敏诊断收集。 |
+| `services/relaychatd/` | **Rust (`axum` + 内置 `rusqlite` WAL)** | 可选自托管单二进制零明文守护进程：`NIP-98` 签名鉴权、严格 `Ed25519` JWS 与原子事务刷新令牌轮换、AES-256-GCM 静态加密盲推送唤醒（FCM v1 / APNs / UnifiedPush）、Blossom 密文存储网关（`BUD-01/02/06/11`）、LiveKit `HS256` JoinGrant + Twirp 强踢/销毁房间、团队 NIP-05、`/invite` 邀请页与一键扫码配置。 |
 | `api/` | **OpenAPI 3.1 & JSON Schema** | 机器校验契约：`api/native-bridge.json`、`api/native-types.schema.json`、`api/nostr-surface.json`、`api/relaychat-services.openapi.yaml`、`api/relaychat-calls.openapi.yaml`。 |
 | `schema/` | **SQL DDL** | 标准数据库结构定义：`schema/client.sql`（客户端本地加密库）、`schema/services.sql`（辅助服务库）、`schema/calls.sql`（通话房间与能力凭证库）。 |
 | `tools/` | **Python 3** | 架构契约与文档链接自动化校验器（`tools/validate_design.py`）及洁净室 APK 逆向分析工具。 |
 
 ---
 
-## 3. 客户端三隔离域并发模型与 C-ABI 边界设计
+## 3. 客户端 5-Isolate 非阻塞并发模型与 C-ABI 边界设计
 
-### 3.1 三隔离域职责划分
+### 3.1 四工作通道 + 推送 Isolate 职责划分
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 1. Flutter 主 UI Isolate（60/120fps 渲染线程）                               │
-│    Widgets -> RelayChatStore -> RelayChatController                          │
-│    • 零阻塞磁盘读写、零同步密码学计算                                        │
+│    细粒度 ValueListenableBuilder -> RelayChatStore（状态切片 + UiAssetCache）│
+│    -> RelayChatController（增量事件引擎 + 乐观发送）                         │
+│    • 零同步磁盘 I/O、零 build() 重复 Base64 解码、零阻塞 FFI                 │
+│    • MaterialApp 与外框彻底隔离聊天消息、50Hz 通话帧与上传进度刷新           │
 │    • 基于 (account_id, session_generation) 自动丢弃锁库/切号后的陈旧异步事件 │
 └───────────────────────────────┬──────────────────────────────┬───────────────┘
                  SendPort/ReceivePort                 MethodChannel/EventChannel
                                 ▼                              ▼
 ┌───────────────────────────────────────────┐  ┌───────────────────────────────┐
-│ 2. 专用三后台 Isolate FFI 桥接层          │  │ 3. 原生操作系统宿主桥接层     │
+│ 2. 专用 5-Isolate / 4 通道 FFI 桥接层     │  │ 3. 原生操作系统宿主桥接层     │
 │    (WorkerIsolateEngineGateway)           │  │    Android Kotlin / iOS Swift │
-│    • relaychat-ffi-worker (命令通道)      │  │    / Linux C++ GTK            │
-│    • relaychat-ffi-realtime (查询与媒体)  │  │    • 硬件密钥库与生物识别解锁 │
-│    • relaychat-event-pump (零轮询推送)    │  │    • BLE GATT 广播扫描与外设  │
-└─────────────────────┬─────────────────────┘  │    • 16kHz 单声道 PCM 录放音  │
-                      │ C-ABI (UTF-8 指针)     │    • LiveKit WebRTC 与防截屏  │
-                      ▼                        └───────────────────────────────┘
+│    • relaychat-ffi-command (聊天/通话)    │  │    / Linux C++ GTK            │
+│    • relaychat-ffi-media (Blossom/备份)   │  │    • 硬件密钥库与生物识别解锁 │
+│    • relaychat-ffi-sync (NIP-46/发件箱)   │  │    • BLE GATT 广播扫描与外设  │
+│    • relaychat-ffi-realtime (读/SFrame)   │  │    • 16kHz 单声道 PCM 录放音  │
+│    • relaychat-event-pump (零轮询推送)    │  │    • LiveKit WebRTC 与防截屏  │
+└─────────────────────┬─────────────────────┘  └───────────────────────────────┘
+                      │ C-ABI (UTF-8 指针)
+                      ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 4. Rust 主权密码学内核 (librelaychat_nostr.so / .dylib / .a / .dll)          │
 │    Tokio 异步运行时 + OpenMLS + secp256k1 + Snow Noise XX + rusqlite WAL     │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+关于四通道路由矩阵、增量事件零全量重拉机制、乐观发送对账与失败重试、`ValueNotifier` 切片隔离、`UiAssetCache` 缓存策略以及内嵌 `Inter + NotoSansSC + JetBrainsMono` 字体选型权衡，请查阅专项设计文档：[**客户端响应式架构与设计权衡**](client-reactive-and-design-considerations.md)。
 
 ### 3.2 极简内存安全 C-ABI 接口（`api/native-bridge.json`）
 
@@ -149,14 +155,16 @@ RelayMesh v1 固定二进制帧头 (100 Bytes) + 确定性 CBOR 载荷
 
 ---
 
-## 6. 零明文 Go 辅助后端服务架构（`services/relaychatd`）
+## 6. 零明文纯 Rust 辅助后端服务架构（`services/relaychatd`）
 
-RelayChat 默认无需任何自建后端即可通过公共中继与蓝牙 Mesh 完整运行；针对需要移动端后台推送唤醒（APNs / FCM / UnifiedPush）、多设备密文设置同步或自托管 LiveKit 通话令牌分发的场景，仓库提供轻量级 Go 微服务 **`relaychatd`**（契约定义见 `api/relaychat-services.openapi.yaml`、`api/relaychat-calls.openapi.yaml`、`schema/services.sql` 与 `schema/calls.sql`）：
+RelayChat 默认无需任何自建后端即可通过公共中继与蓝牙 Mesh 完整运行；针对需要移动端后台推送唤醒（APNs / FCM / UnifiedPush）、Blossom 密文存储、多设备密文设置同步、团队 NIP-05、`/invite` 邀请页或自托管 LiveKit 通话令牌分发的场景，仓库提供单二进制纯 **Rust** 守护进程 **`relaychatd`**（`axum` + 内置 `rusqlite` WAL，运行内存仅 ~12 MiB；契约定义见 `api/relaychat-services.openapi.yaml`、`api/relaychat-calls.openapi.yaml`、`schema/services.sql` 与 `schema/calls.sql`）：
 
-1. **`NIP-98` 零口令签名鉴权**：客户端对精确 HTTP 方法、完整 URL、时间戳窗口（`±60s`）与请求体 `SHA-256` 进行 Schnorr 签名，服务端内置重放缓存拦截重放请求；
-2. **盲推送唤醒网关（`/v1/push/*`）**：仅发送不含任何发送者或消息内容的轻量唤醒信标，唤醒手机后台 Worker Isolate 自行前往 Nostr 中继拉取并解密礼物封装事件；
-3. **乐观锁密文同步与设备吊销表（`/v1/sync/preferences`, `/v1/devices`）**：基于 `revision` 版本号实现并发安全的客户端密文块同步与多设备吊销状态广播；
-4. **通话房间能力令牌经纪人（`/v1/calls/*`）**：签发绑定会话与参与者范围的短期能力令牌（常量时间比对 `subtle.ConstantTimeCompare`），全程不接触媒体解密密钥。
+1. **`NIP-98` 零口令签名鉴权与严格 `Ed25519` 会话**：客户端对精确 HTTP 方法、规范公网 URL、时间戳窗口（`±60s`）与请求体 `SHA-256` 进行 Schnorr 签名；服务端执行 `verify_strict` Ed25519 校验与 SQLite 单事务原子刷新令牌轮换（检测重放即整族吊销）；
+2. **Blossom 密文对象存储（`BUD-01 / BUD-02 / BUD-06 / BUD-11`）**：基于 `SHA-256` 内容寻址流式存储加密附件与语音，支持 HTTP `Range`、`X-Content-Length` 强校验与 `0600` 异步临时文件落盘；
+3. **AES-256-GCM 静态加密盲推送唤醒（`/v1/push/*`）**：推送令牌与幂等缓存在 SQLite 中以 AES-256-GCM 静态加密存储；唤醒仅发送 `call` / `sync` 无明文信标（支持 FCM HTTP v1、APNs 与防 SSRF 的 UnifiedPush）；
+4. **密文偏好同步、团队目录与一键扫码配置（`/v1/sync/preferences`, `/v1/devices`, `/v1/provision`, `/invite`, `/.well-known/nostr.json`）**：基于 `revision` 乐观锁同步客户端密文设置、吊销设备，并提供终端/API 一键 `relaychat://provision?...` 扫码配置；
+5. **通话房间能力令牌经纪人（`/v1/calls/*`）**：签发 LiveKit `HS256` JoinGrant（启动强校验 `livekit_secret.len() >= 16`）并支持 `If-Match` 乐观锁与 LiveKit Twirp `RoomService` 主动踢人/销毁房间，全程不接触端到端媒体密钥；
+6. **单机一键部署与 WebStack CI/CD**：配套 `deploy/docker-compose.yml`（`relaychatd` + `nostr-rs-relay` + `livekit` + `caddy`）及 `.github/workflows/deploy-vm.yml` 自动构建与滚动部署（详见 [自托管与部署指南](../operations/deployment.md)）。
 
 ---
 
@@ -175,9 +183,9 @@ RelayChat 默认无需任何自建后端即可通过公共中继与蓝牙 Mesh �
 
 ## 8. 全栈质量验证与自动化回归体系
 
-截至 `v9` 版本，RelayChat 已累计完成 **250+ 轮全栈代码审计、安全加固与边界修复**，并通过四层自动化测试套件持续守护：
+RelayChat 由全套自动化 CI/CD 工作流（`.github/workflows/relaychat.yml`、`.github/workflows/deploy-vm.yml`、`.github/workflows/relaychat-release.yml`）持续守护：
 
-- **设计契约与文档静态校验**：`python3 tools/validate_design.py` 与 `python3 -m unittest discover -s tools/tests`（自动校验 OpenAPI、JSON Schema、SQL DDL、FFI 方法映射、Markdown 链接存在性及 SVG 安全 XML 语法）；
-- **Rust 核心密码学与协议测试**：`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（12 套集成测试共 45 个端到端安全用例，覆盖 NIP-17/44/59、OpenMLS 棘轮、Noise XX 握手、BitChat LZ4、Blossom AEAD、通话 `rekey` 授权与恶意输入防御）；
-- **Go 辅助服务并发竞态测试**：`go vet ./...` 与 `go test -race ./...`（全量开启 `-race` 数据竞争检测）；
-- **Dart / Flutter 跨平台测试与原生构建**：`flutter analyze`、`flutter test`（覆盖 `relaychat_core`、`relaychat_native` Worker Isolate、`relaychat_ui` U01–U15 全流程组件测试）以及 Linux C++ GTK Release 原生可执行包构建验证。
+- **设计契约与文档静态校验**：`python3 tools/validate_design.py` 与 `python3 -m unittest discover -s tools/tests`（校验 OpenAPI 3.1、JSON Schema、SQL DDL、Rust 路由一致性、Markdown 链接与截图完整性及 SVG 安全 XML）；
+- **Rust 核心密码学与协议测试（`native/relaychat_nostr`）**：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked`（15 套集成与回归测试，覆盖 NIP-17/44/59、OpenMLS 乱序缓冲、Noise XX、BitChat LZ4、Blossom AEAD、通话 `rekey` 授权、NIP-42 重订、代理 SSRF 与 `relaychat_bot`）；
+- **纯 Rust 辅助守护进程测试（`services/relaychatd`）**：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked`（覆盖 SQLite 原子事务幂等、严格 Ed25519 验签、NIP-98 防重放、Blossom 流式校验、禁用账号 fail-closed 拦截与 LiveKit 准入控制）；
+- **Dart / Flutter 跨平台测试与原生构建**：`dart format`、`dart/flutter analyze` 与全量单测/组件测试（`relaychat_core` 12 项含增量事件零重拉与乐观并发重发、`relaychat_native` 3 项含真实 4 通道并发 FFI、`relaychat_ui` 23 项含细粒度切片隔离/`UiAssetCache`/内嵌字体栈/U01–U15 旅程、`apps/relaychat` 2 项及 Linux x64 Release 构建）。

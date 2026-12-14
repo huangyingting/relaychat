@@ -1,7 +1,7 @@
 # RelayChat System Architecture & Detailed Design Specification
 
 > **Documentation Hub**: [All Docs](../README.md) · **Languages**: **English** | [简体中文](system-architecture.zh-CN.md)  
-> **Related Docs**: [End-User Guide](../user-guide/README.md) · [Developer Guide](../developer/getting-started.md) · [Security Audit Summary](../security/audit-summary.md)
+> **Related Docs**: [Client Reactive Architecture & Design Considerations](client-reactive-and-design-considerations.md) · [End-User Guide](../user-guide/README.md) · [Developer Guide](../developer/getting-started.md) · [Deployment Guide](../operations/deployment.md) · [Security Audit Summary](../security/audit-summary.md)
 
 ---
 
@@ -14,8 +14,8 @@
 1. **Zero-Knowledge Sovereignty**: Identity is anchored exclusively in client-held cryptographic keys (**secp256k1** for Nostr/OpenMLS credentials and **Ed25519 / X25519** for offline `RelayMesh`). No phone number, central directory, or trusted key server exists.
 2. **Online + Offline Continuity**: Users communicate globally over **Nostr Relays** (`NIP-17/44/59`, `OpenMLS RFC 9420`, `NIP-28`) when connected to the internet and seamlessly fall back to **zero-internet local radios** (`BLE GATT`, `Wi-Fi Direct`, `MultipeerConnectivity`, `LAN UDP`) via **`RelayMesh v1`** and **`BitChat v1`**.
 3. **Single Memory-Safe Cryptographic Core**: 100% of cryptography, wire framing, key wrapping, replay protection, OpenMLS state transitions, and SQLite persistence live inside a single **Rust** engine (`native/relaychat_nostr`), eliminating cross-platform protocol drift.
-4. **Zero-Jank 3-Boundary Client Concurrency**: Flutter's Main UI Isolate never executes blocking I/O, KDFs, or FFI calls; a persistent **Dart Worker Isolate** (`packages/relaychat_native`) owns all C-ABI invocations into Rust, while lightweight **Platform Host Bridges** (Kotlin / Swift / C++) handle OS hardware keystores, BLE radios, and 16 kHz PCM audio streams.
-5. **Untrusted Relays & Optional Auxiliary Services**: Nostr relays, Blossom media stores, LiveKit SFUs, and the optional Go **`relaychatd`** wake/sync microservice (`services/relaychatd`) never possess message plaintext or private keys.
+4. **Non-Blocking 5-Isolate / 4-Lane Client Concurrency & Fine-Grained Reactive UI**: Flutter's Main UI Isolate never performs synchronous disk I/O, base64 thumbnail decoding, KDFs, or blocking FFI calls. `WorkerIsolateEngineGateway` isolates work across **four concurrent FFI worker lanes** (`Command`, `Media`, `Sync`, `Realtime`) plus a blocking **Event-Pump Isolate**, while `RelayChatController` applies **in-memory delta patches** and **optimistic messaging** feeding fine-grained `ValueNotifier` slices on `RelayChatStore` (see [Client Reactive Architecture & Design Considerations](client-reactive-and-design-considerations.md)).
+5. **Untrusted Relays & Optional Pure-Rust Auxiliary Daemon**: Nostr relays, Blossom media stores, LiveKit SFUs, and the optional pure-Rust **`relaychatd`** daemon (`services/relaychatd`, `axum` + bundled SQLite WAL) never possess message plaintext or private keys.
 
 ![RelayChat Full-Stack Sovereign Architecture](system-architecture.svg)
 
@@ -26,11 +26,11 @@
 | Path | Language / Tech | Responsibility |
 | :--- | :--- | :--- |
 | `native/relaychat_nostr/` | **Rust `1.100+` (`edition = "2024"`, `cdylib` + `staticlib`)** | Sovereign cryptographic engine: Nostr (`NIP-00/02/05/17/28/42/44/46/49/59/65/98`), Marmot (`openmls 0.9.2` RFC 9420, `kind 443/444/445`), `RelayMesh v1` (`Noise XX` + CBOR + up to 512 GATT chunks + Courier), `BitChat v1` (`13B/14B` + `LZ4`), Blossom `AES-256-GCM` (`BUD-01/02/06/11`), Call `AES-256-GCM` SFrame media ratchets, encrypted SQLite vault, C-ABI FFI. |
-| `packages/relaychat_core/` | **Dart `3.14+`** | Pure domain models, ISO 18004 QR encoder (`QrCodeMatrix`), error taxonomy, `RelayChatEngineGateway` interface, deterministic `RelayChatController` state machine, and `InMemoryMultiPlaneGateway` test double. |
-| `packages/relaychat_native/` | **Dart `dart:ffi` + 3 `Isolate`s** | Dynamic library loader, C-ABI bindings (`relaychat_engine_*`), and `WorkerIsolateEngineGateway` spawning `relaychat-ffi-worker` (commands), `relaychat-ffi-realtime` (queries/media), and `relaychat-event-pump` (zero-timer event streaming) with `session_generation` fencing. |
-| `packages/relaychat_ui/` | **Flutter `3.50+` (WeChat-Style UI)** | WeChat (`微联`) consumer UX (`消息 · 通讯录 · 发现 · 我` 4-tab layout, `#2E2E2E` desktop sidebar, `#EDEDED` canvas & `#95EC69` speech bubbles, mobile full-screen chat immersion, zero-jargon progressive disclosure, 1-step onboarding, QR business card, waveform player, PIN/biometric lock, host plugin coordinator). |
+| `packages/relaychat_core/` | **Dart `3.14+`** | Pure domain models, ISO 18004 QR encoder (`QrCodeMatrix`), error taxonomy, `RelayChatEngineGateway` interface, delta-patching + optimistic `RelayChatController` with `ControllerChangeTopics` revision counters, and `InMemoryMultiPlaneGateway` test double. |
+| `packages/relaychat_native/` | **Dart `dart:ffi` + 5 `Isolate`s** | Dynamic library loader, C-ABI bindings (`relaychat_engine_*`), and `WorkerIsolateEngineGateway` spawning 4 parallel FFI worker lanes (`relaychat-ffi-command`, `relaychat-ffi-media`, `relaychat-ffi-sync`, `relaychat-ffi-realtime`) plus zero-polling `relaychat-event-pump` with `session_generation` fencing. |
+| `packages/relaychat_ui/` | **Flutter `3.50+` (WeChat-Style UI)** | WeChat (`微联`) consumer UX with fine-grained `ValueNotifier` slices (`RelayChatShellSlice`, `timeline`, `calls`, `transfers`, etc.), zero-sync-I/O `UiAssetCache`, `RepaintBoundary` isolation, bundled SIL OFL 1.1 Latin-first typography (`Inter` + `NotoSansSC` + `JetBrainsMono`), native Dark Mode & bilingual ZH/EN, and host plugin coordinator. |
 | `apps/relaychat/` | **Flutter + Kotlin + Swift + C++** | Deployable multi-platform host application (`io.relaychat.app`) covering Android (`RelayMeshBlePlugin.kt`, `RelayChatHostPlugin.kt`, `RelayChatConnectionService.kt`), iOS (`RelayMeshBlePlugin.swift`, `RelayChatHostPlugin.swift`), Linux, macOS, and Windows desktop targets. |
-| `services/relaychatd/` | **Go `1.27+` (SQLite WAL + PostgreSQL `pgx/v5`)** | Optional self-hostable zero-plaintext auxiliary daemon: `NIP-98` HTTP auth, `Ed25519` JWS Bearer + rotating refresh tokens, blind push wakeups (`POST /v1/push/wake` via FCM v1 / APNs), Blossom Ciphertext Store, LiveKit `HS256` JoinGrant + `Ed25519` `InvitationCapability` Call Admission, redacted diagnostics. |
+| `services/relaychatd/` | **Rust (`axum` + bundled `rusqlite` WAL)** | Optional self-hostable single-binary zero-plaintext daemon: `NIP-98` HTTP auth, `Ed25519` JWS Bearer + atomic rotating refresh tokens, blind push wakeups (`POST /v1/push/wake` via FCM v1 / APNs / UnifiedPush), Blossom Ciphertext Store (`BUD-01/02/06/11`), LiveKit `HS256` JoinGrant + Twirp `RoomService` kick/delete enforcement, Team NIP-05, `/invite` landing page, and 1-scan provisioning QR. |
 | `api/` | **OpenAPI 3.1 & JSON Schema** | Machine-validated contracts: `api/native-bridge.json`, `api/native-types.schema.json`, `api/nostr-surface.json`, `api/relaychat-services.openapi.yaml`, `api/relaychat-calls.openapi.yaml`. |
 | `schema/` | **SQL DDL** | Canonical relational schemas: `schema/client.sql` (local encrypted vault), `schema/services.sql` (`relaychatd`), `schema/calls.sql` (call signaling & room broker). |
 | `tools/` | **Python 3** | Contract & architecture validator (`tools/validate_design.py`) and clean-room APK protocol surface inspector. |
@@ -39,31 +39,37 @@
 
 ## 3. Client Concurrency & C-ABI FFI Architecture
 
-### 3.1 Three-Execution-Domain Client Model
+### 3.1 Five-Isolate Non-Blocking Client Concurrency Model
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 1. Flutter Main UI Isolate (60/120 Hz Render Loop)                           │
-│    Widgets -> RelayChatStore -> RelayChatController                          │
-│    • Zero synchronous I/O or FFI calls                                       │
+│    Scoped ValueListenableBuilders -> RelayChatStore (Slices + UiAssetCache)  │
+│    -> RelayChatController (Delta-Patch Engine + Optimistic UI)               │
+│    • Zero synchronous disk I/O, base64Decode, or blocking FFI calls          │
+│    • MaterialApp & Shell isolated from message, call-frame & upload ticks    │
 │    • Drops stale async responses/events via (account_id, session_generation) │
 └───────────────────────────────┬──────────────────────────────┬───────────────┘
                  SendPort/ReceivePort                 MethodChannel/EventChannel
                                 ▼                              ▼
 ┌───────────────────────────────────────────┐  ┌───────────────────────────────┐
-│ 2. Dedicated 3-Isolate FFI Bridge         │  │ 3. Native OS Host Bridges     │
+│ 2. Dedicated 5-Isolate / 4-Lane FFI Bridge│  │ 3. Native OS Host Bridges     │
 │    (WorkerIsolateEngineGateway)           │  │    Android Kotlin / iOS Swift │
-│    • relaychat-ffi-worker (commands)      │  │    / Linux C++ GTK            │
-│    • relaychat-ffi-realtime (queries/media│  │    • Hardware Keystore/Biom.  │
-│    • relaychat-event-pump (blocking push) │  │    • BLE GATT Central+Server  │
-└─────────────────────┬─────────────────────┘  │    • 16kHz Mono PCM Audio     │
-                      │ C-ABI (UTF-8 Ptr)      │    • LiveKit WebRTC & Privacy │
-                      ▼                        └───────────────────────────────┘
+│    • relaychat-ffi-command (chat/calls)   │  │    / Linux C++ GTK            │
+│    • relaychat-ffi-media (Blossom/backup) │  │    • Hardware Keystore/Biom.  │
+│    • relaychat-ffi-sync (NIP-46/outbox)   │  │    • BLE GATT Central+Server  │
+│    • relaychat-ffi-realtime (reads/SFrame)│  │    • 16kHz Mono PCM Audio     │
+│    • relaychat-event-pump (blocking push) │  │    • LiveKit WebRTC & Privacy │
+└─────────────────────┬─────────────────────┘  └───────────────────────────────┘
+                      │ C-ABI (UTF-8 Ptr)
+                      ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 4. Rust Native Engine (librelaychat_nostr.so / .dylib / .a / .dll)           │
 │    Tokio Async Runtime + OpenMLS + secp256k1 + Snow Noise XX + rusqlite WAL  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+For full details on lane routing, zero-refetch delta patching, optimistic reconciliation, `ValueNotifier` slice isolation, `UiAssetCache`, and bundled SIL OFL typography, see [**Client Reactive Architecture & Design Considerations**](client-reactive-and-design-considerations.md).
 
 ### 3.2 Narrow C-ABI Surface (`native/relaychat_nostr/src/ffi.rs`)
 
@@ -160,21 +166,24 @@ All client state resides in a single WAL-mode SQLite database (`relaychat.db`) w
 
 ---
 
-## 6. Zero-Plaintext Go Auxiliary Backend (`services/relaychatd`)
+## 6. Zero-Plaintext Pure-Rust Auxiliary Backend (`services/relaychatd`)
 
-While RelayChat operates completely serverless over public Nostr relays and BLE mesh, organizations and mobile users who desire background push wakeups (`APNs` / `FCM` / `UnifiedPush`), multi-device encrypted preference sync, or managed LiveKit SFU room tokens can self-host **`relaychatd`**.
+While RelayChat operates completely serverless over public Nostr relays and BLE mesh, organizations and self-hosters who desire background push wakeups (`APNs` / `FCM` / `UnifiedPush`), Blossom ciphertext storage, multi-device encrypted preference sync, Team NIP-05, HTTPS `/invite` pages, or LiveKit SFU room tokens can self-host **`relaychatd`** — a single-binary pure-Rust daemon (`axum` + bundled `rusqlite` WAL, ~12 MiB runtime RSS).
 
 Defined by `api/relaychat-services.openapi.yaml`, `api/relaychat-calls.openapi.yaml`, `schema/services.sql`, and `schema/calls.sql`:
 
-1. **Authentication (`NIP-98` + Scoped Bearer Sessions)**:
-   - Clients prove ownership of their Nostr pubkey via `NIP-98` (`kind 27235`) Schnorr-signed HTTP requests bound to exact HTTP method, URL, timestamp window (`±60s`), payload SHA-256, and server-side replay cache.
-2. **Blind Push Wakeup (`/v1/push/*`)**:
-   - Stores push tokens encrypted/scoped per `(account_pubkey, device_id)`. Wake triggers deliver a **zero-plaintext wakeup ping** instructing the mobile OS to wake the client Worker Isolate, which then fetches and decrypts gift-wrapped events directly from Nostr relays.
-3. **Encrypted Preference & Device Registry (`/v1/sync/preferences`, `/v1/devices`)**:
-   - Synchronizes client-encrypted preference blobs with optimistic concurrency (`revision` CAS) and tracks active/revoked OpenMLS leaf device public keys.
-4. **Call Room Capability Broker (`/v1/calls/*`)**:
-   - Mints short-lived, participant-scoped room join capabilities for untrusted LiveKit/WebRTC SFU routing while all media keys remain strictly end-to-end inside Rust.
-5. **Hardening**: Constant-time bearer/capability comparison (`crypto/subtle`), sliding-window per-IP & per-pubkey rate limiters, strict JSON body size caps (`http.MaxBytesReader`), and zero secret logging.
+1. **Authentication (`NIP-98` + Strict `Ed25519` JWS Sessions)**:
+   - Clients prove ownership of their Nostr pubkey via `NIP-98` (`kind 27235`) Schnorr-signed HTTP requests bound to exact HTTP method, canonical public URL, timestamp window (`±60s`), payload SHA-256, and SQLite replay cache; Bearer tokens use strict Ed25519 verification (`verify_strict`), and refresh token rotation executes atomically in a single SQLite transaction with family-wide replay revocation.
+2. **Blossom Ciphertext Store (`BUD-01 / BUD-02 / BUD-06 / BUD-11`)**:
+   - Content-addressed (`SHA-256`) streaming ciphertext storage (`PUT /upload`, `GET/HEAD /{sha256}`, `DELETE /{sha256}`, `GET /list/{pubkey}`) with HTTP `Range` support, `X-Content-Length` enforcement, and async `0600` temp-file writes.
+3. **Blind Push Wakeup (`/v1/push/*`)**:
+   - Push tokens and idempotency caches are encrypted at rest with AES-256-GCM (`RELAYCHATD_MASTER_KEY_HEX` or auto-persisted `0600 .master_key`). Wake triggers deliver a **zero-plaintext wakeup ping** (`call` or `sync` only) over FCM HTTP v1, APNs, or SSRF-hardened UnifiedPush.
+4. **Encrypted Preference, Device Registry & Team Provisioning (`/v1/sync/preferences`, `/v1/devices`, `/v1/provision`, `/invite`, `/.well-known/nostr.json`)**:
+   - Synchronizes client-encrypted preference blobs with optimistic concurrency (`revision` CAS), manages device revocation, serves Team NIP-05 directories, XSS-safe `/invite` pages, and 1-scan `relaychat://provision?...` QR onboarding.
+5. **Call Room Capability Broker (`/v1/calls/*`)**:
+   - Mints short-lived LiveKit `HS256` JoinGrant JWTs (`livekit_secret.len() >= 16` enforced at startup) with `If-Match` optimistic locking and LiveKit Twirp `RoomService` (`RemoveParticipant` / `DeleteRoom`) active enforcement while all media keys remain strictly end-to-end inside Rust.
+6. **Turnkey & WebStack Production Deployment**:
+   - Ships with `deploy/docker-compose.yml` (`relaychatd` + `nostr-rs-relay` + `livekit` + `caddy`) and automated WebStack VM CI/CD in `.github/workflows/deploy-vm.yml` (see [Deployment Guide](../operations/deployment.md)).
 
 ---
 
@@ -194,9 +203,9 @@ Defined by `api/relaychat-services.openapi.yaml`, `api/relaychat-calls.openapi.y
 
 ## 8. End-to-End Verification & Quality Matrix
 
-RelayChat has undergone **9 major full-stack engineering and security audit waves (250+ targeted passes)** verified continuously by automated suites:
+RelayChat is continuously verified across all layers by automated CI suites (`.github/workflows/relaychat.yml`, `.github/workflows/deploy-vm.yml`, `.github/workflows/relaychat-release.yml`):
 
-- **Design & Contract Validation**: `python3 tools/validate_design.py` & `python3 -m unittest discover -s tools/tests` — validates OpenAPI 3.1 specs, JSON Schemas, SQLite/PostgreSQL DDL, FFI method parity, Markdown link integrity, and safe XML/SVG diagrams.
-- **Rust Sovereign Engine (`native/relaychat_nostr`)**: `cargo clippy --all-targets -- -D warnings` & `cargo test` — 45 integration and property tests across 12 suites covering NIP-17/44/59, OpenMLS epochs, Noise XX handshakes, BitChat LZ4 framing, Blossom AEAD, Call rekey authorization, PIN lockouts, and adversarial inputs.
-- **Go Auxiliary Services (`services/relaychatd`)**: `go vet ./...` & `go test -race ./...` — race-detector-enabled concurrency, NIP-98 replay defense, rate-limiting, and capability isolation tests.
-- **Dart & Flutter Full-Stack (`relaychat_core`, `relaychat_native`, `relaychat_ui`, `apps/relaychat`)**: `flutter analyze` & `flutter test` — unit, Worker Isolate FFI resilience, U01–U15 end-to-end multi-plane widget journeys, and responsive layout builds (`flutter build linux --release`).
+- **Design & Contract Validation**: `python3 tools/validate_design.py` & `python3 -m unittest discover -s tools/tests` — validates OpenAPI 3.1 specs, JSON Schemas, SQLite/PostgreSQL DDL, Rust route parity, Markdown link & screenshot integrity, and safe XML/SVG diagrams.
+- **Rust Sovereign Engine (`native/relaychat_nostr`)**: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, & `cargo test --locked` — 15 integration and regression suites covering NIP-17/44/59, OpenMLS buffered epochs, Noise XX handshakes, BitChat LZ4 framing, Blossom AEAD, Call rekey authorization, NIP-42 re-subscribe, proxy SSRF hardening, `relaychat_bot`, and PIN lockouts.
+- **Pure-Rust Auxiliary Daemon (`services/relaychatd`)**: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, & `cargo test --locked` — atomic SQLite transaction idempotency, strict Ed25519 JWS, NIP-98 replay defense, Blossom streaming SHA-256, disabled-user fail-closed enforcement, and LiveKit admission.
+- **Dart & Flutter Full-Stack (`relaychat_core`, `relaychat_native`, `relaychat_ui`, `apps/relaychat`)**: `dart format`, `dart/flutter analyze`, & tests — 12 core tests (delta-patch zero-refetch, optimistic concurrent sends & retry, ISO 18004 QR), 3 native FFI tests (including real 4-lane concurrent Media+Sync+Command+Realtime execution), 23 UI widget tests (slice rebuild isolation, `UiAssetCache`, bundled typography, U01–U15 journeys), 2 host-app tests, and standalone Linux x64 release builds (`flutter build linux --release`).

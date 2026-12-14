@@ -1393,7 +1393,26 @@ abstract final class WeChatFormatters {
         return '${isEnglish ? "[File]" : "[文件]"} ${first.fileName}';
       }
       final body = last.displayText.trim();
-      if (body.isNotEmpty) return body;
+      if (body.isNotEmpty) {
+        final sos = SosBroadcastCard.tryParse(body);
+        if (sos != null) {
+          return isEnglish
+              ? '[SOS] ${sos.note.isNotEmpty ? sos.note : "Emergency Broadcast"}'
+              : '[SOS 求救] ${sos.note.isNotEmpty ? sos.note : "紧急求救广播"}';
+        }
+        final loc = OfflineLocationCard.tryParse(body);
+        if (loc != null) {
+          final label = loc.label.isNotEmpty ? loc.label : loc.formattedCoords;
+          return isEnglish ? '[Location] $label' : '[位置] $label';
+        }
+        final actionCard = ApprovalActionCard.tryParse(body);
+        if (actionCard != null) {
+          return isEnglish
+              ? '[Approval] ${actionCard.title}'
+              : '[审批] ${actionCard.title}';
+        }
+        return body;
+      }
     }
     return switch (conv.kind) {
       'group' => isEnglish ? 'Encrypted group ready' : '群聊已创建，点击开始聊天',

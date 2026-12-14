@@ -1483,6 +1483,11 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                     OutlinedButton(
                       key: Key('action-card-reject-${card.requestId}'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: pal.textPrimary,
+                        backgroundColor: pal.surface,
+                        side: BorderSide(color: pal.cardBorder),
+                      ),
                       onPressed: ctrl.busy
                           ? null
                           : () => unawaited(
@@ -5965,6 +5970,7 @@ class _ChatsViewState extends State<ChatsView> {
     bool outgoing, {
     required bool hasLocalFile,
   }) {
+    final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     final cache = widget.store.assetCache;
     final thumbImage =
@@ -6076,20 +6082,17 @@ class _ChatsViewState extends State<ChatsView> {
                       att.fileName,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w500,
-                        color: WeChatColors.textPrimary,
+                        color: pal.textPrimary,
                         height: 1.3,
                       ),
                     ),
                     const SizedBox(height: 5),
                     Text(
                       '${WeChatFormatters.formatBytes(att.bytes)} · ${hasLocalFile ? "已保存" : "点击下载"}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: WeChatColors.textSecondary,
-                      ),
+                      style: TextStyle(fontSize: 12, color: pal.textSecondary),
                     ),
                   ],
                 ),
@@ -6103,20 +6106,16 @@ class _ChatsViewState extends State<ChatsView> {
             ],
           ),
           const SizedBox(height: 8),
-          const Divider(height: 1, thickness: 0.6, color: WeChatColors.divider),
+          Divider(height: 1, thickness: 0.6, color: pal.divider),
           const SizedBox(height: 5),
           Row(
             children: [
-              const Icon(
-                Icons.verified_user_outlined,
-                size: 13,
-                color: WeChatColors.textHint,
-              ),
+              Icon(Icons.verified_user_outlined, size: 13, color: pal.textHint),
               const SizedBox(width: 4),
-              const Expanded(
+              Expanded(
                 child: Text(
                   '微联安全文件',
-                  style: TextStyle(fontSize: 11, color: WeChatColors.textHint),
+                  style: TextStyle(fontSize: 11, color: pal.textHint),
                 ),
               ),
               if (!hasLocalFile)
@@ -6131,15 +6130,19 @@ class _ChatsViewState extends State<ChatsView> {
                       vertical: 3,
                     ),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFEEF4FB),
+                      color: pal.isDark
+                          ? const Color(0xFF1F2B3D)
+                          : const Color(0xFFEEF4FB),
                       borderRadius: BorderRadius.circular(10),
                     ),
-                    child: const Text(
+                    child: Text(
                       '下载',
                       style: TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w600,
-                        color: WeChatColors.linkBlue,
+                        color: pal.isDark
+                            ? const Color(0xFF7FA6E0)
+                            : WeChatColors.linkBlue,
                       ),
                     ),
                   ),
