@@ -11,7 +11,7 @@ use base64::engine::general_purpose::{
     STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NP, URL_SAFE as B64_URL,
     URL_SAFE_NO_PAD as B64_URL_NP,
 };
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use hmac::{Hmac, Mac};
 use nostr::prelude::Event;
 use rand::RngCore;
@@ -92,11 +92,26 @@ pub fn parse_rfc3339_utc(raw: &str) -> Option<i64> {
     let mm: i64 = s.get(14..16)?.parse().ok()?;
     let ss: i64 = s.get(17..19)?.parse().ok()?;
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
         || !(0..=23).contains(&hh)
         || !(0..=59).contains(&mm)
         || !(0..=59).contains(&ss)
     {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
         return None;
     }
     let y = if month <= 2 { year - 1 } else { year };
@@ -401,7 +416,8 @@ pub fn verify_device_proof_jws(
     let sig_bytes = B64_URL_NP.decode(parts[2]).map_err(|_| ())?;
     let sig = Signature::from_slice(&sig_bytes).map_err(|_| ())?;
     let signing_input = format!("{}.{}", parts[0], parts[1]);
-    vk.verify(signing_input.as_bytes(), &sig).map_err(|_| ())?;
+    vk.verify_strict(signing_input.as_bytes(), &sig)
+        .map_err(|_| ())?;
 
     let payload_bytes = B64_URL_NP.decode(parts[1]).map_err(|_| ())?;
     let claims: DeviceJwsClaims = serde_json::from_slice(&payload_bytes).map_err(|_| ())?;

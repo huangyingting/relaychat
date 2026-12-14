@@ -151,7 +151,7 @@ pub async fn aux_refresh_session(
         .send()
         .await
         .map_err(|_| EngineError::RelayRejected)?;
-    if matches!(resp.status().as_u16(), 401 | 403) {
+    if matches!(resp.status().as_u16(), 401 | 403 | 409) {
         let _ = store.put_setting(account_id, "aux.session", "");
         return Err(EngineError::SessionClosed);
     }
@@ -723,7 +723,7 @@ pub async fn aux_trigger_wake_push(
         .ok_or(EngineError::InvalidRequest)?;
     let url = format!("{base}/v1/push/wake");
     let wake_reason = match reason.map(str::trim) {
-        Some("call") => "call",
+        Some("call" | "incoming_video_call" | "incoming_audio_call") => "call",
         _ => "sync",
     };
     let body = serde_json::to_vec(&json!({

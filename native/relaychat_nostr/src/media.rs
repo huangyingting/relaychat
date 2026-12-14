@@ -125,6 +125,14 @@ async fn validate_and_build_pinned_blossom_client(
     let mut all_loopback = true;
     if use_remote_proxy {
         all_loopback = false;
+        let lower_host = clean_host.to_ascii_lowercase();
+        if lower_host == "localhost"
+            || lower_host.ends_with(".localhost")
+            || lower_host.ends_with(".local")
+            || lower_host.ends_with(".internal")
+        {
+            return Err(EngineError::InvalidRelay);
+        }
         if let Ok(ip) = clean_host.parse::<IpAddr>()
             && !is_publicly_routable_ip(ip)
         {

@@ -20,7 +20,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use url::Url;
 use uuid::Uuid;
@@ -343,6 +343,8 @@ impl Server {
             let mut rnd = [0u8; 32];
             rand::thread_rng().fill_bytes(&mut rnd);
             cfg.livekit_secret = hex::encode(rnd);
+        } else if cfg.livekit_secret.len() < 16 {
+            return Err("livekit_secret must be at least 16 characters".to_owned());
         }
         if cfg.at_rest_master_key == [0u8; 32] {
             // Persist a stable 0600 master key inside blob_dir so restarts never orphan stored push tokens.
@@ -1877,7 +1879,7 @@ async fn handle_establish_session(State(srv): State<Arc<Server>>, req: Request<B
     let family_id = Uuid::new_v4().to_string();
     let session_id = Uuid::new_v4().to_string();
 
-    let (user_id, device_id) = {
+    let resp_bytes = {
         let Ok(mut conn) = srv.store.lock() else {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2111,15 +2113,52 @@ async fn handle_establish_session(State(srv): State<Arc<Server>>, req: Request<B
             })
             .unwrap_or_default();
         for fid in excess_fams {
-            let _ = tx.execute(
-                "UPDATE service_session_families SET revoked_at = ?1 WHERE family_id = ?2",
-                params![&now_sql, &fid],
-            );
-            let _ = tx.execute(
-                "UPDATE service_sessions SET revoked_at = ?1 WHERE family_id = ?2",
-                params![&now_sql, &fid],
-            );
+            if tx
+                .execute(
+                    "UPDATE service_session_families SET revoked_at = ?1 WHERE family_id = ?2",
+                    params![&now_sql, &fid],
+                )
+                .is_err()
+                || tx
+                    .execute(
+                        "UPDATE service_sessions SET revoked_at = ?1 WHERE family_id = ?2",
+                        params![&now_sql, &fid],
+                    )
+                    .is_err()
+            {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "evict excess session family failed",
+                    true,
+                );
+            }
         }
+
+        let resp_bytes = json!({
+            "session_id": session_id,
+            "device_id": device_id,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "token_type": "Bearer",
+            "expires_in": ACCESS_TOKEN_TTL_SECS,
+            "refresh_expires_in": REFRESH_TOKEN_TTL_SECS,
+        })
+        .to_string()
+        .into_bytes();
+        let idem_aad = format!("svc-idem:{user_id}:{device_id}:establishSession:{idem_key}");
+        let Ok(idem_cipher) = seal_gcm(
+            &srv.cfg.at_rest_master_key,
+            idem_aad.as_bytes(),
+            &resp_bytes,
+        ) else {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "seal idempotency",
+                true,
+            );
+        };
 
         if tx
             .execute(
@@ -2147,33 +2186,36 @@ async fn handle_establish_session(State(srv): State<Arc<Server>>, req: Request<B
                     ],
                 )
                 .is_err()
+            || tx
+                .execute(
+                    "INSERT INTO service_idempotency(
+                        user_id, device_id, operation, idempotency_key, request_digest,
+                        response_cipher, response_status, created_at, expires_at
+                     ) VALUES (?1, ?2, 'establishSession', ?3, ?4, ?5, 201, ?6, ?7)
+                     ON CONFLICT(user_id, device_id, operation, idempotency_key) DO UPDATE SET
+                        request_digest = excluded.request_digest,
+                        response_cipher = excluded.response_cipher,
+                        response_status = excluded.response_status,
+                        created_at = excluded.created_at,
+                        expires_at = excluded.expires_at",
+                    params![
+                        &user_id,
+                        &device_id,
+                        &idem_key,
+                        req_digest.as_slice(),
+                        &idem_cipher,
+                        &now_sql,
+                        format_rfc3339_utc(now + 24 * 3600),
+                    ],
+                )
+                .is_err()
             || tx.commit().is_err()
         {
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "commit failed", true);
         }
-        (user_id, device_id)
+        resp_bytes
     };
 
-    let resp_bytes = json!({
-        "session_id": session_id,
-        "device_id": device_id,
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "Bearer",
-        "expires_in": ACCESS_TOKEN_TTL_SECS,
-        "refresh_expires_in": REFRESH_TOKEN_TTL_SECS,
-    })
-    .to_string()
-    .into_bytes();
-    srv.store_service_idempotency(
-        &user_id,
-        &device_id,
-        "establishSession",
-        &idem_key,
-        &req_digest,
-        StatusCode::CREATED,
-        &resp_bytes,
-    );
     json_bytes_response(StatusCode::CREATED, resp_bytes, None)
 }
 
@@ -2838,19 +2880,26 @@ async fn handle_revoke_device(
             false,
         );
     }
-    let _ = tx.execute(
-        "UPDATE service_session_families SET revoked_at = COALESCE(revoked_at, ?1) WHERE user_id = ?2 AND device_id = ?3",
-        params![&now_sql, &sess.user_id, &target_id],
-    );
-    let _ = tx.execute(
-        "UPDATE service_sessions SET revoked_at = COALESCE(revoked_at, ?1) WHERE user_id = ?2 AND device_id = ?3",
-        params![&now_sql, &sess.user_id, &target_id],
-    );
-    let _ = tx.execute(
-        "DELETE FROM service_push_subscriptions WHERE user_id = ?1 AND device_id = ?2",
-        params![&sess.user_id, &target_id],
-    );
-    if tx.commit().is_err() {
+    if tx
+        .execute(
+            "UPDATE service_session_families SET revoked_at = COALESCE(revoked_at, ?1) WHERE user_id = ?2 AND device_id = ?3",
+            params![&now_sql, &sess.user_id, &target_id],
+        )
+        .is_err()
+        || tx
+            .execute(
+                "UPDATE service_sessions SET revoked_at = COALESCE(revoked_at, ?1) WHERE user_id = ?2 AND device_id = ?3",
+                params![&now_sql, &sess.user_id, &target_id],
+            )
+            .is_err()
+        || tx
+            .execute(
+                "DELETE FROM service_push_subscriptions WHERE user_id = ?1 AND device_id = ?2",
+                params![&sess.user_id, &target_id],
+            )
+            .is_err()
+        || tx.commit().is_err()
+    {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -3586,6 +3635,40 @@ async fn handle_create_call(State(srv): State<Arc<Server>>, req: Request<Body>) 
     let call_id = Uuid::new_v4().to_string();
     let exp = now + ttl_secs;
     let now_sql = format_rfc3339_utc(now);
+    let mut resp_invitees: Vec<String> = clean_invitees
+        .iter()
+        .filter(|pk| **pk != ev.pubkey)
+        .cloned()
+        .collect();
+    resp_invitees.sort();
+    if resp_invitees.is_empty() {
+        resp_invitees.push(ev.pubkey.clone());
+    }
+    let resp_bytes = json!({
+        "call_id": call_id,
+        "owner_public_key": ev.pubkey,
+        "invitees": resp_invitees,
+        "state": "inviting",
+        "revision": 1,
+        "key_epoch": 1,
+        "expires_at": format_rfc3339_sec(exp),
+        "media_e2ee_required": true,
+    })
+    .to_string()
+    .into_bytes();
+    let idem_aad = format!("call-idem:{}:createCall:{idem_key}", ev.pubkey);
+    let Ok(idem_cipher) = seal_gcm(
+        &srv.cfg.at_rest_master_key,
+        idem_aad.as_bytes(),
+        &resp_bytes,
+    ) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "seal idempotency",
+            true,
+        );
+    };
     {
         let Ok(mut conn) = srv.store.lock() else {
             return api_error(
@@ -3643,17 +3726,65 @@ async fn handle_create_call(State(srv): State<Arc<Server>>, req: Request<Body>) 
                 false,
             );
         }
-        let _ = tx.execute(
-            "INSERT INTO call_allowlist(call_id, public_key) VALUES (?1, ?2) ON CONFLICT(call_id, public_key) DO NOTHING",
-            params![&call_id, &ev.pubkey],
-        );
-        for inv in &clean_invitees {
-            let _ = tx.execute(
+        if tx
+            .execute(
                 "INSERT INTO call_allowlist(call_id, public_key) VALUES (?1, ?2) ON CONFLICT(call_id, public_key) DO NOTHING",
-                params![&call_id, inv],
+                params![&call_id, &ev.pubkey],
+            )
+            .is_err()
+        {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "insert owner allowlist",
+                true,
             );
         }
-        if tx.commit().is_err() {
+        for inv in &clean_invitees {
+            if tx
+                .execute(
+                    "INSERT INTO call_allowlist(call_id, public_key) VALUES (?1, ?2) ON CONFLICT(call_id, public_key) DO NOTHING",
+                    params![&call_id, inv],
+                )
+                .is_err()
+            {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "insert invitee allowlist",
+                    true,
+                );
+            }
+        }
+        let idem_ttl = if ttl_secs > 0 && ttl_secs <= 8 * 3600 {
+            ttl_secs
+        } else {
+            8 * 3600
+        };
+        if tx
+            .execute(
+                "INSERT INTO call_idempotency(
+                    public_key, operation, idempotency_key, request_digest,
+                    response_cipher, response_status, created_at, expires_at
+                 ) VALUES (?1, 'createCall', ?2, ?3, ?4, 201, ?5, ?6)
+                 ON CONFLICT(public_key, operation, idempotency_key) DO UPDATE SET
+                    request_digest = excluded.request_digest,
+                    response_cipher = excluded.response_cipher,
+                    response_status = excluded.response_status,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at",
+                params![
+                    &ev.pubkey,
+                    &idem_key,
+                    req_digest.as_slice(),
+                    &idem_cipher,
+                    &now_sql,
+                    format_rfc3339_utc(now + idem_ttl),
+                ],
+            )
+            .is_err()
+            || tx.commit().is_err()
+        {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -3666,24 +3797,6 @@ async fn handle_create_call(State(srv): State<Arc<Server>>, req: Request<Body>) 
     let _ = srv
         .dispatch_wake_push_for_pubkeys(&clean_invitees, "call")
         .await;
-    let Ok((resp_obj, _, _, _, _)) = srv.load_call_response(&call_id) else {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "load call",
-            true,
-        );
-    };
-    let resp_bytes = resp_obj.to_string().into_bytes();
-    srv.store_call_idempotency(
-        &ev.pubkey,
-        "createCall",
-        &idem_key,
-        &req_digest,
-        StatusCode::CREATED,
-        &resp_bytes,
-        ttl_secs,
-    );
     json_bytes_response(StatusCode::CREATED, resp_bytes, Some("\"1\""))
 }
 
@@ -3709,6 +3822,14 @@ async fn handle_get_call(
             false,
         );
     };
+    if srv.is_user_disabled(&ev.pubkey).unwrap_or(true) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "account is disabled",
+            false,
+        );
+    }
     if Uuid::parse_str(&call_id).is_err() {
         return api_error(
             StatusCode::NOT_FOUND,
@@ -3812,6 +3933,14 @@ async fn handle_update_call(
             false,
         );
     }
+    if srv.is_user_disabled(&ev.pubkey).unwrap_or(true) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "account is disabled",
+            false,
+        );
+    }
     let payload = match serde_json::from_slice::<UpdateCallReq>(&raw) {
         Ok(v) if !v.invitees.is_empty() && v.invitees.len() <= 31 && v.key_epoch >= 2 => v,
         _ => {
@@ -3832,7 +3961,15 @@ async fn handle_update_call(
             false,
         );
     };
-    if cap_digest.len() != 32 || Uuid::parse_str(&call_id).is_err() {
+    if cap_digest.len() != 32 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid join_capability_digest",
+            false,
+        );
+    }
+    if Uuid::parse_str(&call_id).is_err() {
         return api_error(StatusCode::NOT_FOUND, "not_found", "call not found", false);
     }
 
@@ -3965,23 +4102,46 @@ async fn handle_update_call(
                 false,
             );
         }
-        let _ = tx.execute(
-            "UPDATE call_allowlist SET revoked_at = ?1 WHERE call_id = ?2 AND public_key <> ?3",
-            params![&now_sql, &call_id, &owner],
-        );
-        for pk in &new_set {
-            let _ = tx.execute(
-                "INSERT INTO call_allowlist(call_id, public_key, revoked_at) VALUES (?1, ?2, NULL)
-                 ON CONFLICT(call_id, public_key) DO UPDATE SET revoked_at = NULL",
-                params![&call_id, pk],
+        if tx
+            .execute(
+                "UPDATE call_allowlist SET revoked_at = ?1 WHERE call_id = ?2 AND public_key <> ?3",
+                params![&now_sql, &call_id, &owner],
+            )
+            .is_err()
+        {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "revoke allowlist",
+                true,
             );
         }
-        let _ = tx.execute(
-            "UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?1)
-             WHERE call_id = ?2 AND public_key IN (SELECT public_key FROM call_allowlist WHERE call_id = ?2 AND revoked_at IS NOT NULL)",
-            params![&now_sql, &call_id],
-        );
-        if tx.commit().is_err() {
+        for pk in &new_set {
+            if tx
+                .execute(
+                    "INSERT INTO call_allowlist(call_id, public_key, revoked_at) VALUES (?1, ?2, NULL)
+                     ON CONFLICT(call_id, public_key) DO UPDATE SET revoked_at = NULL",
+                    params![&call_id, pk],
+                )
+                .is_err()
+            {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "upsert allowlist",
+                    true,
+                );
+            }
+        }
+        if tx
+            .execute(
+                "UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?1)
+                 WHERE call_id = ?2 AND public_key IN (SELECT public_key FROM call_allowlist WHERE call_id = ?2 AND revoked_at IS NOT NULL)",
+                params![&now_sql, &call_id],
+            )
+            .is_err()
+            || tx.commit().is_err()
+        {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -4046,6 +4206,14 @@ async fn handle_end_call(
             false,
         );
     }
+    if srv.is_user_disabled(&ev.pubkey).unwrap_or(true) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "account is disabled",
+            false,
+        );
+    }
     if Uuid::parse_str(&call_id).is_err() {
         return api_error(StatusCode::NOT_FOUND, "not_found", "call not found", false);
     }
@@ -4081,15 +4249,20 @@ async fn handle_end_call(
                 true,
             );
         };
-        let _ = tx.execute(
-            "UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ?1 AND state <> 'ended'",
-            params![&call_id],
-        );
-        let _ = tx.execute(
-            "UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?1) WHERE call_id = ?2",
-            params![&now_sql, &call_id],
-        );
-        if tx.commit().is_err() {
+        if tx
+            .execute(
+                "UPDATE call_sessions SET state = 'ended', revision = revision + 1 WHERE call_id = ?1 AND state <> 'ended'",
+                params![&call_id],
+            )
+            .is_err()
+            || tx
+                .execute(
+                    "UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?1) WHERE call_id = ?2",
+                    params![&now_sql, &call_id],
+                )
+                .is_err()
+            || tx.commit().is_err()
+        {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -4442,6 +4615,14 @@ async fn handle_leave_call(
             false,
         );
     }
+    if srv.is_user_disabled(&ev.pubkey).unwrap_or(true) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "account is disabled",
+            false,
+        );
+    }
     if Uuid::parse_str(&call_id).is_err() || Uuid::parse_str(&part_id).is_err() {
         return api_error(
             StatusCode::NOT_FOUND,
@@ -4483,11 +4664,21 @@ async fn handle_leave_call(
                 false,
             );
         }
-        let _ = conn.execute(
-            "UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?1)
-             WHERE call_id = ?2 AND participant_id = ?3",
-            params![format_rfc3339_utc(now), &call_id, &part_id],
-        );
+        if conn
+            .execute(
+                "UPDATE call_participants SET disconnected_at = COALESCE(disconnected_at, ?1)
+                 WHERE call_id = ?2 AND participant_id = ?3",
+                params![format_rfc3339_utc(now), &call_id, &part_id],
+            )
+            .is_err()
+        {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "leave update failed",
+                true,
+            );
+        }
     }
     srv.kick_livekit_participant(&call_id, &part_id).await;
     StatusCode::NO_CONTENT.into_response()
@@ -4526,18 +4717,23 @@ async fn handle_blossom_preflight(State(srv): State<Arc<Server>>, headers: Heade
             }
         }
     }
-    if verify_bud11(
+    let Ok(ev) = verify_bud11(
         header_str(&headers, "authorization"),
         "upload",
         &srv.server_origin(&headers),
         &x_sha,
         srv.now(),
-    )
-    .is_err()
-    {
+    ) else {
         return Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header("x-reason", "Unauthorized BUD-11 proof")
+            .body(Body::empty())
+            .unwrap();
+    };
+    if srv.is_user_disabled(&ev.pubkey).unwrap_or(true) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("x-reason", "Account is disabled")
             .body(Body::empty())
             .unwrap();
     }
@@ -4596,9 +4792,9 @@ async fn blossom_upload_inner(
         path_sha.as_str()
     };
     let x_cl = header_str(&headers, "x-content-length").trim();
-    if !x_cl.is_empty() {
+    let expected_cl: Option<usize> = if !x_cl.is_empty() {
         match x_cl.parse::<usize>() {
-            Ok(cl) if cl > 0 && cl <= MAX_BLOSSOM_BLOB_BYTES => {}
+            Ok(cl) if cl > 0 && cl <= MAX_BLOSSOM_BLOB_BYTES => Some(cl),
             Ok(cl) if cl > MAX_BLOSSOM_BLOB_BYTES => {
                 return api_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -4616,7 +4812,9 @@ async fn blossom_upload_inner(
                 );
             }
         }
-    }
+    } else {
+        None
+    };
     let origin = srv.server_origin(&headers);
     let now = srv.now();
     let Ok(ev) = verify_bud11(
@@ -4650,6 +4848,16 @@ async fn blossom_upload_inner(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "empty blob",
+            false,
+        );
+    }
+    if let Some(cl) = expected_cl
+        && raw.len() != cl
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "X-Content-Length does not match uploaded body size",
             false,
         );
     }
@@ -4689,19 +4897,24 @@ async fn blossom_upload_inner(
         );
     };
     let tmp_path = srv.cfg.blob_dir.join(format!(".upload-{}", Uuid::new_v4()));
-    if std::fs::write(&tmp_path, &raw).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+    let write_res: std::io::Result<()> = async {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp_path).await?;
+        f.write_all(&raw).await?;
+        f.flush().await
+    }
+    .await;
+    if write_res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "write blob failed",
             true,
         );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
     let raw_mime = header_str(&headers, "content-type").trim();
     let mime = if raw_mime.is_empty() || raw_mime.len() > 128 || has_control_chars(raw_mime) {
@@ -5163,19 +5376,46 @@ async fn handle_blossom_delete(
         {
             return api_error(StatusCode::CONFLICT, "replay_detected", "replayed BUD-11 delete event", false);
         }
-        let _ = tx.execute(
-            "DELETE FROM blossom_blob_owners WHERE sha256 = ?1 AND uploader_pubkey = ?2",
-            params![&sha, &ev.pubkey],
-        );
-        let rem: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM blossom_blob_owners WHERE sha256 = ?1",
-                params![&sha],
-                |r| r.get(0),
+        if tx
+            .execute(
+                "DELETE FROM blossom_blob_owners WHERE sha256 = ?1 AND uploader_pubkey = ?2",
+                params![&sha, &ev.pubkey],
             )
-            .unwrap_or(0);
-        if rem == 0 {
-            let _ = tx.execute("DELETE FROM blossom_blobs WHERE sha256 = ?1", params![&sha]);
+            .is_err()
+        {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "delete owner failed",
+                true,
+            );
+        }
+        let rem: i64 = match tx.query_row(
+            "SELECT COUNT(*) FROM blossom_blob_owners WHERE sha256 = ?1",
+            params![&sha],
+            |r| r.get(0),
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "count owners failed",
+                    true,
+                );
+            }
+        };
+        if rem == 0
+            && tx
+                .execute("DELETE FROM blossom_blobs WHERE sha256 = ?1", params![&sha])
+                .is_err()
+        {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "delete blob record failed",
+                true,
+            );
         }
         if tx.commit().is_err() {
             return api_error(

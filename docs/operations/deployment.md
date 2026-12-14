@@ -71,7 +71,7 @@ All flags in `services/relaychatd/src/main.rs` support environment-variable defa
 | `--apns-endpoint` | `RELAYCHATD_APNS_ENDPOINT` | `""` | Optional APNs HTTP/2 base URL for iOS wake push |
 | `--apns-token` | `RELAYCHATD_APNS_TOKEN` | `""` | Optional APNs provider JWT bearer token |
 | `--apns-topic` | `RELAYCHATD_APNS_TOPIC` | `""` | Optional APNs bundle topic (`io.relaychat.app`) |
-| `--master-key` | `RELAYCHATD_MASTER_KEY_HEX` | *(ephemeral CSPRNG if empty)* | 64-hex-char (32-byte) AES-256-GCM key for encrypting stored push tokens at rest |
+| `--master-key` | `RELAYCHATD_MASTER_KEY_HEX` | *(auto-persisted 0600 `.master_key` in `blob_dir` if empty)* | 64-hex-char (32-byte) AES-256-GCM key for encrypting stored push tokens & idempotency cache at rest |
 | `--relays` | `RELAYCHATD_RELAYS` | `wss://relay.damus.io,wss://nos.lol` | Comma-separated bootstrap Nostr relays |
 | `--rate-limit-rps` | `RELAYCHATD_RATE_LIMIT_RPS` | `200` | Per-IP token-bucket requests/sec (`<0` disables) |
 | `--rate-limit-burst` | `RELAYCHATD_RATE_LIMIT_BURST` | `400` | Per-IP token-bucket burst (`<0` disables) |
@@ -85,18 +85,18 @@ All flags in `services/relaychatd/src/main.rs` support environment-variable defa
 
 ## 4. Runtime Lifecycle & Maintenance
 
-- **Health Check**: `GET /v1/healthz` returns `200 OK` when the daemon is serving.
-- **Automatic Expiry Sweeper**: Runs once on startup and every **5 minutes** thereafter (`PruneExpired`), cleaning expired auth challenges, NIP-98/call replay markers, idempotency entries, expired sessions/families, diagnostics, push subscriptions, and expired call sessions.
-- **Graceful Shutdown**: Handles `SIGINT` / `SIGTERM` with a 10-second HTTP drain timeout (`stop_grace_period: 15s` in Docker Compose).
-- **HTTP Hardening**: Built-in `MaxHeaderBytes: 64 KiB`, `ReadHeaderTimeout: 10s`, `ReadTimeout: 60s`, `WriteTimeout: 60s`, and `IdleTimeout: 120s`.
+- **Health Check**: `GET /v1/healthz` and `GET /health` return `200 OK` when the daemon is serving.
+- **Automatic Expiry Sweeper**: Runs once on startup and every **5 minutes** thereafter (`prune_expired`), cleaning expired auth challenges, NIP-98/call replay markers, idempotency entries, expired sessions/families, diagnostics, push subscriptions, expired call sessions (including LiveKit `DeleteRoom`), and stale `.upload-*` temp files.
+- **Graceful Shutdown**: Handles `SIGINT` / `SIGTERM` gracefully (`stop_grace_period: 15s` in Docker Compose).
+- **HTTP Hardening**: Strict body size limits (`64 KiB` JSON, `16 KiB` diagnostics, `64 MiB` Blossom ciphertext), per-IP token-bucket rate limiting, CSP / `nosniff` / `DENY` / HSTS security headers, and `0600` file permissions on SQLite WAL, `.master_key`, and Blossom blobs.
 
 ---
 
 ## 5. Production Hardening Checklist
 
-- [ ] Set a persistent, ≥32-byte random `RELAYCHATD_MASTER_KEY` (otherwise stored push tokens cannot be decrypted after a restart).
-- [ ] Replace placeholder `POSTGRES_PASSWORD` and `RELAYCHATD_LIVEKIT_SECRET` defaults in `deploy/.env`.
-- [ ] Terminate TLS 1.3 at a reverse proxy and set `RELAYCHATD_PUBLIC_URL` to the exact HTTPS URL and `RELAYCHATD_TRUST_PROXY=true`.
+- [ ] Set a persistent 64-hex-char (32-byte) random `RELAYCHATD_MASTER_KEY_HEX` (`openssl rand -hex 32`) in `deploy/.env` (or back up `<blob-dir>/.master_key` alongside the SQLite database).
+- [ ] Replace the mandatory `RELAYCHATD_LIVEKIT_SECRET` placeholder in `deploy/.env` (`openssl rand -hex 32`, at least 16 characters).
+- [ ] Terminate TLS 1.3 at a reverse proxy (such as the included Caddy container) and set `RELAYCHATD_PUBLIC_URL` to the exact HTTPS URL and `RELAYCHATD_TRUST_PROXY=true`.
 - [ ] Enable `RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH=true` if you want per-pubkey blob listings authenticated.
 - [ ] Restrict `RELAYCHATD_BIND_IP=127.0.0.1` so `relaychatd` is only reachable via the reverse proxy.
-- [ ] Back up the PostgreSQL database (`pg_dump`) and Blossom blob volume (`relaychat_blobs`) on a regular schedule.
+- [ ] Back up the `relaychat_data` volume (SQLite WAL database + Blossom blobs + `.master_key`) on a regular schedule.

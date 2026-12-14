@@ -551,6 +551,16 @@ impl CallSubsystem {
             .flatten()
             .map(|s| s.public_key().to_hex());
         let mut guard = self.calls.lock().map_err(|_| EngineError::SessionClosed)?;
+        Self::sweep_stale_calls_locked(&mut guard, now_ms());
+        if guard.len() >= MAX_ACTIVE_CALLS {
+            return Err(EngineError::ResourceLimit);
+        }
+        if guard.values().any(|c| {
+            c.account_id.as_deref() == Some(account_id)
+                && matches!(c.view.state.as_str(), "connected" | "dialing" | "ringing")
+        }) {
+            return Err(EngineError::IdempotencyConflict);
+        }
         guard.insert(
             call_id,
             ActiveCallState {
@@ -675,7 +685,8 @@ impl CallSubsystem {
             existing.account_id = Some(account_id.to_owned());
             existing.view.state = "connected".into();
             existing.view.revision = revision.max(existing.view.revision);
-            existing.view.key_epoch = key_epoch.max(existing.view.key_epoch);
+            // Keep `existing.view.key_epoch` strictly bound to the installed E2EE `media_secret`;
+            // never advance it from an out-of-band HTTP grant before the E2EE `rekey` signal arrives.
             existing.view.participant_id = Some(participant_id);
             if sfu_url.is_some() {
                 existing.view.sfu_url = sfu_url;
@@ -985,6 +996,13 @@ impl CallSubsystem {
             .get(call_id)
             .map(|s| s.view.clone())
             .ok_or(EngineError::InvalidRequest)
+    }
+
+    pub fn call_owner_pubkey(&self, call_id: &str) -> Option<String> {
+        self.calls
+            .lock()
+            .ok()
+            .and_then(|g| g.get(call_id).and_then(|s| s.owner_pubkey.clone()))
     }
 
     pub fn active_call_ids_for_conversation(&self, conversation_id: &str) -> Vec<String> {
@@ -1617,7 +1635,8 @@ pub async fn register_device_with_auxiliary(
     if !valid_access {
         return Err(EngineError::RelayRejected);
     }
-    let _ = store.put_setting(account_id, "aux.session", &tokens.to_string());
+    let serialized = Zeroizing::new(tokens.to_string());
+    let _ = store.put_setting(account_id, "aux.session", &serialized);
     Ok(tokens)
 }
 

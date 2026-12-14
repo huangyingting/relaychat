@@ -2784,6 +2784,44 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  test('RelayMeshBleHostBridge preserves iOS CBCentralManager initial unknown state and stops on poweredOff', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    var stopCalls = 0;
+    var returnedState = 'unknown';
+    const bleChannel = MethodChannel('io.relaychat.mesh/ble');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(bleChannel, (call) async {
+          if (call.method == 'startMesh') {
+            return returnedState;
+          }
+          if (call.method == 'stopMesh') {
+            stopCalls++;
+          }
+          return null;
+        });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(bleChannel, null);
+    });
+
+    final gw = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gw);
+    final bridge = RelayMeshBleHostBridge(ctrl, mobilePlatformOverride: true);
+
+    // Initial iOS CBCentralManager state ('unknown') must NOT trigger stopMesh.
+    await bridge.syncWithMode('balanced');
+    expect(stopCalls, 0);
+
+    // Terminal failure state ('poweredOff') MUST stop BLE radio cleanly.
+    returnedState = 'poweredOff';
+    await bridge.syncWithMode('foreground');
+    expect(stopCalls, 1);
+
+    await bridge.stop();
+    await ctrl.dispose();
+    await gw.close();
+  });
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

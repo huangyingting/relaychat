@@ -66,7 +66,9 @@ class RelayMeshBleHostBridge {
       if (gen != _generation) {
         return;
       }
-      if (status != null && status != 'poweredOn') {
+      if (status == 'poweredOff' ||
+          status == 'unauthorized' ||
+          status == 'unsupported') {
         await stop();
         return;
       }
@@ -253,10 +255,10 @@ class RelayChatMediaHostBridge {
         }
       } else if (call.method == 'unifiedPushEndpointChanged') {
         final args = call.arguments;
-        final ep = args is Map ? args['endpoint']?.toString().trim() : null;
-        if (ep != null &&
-            ep.isNotEmpty &&
-            !_unifiedPushEndpointController.isClosed) {
+        final ep = args is Map
+            ? (args['endpoint']?.toString().trim() ?? '')
+            : '';
+        if (!_unifiedPushEndpointController.isClosed) {
           _unifiedPushEndpointController.add(ep);
         }
       } else if (call.method == 'wakeSyncRequested') {
@@ -1126,7 +1128,7 @@ class RelayChatStore extends ChangeNotifier {
        livekitBridge = livekitBridge ?? RelayChatLiveKitBridge() {
     this.mediaBridge.bindIncomingHostEvents();
     controller.addListener(_onControllerChanged);
-    this.livekitBridge.addListener(notifyListeners);
+    this.livekitBridge.addListener(_onLiveKitChanged);
     _callkitEventSub = this.mediaBridge.listenSystemCallActions(
       _handleSystemCallAction,
     );
@@ -1259,7 +1261,11 @@ class RelayChatStore extends ChangeNotifier {
 
   void _onUnifiedPushEndpointChanged(String endpoint) {
     final ep = endpoint.trim();
-    if (ep.isEmpty) return;
+    if (ep.isEmpty) {
+      _pendingUpEndpoint = null;
+      _lastRegisteredUpKey = null;
+      return;
+    }
     _pendingUpEndpoint = ep;
     final acct = controller.activeAccount;
     final svcUrl = controller.endpoints.serviceUrl.trim();
@@ -1436,6 +1442,53 @@ class RelayChatStore extends ChangeNotifier {
     if (changed) notifyListeners();
   }
 
+  void _onLiveKitChanged() {
+    final acct = controller.activeAccount;
+    final activeCall = (acct != null && !controller.isAccountLocked)
+        ? controller.activeCall
+        : null;
+    _syncCallAudioFallback(activeCall);
+    notifyListeners();
+  }
+
+  void _syncCallAudioFallback(CallSessionView? activeCall) {
+    final activeCallId = activeCall?.callId;
+    final proxyActive = controller.proxyUrl.trim().isNotEmpty;
+    final usingLiveKitSfu =
+        activeCall != null &&
+        !proxyActive &&
+        livekitBridge.failedCallId != activeCall.callId &&
+        RelayChatLiveKitBridge.isConnectableSfuUrl(activeCall.sfuUrl) &&
+        (activeCall.joinToken?.trim().isNotEmpty ?? false);
+    if (controller.receivedMeshCallFramesCount < _lastPlayedRxCount) {
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+    }
+    final desiredPcmCallId = usingLiveKitSfu ? null : activeCallId;
+    if (_lastActiveCallId != null && desiredPcmCallId == null) {
+      unawaited(mediaBridge.stopCallAudioStream());
+      if (activeCallId == null) {
+        unawaited(mediaBridge.setAudioRoute('reset'));
+      }
+      _callSframeTxCount = 0;
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+    } else if (_lastActiveCallId != desiredPcmCallId &&
+        desiredPcmCallId != null) {
+      _callSframeTxCount = 0;
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+      unawaited(mediaBridge.startCallAudioStream(desiredPcmCallId));
+    }
+    _lastActiveCallId = desiredPcmCallId;
+    if (desiredPcmCallId != null &&
+        controller.receivedMeshCallFramesCount > _lastPlayedRxCount) {
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+      final rxFrame = controller.lastMeshCallFrame;
+      final b64 = rxFrame?['frame_b64']?.toString() ?? '';
+      if (b64.isNotEmpty) {
+        unawaited(mediaBridge.playCallAudioFrame(b64));
+      }
+    }
+  }
+
   void _onControllerChanged() {
     final acct = controller.activeAccount;
     if (acct == null || controller.isAccountLocked) {
@@ -1492,42 +1545,9 @@ class RelayChatStore extends ChangeNotifier {
     final activeCall = (acct != null && !controller.isAccountLocked)
         ? controller.activeCall
         : null;
-    final activeCallId = activeCall?.callId;
     final proxyActive = controller.proxyUrl.trim().isNotEmpty;
-    final usingLiveKitSfu =
-        activeCall != null &&
-        !proxyActive &&
-        livekitBridge.failedCallId != activeCall.callId &&
-        RelayChatLiveKitBridge.isConnectableSfuUrl(activeCall.sfuUrl) &&
-        (activeCall.joinToken?.trim().isNotEmpty ?? false);
     unawaited(livekitBridge.syncCall(activeCall, proxyActive: proxyActive));
-    if (controller.receivedMeshCallFramesCount < _lastPlayedRxCount) {
-      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
-    }
-    final desiredPcmCallId = usingLiveKitSfu ? null : activeCallId;
-    if (_lastActiveCallId != null && desiredPcmCallId == null) {
-      unawaited(mediaBridge.stopCallAudioStream());
-      if (activeCallId == null) {
-        unawaited(mediaBridge.setAudioRoute('reset'));
-      }
-      _callSframeTxCount = 0;
-      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
-    } else if (_lastActiveCallId != desiredPcmCallId &&
-        desiredPcmCallId != null) {
-      _callSframeTxCount = 0;
-      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
-      unawaited(mediaBridge.startCallAudioStream(desiredPcmCallId));
-    }
-    _lastActiveCallId = desiredPcmCallId;
-    if (desiredPcmCallId != null &&
-        controller.receivedMeshCallFramesCount > _lastPlayedRxCount) {
-      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
-      final rxFrame = controller.lastMeshCallFrame;
-      final b64 = rxFrame?['frame_b64']?.toString() ?? '';
-      if (b64.isNotEmpty) {
-        unawaited(mediaBridge.playCallAudioFrame(b64));
-      }
-    }
+    _syncCallAudioFallback(activeCall);
     final desiredBleMode =
         (controller.activeAccount != null &&
             !controller.isAccountLocked &&
@@ -1614,7 +1634,7 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
-    livekitBridge.removeListener(notifyListeners);
+    livekitBridge.removeListener(_onLiveKitChanged);
     livekitBridge.dispose();
     unawaited(mediaBridge.stopCallAudioStream());
     unawaited(mediaBridge.stopAudioPlayback());

@@ -43,6 +43,7 @@ final class RelayChatHostPlugin: NSObject,
     private var audioRecorder: AVAudioRecorder?
     private var callAudioEngine: AVAudioEngine?
     private var callPlayerNode: AVAudioPlayerNode?
+    private lazy var locationManager: CLLocationManager = CLLocationManager()
     private var activeVoiceTempUrl: URL?
     private var isRecordingVoice: Bool = false
     private var pendingPickResult: FlutterResult?
@@ -73,6 +74,7 @@ final class RelayChatHostPlugin: NSObject,
         }
         audioPlayer?.stop()
         audioPlayer = nil
+        stopIosCallAudioEngine()
     }
 
     private static func secureRemoveFile(at url: URL) {
@@ -760,7 +762,7 @@ final class RelayChatHostPlugin: NSObject,
     // MARK: - Keychain Vault KEK (#11) & Full-Duplex Call Audio (#7)
 
     private func readIosOfflineLocation() -> [String: Any]? {
-        let mgr = CLLocationManager()
+        let mgr = locationManager
         let status: CLAuthorizationStatus
         if #available(iOS 14.0, *) {
             status = mgr.authorizationStatus

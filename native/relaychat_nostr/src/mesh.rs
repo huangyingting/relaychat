@@ -160,6 +160,7 @@ fn validate_mesh_application_cleartext(
             | "reaction"
             | "edit"
             | "redact"
+            | "call_signal"
     ) {
         return Err(EngineError::InvalidRequest);
     }
@@ -509,6 +510,12 @@ pub enum MeshIngestOutcome {
         call_id: String,
         sender_fingerprint: String,
         cipher_b64: String,
+        relay_frames: Vec<Vec<u8>>,
+    },
+    CallSignalReceived {
+        conversation_id: String,
+        sender_fingerprint: String,
+        signal_text: String,
         relay_frames: Vec<Vec<u8>>,
     },
     ForwardedOnly {
@@ -1551,8 +1558,9 @@ impl MeshSubsystem {
         )
     }
 
-    /// Sends an authenticated control mutation (`reaction`, `edit`, or `redact`) over a private
-    /// `RelayMesh v1` `Noise_XX` session (or queues it behind an automatic Noise XX handshake).
+    /// Sends an authenticated control mutation (`reaction`, `edit`, `redact`, or ephemeral
+    /// `call_signal`) over a private `RelayMesh v1` `Noise_XX` session without writing a visible
+    /// chat message to SQLite.
     pub fn send_private_mutation(
         &self,
         store: &ClientStore,
@@ -1573,7 +1581,7 @@ impl MeshSubsystem {
             client_id: mut_id.clone(),
             kind: kind.to_owned(),
             text: text.to_owned(),
-            target_id: Some(target_id.to_owned()),
+            target_id: (!target_id.is_empty()).then(|| target_id.to_owned()),
             reply_to: None,
             expires_at_ms: None,
             attachment: None,
@@ -2984,6 +2992,19 @@ impl MeshSubsystem {
                     "private",
                     &title,
                 )?;
+                if clear.kind == "call_signal"
+                    || clear
+                        .text
+                        .trim()
+                        .starts_with("__relaychat_call_signal_v1__:")
+                {
+                    return Ok(MeshIngestOutcome::CallSignalReceived {
+                        conversation_id: conv.conversation_id,
+                        sender_fingerprint: env.sender_fingerprint,
+                        signal_text: clear.text,
+                        relay_frames: relay_packets,
+                    });
+                }
                 if matches!(clear.kind.as_str(), "reaction" | "edit" | "redact") {
                     let target = clear
                         .target_id
@@ -3238,6 +3259,19 @@ impl MeshSubsystem {
                     "private",
                     &title,
                 )?;
+                if clear.kind == "call_signal"
+                    || clear
+                        .text
+                        .trim()
+                        .starts_with("__relaychat_call_signal_v1__:")
+                {
+                    return Ok(MeshIngestOutcome::CallSignalReceived {
+                        conversation_id: conv.conversation_id,
+                        sender_fingerprint: env.sender_fingerprint,
+                        signal_text: clear.text,
+                        relay_frames: Vec::new(),
+                    });
+                }
                 if matches!(clear.kind.as_str(), "reaction" | "edit" | "redact") {
                     let target = clear
                         .target_id

@@ -340,9 +340,12 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
         working-directory: release-dist
+        shell: bash
         run: |
+          shopt -s nullglob
           ls -lh
-          sha256sum relaychat-* | sort -k2 > SHA256SUMS.txt
+          files=(relaychat-* relaychatd-*)
+          sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v7

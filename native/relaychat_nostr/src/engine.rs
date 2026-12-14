@@ -723,15 +723,15 @@ impl RelayChatEngine {
             "nostr_giftwrap_sync_secs",
             &Timestamp::now().as_secs().to_string(),
         );
+        let marmot_global_filter = Filter::new()
+            .kind(Kind::Custom(KIND_MLS_GROUP_MESSAGE))
+            .limit(200);
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            client.subscribe(
-                Filter::new()
-                    .kind(Kind::Custom(KIND_MLS_GROUP_MESSAGE))
-                    .limit(200),
-            ),
+            client.subscribe(marmot_global_filter.clone()),
         )
         .await;
+        let mut marmot_h_filter: Option<Filter> = None;
         if let Ok(groups) = self.store.list_mls_groups_for_backup(account_id) {
             let routing_ids: Vec<String> = groups
                 .into_iter()
@@ -741,31 +741,26 @@ impl RelayChatEngine {
             if !routing_ids.is_empty()
                 && let Ok(h_tag) = SingleLetterTag::from_char('h')
             {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    client.subscribe(
-                        Filter::new()
-                            .kind(Kind::Custom(KIND_MLS_GROUP_MESSAGE))
-                            .custom_tags(h_tag, routing_ids)
-                            .limit(300),
-                    ),
-                )
-                .await;
+                let hf = Filter::new()
+                    .kind(Kind::Custom(KIND_MLS_GROUP_MESSAGE))
+                    .custom_tags(h_tag, routing_ids)
+                    .limit(300);
+                marmot_h_filter = Some(hf.clone());
+                let _ = tokio::time::timeout(Duration::from_secs(2), client.subscribe(hf)).await;
             }
         }
+        let nip28_filter = Filter::new()
+            .kinds([
+                Kind::ChannelCreation,
+                Kind::ChannelMetadata,
+                Kind::ChannelMessage,
+                Kind::Reaction,
+                Kind::EventDeletion,
+            ])
+            .limit(150);
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            client.subscribe(
-                Filter::new()
-                    .kinds([
-                        Kind::ChannelCreation,
-                        Kind::ChannelMetadata,
-                        Kind::ChannelMessage,
-                        Kind::Reaction,
-                        Kind::EventDeletion,
-                    ])
-                    .limit(150),
-            ),
+            client.subscribe(nip28_filter.clone()),
         )
         .await;
 
@@ -823,12 +818,16 @@ impl RelayChatEngine {
         let aid = account_id.to_owned();
         let listener_signer = signer.clone();
         let resub_client = client.clone();
-        let resub_giftwrap_filter = giftwrap_filter.clone();
+        let mut resub_filters = vec![giftwrap_filter.clone(), marmot_global_filter, nip28_filter];
+        if let Some(hf) = marmot_h_filter {
+            resub_filters.push(hf);
+        }
         let listener_task = tokio::spawn(async move {
             const MAX_SEEN_EVENT_IDS: usize = 8192;
             let mut seen_ids = std::collections::HashSet::with_capacity(256);
             let mut seen_order = std::collections::VecDeque::with_capacity(256);
             let mut auth_resub_attempts: u8 = 0;
+            let mut last_auth_resub = Option::<std::time::Instant>::None;
             while let Some(notification) = notifications.next().await {
                 let maybe_ev = match notification {
                     ClientNotification::Event { event, .. } => Some(*event),
@@ -836,17 +835,24 @@ impl RelayChatEngine {
                         RelayMessage::Event { event, .. } => Some(event.into_owned()),
                         RelayMessage::Closed { ref message, .. }
                             if auth_resub_attempts < 3
+                                && last_auth_resub
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
                                 && message.to_ascii_lowercase().contains("auth-required") =>
                         {
-                            // NIP-42 race: REQ arrived before AUTH completed; re-subscribe after AUTH settles.
+                            // NIP-42 race: REQ arrived before AUTH completed; re-subscribe all planes after AUTH settles.
                             auth_resub_attempts = auth_resub_attempts.saturating_add(1);
+                            last_auth_resub = Some(std::time::Instant::now());
                             let c = resub_client.clone();
-                            let f = resub_giftwrap_filter.clone();
+                            let filters = resub_filters.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(150)).await;
-                                let _ =
-                                    tokio::time::timeout(Duration::from_secs(2), c.subscribe(f))
-                                        .await;
+                                for f in filters {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        c.subscribe(f),
+                                    )
+                                    .await;
+                                }
                             });
                             None
                         }
@@ -1060,13 +1066,12 @@ impl RelayChatEngine {
                     map.remove(&(account_id.to_owned(), routing_id.clone()))
                         .map(|mut q| {
                             let mut v: Vec<Event> = q.drain(..).collect();
+                            // Replay buffered frames oldest-first (causal epoch order); tie-break by lowest event_id.
                             v.sort_by(|a, b| {
-                                crate::mls::compare_commit_priority(
-                                    b.created_at.as_secs(),
-                                    &b.id.to_hex(),
-                                    a.created_at.as_secs(),
-                                    &a.id.to_hex(),
-                                )
+                                a.created_at
+                                    .as_secs()
+                                    .cmp(&b.created_at.as_secs())
+                                    .then_with(|| a.id.to_hex().cmp(&b.id.to_hex()))
                             });
                             v
                         })
@@ -4794,6 +4799,27 @@ impl RelayChatEngine {
                     );
                 }
             }
+            MeshIngestOutcome::CallSignalReceived {
+                conversation_id,
+                sender_fingerprint,
+                signal_text,
+                relay_frames,
+            } => {
+                for pkt in relay_frames {
+                    self.broadcast_mesh_udp(account_id, &pkt).await;
+                }
+                drop(tx_guard);
+                if let Some(sig) = try_parse_call_signal(&signal_text) {
+                    self.process_inbound_call_signal(
+                        account_id,
+                        acct.session_generation,
+                        &conversation_id,
+                        &sender_fingerprint,
+                        &sig,
+                    )
+                    .await;
+                }
+            }
             MeshIngestOutcome::ForwardedOnly { relay_frames } => {
                 for pkt in relay_frames {
                     self.broadcast_mesh_udp(account_id, &pkt).await;
@@ -4945,14 +4971,13 @@ impl RelayChatEngine {
             }
             ("relaymesh", "noise") => {
                 let _tx_guard = self.mesh_tx_lock.lock().await;
-                if let Ok((_, packets)) = self.mesh.send_private_direct_message(
+                if let Ok(packets) = self.mesh.send_private_mutation(
                     &self.store,
                     account_id,
                     &conv.external_id,
-                    &format!("call-sig-{}", Uuid::new_v4()),
+                    "call_signal",
+                    &signal.call_id,
                     &encoded,
-                    None,
-                    None,
                 ) {
                     for pkt in &packets {
                         self.broadcast_mesh_udp(account_id, pkt).await;
@@ -5049,7 +5074,11 @@ impl RelayChatEngine {
         {
             return;
         }
-        if let Ok(conv) = self.store.get_conversation(account_id, conversation_id)
+        let conv_opt = self
+            .store
+            .get_conversation(account_id, conversation_id)
+            .ok();
+        if let Some(ref conv) = conv_opt
             && let Ok(participants) = self.store.list_participants(account_id, conversation_id)
         {
             let authorized = conv.external_id.eq_ignore_ascii_case(sender)
@@ -5057,6 +5086,19 @@ impl RelayChatEngine {
                     .iter()
                     .any(|p| p.membership == "join" && p.external_id.eq_ignore_ascii_case(sender));
             if !authorized {
+                return;
+            }
+        }
+        // In group calls, a single invitee rejecting/busy or a non-owner hangup must not
+        // terminate the ongoing group call for all remaining members.
+        if conv_opt.as_ref().is_some_and(|c| c.kind == "group") {
+            if matches!(signal.action.as_str(), "reject" | "busy") {
+                return;
+            }
+            if signal.action == "hangup"
+                && let Some(owner_pk) = self.calls.call_owner_pubkey(&signal.call_id)
+                && !sender.eq_ignore_ascii_case(&owner_pk)
+            {
                 return;
             }
         }
@@ -5299,7 +5341,13 @@ impl RelayChatEngine {
             .calls
             .end_or_leave_call(&self.store, account_id, call_id, end_for_all)
             .await?;
-        if let Some(sig) = sig_opt {
+        let is_group_conv = self
+            .store
+            .get_conversation(account_id, &view.conversation_id)
+            .is_ok_and(|c| c.kind == "group");
+        if (end_for_all || !is_group_conv)
+            && let Some(sig) = sig_opt
+        {
             self.send_call_signal_to_conversation(account_id, &view.conversation_id, &sig)
                 .await;
         }
@@ -6577,9 +6625,11 @@ impl RelayChatEngine {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(resync_json) else {
             return;
         };
-        let Some(routing_id) = val.get("routing_id").and_then(|v| v.as_str()) else {
+        let Some(raw_routing_id) = val.get("routing_id").and_then(|v| v.as_str()) else {
             return;
         };
+        let routing_id = raw_routing_id.trim().to_ascii_lowercase();
+        let routing_id = routing_id.as_str();
         let Some(kp_b64) = val.get("key_package_b64").and_then(|v| v.as_str()) else {
             return;
         };
@@ -6839,7 +6889,7 @@ impl RelayChatEngine {
         const SOS_COOLDOWN_MS: u64 = 15_000;
         let now = now_ms();
         {
-            let mut guard = self
+            let guard = self
                 .sos_last_sent_ms
                 .lock()
                 .map_err(|_| EngineError::SessionClosed)?;
@@ -6848,7 +6898,6 @@ impl RelayChatEngine {
             {
                 return Err(EngineError::ResourceLimit);
             }
-            guard.insert(account_id.to_owned(), now);
         }
         let clean_note: String = note
             .trim()
@@ -6896,6 +6945,9 @@ impl RelayChatEngine {
             self.broadcast_mesh_udp(account_id, &wire_pkt).await;
             msg
         };
+        if let Ok(mut guard) = self.sos_last_sent_ms.lock() {
+            guard.insert(account_id.to_owned(), now_ms());
+        }
         let acct = self.store.get_account(account_id)?;
         self.events.emit(
             account_id,

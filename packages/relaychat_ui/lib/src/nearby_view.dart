@@ -47,7 +47,8 @@ class _NearbyViewState extends State<NearbyView> {
   Future<void> _openSosBroadcastDialog(BuildContext context) async {
     final s = widget.store.strings;
     final ctrl = widget.store.controller;
-    final payload = await showDialog<(String, double?, double?)?>(
+    double? gpsAccuracyM;
+    final payload = await showDialog<(String, double?, double?, double?)?>(
       context: context,
       builder: (ctx) =>
           DialogResourceScope<
@@ -155,6 +156,7 @@ class _NearbyViewState extends State<NearbyView> {
                           if (loc != null) {
                             latCtrl.text = loc.lat.toStringAsFixed(5);
                             lonCtrl.text = loc.lon.toStringAsFixed(5);
+                            gpsAccuracyM = loc.accuracyM;
                           } else {
                             ScaffoldMessenger.of(ctx).showSnackBar(
                               SnackBar(
@@ -189,6 +191,7 @@ class _NearbyViewState extends State<NearbyView> {
                         noteCtrl.text.trim(),
                         (lat != null && lon != null) ? lat : null,
                         (lat != null && lon != null) ? lon : null,
+                        (lat != null && lon != null) ? gpsAccuracyM : null,
                       ));
                     },
                     icon: const Icon(Icons.sos_rounded, size: 16),
@@ -204,6 +207,7 @@ class _NearbyViewState extends State<NearbyView> {
       note: payload.$1,
       lat: payload.$2,
       lon: payload.$3,
+      accuracyM: payload.$4,
     );
     if (mounted && sent != null) {
       widget.onJumpToChats();

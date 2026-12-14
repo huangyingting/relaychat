@@ -853,6 +853,16 @@ pub async fn verify_nip05_identifier(
 
     let active_proxy = crate::active_socks5_proxy();
     let use_remote_proxy = active_proxy.is_some() && !is_loopback;
+    if use_remote_proxy {
+        let lower_host = bare_host.to_ascii_lowercase();
+        if lower_host == "localhost"
+            || lower_host.ends_with(".localhost")
+            || lower_host.ends_with(".local")
+            || lower_host.ends_with(".internal")
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+    }
     let port = parsed_url.port_or_known_default().unwrap_or(443);
     let resolved_addrs: Vec<std::net::SocketAddr> = if use_remote_proxy {
         Vec::new()
@@ -1073,6 +1083,9 @@ pub async fn nip46_rpc_call_with_proxy(
     }
     let client = cb.build();
     for r in &bunker.relays {
+        if !is_safe_discovered_relay_url(r, true).await {
+            return Err(EngineError::InvalidRelay);
+        }
         let mut limits = RelayLimits::default();
         limits.messages.max_size = Some(crate::session::MAX_EVENT_BYTES as u32);
         limits.events.max_size = Some(crate::session::MAX_EVENT_BYTES as u32);

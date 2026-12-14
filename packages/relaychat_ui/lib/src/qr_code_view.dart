@@ -11,7 +11,7 @@ class QrCodeView extends StatelessWidget {
     super.key,
     required this.data,
     this.size = 200,
-    this.quietZoneModules = 3,
+    this.quietZoneModules = 4,
     this.semanticLabel,
   });
 

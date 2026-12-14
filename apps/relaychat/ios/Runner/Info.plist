@@ -28,6 +28,8 @@
     <string>RelayChat 使用麦克风录制端到端加密语音消息及进行端到端加密语音通话。</string>
     <key>NSFaceIDUsageDescription</key>
     <string>RelayChat 使用面容 ID 解锁本地 Argon2id 加密主密钥保险箱。</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>RelayChat 仅在您主动点击离线定位或发送 SOS 求救时读取一次 GPS 坐标，绝不在后台追踪位置。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

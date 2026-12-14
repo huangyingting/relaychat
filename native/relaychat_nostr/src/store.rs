@@ -321,6 +321,8 @@ pub struct IdentityBindingViewDto {
     pub peer_id: String,
     pub peer_plane: String,
     pub peer_external_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_name: Option<String>,
     pub linked_plane: String,
@@ -1592,6 +1594,8 @@ impl ClientStore {
             "profile.picture",
             "mesh.courier_enabled",
             "endpoint_proxy_url",
+            "privacy.dm_policy",
+            "privacy.nip13_min_pow",
         ] {
             if let Ok(Some(val)) = self.get_setting(account_id, key)
                 && !val.is_empty()
@@ -1797,6 +1801,8 @@ impl ClientStore {
                             | "profile.picture"
                             | "mesh.courier_enabled"
                             | "endpoint_proxy_url"
+                            | "privacy.dm_policy"
+                            | "privacy.nip13_min_pow"
                     )
                 {
                     if k == "endpoint_proxy_url"
@@ -2475,8 +2481,14 @@ impl ClientStore {
                 params![account_id, conversation_id],
             );
             let _ = tx.execute(
-                "DELETE FROM settings WHERE account_id = ?1 AND name = ?2",
-                params![account_id, format!("conv_meta:{conversation_id}")],
+                "DELETE FROM settings WHERE account_id = ?1 AND name IN (?2, ?3, ?4, ?5)",
+                params![
+                    account_id,
+                    format!("conv_meta:{conversation_id}"),
+                    format!("pinned_msg:{conversation_id}"),
+                    format!("group_announcement:{conversation_id}"),
+                    format!("draft:{conversation_id}"),
+                ],
             );
             tx.commit().map_err(|_| EngineError::CryptoFailure)?;
             (paths, hashes)
@@ -4222,7 +4234,7 @@ impl ClientStore {
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         let mut stmt = conn
             .prepare(
-                "SELECT b.binding_id, b.peer_id, p.plane, p.external_id, p.name_cipher,
+                "SELECT b.binding_id, b.peer_id, p.plane, p.external_id, p.fingerprint, p.name_cipher,
                         b.linked_plane, b.linked_identity_cipher, b.proof_kind,
                         b.consented_at_ms, b.expires_at_ms
                  FROM identity_bindings b
@@ -4239,12 +4251,13 @@ impl ClientStore {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, Option<Vec<u8>>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Vec<u8>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<Vec<u8>>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Vec<u8>>(7)?,
+                    r.get::<_, String>(8)?,
                     r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
                 ))
             })
             .map_err(|_| EngineError::CryptoFailure)?;
@@ -4255,6 +4268,7 @@ impl ClientStore {
                 peer_id,
                 peer_plane,
                 peer_ext,
+                peer_fingerprint,
                 name_blob,
                 linked_plane,
                 linked_blob,
@@ -4280,6 +4294,7 @@ impl ClientStore {
                 peer_id,
                 peer_plane,
                 peer_external_id: peer_ext,
+                peer_fingerprint,
                 peer_name,
                 linked_plane,
                 linked_identity,
@@ -4752,6 +4767,8 @@ impl ClientStore {
             "INSERT INTO engine_mls_groups(account_id, conversation_id, mls_group_id_hex, routing_id_hex, epoch, role)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+               mls_group_id_hex = excluded.mls_group_id_hex,
+               routing_id_hex = excluded.routing_id_hex,
                epoch = excluded.epoch,
                role = excluded.role",
             params![

@@ -387,13 +387,13 @@ void _drawFormatBits(List<Uint8List> grid, int mask, int size) {
   final bits = ((data << 10) | rem) ^ 0x5412;
 
   for (var i = 0; i <= 5; i++) {
-    grid[8][i] = (bits >> i) & 1;
+    grid[i][8] = (bits >> i) & 1;
   }
-  grid[8][7] = (bits >> 6) & 1;
+  grid[7][8] = (bits >> 6) & 1;
   grid[8][8] = (bits >> 7) & 1;
-  grid[7][8] = (bits >> 8) & 1;
+  grid[8][7] = (bits >> 8) & 1;
   for (var i = 9; i < 15; i++) {
-    grid[14 - i][8] = (bits >> i) & 1;
+    grid[8][14 - i] = (bits >> i) & 1;
   }
 
   for (var i = 0; i < 8; i++) {

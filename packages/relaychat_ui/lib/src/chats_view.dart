@@ -6075,6 +6075,8 @@ class _ChatsViewState extends State<ChatsView> {
     final bars = att.waveform.isNotEmpty
         ? att.waveform
         : const [24, 52, 81, 64, 38, 90, 72, 45, 60, 33];
+    final maxBarVal = bars.fold<int>(0, (m, v) => v > m ? v : m);
+    final barScale = maxBarVal > 100 ? 255.0 : 100.0;
 
     final pal = WeChatColors.of(context);
     final voiceFg = outgoing ? pal.outgoingText : pal.textPrimary;
@@ -6162,7 +6164,13 @@ class _ChatsViewState extends State<ChatsView> {
                                 margin: const EdgeInsets.symmetric(
                                   horizontal: 1,
                                 ),
-                                height: 4 + (bars[i].clamp(5, 100) * 0.14),
+                                height:
+                                    4 +
+                                    (((bars[i] / barScale) * 100).clamp(
+                                          5.0,
+                                          100.0,
+                                        ) *
+                                        0.14),
                                 decoration: BoxDecoration(
                                   color:
                                       isPlaying &&

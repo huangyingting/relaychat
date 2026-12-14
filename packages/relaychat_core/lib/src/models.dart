@@ -63,7 +63,8 @@ class AccountSummary {
   final String? signerMode;
 
   bool get isNostr => kind == 'nostr' && nostrPublicKey != null;
-  bool get isRemoteSigner => signerMode == 'nip46';
+  bool get isRemoteSigner =>
+      signerMode == 'nip46' || signerMode == 'nip46_bunker';
 
   AccountSummary copyWith({
     int? sessionGeneration,
@@ -379,7 +380,7 @@ class PeerSummary {
   final String? name;
   final int? lastSeenMs;
 
-  bool get isQuarantined => trust == 'quarantined';
+  bool get isQuarantined => trust == 'changed' || trust == 'quarantined';
 
   String get displayName {
     if (name != null) {
@@ -454,7 +455,8 @@ class AttachmentSummary {
   bool get isImage => mimeType.toLowerCase().startsWith('image/');
   bool get isVideo => mimeType.toLowerCase().startsWith('video/');
   bool get isAudio => mimeType.toLowerCase().startsWith('audio/');
-  bool get isRelayMeshInline => url.startsWith('relaymesh://');
+  bool get isRelayMeshInline =>
+      url.startsWith('mesh://') || url.startsWith('relaymesh://');
 
   String get formattedDuration {
     final ms = durationMs;
@@ -1202,7 +1204,8 @@ class PairedDeviceSummary {
         publicKey:
             (json['public_key'] ?? json['device_pubkey'] ?? '').toString(),
         verified: json['verified'] as bool? ?? true,
-        revoked: (json['revoked'] as bool?) ?? (json['revoked_at_ms'] != null),
+        revoked: (json['revoked'] as bool?) ??
+            (json['revoked_at_ms'] != null || json['revoked_at'] != null),
         current: json['current'] as bool? ?? false,
         revision: (json['revision'] as num?)?.toInt() ?? 1,
       );
@@ -1301,17 +1304,37 @@ class IdentityBindingSummary {
     this.expiresAtMs,
   });
 
-  factory IdentityBindingSummary.fromJson(Map<String, dynamic> json) =>
-      IdentityBindingSummary(
-        bindingId: json['binding_id'] as String? ?? '',
-        nostrPubkey: json['nostr_pubkey'] as String? ?? '',
-        meshFingerprint: json['mesh_fingerprint'] as String? ?? '',
-        verifiedBy: json['verified_by'] as String? ?? 'qr',
-        createdAtMs: (json['created_at_ms'] as num?)?.toInt() ??
-            (json['verified_at_ms'] as num?)?.toInt() ??
-            0,
-        expiresAtMs: (json['expires_at_ms'] as num?)?.toInt(),
-      );
+  factory IdentityBindingSummary.fromJson(Map<String, dynamic> json) {
+    final peerPlane = (json['peer_plane'] as String? ?? '').toLowerCase();
+    final linkedPlane = (json['linked_plane'] as String? ?? '').toLowerCase();
+    final peerExt = json['peer_external_id'] as String? ?? '';
+    final peerFp = (json['peer_fingerprint'] as String?)?.trim() ?? '';
+    final meshIdFromPeer = peerFp.isNotEmpty ? peerFp : peerExt;
+    final linkedId = json['linked_identity'] as String? ?? '';
+    final nostrPubkey = (json['nostr_pubkey'] as String?) ??
+        (linkedPlane == 'nostr'
+            ? linkedId
+            : (peerPlane == 'nostr' ? peerExt : ''));
+    final meshFingerprint = (json['mesh_fingerprint'] as String?) ??
+        ((peerPlane == 'relaymesh' || peerPlane == 'bitchat')
+            ? meshIdFromPeer
+            : ((linkedPlane == 'relaymesh' || linkedPlane == 'bitchat')
+                ? linkedId
+                : ''));
+    return IdentityBindingSummary(
+      bindingId: json['binding_id'] as String? ?? '',
+      nostrPubkey: nostrPubkey,
+      meshFingerprint: meshFingerprint,
+      verifiedBy: json['verified_by'] as String? ??
+          json['proof_kind'] as String? ??
+          'qr',
+      createdAtMs: (json['created_at_ms'] as num?)?.toInt() ??
+          (json['verified_at_ms'] as num?)?.toInt() ??
+          (json['consented_at_ms'] as num?)?.toInt() ??
+          0,
+      expiresAtMs: (json['expires_at_ms'] as num?)?.toInt(),
+    );
+  }
 
   final String bindingId;
   final String nostrPubkey;
@@ -1415,7 +1438,14 @@ class SosBroadcastCard {
     if (parts.length < 2) return SosBroadcastCard(note: note);
     final lat = double.tryParse(parts[0].trim());
     final lon = double.tryParse(parts[1].trim());
-    if (lat == null || lon == null || !lat.isFinite || !lon.isFinite) {
+    if (lat == null ||
+        lon == null ||
+        !lat.isFinite ||
+        !lon.isFinite ||
+        lat < -90 ||
+        lat > 90 ||
+        lon < -180 ||
+        lon > 180) {
       return SosBroadcastCard(note: note);
     }
     final acc = parts.length >= 3 ? _sanitizeDisplayLabel(parts[2]) : '';

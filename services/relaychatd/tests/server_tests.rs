@@ -557,3 +557,120 @@ async fn self_host_provision_nip05_invite_app_links_and_terminal_qr() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hardening_rfc3339_dates_short_secret_blossom_length_and_call_idempotency() {
+    // 1. Calendar validation in parse_rfc3339_utc
+    assert!(relaychatd::auth::parse_rfc3339_utc("2026-02-30T00:00:00Z").is_none());
+    assert!(relaychatd::auth::parse_rfc3339_utc("2026-04-31T00:00:00Z").is_none());
+    assert!(relaychatd::auth::parse_rfc3339_utc("2026-02-29T00:00:00Z").is_none());
+    assert!(relaychatd::auth::parse_rfc3339_utc("2028-02-29T00:00:00Z").is_some());
+
+    // 2. Fail fast on short livekit_secret (< 16 chars)
+    let tmp_dir = std::env::temp_dir().join(format!("relaychatd-short-sec-{}", Uuid::new_v4()));
+    let store = Store::open(":memory:").unwrap();
+    let short_res = Server::new(
+        store,
+        Config {
+            blob_dir: tmp_dir.clone(),
+            livekit_secret: "too-short".to_owned(),
+            ..Config::default()
+        },
+    );
+    assert!(short_res.is_err());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let (base, _srv, dir) = spawn_test_server(Config::default()).await;
+    let client = reqwest::Client::new();
+    let alice = Keys::generate();
+    let bob = Keys::generate();
+
+    // 3. Blossom PUT /upload rejects mismatched X-Content-Length
+    let blob = b"ciphertext-payload-bytes";
+    let sha = sha256_hex(blob);
+    let bad_len = client
+        .put(format!("{base}/upload"))
+        .header(
+            "Authorization",
+            make_bud11(&alice, "upload", &base, Some(&sha)),
+        )
+        .header("X-SHA-256", &sha)
+        .header("X-Content-Length", "999")
+        .body(blob.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_len.status().as_u16(), 400);
+
+    // 4. Call create atomic idempotency replay returns identical 201 call_id
+    let cap = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let create_body = serde_json::to_vec(&json!({
+        "client_call_id": Uuid::new_v4().to_string(),
+        "invitees": [bob.public_key().to_hex()],
+        "join_capability_digest": sha256_hex(cap.as_bytes()),
+        "video": false,
+        "media_e2ee_required": true,
+    }))
+    .unwrap();
+    let create_url = format!("{base}/v1/calls");
+    let c1 = client
+        .post(&create_url)
+        .header(
+            "Authorization",
+            make_nip98(&alice, &create_url, "POST", &create_body),
+        )
+        .header("Idempotency-Key", "idem-atomic-call-0001")
+        .header("Content-Type", "application/json")
+        .body(create_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c1.status().as_u16(), 201);
+    let cid1 = c1.json::<Value>().await.unwrap()["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let c2 = client
+        .post(&create_url)
+        .header(
+            "Authorization",
+            make_nip98(&alice, &create_url, "POST", &create_body),
+        )
+        .header("Idempotency-Key", "idem-atomic-call-0001")
+        .header("Content-Type", "application/json")
+        .body(create_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c2.status().as_u16(), 201);
+    let cid2 = c2.json::<Value>().await.unwrap()["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(cid1, cid2);
+
+    // 5. PATCH /v1/calls/{id} returns 400 (not 404) for invalid join_capability_digest length
+    let bad_upd = serde_json::to_vec(&json!({
+        "invitees": [bob.public_key().to_hex()],
+        "join_capability_digest": "abcd",
+        "key_epoch": 2,
+    }))
+    .unwrap();
+    let upd_url = format!("{base}/v1/calls/{cid1}");
+    let u_resp = client
+        .patch(&upd_url)
+        .header(
+            "Authorization",
+            make_nip98(&alice, &upd_url, "PATCH", &bad_upd),
+        )
+        .header("If-Match", "\"1\"")
+        .header("Content-Type", "application/json")
+        .body(bad_upd)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(u_resp.status().as_u16(), 400);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

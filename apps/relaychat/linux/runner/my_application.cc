@@ -38,7 +38,9 @@ static bool has_dotdot_segment(const gchar* s) {
 static bool is_valid_account_key(const gchar* s) {
   if (s == nullptr) return false;
   size_t len = strlen(s);
-  if (len == 0 || len > 128 || s[0] == '-') return false;
+  if (len == 0 || len > 128 || s[0] == '-' || g_str_has_prefix(s, "__")) {
+    return false;
+  }
   for (size_t i = 0; i < len; ++i) {
     unsigned char c = static_cast<unsigned char>(s[i]);
     bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -502,8 +504,17 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
             g_lstat(src, &st) == 0 && !S_ISLNK(st.st_mode) &&
             S_ISREG(st.st_mode) && st.st_size > 0 &&
             st.st_size <= kMaxPickedFileBytes) {
-          g_autoptr(GdkPixbuf) scaled = gdk_pixbuf_new_from_file_at_scale(
-              src, max_dim, max_dim, TRUE, nullptr);
+          gint orig_w = 0;
+          gint orig_h = 0;
+          g_autoptr(GdkPixbuf) scaled = nullptr;
+          if (gdk_pixbuf_get_file_info(src, &orig_w, &orig_h) != nullptr &&
+              orig_w > 0 && orig_h > 0 && orig_w <= max_dim &&
+              orig_h <= max_dim) {
+            scaled = gdk_pixbuf_new_from_file(src, nullptr);
+          } else {
+            scaled = gdk_pixbuf_new_from_file_at_scale(src, max_dim, max_dim,
+                                                       TRUE, nullptr);
+          }
           if (scaled != nullptr) {
             g_autoptr(GdkPixbuf) oriented =
                 gdk_pixbuf_apply_embedded_orientation(scaled);

@@ -28,6 +28,7 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
   bool _connected = false;
   bool _disposed = false;
   String? _failedCallId;
+  bool _failedDueToProxy = false;
   String? _statusNote;
 
   void _safeNotify() {
@@ -105,10 +106,15 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
       }
       if (call != null) {
         _failedCallId = call.callId;
+        _failedDueToProxy = true;
         _statusNote = 'LiveKit blocked while SOCKS5/Tor proxy is active';
         _safeNotify();
       }
       return;
+    }
+    if (_failedDueToProxy) {
+      _failedCallId = null;
+      _failedDueToProxy = false;
     }
     if (call == null ||
         !isConnectableSfuUrl(call.sfuUrl) ||
@@ -263,7 +269,9 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
           )
           .timeout(const Duration(seconds: 8));
       if (gen != _connectGen || _disposed) {
-        await listener.dispose();
+        try {
+          await listener.dispose();
+        } catch (_) {}
         try {
           await room.disconnect();
         } catch (_) {}
@@ -278,6 +286,7 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
       _connected = true;
       _connecting = false;
       _failedCallId = null;
+      _failedDueToProxy = false;
       _statusNote = 'LiveKit E2EE Connected';
       await room.e2eeManager?.setKeyIndex(idx);
       // Subscribe only to already-published E2EE remote tracks.
@@ -327,12 +336,15 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
         _connected = false;
         _activeCallId = null;
         _failedCallId = call.callId;
+        _failedDueToProxy = false;
         _statusNote = 'SFrame Fallback';
         await _disposeRoom();
         _safeNotify();
       } else {
         if (localListener != null) {
-          await localListener.dispose();
+          try {
+            await localListener.dispose();
+          } catch (_) {}
         }
         if (localRoom != null) {
           try {
@@ -355,6 +367,7 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
     _connectGen++;
     _activeCallId = null;
     _failedCallId = null;
+    _failedDueToProxy = false;
     _connecting = false;
     _connected = false;
     _statusNote = null;

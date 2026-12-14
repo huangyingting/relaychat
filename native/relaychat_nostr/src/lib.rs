@@ -506,4 +506,233 @@ mod tls_tests {
         let parsed = crate::media::parse_nip17_kind15_rumor(&rumor).expect("parse kind 15");
         assert_eq!(parsed.thumbnail_b64.as_deref(), Some("AQIDBA=="));
     }
+
+    #[tokio::test]
+    async fn review_fixes_mesh_call_signal_isolation_epoch_rekey_group_call_and_mls_meta() {
+        // 1. RelayMesh call signal never leaks __relaychat_call_signal_v1__ into SQLite timeline!
+        let eng_a = RelayChatEngine::open(None).expect("open A");
+        let eng_b = RelayChatEngine::open(None).expect("open B");
+        let a = eng_a.store.create_local_account(Some("Alice")).unwrap();
+        let b = eng_b.store.create_local_account(Some("Bob")).unwrap();
+        let st_b = eng_b
+            .start_mesh(&b.account_id, "balanced", &[])
+            .await
+            .unwrap();
+        let b_udp = st_b.local_udp_addr.clone().unwrap();
+        let _ = eng_a
+            .start_mesh(&a.account_id, "balanced", std::slice::from_ref(&b_udp))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let conv_a = eng_a
+            .create_conversation(
+                &a.account_id,
+                "relaymesh",
+                "noise",
+                "direct",
+                "Bob",
+                std::slice::from_ref(&b.mesh_fingerprint),
+            )
+            .await
+            .unwrap();
+        let call = eng_a
+            .start_call(&a.account_id, &conv_a.conversation_id, false)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let tl_a = eng_a
+            .timeline_page(&a.account_id, &conv_a.conversation_id, None, 20)
+            .unwrap();
+        assert!(
+            tl_a.items.is_empty(),
+            "sender timeline must never persist raw call_signal JSON"
+        );
+        let convs_b = eng_b.store.list_conversations(&b.account_id, true).unwrap();
+        for cb in &convs_b {
+            let tl_b = eng_b
+                .timeline_page(&b.account_id, &cb.conversation_id, None, 20)
+                .unwrap();
+            assert!(
+                tl_b.items.iter().all(|m| !m
+                    .decrypted_body
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("__relaychat_call_signal_v1__")),
+                "receiver timeline must never persist raw call_signal JSON"
+            );
+        }
+        assert!(
+            eng_b
+                .calls
+                .list_active_calls_for_account(&b.account_id)
+                .iter()
+                .any(|c| c.call_id == call.call_id && c.state == "ringing")
+        );
+
+        // 2. join_call preserves installed media_secret epoch so epoch-2 E2EE rekey succeeds!
+        let _ = eng_b
+            .calls
+            .join_call(
+                &eng_b.store,
+                &b.account_id,
+                &call.call_id,
+                &convs_b[0].conversation_id,
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = eng_a.calls.rotate_media_keys(&call.call_id).unwrap();
+        let rekey_sig = eng_a
+            .calls
+            .build_call_signal(&call.call_id, "rekey", &a.mesh_fingerprint)
+            .unwrap();
+        let rekeyed_b = eng_b
+            .calls
+            .ingest_call_signal_for_account(
+                Some(&b.account_id),
+                &rekey_sig,
+                Some(&convs_b[0].conversation_id),
+            )
+            .unwrap();
+        assert_eq!(rekeyed_b.key_epoch, 2);
+        let ct = eng_a
+            .calls
+            .encrypt_media_frame(&call.call_id, b"epoch2-pcm-frame")
+            .unwrap();
+        let pt = eng_b.calls.decrypt_media_frame(&call.call_id, &ct).unwrap();
+        assert_eq!(pt, b"epoch2-pcm-frame");
+
+        // 3. save_mls_group_meta updates mls_group_id_hex on conflict & delete_conversation cleans settings
+        let gconv = eng_a
+            .store
+            .upsert_conversation(
+                &a.account_id,
+                "marmot",
+                &"11".repeat(16),
+                "marmot",
+                "group",
+                "private",
+                "Squad",
+            )
+            .unwrap();
+        eng_a
+            .store
+            .save_mls_group_meta(
+                &a.account_id,
+                &gconv.conversation_id,
+                "aaaa",
+                &"11".repeat(16),
+                1,
+                "member",
+            )
+            .unwrap();
+        eng_a
+            .store
+            .save_mls_group_meta(
+                &a.account_id,
+                &gconv.conversation_id,
+                "bbbb",
+                &"11".repeat(16),
+                3,
+                "member",
+            )
+            .unwrap();
+        let (gid, _, epoch, _) = eng_a
+            .store
+            .get_mls_group_meta(&a.account_id, &gconv.conversation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gid, "bbbb");
+        assert_eq!(epoch, 3);
+        eng_a
+            .store
+            .put_setting(
+                &a.account_id,
+                &format!("pinned_msg:{}", gconv.conversation_id),
+                "m1",
+            )
+            .unwrap();
+        eng_a
+            .store
+            .delete_conversation(&a.account_id, &gconv.conversation_id)
+            .unwrap();
+        assert!(
+            eng_a
+                .store
+                .get_setting(
+                    &a.account_id,
+                    &format!("pinned_msg:{}", gconv.conversation_id),
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Backup/restore preserves privacy.dm_policy and privacy.nip13_min_pow
+        eng_a
+            .store
+            .put_setting(&a.account_id, "privacy.dm_policy", "contacts_only")
+            .unwrap();
+        eng_a
+            .store
+            .put_setting(&a.account_id, "privacy.nip13_min_pow", "12")
+            .unwrap();
+        let (bundle, _) = eng_a
+            .store
+            .export_backup(&a.account_id, "backup-passphrase-123")
+            .unwrap();
+        let eng_c = RelayChatEngine::open(None).unwrap();
+        let restored = eng_c
+            .store
+            .restore_backup("backup-passphrase-123", &bundle)
+            .unwrap();
+        assert_eq!(
+            eng_c
+                .store
+                .get_setting(&restored.account_id, "privacy.dm_policy")
+                .unwrap()
+                .as_deref(),
+            Some("contacts_only")
+        );
+        assert_eq!(
+            eng_c
+                .store
+                .get_setting(&restored.account_id, "privacy.nip13_min_pow")
+                .unwrap()
+                .as_deref(),
+            Some("12")
+        );
+
+        // 5. Persistent pairing bundle replay rejected even with existing_account_id = None
+        let dir =
+            std::env::temp_dir().join(format!("relaychat-pair-replay-{}", uuid::Uuid::new_v4()));
+        let n_eng = RelayChatEngine::open(None).unwrap();
+        let n_acct = n_eng
+            .store
+            .create_nostr_account(Some("Origin"), crate::store::EndpointConfig::default())
+            .unwrap();
+        let pair_tok = n_eng
+            .mls
+            .export_device_pairing_bundle(&n_eng.store, &n_acct.account_id, true)
+            .unwrap();
+        {
+            let target1 = RelayChatEngine::open(Some(&dir)).unwrap();
+            let _ = target1
+                .mls
+                .accept_device_pairing_bundle(&target1.store, None, &pair_tok)
+                .unwrap();
+        }
+        {
+            let target2 = RelayChatEngine::open(Some(&dir)).unwrap();
+            let replay_res =
+                target2
+                    .mls
+                    .accept_device_pairing_bundle(&target2.store, None, &pair_tok);
+            assert_eq!(replay_res, Err(EngineError::IdempotencyConflict));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eng_a.shutdown().await;
+        eng_b.shutdown().await;
+        eng_c.shutdown().await;
+        n_eng.shutdown().await;
+    }
 }

@@ -192,6 +192,14 @@ async fn handle_conn(
         loop {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
+                if let Some(hend) = header_end
+                    && buf.len() < hend.saturating_add(content_len)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated request body",
+                    ));
+                }
                 break;
             }
             if buf.len() + n > MAX_HTTP_REQUEST_BYTES {
@@ -232,11 +240,11 @@ async fn handle_conn(
                 break;
             }
         }
-        Ok::<(), std::io::Error>(())
+        Ok::<usize, std::io::Error>(content_len)
     })
     .await;
 
-    if !matches!(read_res, Ok(Ok(()))) {
+    let Ok(Ok(content_len)) = read_res else {
         write_http_json(
             &mut stream,
             400,
@@ -245,7 +253,7 @@ async fn handle_conn(
         )
         .await;
         return;
-    }
+    };
 
     let Some(hdr_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         write_http_json(
@@ -288,7 +296,8 @@ async fn handle_conn(
     for line in lines {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("authorization")
-            && let Some(tok) = v.trim().strip_prefix("Bearer ")
+            && let Some((scheme, tok)) = v.trim().split_once(' ')
+            && scheme.eq_ignore_ascii_case("bearer")
         {
             provided_bearer = tok.trim();
         }
@@ -317,7 +326,13 @@ async fn handle_conn(
         return;
     }
 
-    let body = &buf[hdr_pos + 4..];
+    let body_start = hdr_pos + 4;
+    let body_end = if content_len > 0 {
+        body_start.saturating_add(content_len).min(buf.len())
+    } else {
+        buf.len()
+    };
+    let body = &buf[body_start..body_end];
     let payload: WebhookPayload = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(_) => {
@@ -585,6 +600,11 @@ async fn handle_conn(
                     cursor = ev.sequence;
                 }
                 if ev.event_type == "timelineChanged"
+                    && ev
+                        .payload
+                        .get("conversation_id")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|cid| cid == conv.conversation_id)
                     && let Some(msg) = ev.payload.get("message")
                     && msg
                         .get("sender_external_id")

@@ -1106,7 +1106,7 @@ impl MarmotEngine {
                     .get_mls_group_meta(account_id, &conversation_id)?
                     .unwrap_or((
                         mls_group_id_hex.clone(),
-                        routing_id_hex.to_owned(),
+                        norm_routing_id.clone(),
                         new_epoch,
                         "member".into(),
                     ));
@@ -1115,7 +1115,7 @@ impl MarmotEngine {
                         account_id,
                         &conversation_id,
                         &mls_group_id_hex,
-                        routing_id_hex,
+                        &norm_routing_id,
                         new_epoch,
                         &role,
                     )?;
@@ -1640,6 +1640,20 @@ impl MarmotEngine {
             {
                 return Err(EngineError::IdempotencyConflict);
             }
+        } else if let Some(bundle_pk) = payload.nostr_public_key.as_deref()
+            && let Ok(existing_accounts) = store.list_accounts()
+            && let Some(matched) = existing_accounts.into_iter().find(|a| {
+                a.nostr_public_key
+                    .as_deref()
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(bundle_pk))
+            })
+            && store
+                .get_setting(&matched.account_id, &consumed_setting_key)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return Err(EngineError::IdempotencyConflict);
         }
         {
             const MAX_SEEN_PAIR_TOKENS: usize = 1024;

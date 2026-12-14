@@ -284,12 +284,12 @@ class RelayChatController {
   SyncedPreferences? get syncedPreferences => _syncedPreferences;
   OutboxFlushResult? get lastOutboxFlush => _lastOutboxFlush;
   int get pendingOutboxCount {
-    final myId = _activeAccount?.primaryExternalId ?? '';
-    if (myId.isEmpty) return 0;
+    final acct = _activeAccount;
+    if (acct == null) return 0;
     var count = 0;
     for (final list in _timelines.values) {
       for (final msg in list) {
-        if (msg.senderExternalId == myId &&
+        if (acct.ownsExternalId(msg.senderExternalId) &&
             (msg.deliveryState == 'queued' ||
                 msg.deliveryState == 'uncertain' ||
                 msg.deliveryState == 'failed')) {
@@ -656,7 +656,7 @@ class RelayChatController {
       );
       if (_isCurrentSession(acct)) {
         _lastKeyPackageRef = ref;
-        _statusMessage = '已发布 OpenMLS KeyPackage (kind 443)';
+        _statusMessage = '已发布 OpenMLS KeyPackage (kind 30443)';
       }
     });
     return ref;
@@ -1724,7 +1724,7 @@ class RelayChatController {
                   accountId: acct.accountId,
                   sessionGeneration: acct.sessionGeneration,
                   recipients: recipients,
-                  reason: video ? 'incoming_video_call' : 'incoming_audio_call',
+                  reason: 'call',
                 )
                 .catchError((Object _) => <String, dynamic>{}),
           );
@@ -2364,7 +2364,7 @@ class RelayChatController {
     final acct = _activeAccount;
     if (acct == null) return;
     await _runGuarded(() async {
-      final rev = _syncedPreferences?.revision ?? 0;
+      final rev = _syncedPreferences?.revision ?? 1;
       final updated = await gateway.putServicePreferences(
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
@@ -2432,7 +2432,8 @@ class RelayChatController {
         recipients: recipients,
         reason: reason,
       );
-      final rawCount = res['notified_devices'] ?? res['woken'];
+      final rawCount =
+          res['dispatched'] ?? res['notified_devices'] ?? res['woken'];
       notified = rawCount is num ? rawCount.toInt() : 0;
       if (_isCurrentSession(acct)) {
         _statusMessage = '已发送零明文后台唤醒推送 ($notified 台设备)';
@@ -2634,7 +2635,7 @@ class RelayChatController {
         _conversations = List.unmodifiable(copy);
       }
       final latest = sorted.last;
-      if (latest.senderExternalId != acct.primaryExternalId &&
+      if (!acct.ownsExternalId(latest.senderExternalId) &&
           (hadUnread ||
               _lastMarkedReadMessageId[conversationId] != latest.messageId)) {
         _lastMarkedReadMessageId[conversationId] = latest.messageId;
@@ -2688,18 +2689,25 @@ class RelayChatController {
       _members.removeWhere((k, _) => k != keep);
     } else if (event.type == 'attachmentProgress') {
       final dir = event.payload['direction']?.toString();
+      final state = event.payload['state']?.toString();
       final pct = (event.payload['percent'] as num?)?.toInt();
       final aid = event.payload['attachment_id']?.toString();
+      final terminal =
+          state == 'available' || state == 'failed' || state == 'deleted';
       if (dir == 'upload') {
-        _activeUploadPercent = (pct != null && pct < 100) ? pct : null;
+        _activeUploadPercent =
+            (!terminal && pct != null && pct < 100) ? pct : null;
       } else if (aid != null && aid.isNotEmpty) {
-        if (pct != null && pct < 100) {
+        if (!terminal && pct != null && pct < 100) {
           _attachmentProgressPercent[aid] = pct;
         } else {
           _attachmentProgressPercent.remove(aid);
         }
       }
       _notify();
+      if (!terminal) {
+        return;
+      }
     } else if (event.type == 'syncApplied') {
       unawaited(refreshAll());
     } else if (event.type == 'callInviteReceived' ||
@@ -2721,13 +2729,47 @@ class RelayChatController {
       _notify();
       return;
     } else if (event.type == 'callUpdated' ||
-        event.type == 'callStateChanged') {
-      final cid = event.payload['call_id']?.toString();
-      final state = event.payload['state']?.toString();
-      if (cid != null &&
+        event.type == 'callStateChanged' ||
+        event.type == 'callState') {
+      final nested = event.payload['call'];
+      final callMap = nested is Map<String, dynamic> ? nested : event.payload;
+      final cid = callMap['call_id']?.toString();
+      final state = callMap['state']?.toString();
+      final action = event.payload['action']?.toString();
+      final sender = (event.payload['sender'] ??
+              event.payload['sender_pubkey'] ??
+              callMap['sender_pubkey'] ??
+              '')
+          .toString();
+      if (action == 'invite' &&
+          state == 'ringing' &&
+          cid != null &&
+          cid.isNotEmpty &&
+          (sender.isEmpty || !acct.ownsExternalId(sender))) {
+        _incomingCall = IncomingCallInvitation(
+          callId: cid,
+          conversationId: callMap['conversation_id']?.toString() ?? '',
+          callerPubkey: sender,
+          video: callMap['camera_enabled'] == true || callMap['video'] == true,
+          invitationCapability: callMap['invitation_capability']?.toString(),
+          sfuUrl: callMap['sfu_url']?.toString(),
+        );
+        _notify();
+      } else if (action == 'answered_elsewhere') {
+        if (cid == null || _incomingCall?.callId == cid) {
+          _incomingCall = null;
+          _statusMessage = '来电已在您的其他设备上处理';
+          _notify();
+        }
+      } else if (cid != null &&
           _incomingCall?.callId == cid &&
-          (state == 'ended' || state == 'connected' || state == 'failed')) {
+          (state == 'ended' ||
+              state == 'connected' ||
+              state == 'failed' ||
+              state == 'rejected' ||
+              state == 'busy')) {
         _incomingCall = null;
+        _notify();
       }
     } else if (event.type == 'identityChanged') {
       _statusMessage = '安全告警：检测到近场节点身份密钥变更，已自动隔离，请重新扫码核验！';

@@ -1105,6 +1105,172 @@ void main() {
       await gw.close();
     },
   );
+
+  test(
+    'review regressions: QR ISO 18004 Copy 1/2 format bits parity, Rust DTO mapping, and nested callStateChanged',
+    () async {
+      // 1. ISO/IEC 18004 Format Information Copy 1 MUST match Copy 2 bit-for-bit!
+      final qr =
+          QrCodeMatrix.fromString('relaychat://provision?relays=wss://nos.lol');
+      final s = qr.size;
+      for (var i = 0; i <= 5; i++) {
+        expect(qr.isDark(i, 8), qr.isDark(8, s - 1 - i),
+            reason: 'format bit $i mismatch');
+      }
+      expect(qr.isDark(7, 8), qr.isDark(8, s - 7), reason: 'format bit 6');
+      expect(qr.isDark(8, 8), qr.isDark(8, s - 8), reason: 'format bit 7');
+      expect(qr.isDark(8, 7), qr.isDark(s - 7, 8), reason: 'format bit 8');
+      for (var i = 9; i < 15; i++) {
+        expect(qr.isDark(8, 14 - i), qr.isDark(s - 15 + i, 8),
+            reason: 'format bit $i mismatch');
+      }
+
+      // 2. Rust FFI DTO parity
+      final bunkerAcct = AccountSummary.fromJson({
+        'account_id': 'a1',
+        'kind': 'nostr',
+        'session_generation': 1,
+        'mesh_fingerprint': 'a' * 64,
+        'nostr_public_key': 'b' * 64,
+        'signer_mode': 'nip46_bunker',
+      });
+      expect(bunkerAcct.isRemoteSigner, isTrue);
+
+      final changedPeer = PeerSummary.fromJson({
+        'peer_id': 'p1',
+        'plane': 'relaymesh',
+        'external_id': 'mesh:pub',
+        'trust': 'changed',
+      });
+      expect(changedPeer.isQuarantined, isTrue);
+
+      final meshAtt = AttachmentSummary.fromJson({
+        'attachment_id': 'att1',
+        'message_id': 'm1',
+        'file_name': 'voice.wav',
+        'mime_type': 'audio/wav',
+        'url': 'mesh://inline/${'c' * 64}',
+        'ciphertext_sha256': 'c' * 64,
+        'bytes': 1024,
+        'state': 'available',
+      });
+      expect(meshAtt.isRelayMeshInline, isTrue);
+
+      final revokedDev = PairedDeviceSummary.fromJson({
+        'device_id': 'd1',
+        'label': 'Phone',
+        'revoked_at': '2026-12-14T00:00:00Z',
+      });
+      expect(revokedDev.revoked, isTrue);
+
+      final binding = IdentityBindingSummary.fromJson({
+        'binding_id': 'b1',
+        'peer_id': 'p1',
+        'peer_plane': 'relaymesh',
+        'peer_external_id': 'mesh:noise:sign',
+        'peer_fingerprint': 'f' * 64,
+        'linked_plane': 'nostr',
+        'linked_identity': 'e' * 64,
+        'proof_kind': 'qr_verified',
+        'consented_at_ms': 1700000000000,
+      });
+      expect(binding.nostrPubkey, 'e' * 64);
+      expect(binding.meshFingerprint, 'f' * 64);
+      expect(binding.verifiedBy, 'qr_verified');
+      expect(binding.createdAtMs, 1700000000000);
+
+      final badSos = SosBroadcastCard.tryParse(
+        '[RELAYCHAT_SOS:999.00000,-250.00000|Invalid coords]',
+      );
+      expect(badSos?.hasCoords, isFalse);
+      expect(badSos?.note, 'Invalid coords');
+
+      // 3. Real Rust nested callStateChanged events populate and clear incomingCall
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Bob');
+      final acct = ctrl.activeAccount!;
+
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 1001,
+        type: 'callStateChanged',
+        payload: {
+          'action': 'invite',
+          'sender': 'd' * 64,
+          'call': {
+            'call_id': 'rust-call-1',
+            'conversation_id': 'conv-1',
+            'state': 'ringing',
+            'camera_enabled': true,
+            'invitation_capability': 'cap-secret',
+            'sfu_url': 'wss://sfu.chat.org/sfu',
+          },
+        },
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(ctrl.incomingCall?.callId, 'rust-call-1');
+      expect(ctrl.incomingCall?.video, isTrue);
+      expect(ctrl.incomingCall?.callerPubkey, 'd' * 64);
+
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 1002,
+        type: 'callStateChanged',
+        payload: const {
+          'action': 'answered_elsewhere',
+          'call': {
+            'call_id': 'rust-call-1',
+            'state': 'ended',
+          },
+        },
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(ctrl.incomingCall, isNull);
+
+      // Re-invite then dismiss via nested state='rejected'
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 1003,
+        type: 'callStateChanged',
+        payload: {
+          'action': 'invite',
+          'sender': 'd' * 64,
+          'call': {
+            'call_id': 'rust-call-2',
+            'conversation_id': 'conv-1',
+            'state': 'ringing',
+            'camera_enabled': false,
+          },
+        },
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(ctrl.incomingCall?.callId, 'rust-call-2');
+
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 1004,
+        type: 'callStateChanged',
+        payload: const {
+          'action': 'reject',
+          'call': {
+            'call_id': 'rust-call-2',
+            'state': 'rejected',
+          },
+        },
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(ctrl.incomingCall, isNull);
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
 }
 
 class _MarkReadCountingGateway extends InMemoryMultiPlaneGateway {

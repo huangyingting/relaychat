@@ -1770,7 +1770,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     final list = res is List<dynamic>
         ? res
         : (res is Map<String, dynamic>
-            ? (res['devices'] as List<dynamic>? ?? const [])
+            ? ((res['items'] ?? res['devices']) as List<dynamic>? ?? const [])
             : const <dynamic>[]);
     return list
         .map((e) => PairedDeviceSummary.fromJson(e as Map<String, dynamic>))
