@@ -52,6 +52,10 @@ class _SettingsViewState extends State<SettingsView> {
   String _desktopSection = 'overview';
   String? _exportedProvisionUri;
   String? _loadedForAccountId;
+  CohereNanoRuntimeStatus? _cohereStatus;
+  bool _cohereDownloading = false;
+  double _cohereDownloadProgress = 0.0;
+  String? _cohereFeedback;
 
   @override
   void initState() {
@@ -62,6 +66,45 @@ class _SettingsViewState extends State<SettingsView> {
     _serviceCtrl = TextEditingController();
     _callCtrl = TextEditingController();
     _syncFieldsFromStore();
+    unawaited(_refreshCohereStatus());
+  }
+
+  Future<void> _refreshCohereStatus() async {
+    final st = await widget.store.cohereNanoService.probeStatus();
+    if (mounted) setState(() => _cohereStatus = st);
+  }
+
+  Future<void> _downloadCohereModel() async {
+    if (_cohereDownloading) return;
+    setState(() {
+      _cohereDownloading = true;
+      _cohereDownloadProgress = 0.0;
+      _cohereFeedback = null;
+    });
+    final res = await widget.store.cohereNanoService.downloadModel(
+      onProgress: (p) {
+        if (mounted) setState(() => _cohereDownloadProgress = p);
+      },
+    );
+    await _refreshCohereStatus();
+    if (mounted) {
+      setState(() {
+        _cohereDownloading = false;
+        _cohereFeedback = res.ok
+            ? '模型已下载并通过 SHA-256 校验'
+            : '下载失败：${res.reason ?? "网络异常"}';
+      });
+    }
+  }
+
+  Future<void> _deleteCohereModel() async {
+    final removed = await widget.store.cohereNanoService.deleteInstalledModel();
+    await _refreshCohereStatus();
+    if (mounted) {
+      setState(() {
+        _cohereFeedback = removed ? '已删除本地离线模型释放空间' : null;
+      });
+    }
   }
 
   @override
@@ -1214,60 +1257,6 @@ class _SettingsViewState extends State<SettingsView> {
             '自定义消息与通话服务器（普通用户保持默认即可）',
             style: TextStyle(fontSize: 13, color: WeChatColors.textSecondary),
           ),
-          const SizedBox(height: 10),
-          Container(
-            key: const Key('settings-cohere-nano-card'),
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: pal.surfaceSubtle,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: pal.cardBorder, width: 0.7),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.graphic_eq_rounded, size: 18, color: pal.accent),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        s.t(
-                          '端侧离线语音转文字 · Cohere Transcribe 2.0 Nano',
-                          'Offline Voice-to-Text · Cohere Transcribe 2.0 Nano',
-                        ),
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: pal.textPrimary,
-                        ),
-                      ),
-                      Text(
-                        '${CohereTranscribeNanoSpec.fileName} (${CohereTranscribeNanoSpec.sizeLabel} · ${CohereTranscribeNanoSpec.runtimeEngine} · 零云端上传)',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: pal.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (WeChatPlatform.isDesktop()) ...[
-            const SizedBox(height: 8),
-            WeChatSwitchRow(
-              key: const Key('settings-tray-switch'),
-              title: s.t('关闭窗口最小化到后台', 'Minimize to Tray on Close'),
-              subtitle: s.t(
-                '关闭桌面主窗口时保持后台在线并同步标题未读数',
-                'Keep encrypted sync alive in background when closing window',
-              ),
-              value: widget.store.minimizeToTray,
-              onChanged: widget.store.setMinimizeToTray,
-            ),
-          ],
           const SizedBox(height: 12),
           TextField(
             key: const Key('settings-relays'),
@@ -1726,6 +1715,164 @@ class _SettingsViewState extends State<SettingsView> {
               ],
             ),
           ],
+          const SizedBox(height: 14),
+          Divider(height: 1, thickness: 0.6, color: pal.divider),
+          const SizedBox(height: 12),
+          WeChatSwitchRow(
+            key: const Key('settings-unified-dual-plane-switch'),
+            title: s.t(
+              '统一在线与附近无网会话（自动切换）',
+              'Unified Dual-Plane & Auto-Failover',
+            ),
+            subtitle: s.t(
+              '中继断网时自动改走附近 RelayMesh 发送，并合并同一好友双通道消息',
+              'Merge paired Nostr + RelayMesh chats and auto-failover offline',
+            ),
+            value: ctrl.unifiedDualPlaneEnabled,
+            onChanged: ctrl.setUnifiedDualPlaneEnabled,
+          ),
+          if (WeChatPlatform.isDesktop()) ...[
+            const SizedBox(height: 8),
+            WeChatSwitchRow(
+              key: const Key('settings-tray-switch'),
+              title: s.t('关闭窗口最小化到后台', 'Minimize to Tray on Close'),
+              subtitle: s.t(
+                '关闭桌面主窗口时保持后台在线并同步标题未读数',
+                'Keep encrypted sync alive in background when closing window',
+              ),
+              value: widget.store.minimizeToTray,
+              onChanged: widget.store.setMinimizeToTray,
+            ),
+          ],
+          const SizedBox(height: 10),
+          Container(
+            key: const Key('settings-cohere-nano-card'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: pal.surfaceSubtle,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: pal.cardBorder, width: 0.7),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.graphic_eq_rounded, size: 18, color: pal.accent),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            s.t(
+                              '端侧离线语音转文字 · Cohere Transcribe 2.0 Nano',
+                              'Offline Voice-to-Text · Cohere Transcribe 2.0 Nano',
+                            ),
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: pal.textPrimary,
+                            ),
+                          ),
+                          Text(
+                            '${CohereTranscribeNanoSpec.fileName} (${CohereTranscribeNanoSpec.sizeLabel} · ${CohereTranscribeNanoSpec.runtimeEngine} · 零云端上传)',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: pal.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: (_cohereStatus?.isReady ?? false)
+                            ? pal.chipSelectedBg
+                            : pal.surface,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: pal.cardBorder, width: 0.6),
+                      ),
+                      child: Text(
+                        (_cohereStatus?.isReady ?? false)
+                            ? s.t('已就绪', 'Ready')
+                            : (_cohereStatus?.hasModel ?? false)
+                            ? s.t('待装引擎', 'Model OK')
+                            : s.t('未下载', 'Not Installed'),
+                        key: const Key('settings-cohere-nano-status-badge'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: (_cohereStatus?.isReady ?? false)
+                              ? pal.accent
+                              : pal.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_cohereDownloading) ...[
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(
+                    value: _cohereDownloadProgress > 0
+                        ? _cohereDownloadProgress
+                        : null,
+                    color: pal.accent,
+                    backgroundColor: pal.divider,
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (!(_cohereStatus?.hasModel ?? false))
+                      OutlinedButton.icon(
+                        key: const Key('settings-cohere-download-btn'),
+                        onPressed: _cohereDownloading
+                            ? null
+                            : _downloadCohereModel,
+                        icon: const Icon(Icons.download_rounded, size: 15),
+                        label: Text(
+                          s.t(
+                            '下载模型 (${CohereTranscribeNanoSpec.sizeLabel} · SHA-256 校验)',
+                            'Download Model (${CohereTranscribeNanoSpec.sizeLabel})',
+                          ),
+                        ),
+                      )
+                    else
+                      OutlinedButton.icon(
+                        key: const Key('settings-cohere-delete-btn'),
+                        onPressed: _cohereDownloading
+                            ? null
+                            : _deleteCohereModel,
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 15,
+                        ),
+                        label: Text(s.t('删除本地模型', 'Remove Model')),
+                      ),
+                    TextButton(
+                      key: const Key('settings-cohere-refresh-btn'),
+                      onPressed: _refreshCohereStatus,
+                      child: Text(s.t('重新检测', 'Re-check')),
+                    ),
+                  ],
+                ),
+                if (_cohereFeedback != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    _cohereFeedback!,
+                    style: TextStyle(fontSize: 11.5, color: pal.accent),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ],
       ),
     );

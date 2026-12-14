@@ -629,6 +629,10 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
                                        static_cast<long long>(unread))
                      : g_strdup("微联 RelayChat");
       gtk_window_set_title(parent_window, title);
+      GtkWidget* titlebar = gtk_window_get_titlebar(parent_window);
+      if (titlebar != nullptr && GTK_IS_HEADER_BAR(titlebar)) {
+        gtk_header_bar_set_title(GTK_HEADER_BAR(titlebar), title);
+      }
     }
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));

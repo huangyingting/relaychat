@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
 import 'store.dart';
@@ -27,6 +29,9 @@ class NearbyView extends StatefulWidget {
 class _NearbyViewState extends State<NearbyView> {
   final _peerUdpCtrl = TextEditingController();
   final _verifyQrInputCtrl = TextEditingController();
+  final _loraEncodeCtrl = TextEditingController();
+  final _loraIngestCtrl = TextEditingController();
+  LoraEncodedFrame? _lastLoraFrame;
   bool _bindNostrInQr = true;
   bool _showQrPanel = false;
   bool _showAdvancedMesh = false;
@@ -37,6 +42,8 @@ class _NearbyViewState extends State<NearbyView> {
     _verifyQrInputCtrl.clear();
     _peerUdpCtrl.dispose();
     _verifyQrInputCtrl.dispose();
+    _loraEncodeCtrl.dispose();
+    _loraIngestCtrl.dispose();
     super.dispose();
   }
 
@@ -1055,29 +1062,99 @@ class _NearbyViewState extends State<NearbyView> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '将精简文本、SOS 或离线坐标打包为 ≤220 字节紧凑帧，经外接 LoRa 电台透传至数公里外节点。',
+                  '将精简文本、SOS 或离线坐标打包为 ≤220 字节紧凑帧，经外接 LoRa 电台透传至数公里外节点，也可将收到的 Base64 帧注入本地消息时间线。',
                   style: TextStyle(fontSize: 12, color: pal.textSecondary),
                 ),
                 const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
+                Row(
                   children: [
-                    OutlinedButton.icon(
+                    Expanded(
+                      child: TextField(
+                        key: const Key('lora-encode-input'),
+                        controller: _loraEncodeCtrl,
+                        onChanged: (_) => setState(() {}),
+                        decoration: InputDecoration(
+                          labelText:
+                              '发送内容（${utf8.encode(_loraEncodeCtrl.text).length}/198 B）',
+                          hintText: '输入要编码为 LoRa 帧的短消息或坐标…',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
                       key: const Key('lora-encode-sample-btn'),
                       onPressed: () async {
+                        final text = _loraEncodeCtrl.text.trim().isEmpty
+                            ? 'RelayChat LoRa Beacon OK'
+                            : _loraEncodeCtrl.text.trim();
                         final encoded = await ctrl.encodeLoraMessage(
-                          'RelayChat LoRa Beacon OK',
+                          text,
                           hopTtl: 4,
                         );
-                        if (encoded != null) {
+                        if (encoded != null && mounted) {
+                          setState(() => _lastLoraFrame = encoded);
                           await Clipboard.setData(
                             ClipboardData(text: encoded.frameBase64),
                           );
                         }
                       },
                       icon: const Icon(Icons.upload_rounded, size: 15),
-                      label: const Text('编码并复制 LoRa 测试帧'),
+                      label: const Text('编码并复制'),
+                    ),
+                  ],
+                ),
+                if (_lastLoraFrame != null) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    key: const Key('lora-encoded-preview'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: pal.surface,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: pal.cardBorder, width: 0.6),
+                    ),
+                    child: Text(
+                      '已编码 ${_lastLoraFrame!.bytes}B (≤${_lastLoraFrame!.maxBytes}B) · ${_lastLoraFrame!.frameBase64}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: WeChatTypography.mono(
+                        fontSize: 10.5,
+                        color: pal.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('lora-ingest-input'),
+                        controller: _loraIngestCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '注入接收到的 LoRa Base64 帧',
+                          hintText: '粘贴外接电台收到的 Base64 帧…',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      key: const Key('lora-ingest-btn'),
+                      onPressed: () async {
+                        final b64 = _loraIngestCtrl.text.trim();
+                        if (b64.isEmpty) return;
+                        final ingested = await ctrl.ingestLoraFrame(b64);
+                        if (ingested != null && mounted) {
+                          _loraIngestCtrl.clear();
+                        }
+                      },
+                      icon: const Icon(Icons.download_rounded, size: 15),
+                      label: const Text('注入时间线'),
                     ),
                   ],
                 ),

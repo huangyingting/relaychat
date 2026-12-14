@@ -397,6 +397,43 @@ class RelayChatController {
         for (final tags in _contactTags.values) ...tags,
       };
 
+  /// Resolves a peer's display name preferring the local encrypted private
+  /// alias (`#15`), then known contact name, then [fallback] / short ID.
+  String displayNameForPeer(String externalId, {String? fallback}) {
+    final alias = contactAliasFor(externalId);
+    if (alias != null && alias.isNotEmpty) return alias;
+    final clean = externalId.trim().toLowerCase();
+    for (final p in _peers) {
+      if (p.externalId.trim().toLowerCase() == clean &&
+          p.displayName.trim().isNotEmpty) {
+        return p.displayName.trim();
+      }
+    }
+    if (fallback != null && fallback.trim().isNotEmpty) {
+      return fallback.trim();
+    }
+    return externalId.length <= 14
+        ? externalId
+        : '${externalId.substring(0, 6)}…${externalId.substring(externalId.length - 4)}';
+  }
+
+  /// Resolves a conversation's title, applying local private aliases for DMs (`#15`).
+  String displayTitleForConversation(ConversationSummary conv) {
+    if (conv.kind == 'direct' && conv.externalId.trim().isNotEmpty) {
+      final alias = contactAliasFor(conv.externalId);
+      if (alias != null && alias.isNotEmpty) return alias;
+      final binding = bindingForConversation(conv);
+      if (binding != null) {
+        final counterpart = conv.plane == 'nostr'
+            ? binding.meshFingerprint
+            : binding.nostrPubkey;
+        final linkedAlias = contactAliasFor(counterpart);
+        if (linkedAlias != null && linkedAlias.isNotEmpty) return linkedAlias;
+      }
+    }
+    return conv.displayTitle;
+  }
+
   // === Issue #18: Encrypted local voice transcript cache ===
   String? transcriptForAttachment(String attachmentId) =>
       _voiceTranscripts[attachmentId];
@@ -4788,7 +4825,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
         peerId: 'self',
         externalId: acct.primaryExternalId,
         membership: 'active',
-        role: 'admin',
+        role: 'owner',
         trust: 'verified',
       ),
       for (final inv in invitees)

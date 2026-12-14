@@ -457,16 +457,22 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               invitees: [parsed.targetId],
             );
             if (mounted) setState(() => _tabIndex = 0);
-          } else if (parsed.channelId.isNotEmpty ||
-              parsed.groupTitle.isNotEmpty) {
+          } else if (parsed.groupTitle.isNotEmpty) {
+            await ctrl.createConversation(
+              plane: 'marmot',
+              cryptoSuite: 'mls',
+              kind: 'group',
+              title: parsed.groupTitle,
+              invitees: const [],
+            );
+            if (mounted) setState(() => _tabIndex = 0);
+          } else if (parsed.channelId.isNotEmpty) {
             await ctrl.createConversation(
               plane: 'nostr',
               cryptoSuite: 'public',
               kind: 'channel',
               title: parsed.displayName,
-              invitees: parsed.channelId.isEmpty
-                  ? const []
-                  : [parsed.channelId],
+              invitees: [parsed.channelId],
             );
             if (mounted) setState(() => _tabIndex = 0);
           }

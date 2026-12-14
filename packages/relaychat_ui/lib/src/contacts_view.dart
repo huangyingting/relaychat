@@ -1205,7 +1205,10 @@ class _ContactsViewState extends State<ContactsView> {
                                             children: [
                                               Flexible(
                                                 child: Text(
-                                                  p.displayName,
+                                                  ctrl.displayNameForPeer(
+                                                    p.externalId,
+                                                    fallback: p.displayName,
+                                                  ),
                                                   maxLines: 1,
                                                   overflow:
                                                       TextOverflow.ellipsis,
@@ -1216,6 +1219,24 @@ class _ContactsViewState extends State<ContactsView> {
                                                   ),
                                                 ),
                                               ),
+                                              if (ctrl.contactAliasFor(
+                                                    p.externalId,
+                                                  ) !=
+                                                  null) ...[
+                                                const SizedBox(width: 5),
+                                                Flexible(
+                                                  child: Text(
+                                                    '(${p.displayName})',
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      color: pal.textHint,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
                                               if (p.trust == 'verified') ...[
                                                 const SizedBox(width: 5),
                                                 const Icon(
@@ -1231,6 +1252,17 @@ class _ContactsViewState extends State<ContactsView> {
                                           Text(
                                             p.trust == 'blocked'
                                                 ? '已加入黑名单'
+                                                : ctrl
+                                                      .contactTagsFor(
+                                                        p.externalId,
+                                                      )
+                                                      .isNotEmpty
+                                                ? ctrl
+                                                      .contactTagsFor(
+                                                        p.externalId,
+                                                      )
+                                                      .map((t) => '#$t')
+                                                      .join('  ')
                                                 : p.plane == 'relaymesh'
                                                 ? '附近面对面好友'
                                                 : '微联号：${WeChatFormatters.shortId(p.externalId)}',
@@ -1274,9 +1306,24 @@ class _ContactsViewState extends State<ContactsView> {
                                           color: WeChatColors.textSecondary,
                                           size: 19,
                                         ),
-                                        onSelected: (v) =>
-                                            ctrl.updatePeerTrust(p.peerId, v),
+                                        onSelected: (v) {
+                                          if (v == 'edit_alias_tags') {
+                                            unawaited(
+                                              _openEditAliasAndTagsDialog(p),
+                                            );
+                                          } else {
+                                            ctrl.updatePeerTrust(p.peerId, v);
+                                          }
+                                        },
                                         itemsBuilder: (_) => [
+                                          WeChatMenuAction(
+                                            key: Key(
+                                              'peer-edit-alias-item-${p.peerId}',
+                                            ),
+                                            value: 'edit_alias_tags',
+                                            label: '编辑私密备注与标签',
+                                            icon: Icons.label_outline_rounded,
+                                          ),
                                           WeChatMenuAction(
                                             value: 'verified',
                                             label: '标记为已当面核实',

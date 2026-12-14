@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -3087,6 +3089,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('export-history-dialog')), findsOneWidget);
       expect(find.textContaining('Online check-in'), findsWidgets);
+      await tester.tap(find.byKey(const Key('export-history-save-btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('export-history-saved-feedback')),
+        findsOneWidget,
+      );
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
 
@@ -3170,11 +3178,41 @@ void main() {
       await tester.tap(find.byKey(const Key('group-invite-token-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('group-invite-qr-card')), findsOneWidget);
+      final validTokenJson = ctrl
+          .createGroupInviteToken(groupConv.conversationId)!
+          .encode();
+      final revokedToken = ctrl.createGroupInviteToken(
+        groupConv.conversationId,
+      )!;
+      await ctrl.revokeGroupInviteToken(revokedToken.nonce);
       await tester.tap(find.byKey(const Key('group-invite-revoke-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('group-invite-qr-card')), findsNothing);
 
-      // #15: Contacts private alias & tags + tag filter pill
+      // #16: Verify Group Invite Redeem UI rejects revoked token and accepts valid token
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('join-group-invite-btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('group-invite-token-input')),
+        revokedToken.encode(),
+      );
+      await tester.tap(find.byKey(const Key('group-invite-join-confirm-btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('group-invite-validation-error')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const Key('group-invite-token-input')),
+        validTokenJson,
+      );
+      await tester.tap(find.byKey(const Key('group-invite-join-confirm-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('group-invite-join-dialog')), findsNothing);
+
+      // #15: Contacts private alias & tags + tag filter pill + global propagation to Contacts & Chats
       await tester.tap(find.byKey(const Key('nav-tab-1')));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Bob').first);
@@ -3194,10 +3232,16 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('contact-alias-tags-save-btn')));
       await tester.pumpAndSettle();
+      expect(find.text('老王队长'), findsWidgets);
       expect(find.text('备注：老王队长'), findsOneWidget);
       expect(find.byKey(const Key('contacts-tag-filter-户外队')), findsOneWidget);
 
-      // #15 & #17: Discover -> Nearby RSSI Radar, BLE 5.0 Coded PHY, Wi-Fi Direct, LoRa <=220B panel
+      // Verify private alias also shows in Chats inbox row & conversation header!
+      await tester.tap(find.byKey(const Key('nav-tab-0')));
+      await tester.pumpAndSettle();
+      expect(find.text('老王队长'), findsWidgets);
+
+      // #15 & #17: Discover -> Nearby RSSI Radar, BLE 5.0 Coded PHY, Wi-Fi Direct, LoRa custom encode & ingest
       await tester.tap(find.byKey(const Key('nav-tab-2')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('nearby-rssi-radar-card')), findsOneWidget);
@@ -3208,14 +3252,26 @@ void main() {
       );
       expect(find.byKey(const Key('mesh-wifi-direct-switch')), findsOneWidget);
       expect(find.byKey(const Key('mesh-lora-bridge-panel')), findsOneWidget);
-      await tester.ensureVisible(
-        find.byKey(const Key('lora-encode-sample-btn')),
-      );
+      await tester.ensureVisible(find.byKey(const Key('lora-encode-input')));
       await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('lora-encode-input')),
+        'Summit SOS OK',
+      );
       await tester.tap(find.byKey(const Key('lora-encode-sample-btn')));
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('lora-encoded-preview')), findsOneWidget);
+      final encodedLora = await ctrl.encodeLoraMessage('Inbound LoRa Ping');
+      await tester.ensureVisible(find.byKey(const Key('lora-ingest-input')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('lora-ingest-input')),
+        encodedLora!.frameBase64,
+      );
+      await tester.tap(find.byKey(const Key('lora-ingest-btn')));
+      await tester.pumpAndSettle();
 
-      // #14 & #15 & #18: Settings -> Copy Invite Link + Network panel (Cohere Nano + Tray switch)
+      // #12 & #14 & #15 & #18: Settings -> Copy Invite Link + Network panel (Cohere Nano status/download + Dual-Plane + Tray switch)
       await tester.tap(find.byKey(const Key('nav-tab-3')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('me-copy-invite-link-btn')), findsOneWidget);
@@ -3223,6 +3279,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('settings-cohere-nano-card')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('settings-cohere-nano-status-badge')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('settings-unified-dual-plane-switch')),
         findsOneWidget,
       );
       expect(
@@ -3296,6 +3360,126 @@ void main() {
       'cohere-transcribe-2-nano-q5_k.gguf',
     );
     expect(CohereTranscribeNanoSpec.runtimeEngine, 'crispasr');
+
+    // 3. Real SHA-256 verified model download + corrupted hash rejection + deleteInstalledModel
+    final fakeModelBytes = Uint8List.fromList(
+      utf8.encode('GGUF_FAKE_COHERE_TRANSCRIBE_2_NANO_PAYLOAD'),
+    );
+    final expectedSha = crypto.sha256.convert(fakeModelBytes).toString();
+    final modelServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => modelServer.close(force: true));
+    modelServer.listen((req) async {
+      req.response.statusCode = 200;
+      req.response.contentLength = fakeModelBytes.length;
+      req.response.add(fakeModelBytes);
+      await req.response.close();
+    });
+
+    final installPath = '${tempDir.path}/cohere-transcribe-2-nano-q5_k.gguf';
+    final downloader = CohereTranscribeNanoService(
+      customModelPaths: [installPath],
+    );
+    final badHashRes = await downloader.downloadModel(
+      downloadUriOverride: Uri.parse(
+        'http://127.0.0.1:${modelServer.port}/model.gguf',
+      ),
+      expectedSha256Override: '0' * 64,
+      destinationPathOverride: installPath,
+    );
+    expect(badHashRes.ok, isFalse);
+    expect(badHashRes.reason, 'sha256_mismatch');
+    expect(File(installPath).existsSync(), isFalse);
+    expect(File('$installPath.part').existsSync(), isFalse);
+
+    var sawProgress = false;
+    final goodRes = await downloader.downloadModel(
+      downloadUriOverride: Uri.parse(
+        'http://127.0.0.1:${modelServer.port}/model.gguf',
+      ),
+      expectedSha256Override: expectedSha,
+      destinationPathOverride: installPath,
+      onProgress: (p) {
+        if (p > 0) sawProgress = true;
+      },
+    );
+    expect(goodRes.ok, isTrue);
+    expect(goodRes.sha256, expectedSha);
+    expect(sawProgress, isTrue);
+    expect(File(installPath).existsSync(), isTrue);
+    expect(await downloader.resolveInstalledModelPath(), installPath);
+    expect(await downloader.deleteInstalledModel(), isTrue);
+    expect(File(installPath).existsSync(), isFalse);
+
+    // 4. RIFF/WAVE PCM16 extractor handles intermediate LIST metadata chunks cleanly
+    final wavBuilder = BytesBuilder();
+    final pcmPayload = ByteData(4)
+      ..setInt16(0, 1234, Endian.little)
+      ..setInt16(2, -5678, Endian.little);
+    final listChunk = Uint8List.fromList([
+      76,
+      73,
+      83,
+      84,
+      4,
+      0,
+      0,
+      0,
+      1,
+      2,
+      3,
+      4,
+    ]);
+    final fmtChunk = Uint8List.fromList([
+      102,
+      109,
+      116,
+      32,
+      16,
+      0,
+      0,
+      0,
+      1,
+      0,
+      1,
+      0,
+      0x80,
+      0x3E,
+      0,
+      0,
+      0x00,
+      0x7D,
+      0,
+      0,
+      2,
+      0,
+      16,
+      0,
+    ]);
+    final dataHeader = Uint8List.fromList([100, 97, 116, 97, 4, 0, 0, 0]);
+    final totalPayload =
+        4 + fmtChunk.length + listChunk.length + dataHeader.length + 4;
+    final riffHeader = ByteData(12)
+      ..setUint32(0, 0x52494646, Endian.big)
+      ..setUint32(4, totalPayload, Endian.little)
+      ..setUint32(8, 0x57415645, Endian.big);
+    wavBuilder
+      ..add(riffHeader.buffer.asUint8List())
+      ..add(fmtChunk)
+      ..add(listChunk)
+      ..add(dataHeader)
+      ..add(pcmPayload.buffer.asUint8List());
+    final samples = CohereTranscribeNanoService.extractPcm16Samples(
+      wavBuilder.toBytes(),
+    );
+    expect(samples, isNotNull);
+    expect(samples, orderedEquals([1234, -5678]));
+    expect(
+      CohereTranscribeNanoService.describeFailureReason(
+        'cohere_nano_model_missing',
+        isEnglish: false,
+      ),
+      contains('339 MB'),
+    );
   });
 }
 

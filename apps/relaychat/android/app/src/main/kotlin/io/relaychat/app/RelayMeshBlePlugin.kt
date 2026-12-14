@@ -95,7 +95,21 @@ class RelayMeshBlePlugin(private val context: Context) :
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             (adapter?.isLeCodedPhySupported == true)
 
+    private fun hasWifiDirectRuntimePermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            android.Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            android.Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        return context.checkSelfPermission(perm) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
     private fun startWifiDirectDiscovery(): Boolean {
+        if (!hasWifiDirectRuntimePermission()) {
+            wifiDirectActive = false
+            return false
+        }
         val mgr = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager ?: return false
         wifiP2pManager = mgr
         val ch = wifiP2pChannel ?: mgr.initialize(context, Looper.getMainLooper(), null)

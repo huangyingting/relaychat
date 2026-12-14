@@ -8,6 +8,7 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'cohere_transcribe_nano.dart';
 import 'qr_code_view.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
@@ -45,7 +46,10 @@ class _ChatsViewState extends State<ChatsView> {
   Timer? _highlightTimer;
   String? _highlightedMessageId;
   bool _showScrollToBottomPill = false;
+  int _unreadWhileScrolledUp = 0;
+  int _inChatSearchMatchIndex = 0;
   final Set<String> _transcribingAttachmentIds = <String>{};
+  final Map<String, String> _voiceTranscriptErrors = <String, String>{};
   GroupInviteToken? _activeGroupInviteToken;
   String? _lastAccountId;
   String? _lastSelectedConversationId;
@@ -127,7 +131,10 @@ class _ChatsViewState extends State<ChatsView> {
     final pos = _timelineScrollCtrl.position;
     final farFromBottom = (pos.maxScrollExtent - pos.pixels) > 220;
     if (farFromBottom != _showScrollToBottomPill) {
-      setState(() => _showScrollToBottomPill = farFromBottom);
+      setState(() {
+        _showScrollToBottomPill = farFromBottom;
+        if (!farFromBottom) _unreadWhileScrolledUp = 0;
+      });
     }
   }
 
@@ -358,10 +365,90 @@ class _ChatsViewState extends State<ChatsView> {
     }
   }
 
+  Future<void> _openJoinGroupInviteDialog() async {
+    final s = widget.store.strings;
+    final ctrl = widget.store.controller;
+    final raw = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => DialogResourceScope<TextEditingController>(
+        create: TextEditingController.new,
+        dispose: (c) => c.dispose(),
+        builder: (ctx, tokenCtrl) {
+          String? validationError;
+          return StatefulBuilder(
+            builder: (ctx, setModalState) => WeChatDialog(
+              key: const Key('group-invite-join-dialog'),
+              title: s.t('通过邀请码加入群聊', 'Join Group via Invite Code'),
+              icon: Icons.qr_code_scanner_rounded,
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    key: const Key('group-invite-token-input'),
+                    controller: tokenCtrl,
+                    minLines: 2,
+                    maxLines: 4,
+                    decoration: InputDecoration(
+                      labelText: s.t(
+                        '粘贴限时群邀请码 JSON（自动校验过期与撤销状态）',
+                        'Paste Group Invite Token JSON',
+                      ),
+                      isDense: true,
+                    ),
+                  ),
+                  if (validationError != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      validationError!,
+                      key: const Key('group-invite-validation-error'),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: WeChatColors.unreadRed,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text(s.t('取消', 'Cancel')),
+                ),
+                FilledButton(
+                  key: const Key('group-invite-join-confirm-btn'),
+                  onPressed: () {
+                    final txt = tokenCtrl.text.trim();
+                    final valid = ctrl.validateGroupInviteToken(txt);
+                    if (valid == null) {
+                      setModalState(
+                        () => validationError = s.t(
+                          '邀请码无效、已过期或已被管理员撤销',
+                          'Invite code is invalid, expired, or revoked',
+                        ),
+                      );
+                      return;
+                    }
+                    Navigator.pop(ctx, txt);
+                  },
+                  child: Text(s.t('核验并加入', 'Verify & Join')),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+    if (raw != null && mounted) {
+      await ctrl.acceptGroupInviteToken(raw);
+    }
+  }
+
   Future<void> _openExportHistoryDialog(ConversationSummary conv) async {
     final s = widget.store.strings;
     final ctrl = widget.store.controller;
     var format = 'markdown';
+    String? savedFeedback;
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -385,7 +472,10 @@ class _ChatsViewState extends State<ChatsView> {
                     WeChatSegmentOption(value: 'json', label: 'JSON'),
                   ],
                   selected: format,
-                  onChanged: (v) => setModalState(() => format = v),
+                  onChanged: (v) => setModalState(() {
+                    format = v;
+                    savedFeedback = null;
+                  }),
                 ),
                 const SizedBox(height: 10),
                 ConstrainedBox(
@@ -404,12 +494,48 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                   ),
                 ),
+                if (savedFeedback != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    savedFeedback!,
+                    key: const Key('export-history-saved-feedback'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: WeChatColors.of(ctx).accent,
+                    ),
+                  ),
+                ],
               ],
             ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx),
                 child: Text(s.t('关闭', 'Close')),
+              ),
+              OutlinedButton.icon(
+                key: const Key('export-history-save-btn'),
+                onPressed: () async {
+                  final ext = format == 'json' ? 'json' : 'md';
+                  final safeId = conv.conversationId.replaceAll(
+                    RegExp(r'[^a-zA-Z0-9_-]'),
+                    '_',
+                  );
+                  final fileName = 'relaychat_${safeId}_export.$ext';
+                  final tmpFile = File(
+                    '${Directory.systemTemp.path}/$fileName',
+                  );
+                  tmpFile.writeAsStringSync(exported);
+                  final dest = await widget.store.mediaBridge
+                      .exportFileToDownloads(tmpFile.path, fileName);
+                  setModalState(
+                    () => savedFeedback = s.t(
+                      '已保存到：${dest ?? tmpFile.path}',
+                      'Saved to: ${dest ?? tmpFile.path}',
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.save_alt_rounded, size: 16),
+                label: Text(s.t('保存为文件', 'Save File')),
               ),
               FilledButton.icon(
                 key: const Key('export-history-copy-btn'),
@@ -583,6 +709,9 @@ class _ChatsViewState extends State<ChatsView> {
       _ttlCountdownTimer = null;
       _showInChatSearch = false;
       _inChatSearchCtrl.clear();
+      _inChatSearchMatchIndex = 0;
+      _unreadWhileScrolledUp = 0;
+      _voiceTranscriptErrors.clear();
       _searchCtrl.clear();
       _composerCtrl.clear();
       _groupAddPeerCtrl.clear();
@@ -615,6 +744,9 @@ class _ChatsViewState extends State<ChatsView> {
       _multiSelectMode = false;
       _selectedMessageIds.clear();
       _dismissedAnnouncementForConv = null;
+      _unreadWhileScrolledUp = 0;
+      _showScrollToBottomPill = false;
+      _inChatSearchMatchIndex = 0;
       final restoredDraft = selectedId == null
           ? ''
           : widget.store.controller.draftFor(selectedId);
@@ -625,11 +757,16 @@ class _ChatsViewState extends State<ChatsView> {
       return;
     }
     if (selectedId != null) {
-      final timeline = widget.store.controller.timelineFor(selectedId);
+      final timeline = widget.store.controller.effectiveTimelineFor(selectedId);
       final count = timeline.length;
       if (count > _lastTimelineCount) {
+        final delta = count - _lastTimelineCount;
         _lastTimelineCount = count;
-        _scheduleScrollToBottom();
+        if (_showScrollToBottomPill) {
+          setState(() => _unreadWhileScrolledUp += delta);
+        } else {
+          _scheduleScrollToBottom();
+        }
         // Walkie-Talkie Auto-Play (#3): automatically play new incoming voice notes on speaker
         if (widget.store.walkieTalkieEnabled && timeline.isNotEmpty) {
           final latest = timeline.last;
@@ -859,6 +996,15 @@ class _ChatsViewState extends State<ChatsView> {
                     ],
                   ),
                   actions: [
+                    TextButton.icon(
+                      key: const Key('join-group-invite-btn'),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openJoinGroupInviteDialog());
+                      },
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
+                      label: const Text('邀请码入群'),
+                    ),
                     TextButton(
                       onPressed: () => Navigator.pop(ctx),
                       child: const Text('取消'),
@@ -2578,6 +2724,18 @@ class _ChatsViewState extends State<ChatsView> {
             .firstOrNull ??
         conv;
     final members = ctrl.membersFor(conv.conversationId);
+    final myMember = members
+        .where(
+          (m) =>
+              ctrl.activeAccount?.ownsExternalId(m.externalId) ??
+              (m.externalId == ctrl.activeAccount?.primaryExternalId),
+        )
+        .firstOrNull;
+    final canManageMembers =
+        myMember == null ||
+        myMember.role == 'owner' ||
+        myMember.role == 'admin' ||
+        myMember.role == 'moderator';
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -2597,20 +2755,26 @@ class _ChatsViewState extends State<ChatsView> {
                       clipBehavior: Clip.none,
                       children: [
                         WeChatAvatar(
-                          label: WeChatFormatters.peerDisplayName(
+                          label: ctrl.displayNameForPeer(
                             m.externalId,
-                            ctrl.peers,
-                            myExternalId: ctrl.activeAccount?.primaryExternalId,
-                            myAccount: ctrl.activeAccount,
+                            fallback: WeChatFormatters.peerDisplayName(
+                              m.externalId,
+                              ctrl.peers,
+                              myExternalId:
+                                  ctrl.activeAccount?.primaryExternalId,
+                              myAccount: ctrl.activeAccount,
+                            ),
                           ),
                           seed: m.externalId,
                           size: 44,
                         ),
-                        if (!(ctrl.activeAccount?.ownsExternalId(
-                              m.externalId,
-                            ) ??
-                            (m.externalId ==
-                                ctrl.activeAccount?.primaryExternalId)))
+                        if (canManageMembers &&
+                            m.role != 'owner' &&
+                            !(ctrl.activeAccount?.ownsExternalId(
+                                  m.externalId,
+                                ) ??
+                                (m.externalId ==
+                                    ctrl.activeAccount?.primaryExternalId)))
                           Positioned(
                             right: -6,
                             top: -6,
@@ -2640,11 +2804,14 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      WeChatFormatters.peerDisplayName(
+                      ctrl.displayNameForPeer(
                         m.externalId,
-                        ctrl.peers,
-                        myExternalId: ctrl.activeAccount?.primaryExternalId,
-                        myAccount: ctrl.activeAccount,
+                        fallback: WeChatFormatters.peerDisplayName(
+                          m.externalId,
+                          ctrl.peers,
+                          myExternalId: ctrl.activeAccount?.primaryExternalId,
+                          myAccount: ctrl.activeAccount,
+                        ),
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -2662,7 +2829,8 @@ class _ChatsViewState extends State<ChatsView> {
                           color: pal.accent,
                         ),
                       ),
-                    if (!(ctrl.activeAccount?.ownsExternalId(m.externalId) ??
+                    if (canManageMembers &&
+                        !(ctrl.activeAccount?.ownsExternalId(m.externalId) ??
                             (m.externalId ==
                                 ctrl.activeAccount?.primaryExternalId)) &&
                         m.role != 'owner')
@@ -3723,8 +3891,10 @@ class _ChatsViewState extends State<ChatsView> {
                                                 Expanded(
                                                   child: Text(
                                                     c.archived
-                                                        ? '[已折叠] ${c.displayTitle}'
-                                                        : c.displayTitle,
+                                                        ? '[已折叠] ${ctrl.displayTitleForConversation(c)}'
+                                                        : ctrl.displayTitleForConversation(
+                                                            c,
+                                                          ),
                                                     maxLines: 1,
                                                     overflow:
                                                         TextOverflow.ellipsis,
@@ -3739,7 +3909,9 @@ class _ChatsViewState extends State<ChatsView> {
                                                 const SizedBox(width: 6),
                                                 Text(
                                                   WeChatFormatters.formatTimeShort(
-                                                    c.lastActivityMs,
+                                                    ctrl.unifiedLastActivityMsFor(
+                                                      c,
+                                                    ),
                                                     isEnglish: s.isEnglish,
                                                   ),
                                                   style: TextStyle(
@@ -3966,13 +4138,15 @@ class _ChatsViewState extends State<ChatsView> {
       (86400000, s.t('24小时后自动销毁', 'Expire in 24h')),
     ];
 
-    final headerSubtitle =
-        (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
+    final headerSubtitle = (dualBinding != null && ctrl.unifiedDualPlaneEnabled)
+        ? s.t('在线 + 附近直连（断网自动切换）', 'Online + Nearby Mesh (Auto-Failover)')
+        : (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
         ? s.t('无网近场直连', 'Offline Nearby Mesh')
         : conv.isPublicBroadcast
         ? s.t('公开频道', 'Public Channel')
         : s.t('端到端隐私保护', 'End-to-End Encrypted');
 
+    final convDisplayTitle = ctrl.displayTitleForConversation(conv);
     final pal = WeChatColors.of(context);
     return ColoredBox(
       color: pal.canvasBg,
@@ -4005,7 +4179,7 @@ class _ChatsViewState extends State<ChatsView> {
                   )
                 else ...[
                   WeChatAvatar(
-                    label: conv.displayTitle,
+                    label: convDisplayTitle,
                     seed: conv.conversationId,
                     icon: conv.kind == 'group'
                         ? Icons.groups_rounded
@@ -4024,7 +4198,7 @@ class _ChatsViewState extends State<ChatsView> {
                         : CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${conv.archived ? "[已折叠] " : ""}${conv.displayTitle}${memberCount > 0 ? " ($memberCount)" : ""}',
+                        '${conv.archived ? "[已折叠] " : ""}$convDisplayTitle${memberCount > 0 ? " ($memberCount)" : ""}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -4433,7 +4607,7 @@ class _ChatsViewState extends State<ChatsView> {
                       ),
                     ),
                   ),
-                  if (inChatQuery.isNotEmpty)
+                  if (inChatQuery.isNotEmpty) ...[
                     Padding(
                       padding: const EdgeInsets.only(left: 10),
                       child: Text(
@@ -4447,6 +4621,40 @@ class _ChatsViewState extends State<ChatsView> {
                         ),
                       ),
                     ),
+                    if (messages.isNotEmpty) ...[
+                      IconButton(
+                        key: const Key('in-chat-search-prev-btn'),
+                        visualDensity: VisualDensity.compact,
+                        tooltip: s.t('上一条匹配', 'Previous match'),
+                        icon: const Icon(
+                          Icons.keyboard_arrow_up_rounded,
+                          size: 18,
+                        ),
+                        onPressed: () {
+                          final next =
+                              (_inChatSearchMatchIndex - 1 + messages.length) %
+                              messages.length;
+                          setState(() => _inChatSearchMatchIndex = next);
+                          _jumpToMessage(messages[next].messageId);
+                        },
+                      ),
+                      IconButton(
+                        key: const Key('in-chat-search-next-btn'),
+                        visualDensity: VisualDensity.compact,
+                        tooltip: s.t('下一条匹配', 'Next match'),
+                        icon: const Icon(
+                          Icons.keyboard_arrow_down_rounded,
+                          size: 18,
+                        ),
+                        onPressed: () {
+                          final next =
+                              (_inChatSearchMatchIndex + 1) % messages.length;
+                          setState(() => _inChatSearchMatchIndex = next);
+                          _jumpToMessage(messages[next].messageId);
+                        },
+                      ),
+                    ],
+                  ],
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.close_rounded, size: 18),
@@ -4738,8 +4946,10 @@ class _ChatsViewState extends State<ChatsView> {
                                 child: InkWell(
                                   key: const Key('scroll-to-bottom-pill'),
                                   borderRadius: BorderRadius.circular(18),
-                                  onTap: () =>
-                                      _scheduleScrollToBottom(jump: false),
+                                  onTap: () {
+                                    setState(() => _unreadWhileScrolledUp = 0);
+                                    _scheduleScrollToBottom(jump: false);
+                                  },
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 12,
@@ -4762,7 +4972,12 @@ class _ChatsViewState extends State<ChatsView> {
                                         ),
                                         const SizedBox(width: 5),
                                         Text(
-                                          s.t('回到底部', 'Latest'),
+                                          _unreadWhileScrolledUp > 0
+                                              ? s.t(
+                                                  '$_unreadWhileScrolledUp 条新消息',
+                                                  '$_unreadWhileScrolledUp new',
+                                                )
+                                              : s.t('回到底部', 'Latest'),
                                           style: TextStyle(
                                             fontSize: 12,
                                             fontWeight: FontWeight.w600,
@@ -5994,10 +6209,13 @@ class _ChatsViewState extends State<ChatsView> {
     final quoted = msg.replyToId != null ? byRef[msg.replyToId!] : null;
     final senderName = outgoing
         ? myName
-        : WeChatFormatters.peerDisplayName(
+        : ctrl.displayNameForPeer(
             msg.senderExternalId,
-            ctrl.peers,
-            myExternalId: myId,
+            fallback: WeChatFormatters.peerDisplayName(
+              msg.senderExternalId,
+              ctrl.peers,
+              myExternalId: myId,
+            ),
           );
     final showSenderLabel = !outgoing && conv.kind != 'direct';
     final needsRetry =
@@ -7033,13 +7251,23 @@ class _ChatsViewState extends State<ChatsView> {
                     onTap: isTranscribing
                         ? null
                         : () async {
-                            setState(
-                              () => _transcribingAttachmentIds.add(
-                                att.attachmentId,
-                              ),
-                            );
+                            setState(() {
+                              _transcribingAttachmentIds.add(att.attachmentId);
+                              _voiceTranscriptErrors.remove(att.attachmentId);
+                            });
                             try {
-                              await widget.store.transcribeVoiceAttachment(att);
+                              final res = await widget.store
+                                  .transcribeVoiceAttachment(att);
+                              if (!res.ok && mounted) {
+                                setState(() {
+                                  _voiceTranscriptErrors[att.attachmentId] =
+                                      CohereTranscribeNanoService.describeFailureReason(
+                                        res.reason,
+                                        isEnglish:
+                                            widget.store.strings.isEnglish,
+                                      );
+                                });
+                              }
                             } finally {
                               if (mounted) {
                                 setState(
@@ -7107,6 +7335,25 @@ class _ChatsViewState extends State<ChatsView> {
                     fontSize: 12.5,
                     color: pal.textPrimary,
                     height: 1.35,
+                  ),
+                ),
+              )
+            else if (_voiceTranscriptErrors[att.attachmentId] != null)
+              Container(
+                key: Key('voice-transcript-error-${att.attachmentId}'),
+                margin: const EdgeInsets.only(top: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                decoration: BoxDecoration(
+                  color: pal.bannerWarnBg,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: pal.bannerWarnBorder, width: 0.6),
+                ),
+                child: Text(
+                  _voiceTranscriptErrors[att.attachmentId]!,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: pal.textSecondary,
+                    height: 1.3,
                   ),
                 ),
               ),

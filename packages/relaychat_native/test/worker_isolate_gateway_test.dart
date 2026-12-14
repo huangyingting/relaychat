@@ -505,6 +505,152 @@ void main() {
     );
   });
 
+  test(
+      'Real Rust FFI (#16 & #17): OpenMLS owner/moderator role checks and <=220B LoRa bridge round-trip',
+      () async {
+    final dirOwner = await Directory.systemTemp.createTemp('rc_v12_owner_');
+    final dirMember = await Directory.systemTemp.createTemp('rc_v12_member_');
+    addTearDown(() async {
+      await dirOwner.delete(recursive: true).catchError((Object _) => dirOwner);
+      await dirMember
+          .delete(recursive: true)
+          .catchError((Object _) => dirMember);
+    });
+
+    final gwOwner = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dirOwner.path,
+    );
+    final gwMember = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dirMember.path,
+    );
+    addTearDown(() async {
+      await gwOwner.close();
+      await gwMember.close();
+    });
+
+    final cOwner = RelayChatController(gwOwner);
+    final cMember = RelayChatController(gwMember);
+    addTearDown(() async {
+      await cOwner.dispose();
+      await cMember.dispose();
+    });
+
+    final endpoints = EndpointConfig(
+      relays: [relay.url],
+      dmRelays: [relay.url],
+    );
+    await cOwner.createNostrAccount(displayName: 'Owner', endpoints: endpoints);
+    await cMember.createNostrAccount(
+      displayName: 'Member',
+      endpoints: endpoints,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+
+    // #16: Real Rust OpenMLS promote / demote + non-admin permission denial
+    final memberPk = cMember.activeAccount!.nostrPublicKey!;
+    await cMember.publishMlsKeyPackage();
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+
+    final group = await cOwner.createConversation(
+      plane: 'marmot',
+      cryptoSuite: 'marmot',
+      kind: 'group',
+      title: 'Admin Role Squad',
+      invitees: [memberPk],
+    );
+    expect(group, isNotNull);
+
+    await cOwner.modifyGroupMembership(
+      conversationId: group!.conversationId,
+      action: 'promote',
+      peer: memberPk,
+    );
+    expect(cOwner.errorMessage, isNull);
+    expect(
+      cOwner
+          .membersFor(group.conversationId)
+          .firstWhere((m) => m.externalId == memberPk)
+          .role,
+      'moderator',
+    );
+
+    await cOwner.modifyGroupMembership(
+      conversationId: group.conversationId,
+      action: 'demote',
+      peer: memberPk,
+    );
+    expect(
+      cOwner
+          .membersFor(group.conversationId)
+          .firstWhere((m) => m.externalId == memberPk)
+          .role,
+      'member',
+    );
+
+    // Wait for member to sync the group via Welcome, then verify non-admin remove fails with PermissionRequired
+    ConversationSummary? memberGroup;
+    await Future<void>(() async {
+      while (memberGroup == null) {
+        memberGroup = cMember.allConversations
+            .where((c) => c.plane == 'marmot')
+            .firstOrNull;
+        if (memberGroup == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+    }).timeout(const Duration(seconds: 6));
+
+    await expectLater(
+      gwMember.modifyMembership(
+        accountId: cMember.activeAccount!.accountId,
+        sessionGeneration: cMember.activeAccount!.sessionGeneration,
+        conversationId: memberGroup!.conversationId,
+        action: 'remove',
+        peer: cOwner.activeAccount!.nostrPublicKey!,
+      ),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'non-admin permissionRequired',
+          MessagingFailure.permissionRequired,
+        ),
+      ),
+    );
+
+    // #17: Real Rust <=220B LoRa frame encode -> ingest round-trip + >220B rejection
+    final encoded = await cOwner.encodeLoraMessage(
+      'Camp2 37.77,-122.41 OK',
+      hopTtl: 4,
+    );
+    expect(encoded, isNotNull);
+    expect(encoded!.bytes, lessThanOrEqualTo(220));
+    expect(encoded.frameBase64, isNotEmpty);
+
+    final ingested = await cMember.ingestLoraFrame(encoded.frameBase64);
+    expect(ingested, isNotNull);
+    expect(ingested!.displayText, contains('Camp2 37.77,-122.41 OK'));
+    await cMember.selectConversation(ingested.conversationId);
+    expect(
+      cMember
+          .timelineFor(ingested.conversationId)
+          .any((m) => m.displayText.contains('Camp2 37.77,-122.41 OK')),
+      isTrue,
+    );
+
+    // Oversized text (>220B MTU) must be rejected cleanly by real Rust
+    await expectLater(
+      gwOwner.encodeLoraFrame(
+        accountId: cOwner.activeAccount!.accountId,
+        sessionGeneration: cOwner.activeAccount!.sessionGeneration,
+        text: 'A' * 250,
+        hopTtl: 4,
+      ),
+      throwsA(isA<MessagingException>()),
+    );
+  });
+
   test('WorkerIsolateEngineGateway routes commands across 4 non-blocking lanes',
       () {
     expect(
