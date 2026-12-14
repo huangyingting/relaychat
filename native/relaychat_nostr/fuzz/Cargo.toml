@@ -1,0 +1,42 @@
+[package]
+name = "relaychat-nostr-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.relaychat-nostr]
+path = ".."
+
+[[bin]]
+name = "fuzz_bitchat_wire"
+path = "fuzz_targets/fuzz_bitchat_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lz4"
+path = "fuzz_targets/fuzz_lz4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_image_strip"
+path = "fuzz_targets/fuzz_image_strip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mesh_gatt"
+path = "fuzz_targets/fuzz_mesh_gatt.rs"
+test = false
+doc = false
+bench = false

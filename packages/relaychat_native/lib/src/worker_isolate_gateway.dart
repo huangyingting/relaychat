@@ -343,6 +343,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   static Future<WorkerIsolateEngineGateway> open({
     String? libraryPath,
     String? dataDir,
+    String? vaultKekBase64,
     Duration commandTimeout = const Duration(seconds: 30),
   }) async {
     final resolvedLib = resolveNativeLibraryPath(overridePath: libraryPath);
@@ -421,6 +422,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       final openPayload = jsonEncode({
         'command': 'engine_open',
         if (dataDir != null && dataDir.trim().isNotEmpty) 'data_dir': dataDir,
+        if (vaultKekBase64 != null && vaultKekBase64.trim().isNotEmpty)
+          'vault_kek_b64': vaultKekBase64.trim(),
       });
       cmdSendPort.send([0, replyPort.sendPort, openPayload]);
       final openRaw = await openCompleter.future.timeout(commandTimeout);
@@ -2000,6 +2003,113 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       'audience_confirmed': audienceConfirmed,
     }) as Map<String, dynamic>;
     return OperationReceipt.fromJson(map);
+  }
+
+  @override
+  Future<bool> setDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String primaryPin,
+    required String duressPin,
+    String action = 'wipe',
+  }) async {
+    final map = await _invoke('accounts_set_duress_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'primary_pin': primaryPin,
+      'duress_pin': duressPin,
+      'action': action,
+    }) as Map<String, dynamic>;
+    return map['configured'] as bool? ?? false;
+  }
+
+  @override
+  Future<bool> clearDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String primaryPin,
+  }) async {
+    final map = await _invoke('accounts_clear_duress_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'primary_pin': primaryPin,
+    }) as Map<String, dynamic>;
+    return map['cleared'] as bool? ?? false;
+  }
+
+  @override
+  Future<bool> hasDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final map = await _invoke('accounts_has_duress_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as Map<String, dynamic>;
+    return map['has_duress_pin'] as bool? ?? false;
+  }
+
+  @override
+  Future<ProxyTestResult> testSocks5Proxy({
+    required String accountId,
+    required int sessionGeneration,
+    String? proxyUrl,
+  }) async {
+    final map = await _invoke('proxy_test', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      if (proxyUrl != null && proxyUrl.trim().isNotEmpty)
+        'proxy_url': proxyUrl.trim(),
+    }) as Map<String, dynamic>;
+    return ProxyTestResult.fromJson(map);
+  }
+
+  @override
+  Future<DiagnosticsReport> runDiagnostics({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final map = await _invoke('diagnostics_run', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+    }) as Map<String, dynamic>;
+    return DiagnosticsReport.fromJson(map);
+  }
+
+  @override
+  Future<String> computeSafetyNumber({
+    required String accountId,
+    required int sessionGeneration,
+    required String peerKey,
+    String? plane,
+  }) async {
+    final map = await _invoke('peers_safety_number', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'peer_key': peerKey.trim(),
+      if (plane != null && plane.trim().isNotEmpty) 'plane': plane.trim(),
+    }) as Map<String, dynamic>;
+    return map['safety_number'] as String? ?? '';
+  }
+
+  @override
+  Future<MessageItem> sendMeshSos({
+    required String accountId,
+    required int sessionGeneration,
+    String note = '',
+    double? lat,
+    double? lon,
+    double? accuracyM,
+  }) async {
+    final map = await _invoke('mesh_send_sos', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'note': note,
+      if (lat != null) 'lat': lat,
+      if (lon != null) 'lon': lon,
+      if (accuracyM != null) 'accuracy_m': accuracyM,
+    }) as Map<String, dynamic>;
+    return MessageItem.fromJson(map);
   }
 
   @override

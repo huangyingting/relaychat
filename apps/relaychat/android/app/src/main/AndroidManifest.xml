@@ -35,6 +35,9 @@
         <intent>
             <action android:name="com.google.zxing.client.android.SCAN" />
         </intent>
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
     </queries>
 
     <application
@@ -89,6 +92,16 @@
                 <action android:name="android.telecom.ConnectionService" />
             </intent-filter>
         </service>
+        <receiver
+            android:name=".RelayChatUnifiedPushReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </receiver>
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

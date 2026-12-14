@@ -319,4 +319,104 @@ mod tls_tests {
             .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn v05_adpcm_voice_safety_number_duress_pin_kek_proxy_test_sos_and_mls_commit_order() {
+        // 1. Compact IMA-ADPCM voice compression (#2): 30s of 16 kHz PCM (960 KiB) shrinks < 130 KiB!
+        let samples_30s = 16_000usize * 30;
+        let mut pcm = Vec::with_capacity(samples_30s * 2);
+        for i in 0..samples_30s {
+            let s = ((i as f64 * 0.08).sin() * 14_000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let adpcm_wav = crate::media::encode_compact_adpcm_wav(&pcm, 16_000).expect("encode adpcm");
+        assert!(adpcm_wav.len() < 130_000, "got {} bytes", adpcm_wav.len());
+        let (dur_ms, wave) = crate::media::extract_wav_metadata(&adpcm_wav);
+        assert!(dur_ms.unwrap_or(0) >= 29_000 && dur_ms.unwrap_or(0) <= 31_000);
+        assert_eq!(wave.len(), 32);
+
+        // 2. Deterministic order-independent 60-digit Safety Number (#4)
+        let sn1 = crate::crypto::compute_safety_number(&"a".repeat(64), &"b".repeat(64));
+        let sn2 = crate::crypto::compute_safety_number(&"b".repeat(64), &"a".repeat(64));
+        assert_eq!(sn1, sn2);
+        assert_eq!(sn1.split_whitespace().count(), 12);
+        assert_eq!(sn1.replace(' ', "").len(), 60);
+
+        // 3. OpenMLS deterministic concurrent commit tie-breaking (#9)
+        assert_eq!(
+            crate::mls::compare_commit_priority(3, "aaaa", 3, "ffff"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            crate::mls::compare_commit_priority(4, "ffff", 3, "aaaa"),
+            std::cmp::Ordering::Greater
+        );
+
+        // 4. Hardware KEK wrapping & transparent migration of legacy vault.key (#11)
+        let dir = std::env::temp_dir().join(format!("relaychat-kek-test-{}", uuid::Uuid::new_v4()));
+        {
+            let e1 = RelayChatEngine::open(Some(&dir)).expect("legacy open");
+            let a = e1.store.create_local_account(Some("VaultOwner")).expect("acct");
+            assert_eq!(a.display_name.as_deref(), Some("VaultOwner"));
+            assert_eq!(std::fs::read(dir.join("vault.key")).unwrap().len(), 32);
+        }
+        let kek = [0x5Au8; 32];
+        {
+            let e2 = RelayChatEngine::open_with_kek(Some(&dir), Some(kek)).expect("migrated kek open");
+            let list = e2.store.list_accounts().expect("list");
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].display_name.as_deref(), Some("VaultOwner"));
+            assert!(std::fs::read(dir.join("vault.key")).unwrap().starts_with(b"KEK1"));
+        }
+        // Wrong KEK must fail closed
+        assert!(RelayChatEngine::open_with_kek(Some(&dir), Some([0x11u8; 32])).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 5. Real local TCP SOCKS5 greeting self-test (#6)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 3];
+                let _ = s.read_exact(&mut buf).await;
+                if buf == [0x05, 0x01, 0x00] {
+                    let _ = s.write_all(&[0x05, 0x00]).await;
+                }
+            }
+        });
+        let eng = RelayChatEngine::open(None).expect("open");
+        let acct = eng.store.create_local_account(Some("FieldOp")).expect("acct");
+        let probe = eng
+            .test_socks5_proxy(&acct.account_id, Some(&format!("socks5h://{socks_addr}")))
+            .await
+            .expect("probe");
+        assert_eq!(probe["reachable"], true);
+        let _ = srv.await;
+
+        // 6. SOS Broadcast + 15s rate limit (#3) & Redacted Diagnostics (#4)
+        let sos_msg = eng
+            .send_mesh_sos(&acct.account_id, "Sprained ankle", Some(37.7749), Some(-122.4194), Some(10.0))
+            .await
+            .expect("sos");
+        assert!(sos_msg.decrypted_body.unwrap().contains("[RELAYCHAT_SOS:37.77490,-122.41940"));
+        assert!(eng.send_mesh_sos(&acct.account_id, "Spam", None, None, None).await.is_err());
+
+        let diag = eng.run_diagnostics(&acct.account_id).await.expect("diag");
+        assert_eq!(diag["vault_ok"], true);
+        assert!(!diag.to_string().contains(&acct.mesh_fingerprint));
+
+        // 7. Duress PIN silent wipe (#6)
+        eng.set_account_pin(&acct.account_id, "1234").expect("set pin");
+        assert!(eng.set_account_duress_pin(&acct.account_id, "1234", "1234", "wipe").is_err());
+        eng.set_account_duress_pin(&acct.account_id, "1234", "9999", "wipe").expect("set duress");
+        assert!(eng.store.has_account_duress_pin(&acct.account_id));
+        let _ = eng.lock_account(&acct.account_id).await.expect("lock");
+        let decoy = eng.unlock_account(&acct.account_id, "9999").await.expect("duress unlock");
+        assert_ne!(decoy.account_id, acct.account_id);
+        // Original sensitive account was silently wiped!
+        let remaining = eng.store.list_accounts().expect("list after wipe");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].account_id, decoy.account_id);
+    }
 }

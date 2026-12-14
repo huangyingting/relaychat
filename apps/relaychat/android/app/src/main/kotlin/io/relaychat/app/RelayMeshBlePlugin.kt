@@ -39,8 +39,23 @@ class RelayMeshBlePlugin(private val context: Context) :
         val BITCHAT_SERVICE_UUID: UUID = UUID.fromString("F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C")
         val BITCHAT_CHAR_UUID: UUID = UUID.fromString("A1B2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C5D")
 
+        @Volatile
+        private var activeInstance: RelayMeshBlePlugin? = null
+
+        fun onAdaptivePowerProfileChanged(profile: String) {
+            val inst = activeInstance ?: return
+            inst.mainHandler.post {
+                if (inst.scanning || inst.advertising) {
+                    if (inst.hasBleRuntimePermissions()) {
+                        inst.applyPowerMode(profile)
+                    }
+                }
+            }
+        }
+
         fun registerWith(flutterEngine: FlutterEngine, context: Context): RelayMeshBlePlugin {
             val plugin = RelayMeshBlePlugin(context.applicationContext)
+            activeInstance = plugin
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
                 .setMethodCallHandler(plugin)
             EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)

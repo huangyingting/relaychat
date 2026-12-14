@@ -35,6 +35,8 @@ class _SettingsViewState extends State<SettingsView> {
   final _proxyCtrl = TextEditingController();
   final _backupPassCtrl = TextEditingController();
   final _pinCtrl = TextEditingController();
+  final _duressPinCtrl = TextEditingController();
+  String _duressAction = 'wipe';
   final _profileDisplayCtrl = TextEditingController();
   final _profileNip05Ctrl = TextEditingController();
   final _profileAboutCtrl = TextEditingController();
@@ -65,6 +67,7 @@ class _SettingsViewState extends State<SettingsView> {
   void dispose() {
     _backupPassCtrl.clear();
     _pinCtrl.clear();
+    _duressPinCtrl.clear();
     _pairAcceptCtrl.clear();
     _pushTokenCtrl.clear();
     _relaysCtrl.dispose();
@@ -75,6 +78,7 @@ class _SettingsViewState extends State<SettingsView> {
     _proxyCtrl.dispose();
     _backupPassCtrl.dispose();
     _pinCtrl.dispose();
+    _duressPinCtrl.dispose();
     _profileDisplayCtrl.dispose();
     _profileNip05Ctrl.dispose();
     _profileAboutCtrl.dispose();
@@ -664,6 +668,170 @@ class _SettingsViewState extends State<SettingsView> {
             value: widget.store.screenPrivacyEnabled,
             onChanged: widget.store.setScreenPrivacyEnabled,
           ),
+          const SizedBox(height: 12),
+          Text(
+            s.t('陌生人私聊防骚扰策略', 'Anti-Spam DM Policy'),
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: pal.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: WeChatSegmentedControl<String>(
+              key: const Key('settings-dm-policy-segmented'),
+              selected: ctrl.dmPolicy,
+              options: [
+                WeChatSegmentOption(
+                  value: 'requests',
+                  label: s.t('消息请求箱', 'Requests'),
+                ),
+                WeChatSegmentOption(
+                  value: 'everyone',
+                  label: s.t('允许所有人', 'Everyone'),
+                ),
+                WeChatSegmentOption(
+                  value: 'contacts_only',
+                  label: s.t('仅联系人', 'Contacts Only'),
+                ),
+              ],
+              onChanged: (v) => unawaited(ctrl.setDmPolicy(v)),
+            ),
+          ),
+          if (acct.hasPin) ...[
+            const SizedBox(height: 14),
+            Divider(height: 1, color: pal.divider),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                const Icon(
+                  Icons.warning_amber_rounded,
+                  size: 16,
+                  color: WeChatColors.orangeAccent,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    s.t(
+                      '应急安全密码 (Duress PIN)',
+                      'Emergency Duress PIN',
+                    ),
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: pal.textPrimary,
+                    ),
+                  ),
+                ),
+                if (ctrl.hasDuressPin)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: pal.chipSelectedBg,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      s.t('已开启', 'Active'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: pal.chipSelectedText,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              s.t(
+                '在锁屏输入独立应急密码时，可静默清空敏感数据或进入空白伪装空间（先在上方填写主密码验证）。',
+                'Entering a separate Duress PIN on the lock screen silently wipes local data or opens an empty decoy vault (enter your primary PIN above to authorize).',
+              ),
+              style: TextStyle(fontSize: 12, color: pal.textSecondary),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const Key('settings-duress-pin-input'),
+                    controller: _duressPinCtrl,
+                    obscureText: true,
+                    enableSuggestions: false,
+                    autocorrect: false,
+                    decoration: InputDecoration(
+                      labelText: s.t('设置应急密码（须与主密码不同）', 'Set Duress PIN (distinct from primary)'),
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                WeChatSegmentedControl<String>(
+                  key: const Key('settings-duress-action-segmented'),
+                  selected: _duressAction,
+                  options: [
+                    WeChatSegmentOption(
+                      value: 'wipe',
+                      label: s.t('静默擦除', 'Wipe'),
+                    ),
+                    WeChatSegmentOption(
+                      value: 'decoy',
+                      label: s.t('伪装空间', 'Decoy'),
+                    ),
+                  ],
+                  onChanged: (v) => setState(() => _duressAction = v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton(
+                  key: const Key('settings-set-duress-pin-btn'),
+                  onPressed: ctrl.busy
+                      ? null
+                      : () async {
+                          final primary = _pinCtrl.text.trim();
+                          final duress = _duressPinCtrl.text.trim();
+                          if (primary.isEmpty || duress.length < 4) return;
+                          _pinCtrl.clear();
+                          _duressPinCtrl.clear();
+                          final ok = await ctrl.setDuressPin(
+                            primaryPin: primary,
+                            duressPin: duress,
+                            action: _duressAction,
+                          );
+                          if (mounted && ok) {
+                            showCopiedToast(
+                              s.t('应急密码已生效', 'Duress PIN enabled'),
+                            );
+                          }
+                        },
+                  child: Text(s.t('保存应急密码', 'Save Duress PIN')),
+                ),
+                if (ctrl.hasDuressPin)
+                  OutlinedButton(
+                    key: const Key('settings-clear-duress-pin-btn'),
+                    onPressed: ctrl.busy
+                        ? null
+                        : () async {
+                            final primary = _pinCtrl.text.trim();
+                            if (primary.isEmpty) return;
+                            _pinCtrl.clear();
+                            await ctrl.clearDuressPin(primary);
+                          },
+                    child: Text(s.t('清除应急密码', 'Clear Duress PIN')),
+                  ),
+              ],
+            ),
+          ],
         ],
       ),
     );
@@ -1061,8 +1229,172 @@ class _SettingsViewState extends State<SettingsView> {
                       },
                 child: Text(s.t('应用代理', 'Apply')),
               ),
+              const SizedBox(width: 6),
+              OutlinedButton(
+                key: const Key('settings-test-proxy-btn'),
+                onPressed: ctrl.busy
+                    ? null
+                    : () async {
+                        final res = await ctrl.testSocks5Proxy(
+                          _proxyCtrl.text.trim(),
+                        );
+                        if (mounted && res != null) {
+                          showCopiedToast(
+                            !res.configured
+                                ? s.t('未配置代理地址', 'No proxy configured')
+                                : res.reachable
+                                ? s.t(
+                                    '代理连通正常 (${res.rttMs}ms)',
+                                    'Proxy reachable (${res.rttMs} ms)',
+                                  )
+                                : s.t(
+                                    '无法连接代理节点（请确认 Orbot/Tor 已启动）',
+                                    'Proxy unreachable — check Orbot / Tor daemon',
+                                  ),
+                          );
+                        }
+                      },
+                child: Text(s.t('测速', 'Test')),
+              ),
             ],
           ),
+          if (ctrl.lastProxyTest != null && ctrl.lastProxyTest!.configured)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                ctrl.lastProxyTest!.reachable
+                    ? s.t(
+                        '✓ SOCKS5 握手成功 · ${ctrl.lastProxyTest!.rttMs}ms (${ctrl.lastProxyTest!.proxyUrl})',
+                        '✓ SOCKS5 reachable · ${ctrl.lastProxyTest!.rttMs} ms (${ctrl.lastProxyTest!.proxyUrl})',
+                      )
+                    : s.t(
+                        '✗ 无法连接 ${ctrl.lastProxyTest!.proxyUrl}',
+                        '✗ Unreachable: ${ctrl.lastProxyTest!.proxyUrl}',
+                      ),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: ctrl.lastProxyTest!.reachable
+                      ? WeChatColors.brandGreen
+                      : WeChatColors.unreadRed,
+                ),
+              ),
+            ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  s.t('发送图片质量（始终自动抹除 GPS/EXIF）', 'Image Upload Quality (EXIF always stripped)'),
+                  style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+                ),
+              ),
+              WeChatSegmentedControl<String>(
+                key: const Key('settings-image-quality-segmented'),
+                selected: widget.store.imageQuality,
+                options: [
+                  WeChatSegmentOption(
+                    value: 'standard',
+                    label: s.t('标准压缩', 'Standard'),
+                  ),
+                  WeChatSegmentOption(
+                    value: 'original',
+                    label: s.t('原图', 'Original'),
+                  ),
+                ],
+                onChanged: widget.store.setImageQuality,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                key: const Key('settings-run-diagnostics-btn'),
+                onPressed: ctrl.busy
+                    ? null
+                    : () => unawaited(ctrl.runDiagnostics()),
+                icon: const Icon(Icons.health_and_safety_outlined, size: 16),
+                label: Text(s.t('一键连接诊断', 'Run Diagnostics')),
+              ),
+              if (ctrl.lastDiagnostics != null)
+                OutlinedButton.icon(
+                  key: const Key('settings-copy-diagnostics-btn'),
+                  onPressed: () {
+                    Clipboard.setData(
+                      ClipboardData(text: ctrl.lastDiagnostics!.rawJson),
+                    );
+                    showCopiedToast(
+                      s.t('已复制脱敏诊断报告', 'Redacted diagnostics copied'),
+                    );
+                  },
+                  icon: const Icon(Icons.copy_rounded, size: 15),
+                  label: Text(s.t('复制脱敏报告', 'Copy Redacted Report')),
+                ),
+              OutlinedButton.icon(
+                key: const Key('settings-register-unifiedpush-btn'),
+                onPressed: () async {
+                  await widget.store.mediaBridge.registerUnifiedPush();
+                  if (mounted) {
+                    showCopiedToast(
+                      s.t(
+                        '已发起 UnifiedPush 后台唤醒注册',
+                        'UnifiedPush wake registration requested',
+                      ),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.notifications_active_outlined, size: 15),
+                label: Text(s.t('后台推送唤醒', 'UnifiedPush Wake')),
+              ),
+              OutlinedButton.icon(
+                key: const Key('settings-battery-opt-btn'),
+                onPressed: () => unawaited(
+                  widget.store.mediaBridge.requestIgnoreBatteryOptimizations(),
+                ),
+                icon: const Icon(Icons.battery_saver_rounded, size: 15),
+                label: Text(s.t('电池保活设置', 'Battery Optimization')),
+              ),
+            ],
+          ),
+          if (ctrl.lastDiagnostics != null)
+            Container(
+              key: const Key('settings-diagnostics-card'),
+              margin: const EdgeInsets.only(top: 10),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: pal.surfaceSubtle,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: pal.divider, width: 0.7),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.t('系统与网络诊断结果（不含任何私钥或聊天内容）', 'Diagnostics (Zero Secrets / Zero Message Data)'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: pal.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '• Vault: ${ctrl.lastDiagnostics!.vaultOk ? "OK" : "ERROR"} · PIN=${ctrl.lastDiagnostics!.hasPin} · Duress=${ctrl.lastDiagnostics!.hasDuressPin}\n'
+                    '• Proxy: ${ctrl.lastDiagnostics!.proxy.configured ? (ctrl.lastDiagnostics!.proxy.reachable ? "Reachable (${ctrl.lastDiagnostics!.proxy.rttMs}ms)" : "Unreachable") : "Direct"}\n'
+                    '• Relays: ${ctrl.lastDiagnostics!.relays.where((r) => r["connected"] == true).length}/${ctrl.lastDiagnostics!.relays.length} connected · Blossom=${ctrl.lastDiagnostics!.blossomConfigured}\n'
+                    '• Mesh: ${ctrl.lastDiagnostics!.meshEnabled ? ctrl.lastDiagnostics!.meshMode : "off"} · UDP=${ctrl.lastDiagnostics!.meshUdpBound} · Peers=${ctrl.lastDiagnostics!.meshNearbyPeers}',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11.5,
+                      height: 1.45,
+                      color: pal.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,

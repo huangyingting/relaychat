@@ -187,6 +187,9 @@ type Config struct {
 	RateLimitBurst            int
 	TrustForwardedHeaders     bool
 	RequireAuthForBlossomList bool
+	NIP05Directory            map[string]string
+	AndroidPackageCertSHA256  string
+	AppleAppID                string
 }
 
 const maxIPBuckets = 8192
@@ -411,6 +414,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/capabilities", s.handleCapabilities)
 	s.mux.HandleFunc("GET /v1/relays/bootstrap", s.handleBootstrapRelays)
 	s.mux.HandleFunc("GET /v1/provision", s.handleProvision)
+	s.mux.HandleFunc("GET /.well-known/nostr.json", s.handleNip05Directory)
+	s.mux.HandleFunc("GET /invite", s.handleInviteLanding)
+	s.mux.HandleFunc("GET /.well-known/assetlinks.json", s.handleAssetLinks)
+	s.mux.HandleFunc("GET /.well-known/apple-app-site-association", s.handleAppleAppSiteAssociation)
 
 	// Auxiliary Sessions, Devices, Preferences, Push, Diagnostics (api/relaychat-services.openapi.yaml)
 	s.mux.HandleFunc("POST /v1/sessions/challenges", s.handleIssueChallenge)
@@ -600,6 +607,123 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		"relays":        s.cfg.BootstrapRelays,
 		"service_url":   origin,
 		"sfu_url":       strings.TrimSpace(s.cfg.SFUURL),
+	})
+}
+
+// handleNip05Directory serves a built-in self-hosted team NIP-05 directory (`/.well-known/nostr.json`).
+func (s *Server) handleNip05Directory(w http.ResponseWriter, r *http.Request) {
+	names := make(map[string]string)
+	relays := make(map[string][]string)
+	queryName := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("name")))
+	for member, rawPub := range s.cfg.NIP05Directory {
+		normName := strings.ToLower(strings.TrimSpace(member))
+		normPub := strings.ToLower(strings.TrimSpace(rawPub))
+		if normName == "" || !reHex64.MatchString(normPub) {
+			continue
+		}
+		if queryName != "" && queryName != normName {
+			continue
+		}
+		names[normName] = normPub
+		if len(s.cfg.BootstrapRelays) > 0 {
+			relays[normPub] = s.cfg.BootstrapRelays
+		}
+	}
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"names":  names,
+		"relays": relays,
+	})
+}
+
+func htmlEscapeMinimal(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+		"'", "&#39;",
+	)
+	return r.Replace(s)
+}
+
+// handleInviteLanding serves a zero-tracker HTTPS invite page that launches `relaychat://`
+// for adding a contact (`?id=...&name=...`) or applying self-host provisioning (`?mode=provision`).
+func (s *Server) handleInviteLanding(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+
+	origin := s.serverOrigin(r)
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if len(name) > 80 || hasControlChars(name) {
+		name = ""
+	}
+	var deepLink string
+	var heading string
+	var subtitle string
+	if id != "" && len(id) <= 160 && !hasControlChars(id) {
+		q := url.Values{}
+		q.Set("id", id)
+		if name != "" {
+			q.Set("name", name)
+		}
+		deepLink = (&url.URL{Scheme: "relaychat", Host: "add", RawQuery: q.Encode()}).String()
+		if name != "" {
+			heading = "Connect with " + htmlEscapeMinimal(name)
+		} else {
+			heading = "Add Contact on RelayChat"
+		}
+		subtitle = "End-to-end encrypted messaging with zero phone number required."
+	} else {
+		deepLink = s.ProvisionURI(origin)
+		heading = "Join Private RelayChat Server"
+		subtitle = "One tap configures private relays, encrypted media storage, and calling."
+	}
+	escapedLink := htmlEscapeMinimal(deepLink)
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+		"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+		"<title>RelayChat Invite</title>" +
+		"<style>body{font-family:system-ui,-apple-system,sans-serif;background:#0F1216;color:#EEF1F4;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}" +
+		".card{max-width:420px;width:100%;background:#181D24;border:1px solid #2A323D;border-radius:20px;padding:28px;text-align:center}" +
+		"h1{font-size:22px;margin:0 0 10px}p{color:#9BA6B2;font-size:14px;line-height:1.5;margin:0 0 22px}" +
+		".btn{display:inline-block;background:#07C160;color:#fff;text-decoration:none;font-weight:600;padding:12px 24px;border-radius:12px}" +
+		"code{display:block;margin-top:18px;padding:10px;background:#0F1216;border-radius:10px;font-size:11px;word-break:break-all;color:#A8F0C6}</style>" +
+		"</head><body><div class=\"card\"><h1>" + heading + "</h1><p>" + subtitle +
+		"</p><a class=\"btn\" href=\"" + escapedLink + "\">Open in RelayChat</a>" +
+		"<code>" + escapedLink + "</code></div></body></html>"
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(page))
+}
+
+func (s *Server) handleAssetLinks(w http.ResponseWriter, _ *http.Request) {
+	if strings.TrimSpace(s.cfg.AndroidPackageCertSHA256) == "" {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	writeJSON(w, http.StatusOK, []map[string]any{{
+		"relation": []string{"delegate_permission/common.handle_all_urls"},
+		"target": map[string]any{
+			"namespace":                "android_app",
+			"package_name":             "io.relaychat.app",
+			"sha256_cert_fingerprints": []string{strings.TrimSpace(s.cfg.AndroidPackageCertSHA256)},
+		},
+	}})
+}
+
+func (s *Server) handleAppleAppSiteAssociation(w http.ResponseWriter, _ *http.Request) {
+	apps := []string{}
+	if id := strings.TrimSpace(s.cfg.AppleAppID); id != "" {
+		apps = append(apps, id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"applinks": map[string]any{
+			"details": []map[string]any{{
+				"appIDs":     apps,
+				"components": []map[string]any{{"/": "/invite*"}},
+			}},
+		},
 	})
 }
 

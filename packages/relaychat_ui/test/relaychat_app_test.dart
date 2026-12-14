@@ -2577,6 +2577,126 @@ void main() {
       await tester.pump();
     },
   );
+
+  testWidgets(
+    'v0.5-v1.0 roadmap UI: Safety Number, Diagnostics, Proxy Test, Duress PIN, DM Policy, SOS Broadcast, Walkie-Talkie, Offline Location Card, and Trust-Gated Approval Action Card',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final gw = InMemoryMultiPlaneGateway();
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gw));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'OpsLead',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // 1. Contacts: add peer and verify 60-digit Safety Number card renders
+      await tester.tap(find.byKey(const Key('nav-tab-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open-add-contact-btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('contact-external-id')),
+        'e' * 64,
+      );
+      await tester.enterText(find.byKey(const Key('contact-alias')), 'OpsBot');
+      await tester.tap(find.byKey(const Key('contact-save-btn')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('OpsBot'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('contact-safety-number-card')), findsOneWidget);
+
+      // 2. Discover: toggle Walkie-Talkie and send signed SOS Emergency Broadcast
+      await tester.tap(find.byKey(const Key('nav-tab-2')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('walkie-talkie-switch')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('send-mesh-sos-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('sos-broadcast-dialog')), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('sos-note-input')), 'Trail blocked');
+      await tester.enterText(find.byKey(const Key('sos-lat-input')), '37.7749');
+      await tester.enterText(find.byKey(const Key('sos-lon-input')), '-122.4194');
+      await tester.tap(find.byKey(const Key('sos-confirm-send-btn')));
+      await tester.pumpAndSettle();
+
+      // Jumped to Chats showing SOS Alert Card
+      expect(find.textContaining('Trail blocked'), findsWidgets);
+
+      // 3. Send Offline Location Card via '+' tray and send trusted Approval Action Card
+      await tester.tap(find.byKey(const Key('toggle-plus-panel-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('plus-action-location')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('send-location-dialog')), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('location-lat-input')), '31.2304');
+      await tester.enterText(find.byKey(const Key('location-lon-input')), '121.4737');
+      await tester.enterText(find.byKey(const Key('location-label-input')), 'Camp Alpha');
+      await tester.tap(find.byKey(const Key('location-confirm-send-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Camp Alpha'), findsWidgets);
+
+      // Start private DM with OpsBot via '+' dialog and test trusted Approval Action Card
+      await tester.tap(find.byKey(const Key('open-new-conv-dialog')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('new-conv-title')), 'OpsBot');
+      await tester.enterText(
+        find.byKey(const Key('new-conv-invitees')),
+        'e' * 64,
+      );
+      await tester.tap(find.byKey(const Key('new-conv-confirm')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('composer-input')),
+        '[RELAYCHAT_ACTION_CARD:{"request_id":"deploy-7","title":"Ship v0.5","summary":"Ready?","approve_label":"Ship","reject_label":"Hold"}]',
+      );
+      await tester.tap(find.byKey(const Key('composer-send-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('action-card-approve-deploy-7')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('action-card-approve-deploy-7')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('APPROVE:deploy-7'), findsWidgets);
+
+      // 4. Settings: Security -> DM Policy & Duress PIN; Network -> Proxy Self-Test & Redacted Diagnostics
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-security-cell')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings-dm-policy-segmented')), findsOneWidget);
+
+      await tester.enterText(find.byKey(const Key('settings-pin-input')), '1357');
+      await tester.tap(find.byKey(const Key('settings-set-pin-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings-duress-pin-input')), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('settings-pin-input')), '1357');
+      await tester.enterText(find.byKey(const Key('settings-duress-pin-input')), '2468');
+      await tester.ensureVisible(find.byKey(const Key('settings-set-duress-pin-btn')));
+      await tester.tap(find.byKey(const Key('settings-set-duress-pin-btn')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('settings-proxy-tor-preset-btn')));
+      await tester.tap(find.byKey(const Key('settings-proxy-tor-preset-btn')));
+      await tester.tap(find.byKey(const Key('settings-test-proxy-btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('SOCKS5'), findsWidgets);
+
+      await tester.ensureVisible(find.byKey(const Key('settings-run-diagnostics-btn')));
+      await tester.tap(find.byKey(const Key('settings-run-diagnostics-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings-diagnostics-card')), findsOneWidget);
+      expect(find.byKey(const Key('settings-copy-diagnostics-btn')), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

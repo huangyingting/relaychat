@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
@@ -418,8 +421,96 @@ class _ContactsViewState extends State<ContactsView> {
                           ],
                         ),
                       ),
-                      const SizedBox(height: 20),
-                      if (peer.trust == 'blocked')
+                        const SizedBox(height: 14),
+                        Builder(
+                          builder: (ctx) {
+                            final peerKey =
+                                (peer.fingerprint != null &&
+                                    peer.fingerprint!.isNotEmpty)
+                                ? peer.fingerprint!
+                                : peer.externalId;
+                            final sn = ctrl.cachedSafetyNumberFor(
+                              peerKey,
+                              plane: peer.plane,
+                            );
+                            if (sn == null) {
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                unawaited(
+                                  ctrl.loadSafetyNumberForPeer(
+                                    peerKey,
+                                    plane: peer.plane,
+                                  ),
+                                );
+                              });
+                            }
+                            return Container(
+                              key: const Key('contact-safety-number-card'),
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: pal.surfaceSubtle,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: pal.divider,
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.verified_user_outlined,
+                                        size: 14,
+                                        color: WeChatColors.brandGreen,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Text(
+                                        s.t(
+                                          '语音核验安全码 (60位)',
+                                          'Safety Number (Voice Verification)',
+                                        ),
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: pal.textSecondary,
+                                        ),
+                                      ),
+                                      const Spacer(),
+                                      if (sn != null)
+                                        InkWell(
+                                          onTap: () {
+                                            Clipboard.setData(
+                                              ClipboardData(text: sn),
+                                            );
+                                          },
+                                          child: Icon(
+                                            Icons.copy_rounded,
+                                            size: 14,
+                                            color: pal.textSecondary,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  SelectableText(
+                                    sn ?? '…',
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 12,
+                                      height: 1.5,
+                                      color: pal.textPrimary,
+                                      fontFeatures: WeChatTypography.tabular,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 16),
+                        if (peer.trust == 'blocked')
                         OutlinedButton(
                           onPressed: () =>
                               ctrl.updatePeerTrust(peer.peerId, 'unknown'),

@@ -69,8 +69,32 @@ func main() {
 			strings.EqualFold(envOr("RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH", "false"), "true"),
 			"Require BUD-11 t=list authorization on Blossom GET /list/{pubkey}",
 		)
+		nip05CSV = flag.String(
+			"nip05-directory",
+			envOr("RELAYCHATD_NIP05_DIRECTORY", ""),
+			"Comma-separated team NIP-05 mappings (alice=<64hex>,bob=<64hex>)",
+		)
+		androidCert = flag.String(
+			"android-cert-sha256",
+			envOr("RELAYCHATD_ANDROID_CERT_SHA256", ""),
+			"Optional Android signing certificate SHA-256 for /.well-known/assetlinks.json",
+		)
+		appleAppID = flag.String(
+			"apple-app-id",
+			envOr("RELAYCHATD_APPLE_APP_ID", ""),
+			"Optional Apple TEAMID.io.relaychat.app for Universal Links",
+		)
 	)
 	flag.Parse()
+
+	nip05Dir := make(map[string]string)
+	for _, entry := range strings.Split(*nip05CSV, ",") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(entry), "="); ok {
+			if mk, mv := strings.ToLower(strings.TrimSpace(k)), strings.ToLower(strings.TrimSpace(v)); mk != "" && len(mv) == 64 {
+				nip05Dir[mk] = mv
+			}
+		}
+	}
 
 	targetDSN := *dbPath
 	if strings.TrimSpace(*pgDSN) != "" {
@@ -128,6 +152,9 @@ func main() {
 		RateLimitBurst:            *rlBurst,
 		TrustForwardedHeaders:     *trustProxy,
 		RequireAuthForBlossomList: *requireListAuth,
+		NIP05Directory:            nip05Dir,
+		AndroidPackageCertSHA256:  *androidCert,
+		AppleAppID:                *appleAppID,
 	})
 	clear(masterKey[:])
 	if err != nil {
@@ -175,7 +202,12 @@ func main() {
 	go func() {
 		log.Printf("relaychatd listening on http://%s", ln.Addr().String())
 		if strings.TrimSpace(*publicURL) != "" {
-			log.Printf("relaychatd 1-scan client provisioning URI: %s", srv.ProvisionURI(*publicURL))
+			provURI := srv.ProvisionURI(*publicURL)
+			log.Printf("================================================================")
+			log.Printf("RelayChat 1-Scan Provisioning URI: %s", provURI)
+			log.Printf("RelayChat HTTPS Invite Page      : %s/invite", strings.TrimRight(*publicURL, "/"))
+			log.Printf("RelayChat Team NIP-05 Directory  : %s/.well-known/nostr.json", strings.TrimRight(*publicURL, "/"))
+			log.Printf("================================================================")
 		}
 		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)

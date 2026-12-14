@@ -1,0 +1,152 @@
+name: Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit, bot, security & parser fuzz smoke tests
+        run: |
+          cargo test --manifest-path native/relaychat_nostr/Cargo.toml --locked \
+            --lib --bin relaychat_bot --test fuzz_parsers_smoke --test ffi_json \
+            --test multi_plane_engine --test nip17 \
+            --test v6_audit_security_and_state --test v7_audit_security_and_state
+
+  build-linux:
+    needs: verify-and-fuzz-smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Install Linux GTK3 toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+      - name: Build Rust engine & relaychat-bot (Linux x64)
+        run: |
+          ./scripts/build_mobile_native.sh --linux
+          cargo build --manifest-path native/relaychat_nostr/Cargo.toml --release --bin relaychat_bot --locked
+      - name: Build Flutter Linux release bundle
+        run: |
+          cd apps/relaychat
+          flutter pub get
+          flutter build linux --release
+      - name: Package Linux tarball + SHA256
+        run: |
+          mkdir -p dist
+          tar -C apps/relaychat/build/linux/x64/release -czf dist/relaychat-linux-x64.tar.gz bundle
+          cp native/relaychat_nostr/target/release/relaychat_bot dist/relaychat-bot-linux-x64
+          (cd dist && sha256sum * > SHA256SUMS-linux.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaychat-linux-x64
+          path: dist/*
+
+  build-android:
+    needs: verify-and-fuzz-smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Install cargo-ndk and build Android JNI libraries
+        run: |
+          cargo install cargo-ndk --locked
+          ./scripts/build_mobile_native.sh --android
+      - name: Build Android release APK
+        run: |
+          cd apps/relaychat
+          flutter pub get
+          flutter build apk --release
+      - name: Package Android APK + SHA256
+        run: |
+          mkdir -p dist
+          cp apps/relaychat/build/app/outputs/flutter-apk/app-release.apk dist/relaychat-android-universal.apk
+          (cd dist && sha256sum relaychat-android-universal.apk > SHA256SUMS-android.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaychat-android
+          path: dist/*
+
+  build-macos:
+    needs: verify-and-fuzz-smoke
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build Rust & Flutter macOS release
+        run: |
+          ./scripts/build_mobile_native.sh --macos
+          cd apps/relaychat
+          flutter pub get
+          flutter build macos --release
+      - name: Package macOS release + SHA256
+        run: |
+          mkdir -p dist
+          tar -C apps/relaychat/build/macos/Build/Products/Release -czf dist/relaychat-macos.tar.gz relaychat.app
+          (cd dist && sha256sum * > SHA256SUMS-macos.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaychat-macos
+          path: dist/*
+
+  build-windows:
+    needs: verify-and-fuzz-smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build Rust & Flutter Windows release
+        shell: bash
+        run: |
+          ./scripts/build_mobile_native.sh --windows
+          cd apps/relaychat
+          flutter pub get
+          flutter build windows --release
+          mkdir -p ../../dist
+          powershell -Command "Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath ../../dist/relaychat-windows-x64.zip"
+          (cd ../../dist && sha256sum * > SHA256SUMS-windows.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaychat-windows-x64
+          path: dist/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-android, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*

@@ -49,6 +49,9 @@ services:
       RELAYCHATD_RATE_LIMIT_BURST: "${RELAYCHATD_RATE_LIMIT_BURST:-400}"
       RELAYCHATD_TRUST_PROXY: "${RELAYCHATD_TRUST_PROXY:-false}"
       RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH: "${RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH:-false}"
+      RELAYCHATD_NIP05_DIRECTORY: "${RELAYCHATD_NIP05_DIRECTORY:-}"
+      RELAYCHATD_ANDROID_CERT_SHA256: "${RELAYCHATD_ANDROID_CERT_SHA256:-}"
+      RELAYCHATD_APPLE_APP_ID: "${RELAYCHATD_APPLE_APP_ID:-}"
     volumes:
       - relaychat_blobs:/var/lib/relaychatd/blobs
     healthcheck:
@@ -58,6 +61,41 @@ services:
       start_period: 5s
       retries: 3
 
+  # Optional built-in private Nostr relay for turnkey 1-command self-hosting
+  # Start full stack with: docker compose --profile selfhost up -d
+  nostr-relay:
+    image: scsibug/nostr-rs-relay:latest
+    profiles: ["selfhost"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${NOSTR_RELAY_BIND_IP:-127.0.0.1}:${NOSTR_RELAY_PORT:-8080}:8080"
+    volumes:
+      - relaychat_nostr_data:/usr/src/app/db
+
+  # Automatic HTTPS reverse proxy serving both relaychatd (/v1/*, /invite, /.well-known/*)
+  # and the private Nostr relay (/relay) under a single domain
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["selfhost"]
+    restart: unless-stopped
+    depends_on:
+      - relaychatd
+      - nostr-relay
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      RELAYCHAT_DOMAIN: "${RELAYCHAT_DOMAIN:-localhost}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - relaychat_caddy_data:/data
+      - relaychat_caddy_config:/config
+
 volumes:
   relaychat_pgdata:
   relaychat_blobs:
+  relaychat_nostr_data:
+  relaychat_caddy_data:
+  relaychat_caddy_config:

@@ -46,6 +46,11 @@ class RelayChatController {
   final Map<String, String> _groupAnnouncements = {};
   final Map<String, String> _pinnedMessages = {};
   String _proxyUrl = '';
+  String _dmPolicy = 'requests'; // 'requests' | 'everyone' | 'contacts_only'
+  bool _hasDuressPin = false;
+  ProxyTestResult? _lastProxyTest;
+  DiagnosticsReport? _lastDiagnostics;
+  final Map<String, String> _safetyNumbers = {};
 
   String _searchQuery = '';
   List<MessageItem> _searchResults = const [];
@@ -125,6 +130,51 @@ class RelayChatController {
   RelayHealth get relayHealth => _relayHealth;
   List<CallSessionView> get calls => _calls;
   String get proxyUrl => _proxyUrl;
+  String get dmPolicy => _dmPolicy;
+  bool get hasDuressPin => _hasDuressPin;
+  ProxyTestResult? get lastProxyTest => _lastProxyTest;
+  DiagnosticsReport? get lastDiagnostics => _lastDiagnostics;
+
+  String? cachedSafetyNumberFor(String peerKey, {String? plane}) =>
+      _safetyNumbers['${(plane ?? '').toLowerCase()}:${peerKey.trim().toLowerCase()}'];
+
+  /// Returns `true` when [conv] is a direct conversation from an unknown/unaccepted
+  /// sender (excluding Saved Messages / self-conversations) under `requests` or `contacts_only`.
+  bool isConversationMessageRequest(ConversationSummary conv) {
+    final acct = _activeAccount;
+    if (acct == null || _dmPolicy == 'everyone') return false;
+    if (conv.kind != 'direct' || acct.ownsExternalId(conv.externalId)) return false;
+    final matchingPeer = _peers
+        .where(
+          (p) =>
+              p.externalId.toLowerCase() == conv.externalId.toLowerCase() ||
+              (p.fingerprint != null &&
+                  p.fingerprint!.toLowerCase() ==
+                      conv.externalId.toLowerCase()),
+        )
+        .firstOrNull;
+    if (matchingPeer == null) return false;
+    return matchingPeer.trust == 'unknown';
+  }
+
+  /// Returns `true` when [senderExternalId] is a verified or pinned contact (or self),
+  /// gating interactive Approval Action Cards against phishing from unknown senders.
+  bool isTrustedSender(String senderExternalId) {
+    final acct = _activeAccount;
+    if (acct == null) return false;
+    if (acct.ownsExternalId(senderExternalId)) return true;
+    final norm = senderExternalId.trim().toLowerCase();
+    return _peers.any(
+      (p) =>
+          (p.externalId.toLowerCase() == norm ||
+              (p.fingerprint != null &&
+                  p.fingerprint!.toLowerCase() == norm)) &&
+          (p.trust == 'verified' || p.trust == 'pinned'),
+    );
+  }
+
+  int get messageRequestsCount =>
+      _conversations.where((c) => !c.archived && isConversationMessageRequest(c)).length;
 
   String draftFor(String conversationId) => _drafts[conversationId] ?? '';
 
@@ -216,7 +266,7 @@ class RelayChatController {
   List<PairedDeviceSummary> get serviceDevices => _serviceDevices;
   List<IdentityBindingSummary> get identityBindings => _identityBindings;
   int get totalUnreadCount => _conversations
-      .where((c) => !c.archived && !c.muted)
+      .where((c) => !c.archived && !c.muted && !isConversationMessageRequest(c))
       .fold<int>(0, (sum, c) => sum + c.unreadCount);
   String? get lastDevicePairingToken => _lastDevicePairingToken;
   SyncedPreferences? get syncedPreferences => _syncedPreferences;
@@ -264,6 +314,12 @@ class RelayChatController {
   List<ConversationSummary> get filteredConversations {
     final items = _conversations.where((c) {
       if (!_showArchived && c.archived) return false;
+      if (_planeFilter == 'requests') {
+        return isConversationMessageRequest(c);
+      }
+      if (_dmPolicy == 'contacts_only' && isConversationMessageRequest(c)) {
+        return false;
+      }
       if (_planeFilter != 'all' && c.plane != _planeFilter) return false;
       return true;
     }).toList();
@@ -430,6 +486,11 @@ class RelayChatController {
     _groupAnnouncements.clear();
     _pinnedMessages.clear();
     _proxyUrl = '';
+    _dmPolicy = 'requests';
+    _hasDuressPin = false;
+    _lastProxyTest = null;
+    _lastDiagnostics = null;
+    _safetyNumbers.clear();
     _relayHealth = const RelayHealth();
     _selectedConversationId = null;
     _searchQuery = '';
@@ -895,6 +956,197 @@ class RelayChatController {
       }
     });
     return ok;
+  }
+
+  Future<void> setDmPolicy(String policy) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    if (policy != 'requests' && policy != 'everyone' && policy != 'contacts_only') {
+      return;
+    }
+    _dmPolicy = policy;
+    _notify();
+    await saveLocalSetting('privacy.dm_policy', policy);
+  }
+
+  Future<void> acceptMessageRequest(ConversationSummary conv) async {
+    final peer = _peers
+        .where(
+          (p) =>
+              p.externalId.toLowerCase() == conv.externalId.toLowerCase() ||
+              (p.fingerprint != null &&
+                  p.fingerprint!.toLowerCase() == conv.externalId.toLowerCase()),
+        )
+        .firstOrNull;
+    if (peer != null) {
+      await updatePeerTrust(peer.peerId, 'pinned');
+    }
+  }
+
+  Future<void> blockMessageRequest(ConversationSummary conv) async {
+    final peer = _peers
+        .where(
+          (p) =>
+              p.externalId.toLowerCase() == conv.externalId.toLowerCase() ||
+              (p.fingerprint != null &&
+                  p.fingerprint!.toLowerCase() == conv.externalId.toLowerCase()),
+        )
+        .firstOrNull;
+    if (peer != null) {
+      await updatePeerTrust(peer.peerId, 'blocked');
+    }
+    await archiveConversation(conv.conversationId, archived: true);
+  }
+
+  Future<bool> setDuressPin({
+    required String primaryPin,
+    required String duressPin,
+    String action = 'wipe',
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return false;
+    var ok = false;
+    await _runGuarded(() async {
+      ok = await gateway.setDuressPin(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        primaryPin: primaryPin,
+        duressPin: duressPin,
+        action: action,
+      );
+      if (_isCurrentSession(acct) && ok) {
+        _hasDuressPin = true;
+        _statusMessage = '已启用应急密码保护';
+      }
+    });
+    return ok;
+  }
+
+  Future<bool> clearDuressPin(String primaryPin) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return false;
+    var ok = false;
+    await _runGuarded(() async {
+      ok = await gateway.clearDuressPin(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        primaryPin: primaryPin,
+      );
+      if (_isCurrentSession(acct) && ok) {
+        _hasDuressPin = false;
+        _statusMessage = '已清除应急密码';
+      }
+    });
+    return ok;
+  }
+
+  Future<ProxyTestResult?> testSocks5Proxy([String? proxyUrlOverride]) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    ProxyTestResult? result;
+    await _runGuarded(() async {
+      result = await gateway.testSocks5Proxy(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        proxyUrl: proxyUrlOverride,
+      );
+      if (_isCurrentSession(acct)) {
+        _lastProxyTest = result;
+      }
+    });
+    return result;
+  }
+
+  Future<DiagnosticsReport?> runDiagnostics() async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    DiagnosticsReport? report;
+    await _runGuarded(() async {
+      report = await gateway.runDiagnostics(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      if (_isCurrentSession(acct)) {
+        _lastDiagnostics = report;
+      }
+    });
+    return report;
+  }
+
+  Future<String?> loadSafetyNumberForPeer(
+    String peerKey, {
+    String? plane,
+  }) async {
+    final acct = _activeAccount;
+    final clean = peerKey.trim();
+    if (acct == null || acct.locked || clean.isEmpty) return null;
+    final cacheKey = '${(plane ?? '').toLowerCase()}:${clean.toLowerCase()}';
+    if (_safetyNumbers.containsKey(cacheKey)) return _safetyNumbers[cacheKey];
+    try {
+      final sn = await gateway.computeSafetyNumber(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        peerKey: clean,
+        plane: plane,
+      );
+      if (_isCurrentSession(acct) && sn.isNotEmpty) {
+        _safetyNumbers[cacheKey] = sn;
+        _notify();
+      }
+      return sn;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<MessageItem?> sendMeshSos({
+    String note = '',
+    double? lat,
+    double? lon,
+    double? accuracyM,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    MessageItem? sent;
+    await _runGuarded(() async {
+      sent = await gateway.sendMeshSos(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        note: note,
+        lat: lat,
+        lon: lon,
+        accuracyM: accuracyM,
+      );
+      if (_isCurrentSession(acct) && sent != null) {
+        await _refreshSnapshotFor(acct);
+        await selectConversation(sent!.conversationId);
+        _statusMessage = 'SOS 紧急求救广播已发出';
+      }
+    });
+    return sent;
+  }
+
+  Future<void> sendOfflineLocationCard({
+    required double lat,
+    required double lon,
+    double? altitudeM,
+    String label = '',
+  }) async {
+    final card = OfflineLocationCard(
+      latitude: lat,
+      longitude: lon,
+      altitudeM: altitudeM,
+      label: label,
+    );
+    await sendComposerText(card.encode());
+  }
+
+  Future<void> respondToActionCard(
+    ApprovalActionCard card, {
+    required bool approved,
+  }) async {
+    final verdict = approved ? 'APPROVE' : 'REJECT';
+    await sendComposerText('$verdict:${card.requestId} (${card.title})');
   }
 
   Future<void> saveDraft(String conversationId, String text) async {
@@ -2224,6 +2476,24 @@ class RelayChatController {
       if (_isCurrentSession(acct) && savedProxy != null) {
         _proxyUrl = savedProxy.trim();
       }
+      final savedPolicy = await gateway.getSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'privacy.dm_policy',
+      );
+      if (_isCurrentSession(acct) &&
+          (savedPolicy == 'requests' ||
+              savedPolicy == 'everyone' ||
+              savedPolicy == 'contacts_only')) {
+        _dmPolicy = savedPolicy!;
+      }
+      final duress = await gateway.hasDuressPin(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+      );
+      if (_isCurrentSession(acct)) {
+        _hasDuressPin = duress;
+      }
     } catch (_) {}
     for (final c in allConvs) {
       if (c.kind == 'group' && !_members.containsKey(c.conversationId)) {
@@ -3474,6 +3744,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String trust,
   }) async {
     _requireAccount(accountId, sessionGeneration);
+    if (!const {
+      'unknown',
+      'pinned',
+      'verified',
+      'changed',
+      'blocked',
+      'quarantined',
+    }.contains(trust)) {
+      throw const MessagingException(MessagingFailure.invalidRequest);
+    }
     final list = _peers[accountId] ?? [];
     final idx = list.indexWhere((p) => p.peerId == peerId);
     if (idx == -1) {
@@ -4557,6 +4837,165 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       state: simulateOfflineQueue ? 'queued' : 'accepted',
       messageId: msgId,
     );
+  }
+
+  final Map<String, (String, String)> _duressPins = {};
+
+  @override
+  Future<bool> setDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String primaryPin,
+    required String duressPin,
+    String action = 'wipe',
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    if (primaryPin.trim() == duressPin.trim() || duressPin.trim().length < 4) {
+      throw const MessagingException(MessagingFailure.invalidRequest);
+    }
+    _duressPins[accountId] = (duressPin.trim(), action);
+    return true;
+  }
+
+  @override
+  Future<bool> clearDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String primaryPin,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    _duressPins.remove(accountId);
+    return true;
+  }
+
+  @override
+  Future<bool> hasDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return _duressPins.containsKey(accountId);
+  }
+
+  @override
+  Future<ProxyTestResult> testSocks5Proxy({
+    required String accountId,
+    required int sessionGeneration,
+    String? proxyUrl,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final url = (proxyUrl ??
+            _settings['$accountId:endpoint_proxy_url'] ??
+            '')
+        .trim();
+    if (url.isEmpty) return const ProxyTestResult();
+    return ProxyTestResult(
+      configured: true,
+      reachable: true,
+      rttMs: 12,
+      proxyUrl: url,
+    );
+  }
+
+  @override
+  Future<DiagnosticsReport> runDiagnostics({
+    required String accountId,
+    required int sessionGeneration,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    final ep = _endpoints[accountId] ?? const EndpointConfig();
+    final mesh = _meshStatus;
+    final proxyUrl = (_settings['$accountId:endpoint_proxy_url'] ?? '').trim();
+    return DiagnosticsReport.fromJson({
+      'vault_ok': true,
+      'account_kind': acct.kind,
+      'has_pin': acct.hasPin,
+      'has_duress_pin': _duressPins.containsKey(accountId),
+      'proxy': {
+        'configured': proxyUrl.isNotEmpty,
+        'reachable': proxyUrl.isNotEmpty,
+        'rtt_ms': proxyUrl.isNotEmpty ? 12 : 0,
+        'proxy_url': proxyUrl,
+      },
+      'relays': [
+        for (final r in ep.relays)
+          {'url': r, 'status': 'Connected', 'connected': true},
+      ],
+      'blossom_configured': ep.blossomUrl.isNotEmpty,
+      'service_configured': ep.serviceUrl.isNotEmpty,
+      'call_configured': ep.callUrl.isNotEmpty,
+      'mesh': {
+        'enabled': mesh.enabled,
+        'mode': mesh.mode,
+        'udp_bound': mesh.enabled,
+        'nearby_peers': mesh.nearbyPeerCount,
+      },
+    });
+  }
+
+  @override
+  Future<String> computeSafetyNumber({
+    required String accountId,
+    required int sessionGeneration,
+    required String peerKey,
+    String? plane,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    final isMesh = plane == 'relaymesh' || plane == 'bitchat';
+    final localKey = isMesh ? acct.meshFingerprint : acct.primaryExternalId;
+    final pair = [localKey.toLowerCase(), peerKey.trim().toLowerCase()]
+      ..sort();
+    var h = 0x811c9dc5;
+    for (final b in utf8.encode('${pair[0]}:${pair[1]}')) {
+      h ^= b;
+      h = (h * 0x01000193) & 0x7fffffff;
+    }
+    final groups = <String>[];
+    for (var i = 0; i < 12; i++) {
+      h = ((h * 1103515245) + 12345) & 0x7fffffff;
+      groups.add((h % 100000).toString().padLeft(5, '0'));
+    }
+    return groups.join(' ');
+  }
+
+  @override
+  Future<MessageItem> sendMeshSos({
+    required String accountId,
+    required int sessionGeneration,
+    String note = '',
+    double? lat,
+    double? lon,
+    double? accuracyM,
+  }) async {
+    final acct = _requireAccount(accountId, sessionGeneration);
+    final conv = await createConversation(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      plane: 'relaymesh',
+      cryptoSuite: 'public',
+      kind: 'channel',
+      title: '附近广播频道',
+    );
+    final coords = (lat != null && lon != null)
+        ? '${lat.toStringAsFixed(5)},${lon.toStringAsFixed(5)}'
+        : 'none';
+    final desc = note.trim().isEmpty ? 'Emergency assistance requested' : note.trim();
+    final body = '[RELAYCHAT_SOS:$coords|$desc]';
+    final msgId = 'msg-sos-${_seq++}';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final item = MessageItem(
+      messageId: msgId,
+      conversationId: conv.conversationId,
+      plane: 'relaymesh',
+      senderExternalId: acct.meshFingerprint,
+      kind: 'text',
+      createdAtMs: now,
+      contentState: 'decrypted',
+      deliveryState: 'delivered',
+      decryptedBody: body,
+    );
+    _messages.putIfAbsent(conv.conversationId, () => []).add(item);
+    return item;
   }
 
   @override

@@ -136,16 +136,44 @@ class _ChatsViewState extends State<ChatsView> {
     final consented = await _ensurePublicBroadcastConsent(conv);
     if (!consented || !mounted) return;
     final lower = filePath.toLowerCase();
-    final mime = lower.endsWith('.png')
+    final isCompressibleImage =
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png');
+    String effectivePath = filePath;
+    String? tempCompressedPath;
+    if (isCompressibleImage && widget.store.imageQuality == 'standard') {
+      final opt = await widget.store.mediaBridge.compressImageIfNeeded(
+        filePath,
+      );
+      if (opt != null && opt.isNotEmpty) {
+        effectivePath = opt;
+        tempCompressedPath = opt;
+      }
+    }
+    final effLower = effectivePath.toLowerCase();
+    final mime = effLower.endsWith('.png')
         ? 'image/png'
-        : (lower.endsWith('.jpg') || lower.endsWith('.jpeg'))
+        : (effLower.endsWith('.jpg') || effLower.endsWith('.jpeg'))
         ? 'image/jpeg'
-        : lower.endsWith('.webp')
+        : effLower.endsWith('.webp')
         ? 'image/webp'
-        : lower.endsWith('.pdf')
+        : effLower.endsWith('.pdf')
         ? 'application/pdf'
         : 'application/octet-stream';
-    await ctrl.sendEncryptedAttachment(filePath: filePath, mimeType: mime);
+    try {
+      await ctrl.sendEncryptedAttachment(
+        filePath: effectivePath,
+        mimeType: mime,
+      );
+    } finally {
+      if (tempCompressedPath != null) {
+        try {
+          final f = File(tempCompressedPath);
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> _tryPasteClipboardImage() async {
@@ -227,10 +255,27 @@ class _ChatsViewState extends State<ChatsView> {
       return;
     }
     if (selectedId != null) {
-      final count = widget.store.controller.timelineFor(selectedId).length;
+      final timeline = widget.store.controller.timelineFor(selectedId);
+      final count = timeline.length;
       if (count > _lastTimelineCount) {
         _lastTimelineCount = count;
         _scheduleScrollToBottom();
+        // Walkie-Talkie Auto-Play (#3): automatically play new incoming voice notes on speaker
+        if (widget.store.walkieTalkieEnabled && timeline.isNotEmpty) {
+          final latest = timeline.last;
+          final acct = widget.store.controller.activeAccount;
+          final incoming =
+              acct != null && !acct.ownsExternalId(latest.senderExternalId);
+          final audioAtt = latest.attachments
+              .where((a) => a.isAudio && a.isDownloaded)
+              .firstOrNull;
+          if (incoming &&
+              audioAtt != null &&
+              _playingAttachmentId != audioAtt.attachmentId) {
+            unawaited(widget.store.mediaBridge.setAudioRoute('speaker'));
+            _startVoicePlayback(audioAtt);
+          }
+        }
       } else {
         _lastTimelineCount = count;
       }
@@ -856,20 +901,50 @@ class _ChatsViewState extends State<ChatsView> {
                           subtitle: Text(
                             WeChatFormatters.formatBytes(att.bytes),
                           ),
-                          trailing: att.isImage && att.isDownloaded
-                              ? OutlinedButton(
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (att.isDownloaded &&
+                                  att.localCachePath != null)
+                                IconButton(
+                                  key: Key('export-att-${att.attachmentId}'),
+                                  tooltip: s.t('保存到下载', 'Save to Downloads'),
+                                  icon: const Icon(
+                                    Icons.save_alt_rounded,
+                                    size: 18,
+                                  ),
+                                  onPressed: () async {
+                                    final out = await widget.store.mediaBridge
+                                        .exportFileToDownloads(
+                                          att.localCachePath!,
+                                          att.fileName,
+                                        );
+                                    if (ctx.mounted && out != null) {
+                                      ScaffoldMessenger.of(ctx).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            s.t('已导出：$out', 'Saved: $out'),
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  },
+                                ),
+                              if (att.isImage && att.isDownloaded)
+                                OutlinedButton(
                                   onPressed: () {
                                     Navigator.pop(ctx);
                                     unawaited(_openImageLightbox(att));
                                   },
                                   child: Text(s.t('查看', 'View')),
                                 )
-                              : att.isAudio && att.isDownloaded
-                              ? OutlinedButton(
+                              else if (att.isAudio && att.isDownloaded)
+                                OutlinedButton(
                                   onPressed: () => _startVoicePlayback(att),
                                   child: Text(s.t('播放', 'Play')),
-                                )
-                              : null,
+                                ),
+                            ],
+                          ),
                         );
                       },
                     ),
@@ -951,6 +1026,379 @@ class _ChatsViewState extends State<ChatsView> {
   );
   static final RegExp _bidiRunesRe = RegExp(r'[\u202A-\u202E\u2066-\u2069]');
   static final RegExp _trailingUrlPunctRe = RegExp(r'''[.,)!?;:'"》）】]+$''');
+
+  Future<void> _openSendLocationDialog() async {
+    final s = widget.store.strings;
+    final ctrl = widget.store.controller;
+    final payload = await showDialog<(double, double, String)?>(
+      context: context,
+      builder: (ctx) => DialogResourceScope<
+        (TextEditingController, TextEditingController, TextEditingController)
+      >(
+        create: () => (
+          TextEditingController(),
+          TextEditingController(),
+          TextEditingController(),
+        ),
+        dispose: (r) {
+          r.$1.dispose();
+          r.$2.dispose();
+          r.$3.dispose();
+        },
+        builder: (ctx, ctrls) {
+          final (latCtrl, lonCtrl, labelCtrl) = ctrls;
+          return WeChatDialog(
+            key: const Key('send-location-dialog'),
+            title: s.t('发送离线位置坐标', 'Send Offline Coordinates'),
+            icon: Icons.location_on_outlined,
+            iconColor: WeChatColors.brandGreen,
+            maxWidth: 420,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  s.t(
+                    '平时照片默认抹除 GPS，如需在户外/应急时主动分享坐标，请手动确认发送（零地图联网追踪）：',
+                    'Photos strip GPS by default. Explicitly share offline coordinates here with zero external map API calls:',
+                  ),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: WeChatColors.of(ctx).textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('location-lat-input'),
+                        controller: latCtrl,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                          signed: true,
+                        ),
+                        decoration: InputDecoration(
+                          labelText: s.t('纬度', 'Latitude'),
+                          hintText: '37.77490',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        key: const Key('location-lon-input'),
+                        controller: lonCtrl,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                          signed: true,
+                        ),
+                        decoration: InputDecoration(
+                          labelText: s.t('经度', 'Longitude'),
+                          hintText: '-122.41940',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  key: const Key('location-label-input'),
+                  controller: labelCtrl,
+                  decoration: InputDecoration(
+                    labelText: s.t('地点备注（可选）', 'Label (optional)'),
+                    hintText: s.t('例如：大本营 / 集合点', 'e.g. Base Camp'),
+                    isDense: true,
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(s.t('取消', 'Cancel')),
+              ),
+              FilledButton(
+                key: const Key('location-confirm-send-btn'),
+                onPressed: () {
+                  final lat = double.tryParse(latCtrl.text.trim());
+                  final lon = double.tryParse(lonCtrl.text.trim());
+                  if (lat == null ||
+                      lon == null ||
+                      !lat.isFinite ||
+                      !lon.isFinite ||
+                      lat < -90 ||
+                      lat > 90 ||
+                      lon < -180 ||
+                      lon > 180) {
+                    Navigator.pop(ctx);
+                    return;
+                  }
+                  Navigator.pop(ctx, (lat, lon, labelCtrl.text.trim()));
+                },
+                child: Text(s.t('发送坐标卡', 'Send Coordinates')),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (payload == null || !mounted) return;
+    await ctrl.sendOfflineLocationCard(
+      lat: payload.$1,
+      lon: payload.$2,
+      label: payload.$3,
+    );
+  }
+
+  Widget _buildStructuredOrRichMessageBody(
+    BuildContext context,
+    MessageItem msg, {
+    required Color textColor,
+    required bool outgoing,
+  }) {
+    final s = widget.store.strings;
+    final ctrl = widget.store.controller;
+    final pal = WeChatColors.of(context);
+    final raw = msg.displayText;
+
+    if (!msg.isRedacted) {
+      final sos = SosBroadcastCard.tryParse(raw);
+      if (sos != null) {
+        return Container(
+          key: Key('sos-card-${msg.messageId}'),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: WeChatColors.unreadRed.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: WeChatColors.unreadRed.withValues(alpha: 0.55),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.sos_rounded,
+                    size: 18,
+                    color: WeChatColors.unreadRed,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    s.t('紧急 SOS 求救广播', 'EMERGENCY SOS BROADCAST'),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: WeChatColors.unreadRed,
+                    ),
+                  ),
+                ],
+              ),
+              if (sos.note.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  sos.note,
+                  style: TextStyle(fontSize: 14, color: textColor),
+                ),
+              ],
+              if (sos.hasCoords) ...[
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.my_location_rounded,
+                      size: 14,
+                      color: WeChatColors.unreadRed,
+                    ),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: SelectableText(
+                        sos.formattedCoords,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 12,
+                          color: textColor,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    InkWell(
+                      onTap: () => Clipboard.setData(
+                        ClipboardData(text: sos.formattedCoords),
+                      ),
+                      child: Icon(Icons.copy_rounded, size: 14, color: textColor),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        );
+      }
+
+      final loc = OfflineLocationCard.tryParse(raw);
+      if (loc != null) {
+        return Container(
+          key: Key('loc-card-${msg.messageId}'),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: pal.isDark ? 0.22 : 0.05),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.location_on_rounded,
+                    size: 16,
+                    color: WeChatColors.brandGreen,
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      loc.label.isNotEmpty
+                          ? loc.label
+                          : s.t('离线位置坐标', 'Offline Coordinates'),
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: textColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: SelectableText(
+                      loc.formattedCoords,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                        color: textColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  InkWell(
+                    onTap: () => Clipboard.setData(
+                      ClipboardData(text: loc.formattedCoords),
+                    ),
+                    child: Icon(Icons.copy_rounded, size: 14, color: textColor),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      }
+
+      final card = ApprovalActionCard.tryParse(raw);
+      if (card != null) {
+        final trusted = ctrl.isTrustedSender(msg.senderExternalId);
+        return Container(
+          key: Key('action-card-${msg.messageId}'),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: pal.isDark ? 0.24 : 0.05),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: WeChatColors.blueAccent.withValues(alpha: 0.4),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.bolt_rounded,
+                    size: 16,
+                    color: WeChatColors.blueAccent,
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      card.title,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: textColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (card.summary.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  card.summary,
+                  style: TextStyle(fontSize: 13, color: textColor),
+                ),
+              ],
+              const SizedBox(height: 8),
+              if (trusted)
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    FilledButton(
+                      key: Key('action-card-approve-${card.requestId}'),
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => unawaited(
+                              ctrl.respondToActionCard(card, approved: true),
+                            ),
+                      child: Text(card.approveLabel),
+                    ),
+                    OutlinedButton(
+                      key: Key('action-card-reject-${card.requestId}'),
+                      onPressed: ctrl.busy
+                          ? null
+                          : () => unawaited(
+                              ctrl.respondToActionCard(card, approved: false),
+                            ),
+                      child: Text(card.rejectLabel),
+                    ),
+                  ],
+                )
+              else
+                Text(
+                  s.t(
+                    '（未验证发送方：已禁用交互按钮防钓鱼）',
+                    '(Unverified sender: interactive buttons disabled for safety)',
+                  ),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: pal.textSecondary,
+                  ),
+                ),
+            ],
+          ),
+        );
+      }
+    }
+
+    return _buildRichMessageText(
+      context,
+      raw,
+      textColor: textColor,
+      outgoing: outgoing,
+    );
+  }
 
   Widget _buildRichMessageText(
     BuildContext context,
@@ -2292,6 +2740,22 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                     const SizedBox(width: 3),
                   ],
+                  if (ctrl.messageRequestsCount > 0 ||
+                      ctrl.planeFilter == 'requests') ...[
+                    WeChatFilterPill(
+                      key: const Key('filter-message-requests-chip'),
+                      icon: Icons.mark_chat_unread_outlined,
+                      label: s.t(
+                        '陌生人请求 (${ctrl.messageRequestsCount})',
+                        'Requests (${ctrl.messageRequestsCount})',
+                      ),
+                      selected: ctrl.planeFilter == 'requests',
+                      onTap: () => ctrl.setPlaneFilter(
+                        ctrl.planeFilter == 'requests' ? 'all' : 'requests',
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                  ],
                   WeChatFilterPill(
                     key: const Key('toggle-archived-chip'),
                     icon: Icons.inventory_2_outlined,
@@ -3132,6 +3596,52 @@ class _ChatsViewState extends State<ChatsView> {
               ],
             ),
           ),
+          if (ctrl.isConversationMessageRequest(conv))
+            Container(
+              key: const Key('message-request-banner'),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: pal.bannerWarnBg,
+                border: Border(
+                  bottom: BorderSide(color: pal.bannerWarnBorder, width: 0.7),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.mark_chat_unread_outlined,
+                    size: 18,
+                    color: WeChatColors.orangeAccent,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      s.t(
+                        '陌生人消息请求（已禁用自动下载媒体与通知提示）',
+                        'Message Request from unknown sender (media auto-download & alerts muted)',
+                      ),
+                      style: TextStyle(fontSize: 12.5, color: pal.textPrimary),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    key: const Key('message-request-block-btn'),
+                    onPressed: ctrl.busy
+                        ? null
+                        : () => unawaited(ctrl.blockMessageRequest(conv)),
+                    child: Text(s.t('拉黑', 'Block')),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton(
+                    key: const Key('message-request-accept-btn'),
+                    onPressed: ctrl.busy
+                        ? null
+                        : () => unawaited(ctrl.acceptMessageRequest(conv)),
+                    child: Text(s.t('接受', 'Accept')),
+                  ),
+                ],
+              ),
+            ),
           if (_showInChatSearch)
             Container(
               key: const Key('in-chat-search-bar'),
@@ -4142,6 +4652,20 @@ class _ChatsViewState extends State<ChatsView> {
                                           },
                                   ),
                                 _buildPlusActionTile(
+                                  key: const Key('plus-action-location'),
+                                  icon: Icons.location_on_outlined,
+                                  label: s.t('位置坐标', 'Location'),
+                                  accentColor: WeChatColors.brandGreen,
+                                  onTap: ctrl.busy
+                                      ? null
+                                      : () {
+                                          setState(
+                                            () => _showPlusPanel = false,
+                                          );
+                                          unawaited(_openSendLocationDialog());
+                                        },
+                                ),
+                                _buildPlusActionTile(
                                   key: const Key('plus-action-ttl'),
                                   icon: ctrl.disappearingTtlMs != null
                                       ? Icons.timer
@@ -4306,7 +4830,7 @@ class _ChatsViewState extends State<ChatsView> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      '通话进行中 · 已开启隐私加密保护 (${call.participants.length}人)',
+                      '通话进行中 · E2EE SFrame (Epoch ${call.keyEpoch} · TX ${widget.store.callSframeTxCount} / RX ${widget.store.callSframeRxCount} · ${call.participants.length}人)',
                       style: const TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.w600,
@@ -4784,9 +5308,9 @@ class _ChatsViewState extends State<ChatsView> {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (msg.displayText.isNotEmpty && !isPureAudioNote)
-              _buildRichMessageText(
+              _buildStructuredOrRichMessageBody(
                 context,
-                msg.displayText,
+                msg,
                 textColor: msg.isRedacted ? bubbleMutedColor : bubbleTextColor,
                 outgoing: outgoing,
               ),

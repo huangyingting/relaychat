@@ -58,6 +58,8 @@ enum Request {
     EngineOpen {
         #[serde(default)]
         data_dir: Option<String>,
+        #[serde(default)]
+        vault_kek_b64: Option<String>,
     },
     EngineClose {
         engine_handle: u64,
@@ -755,6 +757,77 @@ enum Request {
         #[serde(default)]
         audience_confirmed: bool,
     },
+    #[serde(alias = "accounts.setDuressPin")]
+    AccountsSetDuressPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        primary_pin: String,
+        duress_pin: String,
+        #[serde(default = "default_duress_action")]
+        action: String,
+    },
+    #[serde(alias = "accounts.clearDuressPin")]
+    AccountsClearDuressPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        primary_pin: String,
+    },
+    #[serde(alias = "accounts.hasDuressPin")]
+    AccountsHasDuressPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    #[serde(alias = "proxy.test")]
+    ProxyTest {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        #[serde(default)]
+        proxy_url: Option<String>,
+    },
+    #[serde(alias = "diagnostics.run")]
+    DiagnosticsRun {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+    },
+    #[serde(alias = "peers.safetyNumber")]
+    PeersSafetyNumber {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        peer_key: String,
+        #[serde(default)]
+        plane: Option<String>,
+    },
+    #[serde(alias = "mesh.sendSos")]
+    MeshSendSos {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        #[serde(default)]
+        note: String,
+        #[serde(default)]
+        lat: Option<f64>,
+        #[serde(default)]
+        lon: Option<f64>,
+        #[serde(default)]
+        accuracy_m: Option<f64>,
+    },
+}
+
+fn default_duress_action() -> String {
+    "wipe".into()
 }
 
 fn default_true() -> bool {
@@ -795,7 +868,10 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::ResolvePeer { input } => Ok(json!({"public_key":parse_peer(&input)?.to_hex()})),
 
         // === Multi-Plane Engine Dispatch ===
-        Request::EngineOpen { data_dir } => {
+        Request::EngineOpen {
+            data_dir,
+            vault_kek_b64,
+        } => {
             if engines()
                 .lock()
                 .map_err(|_| EngineError::SessionClosed)?
@@ -804,7 +880,29 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             {
                 return Err(EngineError::ResourceLimit);
             }
-            let inst = RelayChatEngine::open_at_path(data_dir.as_deref())?;
+            let vault_kek: Option<Zeroizing<[u8; 32]>> = match vault_kek_b64
+                .map(Zeroizing::new)
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(b64) => {
+                    let raw = Zeroizing::new(
+                        BASE64_STD
+                            .decode(b64.trim())
+                            .map_err(|_| EngineError::InvalidRequest)?,
+                    );
+                    if raw.len() != 32 {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    let mut arr = Zeroizing::new([0u8; 32]);
+                    arr.copy_from_slice(&raw);
+                    Some(arr)
+                }
+                None => None,
+            };
+            let inst = RelayChatEngine::open_at_path_with_kek(
+                data_dir.as_deref(),
+                vault_kek.as_deref().copied(),
+            )?;
             let handle = match allocate_handle() {
                 Ok(handle) => handle,
                 Err(_) => {
@@ -2124,6 +2222,90 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 )
                 .await?
             ))
+        }
+        Request::AccountsSetDuressPin {
+            engine_handle,
+            account_id,
+            session_generation,
+            primary_pin,
+            duress_pin,
+            action,
+        } => {
+            let primary_pin = Zeroizing::new(primary_pin);
+            let duress_pin = Zeroizing::new(duress_pin);
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let ok = inst.set_account_duress_pin(&account_id, &primary_pin, &duress_pin, &action)?;
+            Ok(json!({"configured": ok, "action": action}))
+        }
+        Request::AccountsClearDuressPin {
+            engine_handle,
+            account_id,
+            session_generation,
+            primary_pin,
+        } => {
+            let primary_pin = Zeroizing::new(primary_pin);
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let ok = inst.clear_account_duress_pin(&account_id, &primary_pin)?;
+            Ok(json!({"cleared": ok}))
+        }
+        Request::AccountsHasDuressPin {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!({"has_duress_pin": inst.store.has_account_duress_pin(&account_id)}))
+        }
+        Request::ProxyTest {
+            engine_handle,
+            account_id,
+            session_generation,
+            proxy_url,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.test_socks5_proxy(&account_id, proxy_url.as_deref())
+                .await
+        }
+        Request::DiagnosticsRun {
+            engine_handle,
+            account_id,
+            session_generation,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.run_diagnostics(&account_id).await
+        }
+        Request::PeersSafetyNumber {
+            engine_handle,
+            account_id,
+            session_generation,
+            peer_key,
+            plane,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let sn = inst.safety_number_for_peer(&account_id, &peer_key, plane.as_deref())?;
+            Ok(json!({"safety_number": sn}))
+        }
+        Request::MeshSendSos {
+            engine_handle,
+            account_id,
+            session_generation,
+            note,
+            lat,
+            lon,
+            accuracy_m,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let msg = inst
+                .send_mesh_sos(&account_id, &note, lat, lon, accuracy_m)
+                .await?;
+            Ok(json!(msg))
         }
     }
 }

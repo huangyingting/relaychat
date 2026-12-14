@@ -135,11 +135,15 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
     try {
       final mediaBridge = RelayChatMediaHostBridge();
       unawaited(mediaBridge.setScreenPrivacy(enabled: true));
+      final vaultKek = widget.gatewayOverride == null
+          ? await mediaBridge.getOrCreateVaultKek()
+          : null;
       gw =
           widget.gatewayOverride ??
           await WorkerIsolateEngineGateway.open(
             dataDir:
                 widget.dataDir ?? await _resolveVaultDirectory(mediaBridge),
+            vaultKekBase64: vaultKek,
           );
       ownsGateway = widget.gatewayOverride == null;
       ctrl = RelayChatController(gw);

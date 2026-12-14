@@ -434,3 +434,38 @@ pub fn verify_ed25519_detached(
     vk.verify_strict(message, &sig)
         .map_err(|_| EngineError::CryptoFailure)
 }
+
+/// Computes a deterministic Signal-style 60-digit human-readable Safety Number
+/// (`12` space-separated 5-digit groups) from two normalized peer public keys/fingerprints.
+/// Order-independent: `compute_safety_number(a, b) == compute_safety_number(b, a)`.
+pub fn compute_safety_number(key_a: &str, key_b: &str) -> String {
+    let a = key_a.trim().to_ascii_lowercase();
+    let b = key_b.trim().to_ascii_lowercase();
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut acc = sha256_bytes(format!("relaychat-safety-number-v1:{lo}:{hi}").as_bytes());
+    for _ in 0..512 {
+        let mut h = Sha256::new();
+        h.update(acc);
+        h.update(lo.as_bytes());
+        h.update(b":");
+        h.update(hi.as_bytes());
+        acc = h.finalize().into();
+    }
+    // Extract 12 groups of 5 decimal digits (60 digits total) using two chained hashes
+    let acc2 = sha256_bytes(&acc);
+    let mut material = [0u8; 64];
+    material[..32].copy_from_slice(&acc);
+    material[32..].copy_from_slice(&acc2);
+    let mut groups = Vec::with_capacity(12);
+    for i in 0..12 {
+        let off = i * 5;
+        let v = ((u64::from(material[off]) << 32)
+            | (u64::from(material[off + 1]) << 24)
+            | (u64::from(material[off + 2]) << 16)
+            | (u64::from(material[off + 3]) << 8)
+            | u64::from(material[off + 4]))
+            % 100_000;
+        groups.push(format!("{v:05}"));
+    }
+    groups.join(" ")
+}

@@ -181,11 +181,15 @@ class RelayChatMediaHostBridge {
       StreamController<String>.broadcast();
   final StreamController<String> _deepLinksController =
       StreamController<String>.broadcast();
+  final StreamController<({String callId, String frameB64})>
+      _capturedCallAudioController = StreamController.broadcast();
   String? _bufferedDeepLink;
   bool _incomingHandlerBound = false;
 
   Stream<String> get droppedFiles => _droppedFilesController.stream;
   Stream<String> get deepLinks => _deepLinksController.stream;
+  Stream<({String callId, String frameB64})> get capturedCallAudio =>
+      _capturedCallAudioController.stream;
 
   void bindIncomingHostEvents() {
     if (_incomingHandlerBound || !_hasNativeMediaChannel) return;
@@ -205,6 +209,15 @@ class RelayChatMediaHostBridge {
             _deepLinksController.add(uri);
           } else {
             _bufferedDeepLink = uri;
+          }
+        }
+      } else if (call.method == 'callAudioCaptured') {
+        final args = call.arguments;
+        if (args is Map && !_capturedCallAudioController.isClosed) {
+          final cid = args['call_id']?.toString() ?? '';
+          final b64 = args['frame_b64']?.toString() ?? '';
+          if (cid.isNotEmpty && b64.isNotEmpty) {
+            _capturedCallAudioController.add((callId: cid, frameB64: b64));
           }
         }
       }
@@ -260,6 +273,111 @@ class RelayChatMediaHostBridge {
     } catch (_) {}
   }
 
+  Future<String?> getOrCreateVaultKek() async {
+    if (!_hasNativeMediaChannel) return null;
+    try {
+      final raw = await _media.invokeMethod<String>('getOrCreateVaultKek');
+      return (raw != null && raw.trim().isNotEmpty) ? raw.trim() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> compressImageIfNeeded(
+    String path, {
+    int maxDim = 1600,
+    int quality = 82,
+  }) async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      final out = await _media.invokeMethod<String>('compressImage', {
+        'path': path,
+        'max_dim': maxDim,
+        'quality': quality,
+      });
+      return (out != null && out.trim().isNotEmpty) ? out.trim() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> exportFileToDownloads(String path, String fileName) async {
+    if (!_hasNativeMediaChannel) return null;
+    try {
+      final out = await _media.invokeMethod<String>('exportFileToDownloads', {
+        'path': path,
+        'file_name': fileName,
+      });
+      return (out != null && out.trim().isNotEmpty) ? out.trim() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> startCallAudioStream(String callId) async {
+    if (!_hasMobileHostPlugin) return false;
+    try {
+      final ok = await _media.invokeMethod<bool>('startCallAudioStream', {
+        'call_id': callId,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> stopCallAudioStream() async {
+    if (!_hasMobileHostPlugin) return;
+    try {
+      await _media.invokeMethod<bool>('stopCallAudioStream');
+    } catch (_) {}
+  }
+
+  Future<void> playCallAudioFrame(String frameB64) async {
+    if (!_hasMobileHostPlugin || frameB64.isEmpty) return;
+    try {
+      await _media.invokeMethod<bool>('playCallAudioFrame', {
+        'frame_b64': frameB64,
+      });
+    } catch (_) {}
+  }
+
+  Future<String?> getUnifiedPushEndpoint() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      final ep = await _media.invokeMethod<String>('getUnifiedPushEndpoint');
+      return (ep != null && ep.trim().isNotEmpty) ? ep.trim() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> registerUnifiedPush() async {
+    if (!_hasMobileHostPlugin) return;
+    try {
+      await _media.invokeMethod<bool>('registerUnifiedPush');
+    } catch (_) {}
+  }
+
+  Future<bool> isIgnoringBatteryOptimizations() async {
+    if (!_hasMobileHostPlugin) return true;
+    try {
+      return (await _media.invokeMethod<bool>(
+            'isIgnoringBatteryOptimizations',
+          )) ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> requestIgnoreBatteryOptimizations() async {
+    if (!_hasMobileHostPlugin) return;
+    try {
+      await _media.invokeMethod<bool>('requestIgnoreBatteryOptimizations');
+    } catch (_) {}
+  }
+
   void dispose() {
     cancelClipboardTimer();
     _linuxAudioProcess?.kill();
@@ -276,6 +394,9 @@ class RelayChatMediaHostBridge {
     }
     if (!_deepLinksController.isClosed) {
       unawaited(_deepLinksController.close());
+    }
+    if (!_capturedCallAudioController.isClosed) {
+      unawaited(_capturedCallAudioController.close());
     }
   }
 
@@ -799,14 +920,20 @@ class RelayChatStore extends ChangeNotifier {
     _callkitEventSub = this.mediaBridge.listenSystemCallActions(
       _handleSystemCallAction,
     );
+    _callAudioSub = this.mediaBridge.capturedCallAudio.listen(
+      _onCapturedCallAudio,
+    );
   }
 
   final RelayChatController controller;
   final RelayMeshBleHostBridge bleBridge;
   final RelayChatMediaHostBridge mediaBridge;
   StreamSubscription<dynamic>? _callkitEventSub;
+  StreamSubscription<({String callId, String frameB64})>? _callAudioSub;
   String? _lastSyncedCallId;
   String? _lastActiveCallId;
+  int _lastPlayedRxCount = 0;
+  int _callSframeTxCount = 0;
   String _lastSyncedBleMode = 'off';
   String? _prefsLoadedForAccountId;
   int _lastUnreadCount = 0;
@@ -814,6 +941,8 @@ class RelayChatStore extends ChangeNotifier {
   ThemeMode _themeMode = ThemeMode.light;
   String _localePreference = 'zh';
   bool _screenPrivacyEnabled = true;
+  String _imageQuality = 'standard'; // 'standard' | 'original'
+  bool _walkieTalkieEnabled = false;
   String? _userStatus;
   String? _avatarPath;
 
@@ -822,6 +951,10 @@ class RelayChatStore extends ChangeNotifier {
   RelayChatStrings get strings =>
       RelayChatStrings.forPreference(_localePreference);
   bool get screenPrivacyEnabled => _screenPrivacyEnabled;
+  String get imageQuality => _imageQuality;
+  bool get walkieTalkieEnabled => _walkieTalkieEnabled;
+  int get callSframeTxCount => _callSframeTxCount;
+  int get callSframeRxCount => controller.receivedMeshCallFramesCount;
   String? get userStatus =>
       controller.activeAccount?.accountId == _prefsLoadedForAccountId
       ? _userStatus
@@ -830,6 +963,62 @@ class RelayChatStore extends ChangeNotifier {
       controller.activeAccount?.accountId == _prefsLoadedForAccountId
       ? _avatarPath
       : null;
+
+  void _onCapturedCallAudio(({String callId, String frameB64}) frame) {
+    final acct = controller.activeAccount;
+    final active = controller.activeCall;
+    if (acct == null ||
+        acct.locked ||
+        active == null ||
+        active.callId != frame.callId ||
+        active.muted) {
+      return;
+    }
+    _callSframeTxCount += 1;
+    final conv = controller.allConversations
+        .where((c) => c.conversationId == active.conversationId)
+        .firstOrNull;
+    if (conv != null && conv.plane == 'relaymesh') {
+      unawaited(
+        controller.gateway
+            .sendMeshCallFrame(
+              accountId: acct.accountId,
+              sessionGeneration: acct.sessionGeneration,
+              callId: active.callId,
+              frameBase64: frame.frameB64,
+            )
+            .catchError((_) => 0),
+      );
+    } else {
+      unawaited(
+        controller.gateway
+            .encryptCallFrame(
+              accountId: acct.accountId,
+              sessionGeneration: acct.sessionGeneration,
+              callId: active.callId,
+              frameBase64: frame.frameB64,
+            )
+            .catchError((_) => ''),
+      );
+    }
+  }
+
+  void setImageQuality(String quality) {
+    if (quality != 'standard' && quality != 'original') return;
+    if (_imageQuality == quality) return;
+    _imageQuality = quality;
+    unawaited(controller.saveLocalSetting('ui_image_quality', quality));
+    notifyListeners();
+  }
+
+  void setWalkieTalkieEnabled(bool enabled) {
+    if (_walkieTalkieEnabled == enabled) return;
+    _walkieTalkieEnabled = enabled;
+    unawaited(
+      controller.saveLocalSetting('ui_walkie_talkie', enabled ? '1' : '0'),
+    );
+    notifyListeners();
+  }
 
   void _syncNativeDarkTheme(ThemeMode mode) {
     final platformDark =
@@ -892,8 +1081,23 @@ class RelayChatStore extends ChangeNotifier {
     final privacyRaw = await controller.loadLocalSetting('ui_screen_privacy');
     final statusRaw = await controller.loadLocalSetting('ui_user_status');
     final avatarRaw = await controller.loadLocalSetting('ui_avatar_path');
+    final qualityRaw = await controller.loadLocalSetting('ui_image_quality');
+    final wtRaw = await controller.loadLocalSetting('ui_walkie_talkie');
     if (controller.activeAccount?.accountId != accountId) return;
     var changed = false;
+    if (qualityRaw == 'standard' || qualityRaw == 'original') {
+      if (qualityRaw != _imageQuality) {
+        _imageQuality = qualityRaw!;
+        changed = true;
+      }
+    }
+    if (wtRaw == '0' || wtRaw == '1') {
+      final v = wtRaw == '1';
+      if (v != _walkieTalkieEnabled) {
+        _walkieTalkieEnabled = v;
+        changed = true;
+      }
+    }
     if (themeRaw != null && themeRaw.isNotEmpty) {
       final parsed = switch (themeRaw) {
         'dark' => ThemeMode.dark,
@@ -985,10 +1189,29 @@ class RelayChatStore extends ChangeNotifier {
         (acct != null && !controller.isAccountLocked)
         ? controller.activeCall?.callId
         : null;
+    if (controller.receivedMeshCallFramesCount < _lastPlayedRxCount) {
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+    }
     if (_lastActiveCallId != null && activeCallId == null) {
+      unawaited(mediaBridge.stopCallAudioStream());
       unawaited(mediaBridge.setAudioRoute('reset'));
+      _callSframeTxCount = 0;
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+    } else if (_lastActiveCallId != activeCallId && activeCallId != null) {
+      _callSframeTxCount = 0;
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+      unawaited(mediaBridge.startCallAudioStream(activeCallId));
     }
     _lastActiveCallId = activeCallId;
+    if (activeCallId != null &&
+        controller.receivedMeshCallFramesCount > _lastPlayedRxCount) {
+      _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
+      final rxFrame = controller.lastMeshCallFrame;
+      final b64 = rxFrame?['frame_b64']?.toString() ?? '';
+      if (b64.isNotEmpty) {
+        unawaited(mediaBridge.playCallAudioFrame(b64));
+      }
+    }
     final desiredBleMode =
         (controller.activeAccount != null &&
             !controller.isAccountLocked &&
@@ -1064,8 +1287,10 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    unawaited(mediaBridge.stopCallAudioStream());
     unawaited(mediaBridge.stopAudioPlayback());
     mediaBridge.dispose();
+    unawaited(_callAudioSub?.cancel() ?? Future<void>.value());
     unawaited(_callkitEventSub?.cancel() ?? Future<void>.value());
     unawaited(bleBridge.stop());
     super.dispose();

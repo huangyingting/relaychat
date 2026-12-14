@@ -1205,6 +1205,8 @@ pub struct DevicePairingPayload {
     pub device_signature_b64: String,
     #[serde(default)]
     pub recent_history: Vec<PairedHistoryItem>,
+    #[serde(default)]
+    pub synced_settings: std::collections::BTreeMap<String, String>,
 }
 
 impl Drop for DevicePairingPayload {
@@ -1221,7 +1223,24 @@ impl Drop for DevicePairingPayload {
         for item in &mut self.recent_history {
             item.text.zeroize();
         }
+        for val in self.synced_settings.values_mut() {
+            val.zeroize();
+        }
     }
+}
+
+/// Deterministic OpenMLS commit priority comparator to resolve concurrent epoch forks across
+/// unordered Nostr relays: higher epoch wins; on equal epoch, lowest lexicographical Nostr
+/// `event_id` wins deterministically across every group member.
+pub fn compare_commit_priority(
+    epoch_a: u64,
+    event_id_a: &str,
+    epoch_b: u64,
+    event_id_b: &str,
+) -> std::cmp::Ordering {
+    epoch_a
+        .cmp(&epoch_b)
+        .then_with(|| event_id_b.cmp(event_id_a))
 }
 
 impl MarmotEngine {
@@ -1293,6 +1312,17 @@ impl MarmotEngine {
                 }
             }
         }
+        let mut synced_settings = std::collections::BTreeMap::new();
+        if include_account_keys {
+            for k in ["ui_theme_mode", "ui_locale", "privacy.dm_policy", "endpoint_proxy_url"] {
+                if let Ok(Some(v)) = store.get_setting(account_id, k)
+                    && !v.trim().is_empty()
+                    && v.len() <= 512
+                {
+                    synced_settings.insert(k.to_owned(), v);
+                }
+            }
+        }
         let payload = DevicePairingPayload {
             format: "relaychat-device-pair-v1".into(),
             nostr_public_key: acct.nostr_public_key,
@@ -1319,6 +1349,7 @@ impl MarmotEngine {
             issued_at_ms: ts,
             device_signature_b64: BASE64_STD.encode(sig),
             recent_history,
+            synced_settings,
         };
         let otp_secret = Zeroizing::new(random_bytes::<32>());
         let aead_key = Zeroizing::new(crate::crypto::derive_subkey(
@@ -1573,6 +1604,21 @@ impl MarmotEngine {
                 {
                     backfilled_messages += 1;
                 }
+            }
+        }
+        for (k, v) in &payload.synced_settings {
+            if v.len() <= 512
+                && matches!(
+                    k.as_str(),
+                    "ui_theme_mode" | "ui_locale" | "privacy.dm_policy" | "endpoint_proxy_url"
+                )
+            {
+                if k == "endpoint_proxy_url"
+                    && crate::engine::parse_socks5_proxy_addr(v).is_err()
+                {
+                    continue;
+                }
+                let _ = store.put_setting(&target_account_id, k, v);
             }
         }
         let account_view = store.get_account(&target_account_id)?;

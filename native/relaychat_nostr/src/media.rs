@@ -1153,6 +1153,329 @@ pub fn write_voice_note_wav(
     Ok(wav.len() as u64)
 }
 
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+/// Encodes 16-bit mono LE PCM into a compact standard RIFF/WAVE IMA-ADPCM (`format_tag = 0x0011`)
+/// buffer (~4 KiB/s at 8 kHz, ~8× smaller than 16 kHz PCM) so 60-second voice notes fit cleanly
+/// inside low-bandwidth BLE GATT RelayMesh limits while remaining natively playable on Android,
+/// Linux, iOS, macOS, and Windows.
+pub fn encode_compact_adpcm_wav(
+    pcm_16le: &[u8],
+    sample_rate_hz: u32,
+) -> Result<Vec<u8>, EngineError> {
+    let even = pcm_16le.len() & !1;
+    if even < 2 {
+        return Err(EngineError::EmptyMessage);
+    }
+    let raw_samples: Vec<i16> = pcm_16le[..even]
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    // Downsample >= 16 kHz to 8 kHz mono for low-bandwidth voice clarity
+    let (out_rate, samples): (u32, Vec<i16>) = if sample_rate_hz >= 16_000 {
+        let factor = (sample_rate_hz / 8_000).clamp(2, 6) as usize;
+        let ds: Vec<i16> = raw_samples
+            .chunks(factor)
+            .map(|ch| {
+                let sum: i64 = ch.iter().map(|&s| i64::from(s)).sum();
+                (sum / ch.len() as i64).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+            })
+            .collect();
+        (sample_rate_hz / factor as u32, ds)
+    } else {
+        (sample_rate_hz.clamp(8_000, 15_999), raw_samples)
+    };
+    if samples.is_empty() {
+        return Err(EngineError::EmptyMessage);
+    }
+
+    const BLOCK_ALIGN: usize = 256;
+    const SAMPLES_PER_BLOCK: usize = (BLOCK_ALIGN - 4) * 2 + 1; // 505 samples/block
+    let mut data_out = Vec::with_capacity(samples.len().div_ceil(SAMPLES_PER_BLOCK) * BLOCK_ALIGN);
+    let mut step_index: i32 = 0;
+
+    for block in samples.chunks(SAMPLES_PER_BLOCK) {
+        let mut predictor = i32::from(block[0]);
+        data_out.extend_from_slice(&(predictor as i16).to_le_bytes());
+        data_out.push(step_index.clamp(0, 88) as u8);
+        data_out.push(0); // reserved
+        let mut byte_acc = 0u8;
+        let mut high_nibble = false;
+        let mut written_in_block = 4usize;
+
+        for &sample in &block[1..] {
+            let step = IMA_STEP_TABLE[step_index as usize];
+            let mut diff = i32::from(sample) - predictor;
+            let mut nibble: i32 = 0;
+            if diff < 0 {
+                nibble = 8;
+                diff = -diff;
+            }
+            let mut vpdiff = step >> 3;
+            if diff >= step {
+                nibble |= 4;
+                diff -= step;
+                vpdiff += step;
+            }
+            if diff >= (step >> 1) {
+                nibble |= 2;
+                diff -= step >> 1;
+                vpdiff += step >> 1;
+            }
+            if diff >= (step >> 2) {
+                nibble |= 1;
+                vpdiff += step >> 2;
+            }
+            if (nibble & 8) != 0 {
+                predictor -= vpdiff;
+            } else {
+                predictor += vpdiff;
+            }
+            predictor = predictor.clamp(-32768, 32767);
+            step_index = (step_index + IMA_INDEX_TABLE[nibble as usize]).clamp(0, 88);
+
+            if !high_nibble {
+                byte_acc = (nibble as u8) & 0x0F;
+                high_nibble = true;
+            } else {
+                byte_acc |= ((nibble as u8) & 0x0F) << 4;
+                data_out.push(byte_acc);
+                written_in_block += 1;
+                high_nibble = false;
+            }
+        }
+        if high_nibble {
+            data_out.push(byte_acc);
+            written_in_block += 1;
+        }
+        while written_in_block < BLOCK_ALIGN {
+            data_out.push(0);
+            written_in_block += 1;
+        }
+    }
+
+    let data_len = data_out.len() as u32;
+    let total_samples_u32 = samples.len().min(u32::MAX as usize) as u32;
+    let avg_bytes_per_sec = ((u64::from(out_rate) * BLOCK_ALIGN as u64)
+        / SAMPLES_PER_BLOCK as u64)
+        .max(1) as u32;
+    // RIFF header (12) + fmt chunk (28) + fact chunk (12) + data header (8) + data
+    let riff_size = (4 + 28 + 12 + 8u32).saturating_add(data_len);
+    let mut wav = Vec::with_capacity(60 + data_out.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    // fmt chunk (20 bytes body: 16 base + 2 cbSize + 2 wSamplesPerBlock)
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&20u32.to_le_bytes());
+    wav.extend_from_slice(&0x0011u16.to_le_bytes()); // WAVE_FORMAT_DVI_ADPCM (IMA)
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&out_rate.to_le_bytes());
+    wav.extend_from_slice(&avg_bytes_per_sec.to_le_bytes());
+    wav.extend_from_slice(&(BLOCK_ALIGN as u16).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes()); // 4 bits per sample
+    wav.extend_from_slice(&2u16.to_le_bytes()); // cbSize = 2
+    wav.extend_from_slice(&(SAMPLES_PER_BLOCK as u16).to_le_bytes());
+    // fact chunk (required by WAVE IMA-ADPCM spec for exact sample count)
+    wav.extend_from_slice(b"fact");
+    wav.extend_from_slice(&4u32.to_le_bytes());
+    wav.extend_from_slice(&total_samples_u32.to_le_bytes());
+    // data chunk
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&data_out);
+    Ok(wav)
+}
+
+/// Decodes a mono IMA-ADPCM (`format_tag = 0x0011`) RIFF/WAVE payload into `(sample_rate, pcm16)`.
+pub fn decode_ima_adpcm_to_pcm16(
+    data: &[u8],
+    block_align: usize,
+    samples_per_block: usize,
+    fact_samples: Option<usize>,
+) -> Vec<i16> {
+    if block_align < 4 || samples_per_block == 0 || data.len() < block_align {
+        return Vec::new();
+    }
+    let max_blocks = (data.len() / block_align).min(4096);
+    let mut out = Vec::with_capacity((max_blocks * samples_per_block).min(960_000));
+    for blk in data.chunks_exact(block_align).take(max_blocks) {
+        let mut predictor = i32::from(i16::from_le_bytes([blk[0], blk[1]]));
+        let mut step_index = i32::from(blk[2]).clamp(0, 88);
+        out.push(predictor as i16);
+        let mut emitted = 1usize;
+        for &byte in &blk[4..] {
+            for shift in [0u8, 4u8] {
+                if emitted >= samples_per_block {
+                    break;
+                }
+                let nibble = i32::from((byte >> shift) & 0x0F);
+                let step = IMA_STEP_TABLE[step_index as usize];
+                let mut vpdiff = step >> 3;
+                if (nibble & 4) != 0 {
+                    vpdiff += step;
+                }
+                if (nibble & 2) != 0 {
+                    vpdiff += step >> 1;
+                }
+                if (nibble & 1) != 0 {
+                    vpdiff += step >> 2;
+                }
+                if (nibble & 8) != 0 {
+                    predictor -= vpdiff;
+                } else {
+                    predictor += vpdiff;
+                }
+                predictor = predictor.clamp(-32768, 32767);
+                step_index = (step_index + IMA_INDEX_TABLE[nibble as usize]).clamp(0, 88);
+                out.push(predictor as i16);
+                emitted += 1;
+            }
+        }
+    }
+    if let Some(limit) = fact_samples
+        && limit > 0
+        && limit < out.len()
+    {
+        out.truncate(limit);
+    }
+    out
+}
+
+/// Extracts `(format_tag, channels, sample_rate, bits_per_sample, data_slice)` from a RIFF/WAVE
+/// buffer by walking actual chunks (handling `LIST`/`JUNK`/`fact`/extended `fmt ` chunks safely).
+fn parse_wav_chunks(wav: &[u8]) -> Option<(u16, usize, u32, usize, &[u8])> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut format_tag = 0u16;
+    let mut channels = 0usize;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0usize;
+    let mut found_fmt = false;
+    let mut data_slice: Option<&[u8]> = None;
+    let mut offset = 12usize;
+    let mut steps = 0usize;
+    while offset + 8 <= wav.len() && steps < 256 {
+        steps += 1;
+        let id = &wav[offset..offset + 4];
+        let len = u32::from_le_bytes([
+            wav[offset + 4],
+            wav[offset + 5],
+            wav[offset + 6],
+            wav[offset + 7],
+        ]) as usize;
+        let start = offset + 8;
+        let end = start.saturating_add(len).min(wav.len());
+        if id == b"fmt " && end >= start + 16 {
+            let f = &wav[start..end];
+            format_tag = u16::from_le_bytes([f[0], f[1]]);
+            channels = u16::from_le_bytes([f[2], f[3]]) as usize;
+            sample_rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+            bits_per_sample = u16::from_le_bytes([f[14], f[15]]) as usize;
+            found_fmt = true;
+        } else if id == b"data" {
+            data_slice = Some(&wav[start..end]);
+            if found_fmt {
+                break;
+            }
+        }
+        let next = start.saturating_add(len.saturating_add(len & 1));
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+    if !found_fmt || channels == 0 || sample_rate == 0 {
+        return None;
+    }
+    Some((format_tag, channels, sample_rate, bits_per_sample, data_slice?))
+}
+
+/// Writes a compact IMA-ADPCM voice note WAV (used automatically on low-bandwidth RelayMesh/BLE).
+pub fn write_compact_voice_note_wav(
+    out_path: &Path,
+    pcm_or_wav: Option<&[u8]>,
+    sample_rate_hz: u32,
+    duration_ms: u64,
+) -> Result<u64, EngineError> {
+    if let Some(raw) = pcm_or_wav
+        && raw.len() as u64 > MAX_ATTACHMENT_BYTES
+    {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    let (rate, pcm_bytes): (u32, Vec<u8>) = match pcm_or_wav.filter(|b| !b.is_empty()) {
+        Some(raw) if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" => {
+            let (fmt_tag, channels, hdr_rate, bps, data) =
+                parse_wav_chunks(raw).ok_or(EngineError::InvalidRequest)?;
+            if fmt_tag == 0x0011 {
+                if extract_wav_metadata(raw).0.unwrap_or(0) == 0 {
+                    return Err(EngineError::InvalidRequest);
+                }
+                write_private_file(out_path, raw)?;
+                return Ok(raw.len() as u64);
+            }
+            if fmt_tag != 1 || bps != 16 || data.len() < channels * 2 {
+                return Err(EngineError::InvalidRequest);
+            }
+            if channels == 1 {
+                (hdr_rate, data[..(data.len() & !1)].to_vec())
+            } else {
+                // Downmix multi-channel 16-bit LE PCM to mono before ADPCM compression.
+                let frame_bytes = channels * 2;
+                let mut mono = Vec::with_capacity((data.len() / frame_bytes) * 2);
+                for frame in data.chunks_exact(frame_bytes) {
+                    let mut sum: i64 = 0;
+                    for ch in 0..channels {
+                        sum += i64::from(i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]));
+                    }
+                    let avg = (sum / channels as i64)
+                        .clamp(i64::from(i16::MIN), i64::from(i16::MAX))
+                        as i16;
+                    mono.extend_from_slice(&avg.to_le_bytes());
+                }
+                (hdr_rate, mono)
+            }
+        }
+        Some(raw_pcm) => {
+            let even_len = raw_pcm.len() & !1;
+            if even_len == 0 {
+                return Err(EngineError::EmptyMessage);
+            }
+            (sample_rate_hz.clamp(8_000, 48_000), raw_pcm[..even_len].to_vec())
+        }
+        None => {
+            let r = sample_rate_hz.clamp(8_000, 48_000);
+            let clamped_ms = duration_ms.clamp(250, 30_000);
+            let total_samples = ((u64::from(r) * clamped_ms) / 1000) as usize;
+            let mut samples = Vec::with_capacity(total_samples * 2);
+            for i in 0..total_samples {
+                let t = (i as f64) / (r as f64);
+                let env = (1.0 - (i as f64 / total_samples.max(1) as f64) * 0.4).clamp(0.1, 1.0);
+                let wave = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.65
+                    + (2.0 * std::f64::consts::PI * 660.0 * t).sin() * 0.35)
+                    * env;
+                let sample = (wave * 12_000.0) as i16;
+                samples.extend_from_slice(&sample.to_le_bytes());
+            }
+            (r, samples)
+        }
+    };
+    let wav = encode_compact_adpcm_wav(&pcm_bytes, rate)?;
+    if wav.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    write_private_file(out_path, &wav)?;
+    Ok(wav.len() as u64)
+}
+
 pub fn build_attachment_metadata_tags(
     desc: &AttachmentDescriptor,
 ) -> Result<Vec<Tag>, EngineError> {
@@ -1323,9 +1646,13 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
     if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
         return (None, Vec::new());
     }
+    let mut format_tag = 1u16;
     let mut channels = 1usize;
     let mut sample_rate = 0u32;
+    let mut block_align = 2usize;
     let mut bits_per_sample = 16usize;
+    let mut samples_per_block = 0usize;
+    let mut fact_samples: Option<usize> = None;
     let mut found_fmt = false;
     let mut pcm_slice: Option<&[u8]> = None;
 
@@ -1344,10 +1671,22 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
         let clamped_end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
         if chunk_id == b"fmt " && clamped_end >= data_start + 16 {
             let fmt = &wav_bytes[data_start..clamped_end];
+            format_tag = u16::from_le_bytes([fmt[0], fmt[1]]);
             channels = u16::from_le_bytes([fmt[2], fmt[3]]).clamp(1, 8) as usize;
             sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
-            bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]).max(8) as usize;
+            block_align = u16::from_le_bytes([fmt[12], fmt[13]]) as usize;
+            bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]).max(4) as usize;
+            if fmt.len() >= 20 {
+                samples_per_block = u16::from_le_bytes([fmt[18], fmt[19]]) as usize;
+            }
             found_fmt = true;
+        } else if chunk_id == b"fact" && clamped_end >= data_start + 4 {
+            fact_samples = Some(u32::from_le_bytes([
+                wav_bytes[data_start],
+                wav_bytes[data_start + 1],
+                wav_bytes[data_start + 2],
+                wav_bytes[data_start + 3],
+            ]) as usize);
         } else if chunk_id == b"data" {
             pcm_slice = Some(&wav_bytes[data_start..clamped_end]);
             if found_fmt {
@@ -1362,12 +1701,57 @@ pub fn extract_wav_metadata(wav_bytes: &[u8]) -> (Option<u64>, Vec<u8>) {
     }
 
     if !found_fmt {
+        format_tag = u16::from_le_bytes([wav_bytes[20], wav_bytes[21]]);
         channels = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]).clamp(1, 8) as usize;
         sample_rate =
             u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
-        bits_per_sample = u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]).max(8) as usize;
+        block_align = u16::from_le_bytes([wav_bytes[32], wav_bytes[33]]) as usize;
+        bits_per_sample = u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]).max(4) as usize;
     }
     let pcm = pcm_slice.unwrap_or(&wav_bytes[44..]);
+    if format_tag == 0x0011 && channels == 1 && sample_rate > 0 {
+        let spb = if samples_per_block > 0 {
+            samples_per_block
+        } else if block_align >= 4 {
+            (block_align - 4) * 2 + 1
+        } else {
+            0
+        };
+        let decoded = decode_ima_adpcm_to_pcm16(pcm, block_align, spb, fact_samples);
+        if decoded.is_empty() {
+            return (None, Vec::new());
+        }
+        let dur_ms = ((decoded.len() as u64).saturating_mul(1000)) / u64::from(sample_rate);
+        let buckets = 32usize;
+        let mut peaks = Vec::with_capacity(buckets);
+        let mut max_peak = 1u32;
+        for b in 0..buckets {
+            let start = (b * decoded.len()) / buckets;
+            let end = (((b + 1) * decoded.len()) / buckets)
+                .max(start + 1)
+                .min(decoded.len());
+            let mut sum_sq: u64 = 0;
+            let mut count: u64 = 0;
+            for &s in &decoded[start..end] {
+                let mag = s.unsigned_abs() as u64;
+                sum_sq = sum_sq.saturating_add(mag * mag);
+                count += 1;
+            }
+            let rms = sum_sq
+                .checked_div(count)
+                .map(|m| (m as f64).sqrt() as u32)
+                .unwrap_or(0);
+            if rms > max_peak {
+                max_peak = rms;
+            }
+            peaks.push(rms);
+        }
+        let waveform = peaks
+            .into_iter()
+            .map(|p| (((u64::from(p) * 100) / u64::from(max_peak)).clamp(8, 100)) as u8)
+            .collect();
+        return (Some(dur_ms), waveform);
+    }
     let bytes_per_frame = channels * (bits_per_sample / 8).max(1);
 
     let duration_ms = if sample_rate > 0 && bytes_per_frame > 0 {

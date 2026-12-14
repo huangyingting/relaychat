@@ -148,6 +148,13 @@ CREATE TABLE IF NOT EXISTS engine_account_locks (
     locked_until_ms INTEGER NOT NULL DEFAULT 0 CHECK (locked_until_ms >= 0)
 );
 
+CREATE TABLE IF NOT EXISTS engine_account_duress_locks (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(account_id) ON DELETE CASCADE,
+    salt BLOB NOT NULL CHECK (length(salt) = 16),
+    verifier BLOB NOT NULL CHECK (length(verifier) = 32),
+    action TEXT NOT NULL DEFAULT 'wipe' CHECK (action IN ('wipe', 'decoy'))
+);
+
 CREATE INDEX IF NOT EXISTS messages_expiry
     ON messages(account_id, expires_at_ms)
     WHERE expires_at_ms IS NOT NULL;
@@ -549,6 +556,30 @@ pub struct ClientStore {
 
 impl ClientStore {
     pub fn open_in_dir(data_dir: &Path) -> Result<Self, EngineError> {
+        let env_kek = std::env::var("RELAYCHAT_VAULT_KEK_HEX")
+            .ok()
+            .and_then(|s| hex::decode(s.trim()).ok())
+            .and_then(|v| {
+                if v.len() == 32 {
+                    let mut arr = Zeroizing::new([0u8; 32]);
+                    arr.copy_from_slice(&v);
+                    Some(arr)
+                } else {
+                    None
+                }
+            });
+        Self::open_in_dir_with_kek(data_dir, env_kek.as_deref().copied())
+    }
+
+    /// Opens the encrypted SQLite vault with optional 32-byte hardware Keystore/Keyring KEK
+    /// wrapping `vault.key` at rest (`KEK1 || ChaCha20-Poly1305(master)`). Legacy raw 32-byte
+    /// `vault.key` files are transparently migrated in-place when a KEK is supplied.
+    pub fn open_in_dir_with_kek(
+        data_dir: &Path,
+        vault_kek: Option<[u8; 32]>,
+    ) -> Result<Self, EngineError> {
+        const KEK_MAGIC: &[u8; 4] = b"KEK1";
+        let kek_z = vault_kek.map(Zeroizing::new);
         fs::create_dir_all(data_dir).map_err(|_| EngineError::InvalidRequest)?;
         #[cfg(unix)]
         {
@@ -556,22 +587,17 @@ impl ClientStore {
             let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
         }
         let key_path = data_dir.join("vault.key");
-        let master = if key_path.exists() {
-            let bytes =
-                Zeroizing::new(fs::read(&key_path).map_err(|_| EngineError::CryptoFailure)?);
-            if bytes.len() != 32 {
-                return Err(EngineError::CryptoFailure);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-            }
-            let mut k = Zeroizing::new([0u8; 32]);
-            k.copy_from_slice(&bytes);
-            k
-        } else {
-            let k = Zeroizing::new(random_bytes::<32>());
+        let write_vault_key = |master: &[u8; 32]| -> Result<(), EngineError> {
+            let disk_bytes: Zeroizing<Vec<u8>> = if let Some(ref kek) = kek_z {
+                let enc = encrypt_field(kek, "vault", "master", "v1", master)?;
+                let mut out = Vec::with_capacity(4 + enc.len());
+                out.extend_from_slice(KEK_MAGIC);
+                out.extend_from_slice(&enc);
+                Zeroizing::new(out)
+            } else {
+                Zeroizing::new(master.to_vec())
+            };
+            let tmp_path = data_dir.join(format!(".vault.key.tmp.{}", Uuid::new_v4()));
             #[cfg(unix)]
             {
                 use std::io::Write;
@@ -580,16 +606,60 @@ impl ClientStore {
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(&key_path)
+                    .open(&tmp_path)
                     .map_err(|_| EngineError::CryptoFailure)?;
-                f.write_all(k.as_ref())
+                f.write_all(&disk_bytes)
                     .map_err(|_| EngineError::CryptoFailure)?;
                 f.sync_all().map_err(|_| EngineError::CryptoFailure)?;
             }
             #[cfg(not(unix))]
             {
-                fs::write(&key_path, k.as_ref()).map_err(|_| EngineError::CryptoFailure)?;
+                fs::write(&tmp_path, &*disk_bytes).map_err(|_| EngineError::CryptoFailure)?;
             }
+            fs::rename(&tmp_path, &key_path).map_err(|_| {
+                let _ = fs::remove_file(&tmp_path);
+                EngineError::CryptoFailure
+            })?;
+            Ok(())
+        };
+
+        let master = if key_path.exists() {
+            let bytes =
+                Zeroizing::new(fs::read(&key_path).map_err(|_| EngineError::CryptoFailure)?);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            }
+            if bytes.len() > 4 && &bytes[0..4] == KEK_MAGIC {
+                let kek = kek_z.as_ref().ok_or(EngineError::CryptoFailure)?;
+                let plain = Zeroizing::new(decrypt_field(
+                    kek,
+                    "vault",
+                    "master",
+                    "v1",
+                    &bytes[4..],
+                )?);
+                if plain.len() != 32 {
+                    return Err(EngineError::CryptoFailure);
+                }
+                let mut k = Zeroizing::new([0u8; 32]);
+                k.copy_from_slice(&plain);
+                k
+            } else if bytes.len() == 32 {
+                let mut k = Zeroizing::new([0u8; 32]);
+                k.copy_from_slice(&bytes);
+                if kek_z.is_some() {
+                    // Transparently migrate legacy unwrapped vault.key to KEK-wrapped KEK1 format.
+                    write_vault_key(&k)?;
+                }
+                k
+            } else {
+                return Err(EngineError::CryptoFailure);
+            }
+        } else {
+            let k = Zeroizing::new(random_bytes::<32>());
+            write_vault_key(&k)?;
             k
         };
         let db_path = data_dir.join("relaychat_client.sqlite3");
@@ -970,6 +1040,9 @@ impl ClientStore {
 
     pub fn set_account_pin(&self, account_id: &str, pin: &str) -> Result<(), EngineError> {
         let _ = self.load_account_secrets(account_id)?;
+        if self.check_duress_pin(account_id, pin).is_some() {
+            return Err(EngineError::InvalidRequest);
+        }
         let salt = random_bytes::<16>();
         let verifier = hash_pin_argon2id(pin, &salt)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
@@ -995,7 +1068,99 @@ impl ClientStore {
             params![account_id],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
+        let _ = conn.execute(
+            "DELETE FROM engine_account_duress_locks WHERE account_id = ?1",
+            params![account_id],
+        );
         Ok(())
+    }
+
+    /// Configures an optional secondary Argon2id Duress PIN (`action`: `"wipe"` or `"decoy"`).
+    /// Requires the primary PIN to already be set and strictly rejects `duress_pin == primary_pin`.
+    pub fn set_account_duress_pin(
+        &self,
+        account_id: &str,
+        primary_pin: &str,
+        duress_pin: &str,
+        action: &str,
+    ) -> Result<(), EngineError> {
+        if !self.has_account_pin(account_id) || !matches!(action, "wipe" | "decoy") {
+            return Err(EngineError::InvalidRequest);
+        }
+        if primary_pin.trim() == duress_pin.trim() {
+            return Err(EngineError::InvalidRequest);
+        }
+        self.verify_account_pin(account_id, Some(primary_pin))?;
+        let salt = random_bytes::<16>();
+        let verifier = hash_pin_argon2id(duress_pin, &salt)?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "INSERT INTO engine_account_duress_locks(account_id, salt, verifier, action)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id) DO UPDATE SET
+               salt = excluded.salt,
+               verifier = excluded.verifier,
+               action = excluded.action",
+            params![account_id, salt.as_slice(), verifier.as_slice(), action],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn clear_account_duress_pin(
+        &self,
+        account_id: &str,
+        primary_pin: &str,
+    ) -> Result<(), EngineError> {
+        self.verify_account_pin(account_id, Some(primary_pin))?;
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute(
+            "DELETE FROM engine_account_duress_locks WHERE account_id = ?1",
+            params![account_id],
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
+    }
+
+    pub fn has_account_duress_pin(&self, account_id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM engine_account_duress_locks WHERE account_id = ?1)",
+            params![account_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    /// Checks whether `pin` matches the configured Duress PIN for `account_id`, returning
+    /// `Some("wipe" | "decoy")` on constant-time match.
+    pub fn check_duress_pin(&self, account_id: &str, pin: &str) -> Option<String> {
+        let row: Option<(Vec<u8>, Vec<u8>, String)> = {
+            let conn = self.conn.lock().ok()?;
+            conn.query_row(
+                "SELECT salt, verifier, action FROM engine_account_duress_locks WHERE account_id = ?1",
+                params![account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()?
+        };
+        let (salt_vec, verifier_vec, action) = row?;
+        if salt_vec.len() != 16 || verifier_vec.len() != 32 {
+            return None;
+        }
+        let mut salt = Zeroizing::new([0u8; 16]);
+        salt.copy_from_slice(&salt_vec);
+        let mut expected = Zeroizing::new([0u8; 32]);
+        expected.copy_from_slice(&verifier_vec);
+        let computed = hash_pin_argon2id(pin, &salt).ok()?;
+        if constant_time_eq_32(&computed, &expected) {
+            Some(action)
+        } else {
+            None
+        }
     }
 
     fn verify_account_pin(&self, account_id: &str, pin: Option<&str>) -> Result<(), EngineError> {

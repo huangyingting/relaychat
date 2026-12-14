@@ -8,14 +8,21 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.PlaybackParams
@@ -23,7 +30,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Environment
+import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.telecom.PhoneAccount
@@ -39,6 +50,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.security.KeyStore
+import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -102,9 +114,15 @@ class RelayChatHostPlugin(private val activity: Activity) {
     }
 
     private val audioExecutor = Executors.newSingleThreadExecutor()
+    private val callAudioExecutor = Executors.newSingleThreadExecutor()
+    private val callAudioPlayExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var mediaChannel: MethodChannel? = null
     private var mediaPlayer: MediaPlayer? = null
+    private val callAudioActive = AtomicBoolean(false)
+    private val callAudioGeneration = AtomicInteger(0)
+    private var callAudioTrack: AudioTrack? = null
+    private val callAudioLock = Any()
     private var callEventSink: EventChannel.EventSink? = null
     private var pendingFileResult: MethodChannel.Result? = null
     private var pendingScanResult: MethodChannel.Result? = null
@@ -337,6 +355,106 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 runCatching { mediaPlayer?.stop() }
                 runCatching { mediaPlayer?.release() }
                 mediaPlayer = null
+                result.success(true)
+            }
+            "getOrCreateVaultKek" -> {
+                result.success(getOrCreateHardwareVaultKek())
+            }
+            "compressImage" -> {
+                val path = call.argument<String>("path")?.trim()
+                val maxDim = (call.argument<Number>("max_dim")?.toInt() ?: 1600).coerceIn(320, 4096)
+                val quality = (call.argument<Number>("quality")?.toInt() ?: 82).coerceIn(40, 98)
+                if (path.isNullOrEmpty() || path.contains("..")) {
+                    result.success(null)
+                    return
+                }
+                ioExecutor.execute {
+                    val out = compressImageFile(path, maxDim, quality)
+                    activity.runOnUiThread { result.success(out) }
+                }
+            }
+            "exportFileToDownloads" -> {
+                val path = call.argument<String>("path")?.trim()
+                val name = call.argument<String>("file_name")?.trim() ?: "relaychat_export.bin"
+                if (path.isNullOrEmpty() || path.contains("..")) {
+                    result.success(null)
+                    return
+                }
+                ioExecutor.execute {
+                    val exported = exportSandboxFileToDownloads(path, name)
+                    activity.runOnUiThread { result.success(exported) }
+                }
+            }
+            "startCallAudioStream" -> {
+                val callId = call.argument<String>("call_id")?.trim() ?: ""
+                if (callId.isEmpty()) {
+                    result.success(false)
+                    return
+                }
+                startFullDuplexCallAudio(callId, result)
+            }
+            "stopCallAudioStream" -> {
+                stopFullDuplexCallAudio()
+                result.success(true)
+            }
+            "playCallAudioFrame" -> {
+                val b64 = call.argument<String>("frame_b64")
+                if (!b64.isNullOrEmpty() && b64.length <= 44000) {
+                    callAudioPlayExecutor.execute {
+                        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                        if (bytes != null && bytes.isNotEmpty() && bytes.size <= 32768) {
+                            synchronized(callAudioLock) {
+                                runCatching {
+                                    callAudioTrack?.write(
+                                        bytes,
+                                        0,
+                                        bytes.size,
+                                        AudioTrack.WRITE_NON_BLOCKING
+                                    )
+                                }
+                            }
+                            bytes.fill(0)
+                        }
+                    }
+                }
+                result.success(true)
+            }
+            "getUnifiedPushEndpoint" -> {
+                result.success(RelayChatUnifiedPushReceiver.savedEndpoint(activity))
+            }
+            "registerUnifiedPush" -> {
+                val token = RelayChatUnifiedPushReceiver.getOrCreateToken(activity)
+                val probe = Intent("org.unifiedpush.android.distributor.REGISTER")
+                val distributors = runCatching {
+                    activity.packageManager.queryBroadcastReceivers(probe, 0)
+                }.getOrDefault(emptyList())
+                val targetPkg = distributors.firstOrNull()?.activityInfo?.packageName
+                if (targetPkg != null) {
+                    val regIntent = Intent("org.unifiedpush.android.distributor.REGISTER").apply {
+                        setPackage(targetPkg)
+                        putExtra("application", activity.packageName)
+                        putExtra("token", token)
+                    }
+                    runCatching { activity.sendBroadcast(regIntent) }
+                    result.success(true)
+                } else {
+                    result.success(false)
+                }
+            }
+            "isIgnoringBatteryOptimizations" -> {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
+                    pm.isIgnoringBatteryOptimizations(activity.packageName)
+                } else true
+                result.success(ok)
+            }
+            "requestIgnoreBatteryOptimizations" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runCatching {
+                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        activity.startActivity(intent)
+                    }
+                }
                 result.success(true)
             }
             else -> result.notImplemented()
@@ -1001,7 +1119,286 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
+    private fun getOrCreateHardwareVaultKek(): String? {
+        val prefs = activity.getSharedPreferences("relaychat_vault_kek", Context.MODE_PRIVATE)
+        val existing = prefs.getString("kek_v1", null)
+        if (!existing.isNullOrEmpty()) {
+            var plain: ByteArray? = null
+            return try {
+                val parts = existing.split(":")
+                if (parts.size != 2) return null
+                val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+                val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+                if (iv.size != 12 || ct.size < 48) return null
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateVaultSecretKey(), GCMParameterSpec(128, iv))
+                cipher.updateAAD("relaychat-vault-kek-v1".toByteArray(Charsets.UTF_8))
+                plain = cipher.doFinal(ct)
+                if (plain.size == 32) {
+                    Base64.encodeToString(plain, Base64.NO_WRAP)
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            } finally {
+                plain?.fill(0)
+            }
+        }
+        val fresh = ByteArray(32)
+        SecureRandom().nextBytes(fresh)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateVaultSecretKey())
+            cipher.updateAAD("relaychat-vault-kek-v1".toByteArray(Charsets.UTF_8))
+            val ct = cipher.doFinal(fresh)
+            val stored = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(ct, Base64.NO_WRAP)
+            // Synchronous commit() ensures kek_v1 is durably flushed before Rust migrates vault.key.
+            if (!prefs.edit().putString("kek_v1", stored).commit()) {
+                return null
+            }
+            Base64.encodeToString(fresh, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        } finally {
+            fresh.fill(0)
+        }
+    }
+
+    private fun compressImageFile(path: String, maxDim: Int, quality: Int): String? {
+        return try {
+            val src = File(path)
+            if (!src.isFile || Files.isSymbolicLink(src.toPath()) || src.length() <= 0 || src.length() > MAX_PICKED_FILE_BYTES) {
+                return null
+            }
+            val orientation = runCatching {
+                ExifInterface(src.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(src.absolutePath, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            var sample = 1
+            while ((w / sample) > maxDim * 2 || (h / sample) > maxDim * 2) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            var bmp = BitmapFactory.decodeFile(src.absolutePath, decodeOpts) ?: return null
+
+            // Preserve portrait/rotated camera orientation in pixel space before JPEG re-encoding.
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                    matrix.setRotate(180f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.setRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.setRotate(-90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+            }
+            if (!matrix.isIdentity) {
+                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                if (rotated !== bmp) bmp.recycle()
+                bmp = rotated
+            }
+
+            val scaled = if (bmp.width > maxDim || bmp.height > maxDim) {
+                val ratio = minOf(maxDim.toFloat() / bmp.width, maxDim.toFloat() / bmp.height)
+                val nw = (bmp.width * ratio).toInt().coerceAtLeast(1)
+                val nh = (bmp.height * ratio).toInt().coerceAtLeast(1)
+                val s = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+                if (s !== bmp) bmp.recycle()
+                s
+            } else {
+                bmp
+            }
+            val outFile = File(activity.cacheDir, "relaychat_pick_${System.currentTimeMillis()}_opt.jpg")
+            FileOutputStream(outFile).use { fos ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, fos)
+            }
+            scaled.recycle()
+            outFile.setReadable(false, false)
+            outFile.setReadable(true, true)
+            outFile.setWritable(false, false)
+            outFile.setWritable(true, true)
+            outFile.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun exportSandboxFileToDownloads(path: String, rawName: String): String? {
+        return try {
+            val targetFile = File(path)
+            if (!targetFile.isFile || Files.isSymbolicLink(targetFile.toPath())) return null
+            val allowedRoots = listOf(
+                activity.applicationContext.noBackupFilesDir.canonicalFile,
+                activity.applicationContext.filesDir.canonicalFile,
+                activity.applicationContext.cacheDir.canonicalFile
+            )
+            val canon = targetFile.canonicalFile
+            if (allowedRoots.none { root -> canon.path.startsWith(root.path + File.separator) }) {
+                return null
+            }
+            val safeName = rawName
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trimStart('.')
+                .replace("..", "_")
+                .take(96)
+                .ifEmpty { "relaychat_export.bin" }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/RelayChat")
+                }
+                val uri = activity.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return null
+                activity.contentResolver.openOutputStream(uri)?.use { out ->
+                    canon.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: return null
+                "Downloads/RelayChat/$safeName"
+            } else {
+                val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val outDir = File(dl, "RelayChat").apply { mkdirs() }
+                val dest = File(outDir, safeName)
+                canon.copyTo(dest, overwrite = true)
+                dest.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startFullDuplexCallAudio(callId: String, result: MethodChannel.Result) {
+        if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            result.success(false)
+            return
+        }
+        val myGen = callAudioGeneration.incrementAndGet()
+        callAudioActive.set(true)
+        val replied = AtomicBoolean(false)
+        fun replyOnce(ok: Boolean) {
+            if (replied.compareAndSet(false, true)) {
+                activity.runOnUiThread { result.success(ok) }
+            }
+        }
+        val sampleRate = 16_000
+        val frameBytes = 640 // 20 ms of 16 kHz mono 16-bit PCM
+        callAudioExecutor.execute {
+            if (callAudioGeneration.get() != myGen) {
+                replyOnce(false)
+                return@execute
+            }
+            var recorder: AudioRecord? = null
+            var track: AudioTrack? = null
+            val frameBuf = ByteArray(frameBytes)
+            try {
+                val minIn = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(frameBytes * 2)
+                val minOut = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(frameBytes * 2)
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minIn * 2
+                )
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minOut * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    replyOnce(false)
+                    return@execute
+                }
+                synchronized(callAudioLock) {
+                    runCatching { callAudioTrack?.stop() }
+                    runCatching { callAudioTrack?.release() }
+                    callAudioTrack = track
+                }
+                track.play()
+                recorder.startRecording()
+                replyOnce(true)
+                while (callAudioActive.get() && callAudioGeneration.get() == myGen) {
+                    val read = recorder.read(frameBuf, 0, frameBytes)
+                    if (read <= 0) break
+                    val b64 = Base64.encodeToString(frameBuf, 0, read, Base64.NO_WRAP)
+                    val ch = mediaChannel
+                    if (ch != null) {
+                        activity.runOnUiThread {
+                            ch.invokeMethod(
+                                "callAudioCaptured",
+                                mapOf("call_id" to callId, "frame_b64" to b64)
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                replyOnce(false)
+            } finally {
+                frameBuf.fill(0)
+                if (callAudioGeneration.get() == myGen) {
+                    callAudioActive.set(false)
+                }
+                synchronized(callAudioLock) {
+                    if (callAudioTrack === track) callAudioTrack = null
+                }
+                runCatching { recorder?.stop() }
+                runCatching { recorder?.release() }
+                runCatching { track?.stop() }
+                runCatching { track?.release() }
+            }
+        }
+    }
+
+    private fun stopFullDuplexCallAudio() {
+        callAudioGeneration.incrementAndGet()
+        callAudioActive.set(false)
+        synchronized(callAudioLock) {
+            runCatching { callAudioTrack?.stop() }
+            runCatching { callAudioTrack?.release() }
+            callAudioTrack = null
+        }
+    }
+
     fun dispose() {
+        stopFullDuplexCallAudio()
         resetAudioRoute()
         interactiveRecordingCancel.set(true)
         interactiveRecordingActive.set(false)
@@ -1026,6 +1423,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
         mediaPlayer = null
         sweepStalePickedFiles(0L)
         audioExecutor.shutdownNow()
+        callAudioExecutor.shutdownNow()
+        callAudioPlayExecutor.shutdownNow()
         ioExecutor.shutdownNow()
     }
 }

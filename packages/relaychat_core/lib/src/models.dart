@@ -1,5 +1,7 @@
 // Immutable multi-plane domain models matching Rust `relaychat_nostr` FFI DTOs.
 
+import 'dart:convert';
+
 final RegExp _bidiOverrideControls = RegExp(
   r'[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]',
 );
@@ -1302,4 +1304,236 @@ class IdentityBindingSummary {
   final String verifiedBy;
   final int createdAtMs;
   final int? expiresAtMs;
+}
+
+/// Explicit opt-in offline coordinate card (`[RELAYCHAT_LOC:lat,lon,alt|label]`).
+class OfflineLocationCard {
+  const OfflineLocationCard({
+    required this.latitude,
+    required this.longitude,
+    this.altitudeM,
+    this.label = '',
+  });
+
+  final double latitude;
+  final double longitude;
+  final double? altitudeM;
+  final String label;
+
+  String get formattedCoords =>
+      '${latitude.toStringAsFixed(5)}, ${longitude.toStringAsFixed(5)}'
+      '${altitudeM != null ? ' (${altitudeM!.toStringAsFixed(0)}m)' : ''}';
+
+  String encode() {
+    final cleanLabel = _sanitizeDisplayLabel(label).replaceAll(']', '');
+    final altPart =
+        altitudeM != null && altitudeM!.isFinite ? ',${altitudeM!.toStringAsFixed(0)}' : '';
+    return '[RELAYCHAT_LOC:${latitude.toStringAsFixed(5)},${longitude.toStringAsFixed(5)}$altPart|$cleanLabel]';
+  }
+
+  static OfflineLocationCard? tryParse(String raw) {
+    final t = raw.trim();
+    if (!t.startsWith('[RELAYCHAT_LOC:') || !t.endsWith(']')) return null;
+    final inner = t.substring(15, t.length - 1);
+    final pipe = inner.indexOf('|');
+    final coordPart = pipe == -1 ? inner : inner.substring(0, pipe);
+    final labelPart = pipe == -1 ? '' : _sanitizeDisplayLabel(inner.substring(pipe + 1));
+    final parts = coordPart.split(',');
+    if (parts.length < 2) return null;
+    final lat = double.tryParse(parts[0].trim());
+    final lon = double.tryParse(parts[1].trim());
+    if (lat == null ||
+        lon == null ||
+        !lat.isFinite ||
+        !lon.isFinite ||
+        lat < -90 ||
+        lat > 90 ||
+        lon < -180 ||
+        lon > 180) {
+      return null;
+    }
+    final alt = parts.length >= 3 ? double.tryParse(parts[2].trim()) : null;
+    return OfflineLocationCard(
+      latitude: lat,
+      longitude: lon,
+      altitudeM: (alt != null && alt.isFinite) ? alt : null,
+      label: labelPart,
+    );
+  }
+}
+
+/// Signed multi-hop emergency SOS broadcast card (`[RELAYCHAT_SOS:lat,lon,±acc|note]`).
+class SosBroadcastCard {
+  const SosBroadcastCard({
+    required this.note,
+    this.latitude,
+    this.longitude,
+    this.accuracyTag = '',
+  });
+
+  final String note;
+  final double? latitude;
+  final double? longitude;
+  final String accuracyTag;
+
+  bool get hasCoords => latitude != null && longitude != null;
+
+  String get formattedCoords => hasCoords
+      ? '${latitude!.toStringAsFixed(5)}, ${longitude!.toStringAsFixed(5)}'
+          '${accuracyTag.isNotEmpty ? ' ($accuracyTag)' : ''}'
+      : '';
+
+  static SosBroadcastCard? tryParse(String raw) {
+    final t = raw.trim();
+    if (!t.startsWith('[RELAYCHAT_SOS:') || !t.endsWith(']')) return null;
+    final inner = t.substring(15, t.length - 1);
+    final pipe = inner.indexOf('|');
+    if (pipe == -1) return null;
+    final coordPart = inner.substring(0, pipe).trim();
+    final note = _sanitizeDisplayLabel(inner.substring(pipe + 1));
+    if (coordPart == 'none' || coordPart.isEmpty) {
+      return SosBroadcastCard(note: note);
+    }
+    final parts = coordPart.split(',');
+    if (parts.length < 2) return SosBroadcastCard(note: note);
+    final lat = double.tryParse(parts[0].trim());
+    final lon = double.tryParse(parts[1].trim());
+    if (lat == null || lon == null || !lat.isFinite || !lon.isFinite) {
+      return SosBroadcastCard(note: note);
+    }
+    final acc = parts.length >= 3 ? _sanitizeDisplayLabel(parts[2]) : '';
+    return SosBroadcastCard(
+      note: note,
+      latitude: lat,
+      longitude: lon,
+      accuracyTag: acc,
+    );
+  }
+}
+
+/// Structured Homelab / AI Agent interactive approval card (`[RELAYCHAT_ACTION_CARD:{...}]`).
+/// UI must ONLY render interactive buttons when the sender is a verified/trusted contact.
+class ApprovalActionCard {
+  const ApprovalActionCard({
+    required this.requestId,
+    required this.title,
+    required this.summary,
+    this.approveLabel = 'Approve',
+    this.rejectLabel = 'Reject',
+  });
+
+  final String requestId;
+  final String title;
+  final String summary;
+  final String approveLabel;
+  final String rejectLabel;
+
+  static ApprovalActionCard? tryParse(String raw) {
+    final t = raw.trim();
+    if (!t.startsWith('[RELAYCHAT_ACTION_CARD:') || !t.endsWith(']')) {
+      return null;
+    }
+    final jsonPart = t.substring(23, t.length - 1);
+    if (jsonPart.length > 4096) return null;
+    try {
+      final decoded = jsonDecode(jsonPart);
+      if (decoded is! Map<String, dynamic>) return null;
+      final reqId = _sanitizeDisplayLabel((decoded['request_id'] ?? '').toString());
+      final title = _sanitizeDisplayLabel((decoded['title'] ?? '').toString());
+      final summary = (decoded['summary'] ?? '').toString().trim();
+      if (reqId.isEmpty || title.isEmpty) return null;
+      final app = _sanitizeDisplayLabel((decoded['approve_label'] ?? 'Approve').toString());
+      final rej = _sanitizeDisplayLabel((decoded['reject_label'] ?? 'Reject').toString());
+      return ApprovalActionCard(
+        requestId: reqId,
+        title: title,
+        summary: summary.length > 800 ? summary.substring(0, 800) : summary,
+        approveLabel: app.isEmpty ? 'Approve' : app,
+        rejectLabel: rej.isEmpty ? 'Reject' : rej,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+class ProxyTestResult {
+  const ProxyTestResult({
+    this.configured = false,
+    this.reachable = false,
+    this.rttMs = 0,
+    this.proxyUrl = '',
+  });
+
+  factory ProxyTestResult.fromJson(Map<String, dynamic> json) => ProxyTestResult(
+        configured: json['configured'] as bool? ?? false,
+        reachable: json['reachable'] as bool? ?? false,
+        rttMs: _nonNegativeInt(json['rtt_ms'] as num?),
+        proxyUrl: json['proxy_url'] as String? ?? '',
+      );
+
+  final bool configured;
+  final bool reachable;
+  final int rttMs;
+  final String proxyUrl;
+}
+
+class DiagnosticsReport {
+  const DiagnosticsReport({
+    required this.vaultOk,
+    required this.hasPin,
+    required this.hasDuressPin,
+    required this.proxy,
+    required this.relays,
+    required this.blossomConfigured,
+    required this.serviceConfigured,
+    required this.callConfigured,
+    required this.meshEnabled,
+    required this.meshMode,
+    required this.meshUdpBound,
+    required this.meshNearbyPeers,
+    required this.rawJson,
+  });
+
+  factory DiagnosticsReport.fromJson(Map<String, dynamic> json) {
+    final proxyMap = json['proxy'] is Map<String, dynamic>
+        ? json['proxy'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+    final meshMap = json['mesh'] is Map<String, dynamic>
+        ? json['mesh'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+    final relaysRaw = json['relays'] as List<dynamic>? ?? const [];
+    return DiagnosticsReport(
+      vaultOk: json['vault_ok'] as bool? ?? false,
+      hasPin: json['has_pin'] as bool? ?? false,
+      hasDuressPin: json['has_duress_pin'] as bool? ?? false,
+      proxy: ProxyTestResult.fromJson(proxyMap),
+      relays: relaysRaw
+          .whereType<Map<String, dynamic>>()
+          .map(Map<String, dynamic>.unmodifiable)
+          .toList(growable: false),
+      blossomConfigured: json['blossom_configured'] as bool? ?? false,
+      serviceConfigured: json['service_configured'] as bool? ?? false,
+      callConfigured: json['call_configured'] as bool? ?? false,
+      meshEnabled: meshMap['enabled'] as bool? ?? false,
+      meshMode: meshMap['mode'] as String? ?? 'off',
+      meshUdpBound: meshMap['udp_bound'] as bool? ?? false,
+      meshNearbyPeers: _nonNegativeInt(meshMap['nearby_peers'] as num?),
+      rawJson: const JsonEncoder.withIndent('  ').convert(json),
+    );
+  }
+
+  final bool vaultOk;
+  final bool hasPin;
+  final bool hasDuressPin;
+  final ProxyTestResult proxy;
+  final List<Map<String, dynamic>> relays;
+  final bool blossomConfigured;
+  final bool serviceConfigured;
+  final bool callConfigured;
+  final bool meshEnabled;
+  final String meshMode;
+  final bool meshUdpBound;
+  final int meshNearbyPeers;
+  final String rawJson;
 }

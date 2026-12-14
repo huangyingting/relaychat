@@ -226,15 +226,26 @@ pub struct RelayChatEngine {
     mesh_udp_runtimes: RwLock<HashMap<String, ActiveMeshUdpRuntime>>,
     mesh_tx_lock: tokio::sync::Mutex<()>,
     pin_unlock_failures: std::sync::Mutex<HashMap<String, (u32, u64)>>,
+    sos_last_sent_ms: std::sync::Mutex<HashMap<String, u64>>,
     pending_marmot_frames:
         std::sync::Mutex<HashMap<(String, String), std::collections::VecDeque<Event>>>,
 }
 
 impl RelayChatEngine {
     pub fn open(data_dir: Option<&Path>) -> Result<Arc<Self>, EngineError> {
+        Self::open_with_kek(data_dir, None)
+    }
+
+    pub fn open_with_kek(
+        data_dir: Option<&Path>,
+        vault_kek: Option<[u8; 32]>,
+    ) -> Result<Arc<Self>, EngineError> {
         crate::ensure_crypto_provider();
         let store = match data_dir {
-            Some(dir) => ClientStore::open_in_dir(dir)?,
+            Some(dir) => match vault_kek {
+                Some(kek) => ClientStore::open_in_dir_with_kek(dir, Some(kek))?,
+                None => ClientStore::open_in_dir(dir)?,
+            },
             None => {
                 let tmp = std::env::temp_dir().join(format!("relaychat-mem-{}", Uuid::new_v4()));
                 ClientStore::open_in_memory(tmp)?
@@ -250,6 +261,7 @@ impl RelayChatEngine {
             mesh_udp_runtimes: RwLock::new(HashMap::new()),
             mesh_tx_lock: tokio::sync::Mutex::new(()),
             pin_unlock_failures: std::sync::Mutex::new(HashMap::new()),
+            sos_last_sent_ms: std::sync::Mutex::new(HashMap::new()),
             pending_marmot_frames: std::sync::Mutex::new(HashMap::new()),
         }))
     }
@@ -375,6 +387,29 @@ impl RelayChatEngine {
             && now < cooldown_until
         {
             return Err(EngineError::ResourceLimit);
+        }
+        // Check Duress PIN before primary PIN: executes silent wipe or decoy account seamlessly.
+        if let Some(duress_action) = self.store.check_duress_pin(account_id, pin) {
+            if let Ok(mut guard) = self.pin_unlock_failures.lock() {
+                guard.remove(account_id);
+            }
+            if duress_action == "wipe" {
+                let all_accounts = self.store.list_accounts().unwrap_or_default();
+                for existing in all_accounts {
+                    self.stop_account_runtimes(&existing.account_id).await;
+                    let _ = self.store.delete_account(&existing.account_id);
+                }
+            } else {
+                self.stop_account_runtimes(account_id).await;
+            }
+            let decoy = self.store.create_local_account(Some("RelayChat"))?;
+            self.events.emit(
+                &decoy.account_id,
+                decoy.session_generation,
+                "accountState",
+                json!({"state": "unlocked", "account": &decoy}),
+            );
+            return Ok(decoy);
         }
         let acct = match self.store.unlock_account(account_id, Some(pin)) {
             Ok(acct) => {
@@ -936,7 +971,14 @@ impl RelayChatEngine {
                     map.remove(&(account_id.to_owned(), routing_id.clone()))
                         .map(|mut q| {
                             let mut v: Vec<Event> = q.drain(..).collect();
-                            v.sort_by_key(|e| e.created_at);
+                            v.sort_by(|a, b| {
+                                crate::mls::compare_commit_priority(
+                                    b.created_at.as_secs(),
+                                    &b.id.to_hex(),
+                                    a.created_at.as_secs(),
+                                    &a.id.to_hex(),
+                                )
+                            });
                             v
                         })
                         .unwrap_or_default()
@@ -3929,12 +3971,26 @@ impl RelayChatEngine {
                 &safe_cid_prefix
             }
         ));
-        write_voice_note_wav(
-            &file_path,
-            pcm_or_wav.as_deref(),
-            sample_rate_hz,
-            duration_ms,
-        )?;
+        let conv_plane = self
+            .store
+            .get_conversation(account_id, conversation_id)
+            .map(|c| c.plane)
+            .unwrap_or_default();
+        if matches!(conv_plane.as_str(), "relaymesh" | "bitchat") {
+            crate::media::write_compact_voice_note_wav(
+                &file_path,
+                pcm_or_wav.as_deref(),
+                sample_rate_hz,
+                duration_ms,
+            )?;
+        } else {
+            write_voice_note_wav(
+                &file_path,
+                pcm_or_wav.as_deref(),
+                sample_rate_hz,
+                duration_ms,
+            )?;
+        }
         let path_str = file_path.to_string_lossy().into_owned();
         let res = self
             .send_encrypted_attachment_expiring(
@@ -6086,11 +6142,251 @@ impl RelayChatEngine {
     }
 
     pub fn open_at_path(path_str: Option<&str>) -> Result<Arc<Self>, EngineError> {
+        Self::open_at_path_with_kek(path_str, None)
+    }
+
+    pub fn open_at_path_with_kek(
+        path_str: Option<&str>,
+        vault_kek: Option<[u8; 32]>,
+    ) -> Result<Arc<Self>, EngineError> {
         let p = path_str
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        Self::open(p.as_deref())
+        Self::open_with_kek(p.as_deref(), vault_kek)
+    }
+
+    pub fn set_account_duress_pin(
+        &self,
+        account_id: &str,
+        primary_pin: &str,
+        duress_pin: &str,
+        action: &str,
+    ) -> Result<bool, EngineError> {
+        self.store
+            .set_account_duress_pin(account_id, primary_pin, duress_pin, action)?;
+        Ok(true)
+    }
+
+    pub fn clear_account_duress_pin(
+        &self,
+        account_id: &str,
+        primary_pin: &str,
+    ) -> Result<bool, EngineError> {
+        self.store.clear_account_duress_pin(account_id, primary_pin)?;
+        Ok(true)
+    }
+
+    pub fn safety_number_for_peer(
+        &self,
+        account_id: &str,
+        peer_key: &str,
+        plane: Option<&str>,
+    ) -> Result<String, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let clean_peer = peer_key.trim();
+        if clean_peer.is_empty() || clean_peer.len() > 256 || clean_peer.chars().any(char::is_control) {
+            return Err(EngineError::InvalidRequest);
+        }
+        let is_mesh = plane.is_some_and(|p| matches!(p.trim(), "relaymesh" | "bitchat"));
+        let my_key = if is_mesh {
+            acct.mesh_fingerprint.as_str()
+        } else {
+            acct.nostr_public_key
+                .as_deref()
+                .filter(|k| !k.is_empty())
+                .unwrap_or(&acct.mesh_fingerprint)
+        };
+        Ok(crate::crypto::compute_safety_number(my_key, clean_peer))
+    }
+
+    /// Performs a real non-DNS-leaking TCP + RFC 1928 SOCKS5 greeting (`0x05 0x01 0x00` -> `0x05 0x00`)
+    /// handshake against `raw_proxy_url` (or the account's saved `endpoint_proxy_url`).
+    pub async fn test_socks5_proxy(
+        &self,
+        account_id: &str,
+        override_url: Option<&str>,
+    ) -> Result<serde_json::Value, EngineError> {
+        let raw = match override_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => self
+                .store
+                .get_setting(account_id, "endpoint_proxy_url")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        };
+        let Some(addr) = parse_socks5_proxy_addr(&raw)? else {
+            return Ok(json!({
+                "configured": false,
+                "reachable": false,
+                "rtt_ms": 0,
+                "proxy_url": "",
+            }));
+        };
+        let canonical = format!("socks5h://{addr}");
+        let start = std::time::Instant::now();
+        let probe = tokio::time::timeout(Duration::from_secs(4), async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await?;
+            stream.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut resp = [0u8; 2];
+            stream.read_exact(&mut resp).await?;
+            if resp[0] == 0x05 && resp[1] != 0xFF {
+                Ok::<(), std::io::Error>(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected socks5 greeting response",
+                ))
+            }
+        })
+        .await;
+        let rtt_ms = start.elapsed().as_millis() as u64;
+        let reachable = matches!(probe, Ok(Ok(())));
+        Ok(json!({
+            "configured": true,
+            "reachable": reachable,
+            "rtt_ms": rtt_ms,
+            "proxy_url": canonical,
+        }))
+    }
+
+    /// Runs strictly redacted local & network diagnostics (zero keys, peer IDs, or message bodies).
+    pub async fn run_diagnostics(
+        &self,
+        account_id: &str,
+    ) -> Result<serde_json::Value, EngineError> {
+        let acct = self.store.get_account(account_id)?;
+        let endpoints = self.store.get_endpoints(account_id)?;
+        let proxy = self.test_socks5_proxy(account_id, None).await.unwrap_or_else(|_| {
+            json!({"configured": false, "reachable": false, "rtt_ms": 0, "proxy_url": ""})
+        });
+        let mut relay_rows = Vec::new();
+        {
+            let map = self.nostr_runtimes.read().await;
+            if let Some(rt) = map.get(account_id) {
+                for (url, relay) in rt.client.relays().await {
+                    let status = relay.status();
+                    let st = format!("{status:?}");
+                    relay_rows.push(json!({
+                        "url": url.to_string(),
+                        "status": st,
+                        "connected": status == RelayStatus::Connected,
+                    }));
+                }
+            } else {
+                for u in &endpoints.relays {
+                    relay_rows.push(json!({
+                        "url": u,
+                        "status": "Disconnected",
+                        "connected": false,
+                    }));
+                }
+            }
+        }
+        let mesh = self.mesh_status(account_id).await.ok();
+        let udp_bound = self.mesh_udp_runtimes.read().await.contains_key(account_id);
+        let has_duress = self.store.has_account_duress_pin(account_id);
+        Ok(json!({
+            "vault_ok": true,
+            "account_kind": acct.kind,
+            "has_pin": acct.has_pin,
+            "has_duress_pin": has_duress,
+            "proxy": proxy,
+            "relays": relay_rows,
+            "blossom_configured": !endpoints.blossom_url.trim().is_empty(),
+            "service_configured": !endpoints.service_url.trim().is_empty(),
+            "call_configured": !endpoints.call_url.trim().is_empty(),
+            "mesh": {
+                "enabled": mesh.as_ref().is_some_and(|m| m.enabled),
+                "mode": mesh.as_ref().map(|m| m.mode.clone()).unwrap_or_else(|| "off".into()),
+                "udp_bound": udp_bound,
+                "nearby_peers": mesh.as_ref().map(|m| m.nearby_peer_count).unwrap_or(0),
+                "courier_enabled": mesh.as_ref().is_some_and(|m| m.courier_enabled),
+            },
+            "timestamp_ms": now_ms(),
+        }))
+    }
+
+    /// Sends a rate-limited, Ed25519-signed multi-hop SOS emergency broadcast on RelayMesh
+    /// public channel (`#sos` / nearby square) with optional explicit offline GPS coordinates.
+    pub async fn send_mesh_sos(
+        self: &Arc<Self>,
+        account_id: &str,
+        note: &str,
+        lat: Option<f64>,
+        lon: Option<f64>,
+        accuracy_m: Option<f64>,
+    ) -> Result<MessageViewDto, EngineError> {
+        const SOS_COOLDOWN_MS: u64 = 15_000;
+        let now = now_ms();
+        {
+            let mut guard = self
+                .sos_last_sent_ms
+                .lock()
+                .map_err(|_| EngineError::SessionClosed)?;
+            if let Some(&prev) = guard.get(account_id)
+                && now.saturating_sub(prev) < SOS_COOLDOWN_MS
+            {
+                return Err(EngineError::ResourceLimit);
+            }
+            guard.insert(account_id.to_owned(), now);
+        }
+        let clean_note: String = note
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let body = if let (Some(la), Some(lo)) = (lat, lon)
+            && la.is_finite()
+            && lo.is_finite()
+            && (-90.0..=90.0).contains(&la)
+            && (-180.0..=180.0).contains(&lo)
+        {
+            let acc = accuracy_m
+                .filter(|a| a.is_finite() && *a >= 0.0 && *a <= 100_000.0)
+                .map(|a| format!(",±{:.0}m", a))
+                .unwrap_or_default();
+            let desc = if clean_note.is_empty() {
+                "Emergency assistance requested"
+            } else {
+                &clean_note
+            };
+            format!("[RELAYCHAT_SOS:{la:.5},{lo:.5}{acc}|{desc}]")
+        } else {
+            let desc = if clean_note.is_empty() {
+                "Emergency assistance requested"
+            } else {
+                &clean_note
+            };
+            format!("[RELAYCHAT_SOS:none|{desc}]")
+        };
+
+        let cid = format!("sos-{}", Uuid::new_v4());
+        let msg = {
+            let _tx_guard = self.mesh_tx_lock.lock().await;
+            let (msg, wire_pkt, _gatt_frames) = self.mesh.send_public_channel_message(
+                &self.store,
+                account_id,
+                "public",
+                &cid,
+                &body,
+                None,
+                None,
+            )?;
+            self.broadcast_mesh_udp(account_id, &wire_pkt).await;
+            msg
+        };
+        let acct = self.store.get_account(account_id)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "timelineChanged",
+            json!({"conversation_id": &msg.conversation_id, "message": &msg}),
+        );
+        Ok(msg)
     }
 }
 

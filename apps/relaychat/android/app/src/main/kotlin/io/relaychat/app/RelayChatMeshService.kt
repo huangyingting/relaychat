@@ -5,18 +5,26 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 
 /**
  * Persistent foreground service (`connectedDevice`) that keeps RelayMesh v1 /
  * BitChat BLE GATT scanning, advertising, and store-and-forward courier relay
- * alive when the Android screen locks.
+ * alive when the Android screen locks, with adaptive screen/battery BLE duty cycling (#8).
  */
 class RelayChatMeshService : Service() {
+    private var powerReceiver: BroadcastReceiver? = null
+    private var screenInteractive = true
+    private var lowBattery = false
+    private var lastAdaptiveMode: String? = null
+
     companion object {
         private const val CHANNEL_ID = "io.relaychat.mesh.service"
         private const val NOTIF_ID = 42019
@@ -70,7 +78,60 @@ class RelayChatMeshService : Service() {
         if (!started) {
             return START_NOT_STICKY
         }
+        registerAdaptivePowerReceiver()
         return START_NOT_STICKY
+    }
+
+    private fun registerAdaptivePowerReceiver() {
+        if (powerReceiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+        }
+        val rx = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> screenInteractive = true
+                    Intent.ACTION_SCREEN_OFF -> screenInteractive = false
+                    Intent.ACTION_BATTERY_CHANGED -> {
+                        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                        val pct = if (level >= 0) (level * 100) / scale else 100
+                        lowBattery = pct < 15
+                    }
+                }
+                // Map to RelayMeshBlePlugin modes:
+                // - "balanced" => LOW_POWER (battery < 15%)
+                // - "emergency" => BALANCED (screen locked)
+                // - "foreground" => LOW_LATENCY (screen active)
+                val adaptiveMode = when {
+                    lowBattery -> "balanced"
+                    !screenInteractive -> "emergency"
+                    else -> "foreground"
+                }
+                if (adaptiveMode != lastAdaptiveMode) {
+                    lastAdaptiveMode = adaptiveMode
+                    RelayMeshBlePlugin.onAdaptivePowerProfileChanged(adaptiveMode)
+                }
+            }
+        }
+        powerReceiver = rx
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(rx, filter)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        powerReceiver?.let { rx ->
+            runCatching { unregisterReceiver(rx) }
+        }
+        powerReceiver = null
+        super.onDestroy()
     }
 
     private fun buildNotification(): Notification {

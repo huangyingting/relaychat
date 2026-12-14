@@ -381,11 +381,120 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
                                  : fl_value_new_null();
     g_clear_pointer(&g_initial_deep_link, g_free);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "getOrCreateVaultKek") == 0) {
+    // Hardware/OS keyring vault KEK via Linux Secret Service (`secret-tool`),
+    // generating & persisting a 32-byte CSPRNG KEK when a keyring is available,
+    // or returning null cleanly on headless sessions without a desktop keyring.
+    g_autofree gchar* existing = keyring_lookup_pin("__vault_kek_v1__");
+    if (existing != nullptr && strlen(existing) >= 32) {
+      g_autoptr(FlValue) val = fl_value_new_string(existing);
+      explicit_bzero(existing, strlen(existing));
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+    } else {
+      if (existing != nullptr) {
+        explicit_bzero(existing, strlen(existing));
+      }
+      guchar raw_kek[32];
+      gboolean generated = FALSE;
+      FILE* urand = fopen("/dev/urandom", "rb");
+      if (urand != nullptr) {
+        generated = (fread(raw_kek, 1, sizeof(raw_kek), urand) == sizeof(raw_kek));
+        fclose(urand);
+      }
+      g_autofree gchar* fresh_b64 =
+          generated ? g_base64_encode(raw_kek, sizeof(raw_kek)) : nullptr;
+      explicit_bzero(raw_kek, sizeof(raw_kek));
+      if (fresh_b64 != nullptr &&
+          keyring_store_pin("__vault_kek_v1__", fresh_b64)) {
+        g_autoptr(FlValue) val = fl_value_new_string(fresh_b64);
+        explicit_bzero(fresh_b64, strlen(fresh_b64));
+        response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+      } else {
+        if (fresh_b64 != nullptr) {
+          explicit_bzero(fresh_b64, strlen(fresh_b64));
+        }
+        g_autoptr(FlValue) val = fl_value_new_null();
+        response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+      }
+    }
+  } else if (g_strcmp0(method, "exportFileToDownloads") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    g_autofree gchar* exported_path = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* p_val = fl_value_lookup_string(args, "path");
+      FlValue* n_val = fl_value_lookup_string(args, "file_name");
+      if (p_val != nullptr && fl_value_get_type(p_val) == FL_VALUE_TYPE_STRING) {
+        const gchar* src = fl_value_get_string(p_val);
+        const gchar* raw_name =
+            (n_val != nullptr && fl_value_get_type(n_val) == FL_VALUE_TYPE_STRING)
+                ? fl_value_get_string(n_val)
+                : "relaychat_export.bin";
+        GStatBuf st{};
+        const gchar* dl_dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+        const gchar* data_root = g_get_user_data_dir();
+        const gchar* override_dir = g_getenv("RELAYCHAT_DATA_DIR");
+        g_autofree gchar* allowed_vault =
+            (override_dir != nullptr && strlen(override_dir) > 0)
+                ? g_canonicalize_filename(override_dir, nullptr)
+                : (data_root != nullptr
+                       ? g_build_filename(data_root, "relaychat", nullptr)
+                       : nullptr);
+        g_autofree gchar* canon_src =
+            (src != nullptr) ? g_canonicalize_filename(src, nullptr) : nullptr;
+        g_autofree gchar* vault_prefix =
+            allowed_vault != nullptr ? g_strconcat(allowed_vault, "/", nullptr)
+                                     : nullptr;
+        if (dl_dir != nullptr && canon_src != nullptr && vault_prefix != nullptr &&
+            g_str_has_prefix(canon_src, vault_prefix) &&
+            strlen(canon_src) <= kMaxFilePathLen &&
+            has_no_control_chars(canon_src) && !has_dotdot_segment(canon_src) &&
+            g_lstat(canon_src, &st) == 0 && !S_ISLNK(st.st_mode) &&
+            S_ISREG(st.st_mode) && st.st_size > 0 &&
+            st.st_size <= kMaxPickedFileBytes) {
+          g_autofree gchar* base = g_path_get_basename(raw_name);
+          if (base != nullptr && strlen(base) > 0 && strlen(base) <= 128 &&
+              has_no_control_chars(base) && !has_dotdot_segment(base) &&
+              base[0] != '.') {
+            g_autofree gchar* out_dir =
+                g_build_filename(dl_dir, "RelayChat", nullptr);
+            if (g_mkdir_with_parents(out_dir, 0755) == 0) {
+              g_autofree gchar* candidate =
+                  g_build_filename(out_dir, base, nullptr);
+              g_autofree gchar* dst =
+                  g_file_test(candidate, G_FILE_TEST_EXISTS)
+                      ? g_strdup_printf("%s/%" G_GINT64_FORMAT "_%s", out_dir,
+                                        g_get_real_time(), base)
+                      : g_strdup(candidate);
+              g_autoptr(GFile) gf_src = g_file_new_for_path(canon_src);
+              g_autoptr(GFile) gf_dst = g_file_new_for_path(dst);
+              if (g_file_copy(gf_src, gf_dst, G_FILE_COPY_NONE, nullptr,
+                              nullptr, nullptr, nullptr)) {
+                exported_path = g_strdup(dst);
+              }
+            }
+          }
+        }
+      }
+    }
+    g_autoptr(FlValue) val = exported_path != nullptr
+                                 ? fl_value_new_string(exported_path)
+                                 : fl_value_new_null();
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "compressImage") == 0 ||
+             g_strcmp0(method, "getUnifiedPushEndpoint") == 0) {
+    g_autoptr(FlValue) val = fl_value_new_null();
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "requestPermissions") == 0 ||
              g_strcmp0(method, "setAudioRoute") == 0 ||
              g_strcmp0(method, "setPlaybackSpeed") == 0 ||
              g_strcmp0(method, "seekAudio") == 0 ||
-             g_strcmp0(method, "stopAudio") == 0) {
+             g_strcmp0(method, "stopAudio") == 0 ||
+             g_strcmp0(method, "startCallAudioStream") == 0 ||
+             g_strcmp0(method, "stopCallAudioStream") == 0 ||
+             g_strcmp0(method, "playCallAudioFrame") == 0 ||
+             g_strcmp0(method, "registerUnifiedPush") == 0 ||
+             g_strcmp0(method, "isIgnoringBatteryOptimizations") == 0 ||
+             g_strcmp0(method, "requestIgnoreBatteryOptimizations") == 0) {
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else {

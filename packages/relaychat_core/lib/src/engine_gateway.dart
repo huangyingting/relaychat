@@ -568,5 +568,52 @@ abstract interface class RelayChatEngineGateway {
     required bool audienceConfirmed,
   });
 
+  // === v0.5+ Capabilities: Duress PIN, Proxy Self-Test, Diagnostics, Safety Numbers & SOS ===
+  Future<bool> setDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String primaryPin,
+    required String duressPin,
+    String action = 'wipe',
+  });
+
+  Future<bool> clearDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String primaryPin,
+  });
+
+  Future<bool> hasDuressPin({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<ProxyTestResult> testSocks5Proxy({
+    required String accountId,
+    required int sessionGeneration,
+    String? proxyUrl,
+  });
+
+  Future<DiagnosticsReport> runDiagnostics({
+    required String accountId,
+    required int sessionGeneration,
+  });
+
+  Future<String> computeSafetyNumber({
+    required String accountId,
+    required int sessionGeneration,
+    required String peerKey,
+    String? plane,
+  });
+
+  Future<MessageItem> sendMeshSos({
+    required String accountId,
+    required int sessionGeneration,
+    String note = '',
+    double? lat,
+    double? lon,
+    double? accuracyM,
+  });
+
   Future<void> close();
 }

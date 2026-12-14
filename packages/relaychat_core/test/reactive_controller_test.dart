@@ -1052,6 +1052,38 @@ void main() {
       expect(await ctrl.saveProxyUrl('socks5h://127.0.0.1:9050'), isTrue);
       expect(ctrl.proxyUrl, 'socks5h://127.0.0.1:9050');
 
+      // v0.5+ structured cards (#3, #10), Message Requests (#4), Safety Number (#4), Diagnostics (#4), Proxy Test (#6), Duress PIN (#6)
+      final loc = OfflineLocationCard(latitude: 37.7749, longitude: -122.4194, altitudeM: 12, label: 'Base Camp');
+      final parsedLoc = OfflineLocationCard.tryParse(loc.encode());
+      expect(parsedLoc?.label, 'Base Camp');
+      expect(parsedLoc?.latitude, closeTo(37.7749, 0.0001));
+
+      final sos = SosBroadcastCard.tryParse('[RELAYCHAT_SOS:37.77490,-122.41940,±10m|Need water]');
+      expect(sos?.hasCoords, isTrue);
+      expect(sos?.note, 'Need water');
+
+      final actionCard = ApprovalActionCard.tryParse(
+        '[RELAYCHAT_ACTION_CARD:{"request_id":"req-99","title":"Deploy v0.5","summary":"Approve release?","approve_label":"Yes","reject_label":"No"}]',
+      );
+      expect(actionCard?.requestId, 'req-99');
+      expect(actionCard?.approveLabel, 'Yes');
+
+      final proxyRes = await ctrl.testSocks5Proxy();
+      expect(proxyRes?.reachable, isTrue);
+
+      final diag = await ctrl.runDiagnostics();
+      expect(diag?.vaultOk, isTrue);
+
+      final sn = await ctrl.loadSafetyNumberForPeer('d' * 64);
+      expect(sn?.split(' ').length, 12);
+
+      await ctrl.setPinCode('1234');
+      expect(await ctrl.setDuressPin(primaryPin: '1234', duressPin: '9999', action: 'wipe'), isTrue);
+      expect(ctrl.hasDuressPin, isTrue);
+
+      final sosItem = await ctrl.sendMeshSos(note: 'Test SOS', lat: 31.23, lon: 121.47);
+      expect(SosBroadcastCard.tryParse(sosItem!.decryptedBody!)?.note, 'Test SOS');
+
       await ctrl.dispose();
       await gw.close();
     },
