@@ -17,6 +17,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.location.Location
+import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -27,6 +29,8 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.PlaybackParams
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -93,6 +97,20 @@ class RelayChatHostPlugin(private val activity: Activity) {
             val mediaCh = MethodChannel(messenger, MEDIA_CHANNEL)
             plugin.mediaChannel = mediaCh
             mediaCh.setMethodCallHandler(plugin::onMediaCall)
+            RelayChatUnifiedPushReceiver.onEndpointChanged = { ep ->
+                activity.runOnUiThread {
+                    plugin.mediaChannel?.invokeMethod(
+                        "unifiedPushEndpointChanged",
+                        mapOf("endpoint" to ep)
+                    )
+                }
+            }
+            RelayChatUnifiedPushReceiver.onWakeMessage = {
+                activity.runOnUiThread {
+                    plugin.mediaChannel?.invokeMethod("wakeSyncRequested", null)
+                }
+            }
+            RelayChatBackgroundSyncService.schedulePeriodic(activity.applicationContext)
             MethodChannel(messenger, SCANNER_CHANNEL).setMethodCallHandler(plugin::onScannerCall)
             MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler(plugin::onBiometricCall)
             MethodChannel(messenger, CALLKIT_CHANNEL).setMethodCallHandler(plugin::onCallKitCall)
@@ -123,6 +141,22 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private val callAudioGeneration = AtomicInteger(0)
     private var callAudioTrack: AudioTrack? = null
     private val callAudioLock = Any()
+    @Volatile
+    private var walkieTalkiePttEnabled = false
+    private var nsdManager: NsdManager? = null
+    private var nsdRegListener: NsdManager.RegistrationListener? = null
+    private var nsdDiscListener: NsdManager.DiscoveryListener? = null
+
+    fun isWalkieTalkiePttEnabled(): Boolean = walkieTalkiePttEnabled
+
+    fun dispatchPttKey(pressed: Boolean) {
+        activity.runOnUiThread {
+            mediaChannel?.invokeMethod(
+                if (pressed) "pttPressed" else "pttReleased",
+                null
+            )
+        }
+    }
     private var callEventSink: EventChannel.EventSink? = null
     private var pendingFileResult: MethodChannel.Result? = null
     private var pendingScanResult: MethodChannel.Result? = null
@@ -373,6 +407,17 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     activity.runOnUiThread { result.success(out) }
                 }
             }
+            "makeImageThumbnail" -> {
+                val path = call.argument<String>("path")?.trim()
+                if (path.isNullOrEmpty() || path.contains("..")) {
+                    result.success(null)
+                    return
+                }
+                ioExecutor.execute {
+                    val b64 = makeImageThumbnailBase64(path)
+                    activity.runOnUiThread { result.success(b64) }
+                }
+            }
             "exportFileToDownloads" -> {
                 val path = call.argument<String>("path")?.trim()
                 val name = call.argument<String>("file_name")?.trim() ?: "relaychat_export.bin"
@@ -455,6 +500,22 @@ class RelayChatHostPlugin(private val activity: Activity) {
                         activity.startActivity(intent)
                     }
                 }
+                result.success(true)
+            }
+            "getOfflineLocation" -> {
+                result.success(readOfflineLastKnownLocation())
+            }
+            "setWalkieTalkiePtt" -> {
+                walkieTalkiePttEnabled = call.argument<Boolean>("enabled") ?: false
+                result.success(true)
+            }
+            "startNsdDiscovery" -> {
+                val port = (call.argument<Number>("port")?.toInt() ?: 49218).coerceIn(1024, 65535)
+                startNsdLanDiscovery(port)
+                result.success(true)
+            }
+            "stopNsdDiscovery" -> {
+                stopNsdLanDiscovery()
                 result.success(true)
             }
             else -> result.notImplemented()
@@ -656,6 +717,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
             }
             "microphone" -> listOf(Manifest.permission.RECORD_AUDIO)
             "camera" -> listOf(Manifest.permission.CAMERA)
+            "location" -> listOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
             "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 listOf(Manifest.permission.POST_NOTIFICATIONS)
             } else {
@@ -1166,6 +1231,18 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
+    private fun makeImageThumbnailBase64(path: String): String? {
+        return try {
+            val outPath = compressImageFile(path, 64, 55) ?: return null
+            val f = File(outPath)
+            val bytes = if (f.isFile && f.length() in 1..4096) f.readBytes() else null
+            runCatching { f.delete() }
+            bytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun compressImageFile(path: String, maxDim: Int, quality: Int): String? {
         return try {
             val src = File(path)
@@ -1397,7 +1474,128 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun readOfflineLastKnownLocation(): Map<String, Any>? {
+        val fine = activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return null
+        val lm = activity.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val providers = listOfNotNull(
+            if (fine) LocationManager.GPS_PROVIDER else null,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
+        )
+        var best: Location? = null
+        for (p in providers) {
+            val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+            if (best == null || loc.accuracy < best.accuracy) {
+                best = loc
+            }
+        }
+        val chosen = best ?: return null
+        return mapOf(
+            "lat" to chosen.latitude,
+            "lon" to chosen.longitude,
+            "altitude" to chosen.altitude,
+            "accuracy" to chosen.accuracy.toDouble()
+        )
+    }
+
+    private fun startNsdLanDiscovery(udpPort: Int) {
+        stopNsdLanDiscovery()
+        val mgr = activity.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+        nsdManager = mgr
+        val serviceType = "_relaychat._udp."
+        val suffix = java.util.UUID.randomUUID().toString().take(6)
+        var registeredName = "relaychat-${android.os.Build.MODEL.take(10).replace(Regex("[^A-Za-z0-9-]"), "")}-$suffix"
+        val svcInfo = NsdServiceInfo().apply {
+            serviceName = registeredName
+            setServiceType(serviceType)
+            port = udpPort
+        }
+        val resolveQueue = java.util.ArrayDeque<NsdServiceInfo>()
+        val resolveLock = Any()
+        var resolving = false
+        fun drainResolveQueue() {
+            val next = synchronized(resolveLock) {
+                if (resolving || resolveQueue.isEmpty()) return
+                resolving = true
+                resolveQueue.removeFirst()
+            }
+            runCatching {
+                @Suppress("DEPRECATION")
+                mgr.resolveService(next, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(s: NsdServiceInfo?, code: Int) {
+                        synchronized(resolveLock) { resolving = false }
+                        drainResolveQueue()
+                    }
+                    override fun onServiceResolved(s: NsdServiceInfo?) {
+                        synchronized(resolveLock) { resolving = false }
+                        @Suppress("DEPRECATION")
+                        val inet = s?.host
+                        val host = inet?.hostAddress
+                        val port = s?.port ?: 0
+                        if (!host.isNullOrEmpty() && port in 1..65535) {
+                            val cleanHost = host.substringBefore('%')
+                            val formatted = if (cleanHost.contains(':')) "[$cleanHost]:$port" else "$cleanHost:$port"
+                            activity.runOnUiThread {
+                                mediaChannel?.invokeMethod(
+                                    "nsdPeerDiscovered",
+                                    mapOf("addr" to formatted)
+                                )
+                            }
+                        }
+                        drainResolveQueue()
+                    }
+                })
+            }.onFailure {
+                synchronized(resolveLock) { resolving = false }
+            }
+        }
+        val regListener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo?) {
+                val actual = info?.serviceName
+                if (!actual.isNullOrEmpty()) registeredName = actual
+            }
+            override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
+            override fun onServiceUnregistered(info: NsdServiceInfo?) {}
+            override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
+        }
+        val discListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String?) {}
+            override fun onServiceFound(service: NsdServiceInfo?) {
+                val found = service ?: return
+                if (found.serviceName == registeredName) return
+                synchronized(resolveLock) {
+                    if (resolveQueue.size < 16) resolveQueue.addLast(found)
+                }
+                drainResolveQueue()
+            }
+            override fun onServiceLost(service: NsdServiceInfo?) {}
+            override fun onDiscoveryStopped(serviceType: String?) {}
+            override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+        }
+        nsdRegListener = regListener
+        nsdDiscListener = discListener
+        runCatching { mgr.registerService(svcInfo, NsdManager.PROTOCOL_DNS_SD, regListener) }
+        runCatching { mgr.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, discListener) }
+    }
+
+    private fun stopNsdLanDiscovery() {
+        val mgr = nsdManager ?: return
+        nsdRegListener?.let { runCatching { mgr.unregisterService(it) } }
+        nsdDiscListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
+        nsdRegListener = null
+        nsdDiscListener = null
+        nsdManager = null
+    }
+
     fun dispose() {
+        stopNsdLanDiscovery()
+        RelayChatUnifiedPushReceiver.onEndpointChanged = null
+        RelayChatUnifiedPushReceiver.onWakeMessage = null
+        walkieTalkiePttEnabled = false
         stopFullDuplexCallAudio()
         resetAudioRoute()
         interactiveRecordingCancel.set(true)

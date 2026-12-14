@@ -370,6 +370,8 @@ pub struct AttachmentDescriptor {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waveform: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_b64: Option<String>,
 }
 
 impl Drop for AttachmentDescriptor {
@@ -395,6 +397,8 @@ pub struct AttachmentView {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waveform: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,13 +637,8 @@ impl ClientStore {
             }
             if bytes.len() > 4 && &bytes[0..4] == KEK_MAGIC {
                 let kek = kek_z.as_ref().ok_or(EngineError::CryptoFailure)?;
-                let plain = Zeroizing::new(decrypt_field(
-                    kek,
-                    "vault",
-                    "master",
-                    "v1",
-                    &bytes[4..],
-                )?);
+                let plain =
+                    Zeroizing::new(decrypt_field(kek, "vault", "master", "v1", &bytes[4..])?);
                 if plain.len() != 32 {
                     return Err(EngineError::CryptoFailure);
                 }
@@ -3288,6 +3287,7 @@ impl ClientStore {
             local_cache_path: local_cache_path.map(str::to_owned),
             duration_ms: descriptor.duration_ms,
             waveform: descriptor.waveform.clone(),
+            thumbnail_b64: descriptor.thumbnail_b64.clone(),
         })
     }
 
@@ -3409,6 +3409,7 @@ impl ClientStore {
                 local_cache_path: cache_path,
                 duration_ms: desc.duration_ms,
                 waveform: desc.waveform.clone(),
+                thumbnail_b64: desc.thumbnail_b64.clone(),
             });
         }
         Ok(out)

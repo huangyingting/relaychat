@@ -105,7 +105,7 @@
     {"id":"state.snapshot","plane":"all","request":[],"response":"account-scoped-snapshot"},
     {"id":"requests.cancel","plane":"all","request":["request_id"],"response":"void"}
   ],
-  "events": ["accountState","timelineChanged","operationChanged","deliveryUpdated","peerChanged","peersChanged","peerDiscovered","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callStateChanged","callUpdated","incomingCall","callInviteReceived","callDismissed","callMediaFrame","attachmentProgress","resyncRequired"],
+  "events": ["accountState","timelineChanged","operationChanged","deliveryUpdated","peerChanged","peersChanged","peerDiscovered","capabilitiesChanged","pairingRequired","permissionRequired","identityChanged","callState","callStateChanged","callUpdated","incomingCall","callInviteReceived","callDismissed","callMediaFrame","attachmentProgress","syncApplied","resyncRequired"],
   "prohibited_exports": ["identity_private_key","mesh_private_key","mls_crypto_store","recovery_secret"],
   "routing_rules": {
     "automatic_cross_plane_fallback": false,

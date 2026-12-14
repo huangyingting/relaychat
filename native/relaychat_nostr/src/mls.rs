@@ -457,10 +457,27 @@ impl MarmotEngine {
             .to_hex();
 
         let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
-        if let Some((existing_cid, _, _)) =
-            store.lookup_mls_group_by_routing(account_id, &routing_id_hex)?
-        {
-            return store.get_conversation(account_id, &existing_cid);
+        let existing_group = store.lookup_mls_group_by_routing(account_id, &routing_id_hex)?;
+        let sender_norm_opt = match expected_sender_hex {
+            Some(sender) => Some(
+                nostr_sdk::prelude::PublicKey::from_hex(sender.trim())
+                    .map_err(|_| EngineError::InvalidRequest)?
+                    .to_hex(),
+            ),
+            None => None,
+        };
+        if let Some((ref existing_cid, _, _)) = existing_group {
+            // Only allow replacing an existing group via Welcome when initiated by the verified group owner.
+            let sender_is_owner = sender_norm_opt.as_ref().is_some_and(|s_pk| {
+                store
+                    .list_participants(account_id, existing_cid)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|p| p.role == "owner" && p.external_id.eq_ignore_ascii_case(s_pk))
+            });
+            if !sender_is_owner {
+                return store.get_conversation(account_id, existing_cid);
+            }
         }
         let (provider, signer, _) = self.load_or_init_state(store, account_id, &my_norm_pk)?;
         let raw_welcome = BASE64_STD
@@ -477,6 +494,18 @@ impl MarmotEngine {
             .build();
         let staged = StagedWelcome::new_from_welcome(&provider, &join_cfg, welcome, None)
             .map_err(|_| EngineError::CryptoFailure)?;
+        if let Some((ref existing_cid, ref existing_gid_hex, existing_epoch)) = existing_group {
+            let incoming_epoch = staged.group_context().epoch().as_u64();
+            if incoming_epoch <= existing_epoch {
+                return store.get_conversation(account_id, existing_cid);
+            }
+            if let Ok(old_gid_bytes) = hex::decode(existing_gid_hex) {
+                let old_gid = GroupId::from_slice(&old_gid_bytes);
+                if let Ok(Some(mut old_grp)) = MlsGroup::load(provider.storage(), &old_gid) {
+                    let _ = old_grp.delete(provider.storage());
+                }
+            }
+        }
         let mut group = staged
             .into_group(&provider)
             .map_err(|_| EngineError::CryptoFailure)?;
@@ -544,16 +573,126 @@ impl MarmotEngine {
             "member",
         )?;
         for mid in member_ids {
+            let member_role = if sender_norm_opt.as_deref() == Some(mid.as_str()) {
+                "owner"
+            } else {
+                "member"
+            };
             store.upsert_participant(
                 account_id,
                 "marmot",
                 &conv.conversation_id,
                 &mid,
                 "join",
-                "member",
+                member_role,
             )?;
         }
         store.get_conversation(account_id, &conv.conversation_id)
+    }
+
+    /// Atomically heals a diverged/stale group member by evicting their stale leaf(s) and
+    /// re-adding their fresh KeyPackage, returning the commit frame(s) and replacement Welcome (#9).
+    pub fn resync_member_in_group(
+        &self,
+        store: &ClientStore,
+        account_id: &str,
+        nostr_pubkey_hex: &str,
+        conversation_id: &str,
+        member_pubkey_hex: &str,
+        new_kp_b64: &str,
+    ) -> Result<(u64, Vec<String>, MarmotWelcomeEnvelope), EngineError> {
+        let norm_member_pk = nostr_sdk::prelude::PublicKey::from_hex(member_pubkey_hex.trim())
+            .map_err(|_| EngineError::InvalidRecipient)?
+            .to_hex();
+        let _guard = self.lock.lock().map_err(|_| EngineError::SessionClosed)?;
+        let (mls_group_id_hex, routing_id_hex, _, role) = store
+            .get_mls_group_meta(account_id, conversation_id)?
+            .ok_or(EngineError::InvalidRequest)?;
+        let conv = store.get_conversation(account_id, conversation_id)?;
+        let (provider, signer, _) = self.load_or_init_state(store, account_id, nostr_pubkey_hex)?;
+        let gid = GroupId::from_slice(
+            &hex::decode(&mls_group_id_hex).map_err(|_| EngineError::CryptoFailure)?,
+        );
+        let mut group = MlsGroup::load(provider.storage(), &gid)
+            .map_err(|_| EngineError::CryptoFailure)?
+            .ok_or(EngineError::InvalidRequest)?;
+        if group.pending_commit().is_some() {
+            let _ = group.clear_pending_commit(provider.storage());
+        }
+        let kp = Self::parse_key_package_b64(&provider, new_kp_b64)?;
+        let kp_id = nostr_sdk::prelude::PublicKey::from_hex(&extract_credential_identity(
+            kp.leaf_node().credential(),
+        ))
+        .map_err(|_| EngineError::InvalidRecipient)?
+        .to_hex();
+        if kp_id != norm_member_pk {
+            return Err(EngineError::PermissionRequired);
+        }
+
+        let mut commits = Vec::new();
+        let own_idx = group.own_leaf_index();
+        let stale_leaves: Vec<LeafNodeIndex> = group
+            .members()
+            .filter(|m| {
+                m.index != own_idx
+                    && extract_credential_identity(&m.credential)
+                        .eq_ignore_ascii_case(&norm_member_pk)
+            })
+            .map(|m| m.index)
+            .collect();
+        if !stale_leaves.is_empty() {
+            let (rm_commit, _, _) = group
+                .remove_members(&provider, &signer, &stale_leaves)
+                .map_err(|_| EngineError::CryptoFailure)?;
+            group
+                .merge_pending_commit(&provider)
+                .map_err(|_| EngineError::CryptoFailure)?;
+            commits.push(
+                BASE64_STD.encode(
+                    rm_commit
+                        .tls_serialize_detached()
+                        .map_err(|_| EngineError::CryptoFailure)?,
+                ),
+            );
+        }
+
+        let (add_commit, welcome_msg, _) = group
+            .add_members(&provider, &signer, &[kp])
+            .map_err(|_| EngineError::CryptoFailure)?;
+        group
+            .merge_pending_commit(&provider)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let new_epoch = group.epoch().as_u64();
+        self.persist_state(store, account_id, &provider, &signer)?;
+        store.save_mls_group_meta(
+            account_id,
+            conversation_id,
+            &mls_group_id_hex,
+            &routing_id_hex,
+            new_epoch,
+            &role,
+        )?;
+        commits.push(
+            BASE64_STD.encode(
+                add_commit
+                    .tls_serialize_detached()
+                    .map_err(|_| EngineError::CryptoFailure)?,
+            ),
+        );
+        let welcome_b64 = BASE64_STD.encode(
+            welcome_msg
+                .tls_serialize_detached()
+                .map_err(|_| EngineError::CryptoFailure)?,
+        );
+        Ok((
+            new_epoch,
+            commits,
+            MarmotWelcomeEnvelope {
+                routing_id_hex,
+                title: conv.title,
+                welcome_b64,
+            },
+        ))
     }
 
     /// Adds new members to an existing OpenMLS group, ratcheting the epoch forward.
@@ -1314,7 +1453,12 @@ impl MarmotEngine {
         }
         let mut synced_settings = std::collections::BTreeMap::new();
         if include_account_keys {
-            for k in ["ui_theme_mode", "ui_locale", "privacy.dm_policy", "endpoint_proxy_url"] {
+            for k in [
+                "ui_theme_mode",
+                "ui_locale",
+                "privacy.dm_policy",
+                "endpoint_proxy_url",
+            ] {
                 if let Ok(Some(v)) = store.get_setting(account_id, k)
                     && !v.trim().is_empty()
                     && v.len() <= 512
@@ -1613,9 +1757,7 @@ impl MarmotEngine {
                     "ui_theme_mode" | "ui_locale" | "privacy.dm_policy" | "endpoint_proxy_url"
                 )
             {
-                if k == "endpoint_proxy_url"
-                    && crate::engine::parse_socks5_proxy_addr(v).is_err()
-                {
+                if k == "endpoint_proxy_url" && crate::engine::parse_socks5_proxy_addr(v).is_err() {
                     continue;
                 }
                 let _ = store.put_setting(&target_account_id, k, v);

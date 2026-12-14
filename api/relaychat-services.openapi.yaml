@@ -57,6 +57,80 @@ paths:
                 properties:
                   status: {type: string, const: ok}
         default: {$ref: '#/components/responses/Error'}
+  /v1/provision:
+    get:
+      operationId: getProvisionBundle
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: One-scan self-hosted provisioning bundle.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [provision_uri, relays, service_url, sfu_url]
+                properties:
+                  provision_uri: {type: string}
+                  relays: {type: array, items: {type: string}}
+                  service_url: {type: string}
+                  sfu_url: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /.well-known/nostr.json:
+    get:
+      operationId: getNip05Directory
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Self-hosted team NIP-05 directory.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [names, relays]
+                properties:
+                  names: {type: object, additionalProperties: {type: string}}
+                  relays: {type: object, additionalProperties: {type: array, items: {type: string}}}
+        default: {$ref: '#/components/responses/Error'}
+  /invite:
+    get:
+      operationId: getInviteLandingPage
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Zero-tracker HTTPS deep-link landing page.
+          content:
+            text/html:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /.well-known/assetlinks.json:
+    get:
+      operationId: getAndroidAssetLinks
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Android App Links verification manifest.
+          content:
+            application/json:
+              schema: {type: array, items: {type: object}}
+        default: {$ref: '#/components/responses/Error'}
+  /.well-known/apple-app-site-association:
+    get:
+      operationId: getAppleAppSiteAssociation
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Apple Universal Links verification manifest.
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
   /v1/relays/bootstrap:
     get:
       operationId: listBootstrapRelays
@@ -732,7 +806,7 @@ components:
       additionalProperties: false
       required: [provider, token, consent, consented_at]
       properties:
-        provider: {type: string, enum: [apns, fcm]}
+        provider: {type: string, enum: [apns, fcm, unifiedpush]}
         token: {type: string, minLength: 16, maxLength: 4096, x-sensitive: true}
         consent: {type: boolean, const: true}
         consented_at: {type: string, format: date-time}

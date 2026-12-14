@@ -749,19 +749,14 @@ async fn pin_app_lock_nip00_02_05_46_65_and_mls_device_pairing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn encrypted_call_signaling_rekey_voice_note_delete_and_aux_services() {
+    relaychat_nostr::ensure_crypto_provider();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let svc_crate_dir = manifest_dir.join("../../services/relaychatd");
-    let bin_path = svc_crate_dir.join("bin/relaychatd");
+    let bin_path = svc_crate_dir.join("target/debug/relaychatd");
     if !bin_path.is_file() {
-        if let Some(parent) = bin_path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let status = Command::new("go")
+        let status = Command::new("cargo")
             .current_dir(&svc_crate_dir)
-            .env("CGO_ENABLED", "0")
-            .args(["build", "-o"])
-            .arg(&bin_path)
-            .arg("./cmd/relaychatd")
+            .args(["build", "--bin", "relaychatd"])
             .status()
             .expect("build relaychatd");
         assert!(status.success());

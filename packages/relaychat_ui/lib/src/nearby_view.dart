@@ -49,118 +49,155 @@ class _NearbyViewState extends State<NearbyView> {
     final ctrl = widget.store.controller;
     final payload = await showDialog<(String, double?, double?)?>(
       context: context,
-      builder: (ctx) => DialogResourceScope<
-        (TextEditingController, TextEditingController, TextEditingController)
-      >(
-        create: () => (
-          TextEditingController(),
-          TextEditingController(),
-          TextEditingController(),
-        ),
-        dispose: (r) {
-          r.$1.dispose();
-          r.$2.dispose();
-          r.$3.dispose();
-        },
-        builder: (ctx, ctrls) {
-          final (noteCtrl, latCtrl, lonCtrl) = ctrls;
-          return WeChatDialog(
-            key: const Key('sos-broadcast-dialog'),
-            title: s.t('发送 SOS 紧急求救广播', 'Send SOS Emergency Broadcast'),
-            icon: Icons.sos_rounded,
-            iconColor: WeChatColors.unreadRed,
-            maxWidth: 420,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  s.t(
-                    '将通过附近蓝牙/局域网多跳广播签名求救信息（可选附上离线经纬度坐标）：',
-                    'Broadcasts a signed multi-hop SOS alert to nearby BLE/LAN peers (optional offline coordinates):',
-                  ),
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: WeChatColors.of(ctx).textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  key: const Key('sos-note-input'),
-                  controller: noteCtrl,
-                  decoration: InputDecoration(
-                    labelText: s.t('紧急情况说明', 'Emergency note'),
-                    hintText: s.t(
-                      '例如：需要饮用水或医疗援助',
-                      'e.g. Need medical assistance',
-                    ),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Row(
+      builder: (ctx) =>
+          DialogResourceScope<
+            (
+              TextEditingController,
+              TextEditingController,
+              TextEditingController,
+            )
+          >(
+            create: () => (
+              TextEditingController(),
+              TextEditingController(),
+              TextEditingController(),
+            ),
+            dispose: (r) {
+              r.$1.dispose();
+              r.$2.dispose();
+              r.$3.dispose();
+            },
+            builder: (ctx, ctrls) {
+              final (noteCtrl, latCtrl, lonCtrl) = ctrls;
+              return WeChatDialog(
+                key: const Key('sos-broadcast-dialog'),
+                title: s.t('发送 SOS 紧急求救广播', 'Send SOS Emergency Broadcast'),
+                icon: Icons.sos_rounded,
+                iconColor: WeChatColors.unreadRed,
+                maxWidth: 420,
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      child: TextField(
-                        key: const Key('sos-lat-input'),
-                        controller: latCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                          signed: true,
-                        ),
-                        decoration: InputDecoration(
-                          labelText: s.t('纬度（可选）', 'Latitude (opt)'),
-                          hintText: '37.7749',
-                          isDense: true,
-                        ),
+                    Text(
+                      s.t(
+                        '将通过附近蓝牙/局域网多跳广播签名求救信息（可选附上离线经纬度坐标）：',
+                        'Broadcasts a signed multi-hop SOS alert to nearby BLE/LAN peers (optional offline coordinates):',
+                      ),
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: WeChatColors.of(ctx).textSecondary,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        key: const Key('sos-lon-input'),
-                        controller: lonCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                          signed: true,
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('sos-note-input'),
+                      controller: noteCtrl,
+                      decoration: InputDecoration(
+                        labelText: s.t('紧急情况说明', 'Emergency note'),
+                        hintText: s.t(
+                          '例如：需要饮用水或医疗援助',
+                          'e.g. Need medical assistance',
                         ),
-                        decoration: InputDecoration(
-                          labelText: s.t('经度（可选）', 'Longitude (opt)'),
-                          hintText: '-122.4194',
-                          isDense: true,
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('sos-lat-input'),
+                            controller: latCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                              signed: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: s.t('纬度（可选）', 'Latitude (opt)'),
+                              hintText: '37.7749',
+                              isDense: true,
+                            ),
+                          ),
                         ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            key: const Key('sos-lon-input'),
+                            controller: lonCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                              signed: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: s.t('经度（可选）', 'Longitude (opt)'),
+                              hintText: '-122.4194',
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        key: const Key('sos-gps-btn'),
+                        icon: const Icon(Icons.my_location_rounded, size: 16),
+                        label: Text(
+                          s.t('获取离线 GPS 坐标', 'Fill Offline GPS'),
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                        onPressed: () async {
+                          final loc = await widget.store.mediaBridge
+                              .getOfflineLocation();
+                          if (!ctx.mounted) return;
+                          if (loc != null) {
+                            latCtrl.text = loc.lat.toStringAsFixed(5);
+                            lonCtrl.text = loc.lon.toStringAsFixed(5);
+                          } else {
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  s.t(
+                                    '无法获取 GPS 定位，可手动填写坐标',
+                                    'Offline GPS unavailable; enter coordinates manually',
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
+                        },
                       ),
                     ),
                   ],
                 ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: Text(s.t('取消', 'Cancel')),
-              ),
-              FilledButton.icon(
-                key: const Key('sos-confirm-send-btn'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: WeChatColors.unreadRed,
-                ),
-                onPressed: () {
-                  final lat = double.tryParse(latCtrl.text.trim());
-                  final lon = double.tryParse(lonCtrl.text.trim());
-                  Navigator.pop(ctx, (
-                    noteCtrl.text.trim(),
-                    (lat != null && lon != null) ? lat : null,
-                    (lat != null && lon != null) ? lon : null,
-                  ));
-                },
-                icon: const Icon(Icons.sos_rounded, size: 16),
-                label: Text(s.t('立即广播 SOS', 'Broadcast SOS')),
-              ),
-            ],
-          );
-        },
-      ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: Text(s.t('取消', 'Cancel')),
+                  ),
+                  FilledButton.icon(
+                    key: const Key('sos-confirm-send-btn'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: WeChatColors.unreadRed,
+                    ),
+                    onPressed: () {
+                      final lat = double.tryParse(latCtrl.text.trim());
+                      final lon = double.tryParse(lonCtrl.text.trim());
+                      Navigator.pop(ctx, (
+                        noteCtrl.text.trim(),
+                        (lat != null && lon != null) ? lat : null,
+                        (lat != null && lon != null) ? lon : null,
+                      ));
+                    },
+                    icon: const Icon(Icons.sos_rounded, size: 16),
+                    label: Text(s.t('立即广播 SOS', 'Broadcast SOS')),
+                  ),
+                ],
+              );
+            },
+          ),
     );
     if (payload == null || !mounted) return;
     final sent = await ctrl.sendMeshSos(
@@ -726,7 +763,12 @@ class _NearbyViewState extends State<NearbyView> {
                                 rssi:
                                     widget.store.bleBridge.peerRssi[peer
                                         .externalId] ??
-                                    widget.store.bleBridge.peerRssi.values.first,
+                                    widget
+                                        .store
+                                        .bleBridge
+                                        .peerRssi
+                                        .values
+                                        .first,
                               ),
                             ],
                           ],

@@ -46,7 +46,7 @@ pub(crate) fn active_socks5_proxy() -> Option<(String, std::net::SocketAddr)> {
         .and_then(|g| g.as_ref().map(|(_, url, addr)| (url.clone(), *addr)))
 }
 
-pub(crate) fn ensure_crypto_provider() {
+pub fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -151,7 +151,9 @@ mod tls_tests {
         // Synthetic minimal PNG: signature + IHDR + tEXt(GPS) + IEND
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend_from_slice(&[0, 0, 0, 1, b'I', b'H', b'D', b'R', 0, 0, 0, 0, 0]);
-        png.extend_from_slice(&[0, 0, 0, 3, b't', b'E', b'X', b't', b'G', b'P', b'S', 0, 0, 0, 0]);
+        png.extend_from_slice(&[
+            0, 0, 0, 3, b't', b'E', b'X', b't', b'G', b'P', b'S', 0, 0, 0, 0,
+        ]);
         png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
         let cleaned_png =
             crate::media::strip_image_metadata("image/png", &png).expect("stripped png");
@@ -182,7 +184,9 @@ mod tls_tests {
         jpeg.extend_from_slice(&app1_len.to_be_bytes());
         jpeg.extend_from_slice(&exif);
         // APP14 Adobe marker (must be preserved for YCCK/CMYK color decoding)
-        jpeg.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 1]);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 1,
+        ]);
         jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22]);
         jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xAA, 0xBB, 0xFF, 0xD9]);
 
@@ -199,7 +203,11 @@ mod tls_tests {
             .expect("valid tor")
             .expect("some");
         assert_eq!(tor.port(), 9050);
-        assert!(crate::engine::parse_socks5_proxy_addr("").expect("empty").is_none());
+        assert!(
+            crate::engine::parse_socks5_proxy_addr("")
+                .expect("empty")
+                .is_none()
+        );
         assert!(crate::engine::parse_socks5_proxy_addr("http://127.0.0.1:8080").is_err());
         assert!(crate::engine::parse_socks5_proxy_addr("socks5h://u:p@127.0.0.1:9050").is_err());
         assert!(crate::engine::parse_socks5_proxy_addr("socks5h://127.0.0.1:9050/path").is_err());
@@ -274,7 +282,11 @@ mod tls_tests {
             .expect("create");
         eng_a
             .store
-            .put_setting(&acct.account_id, "endpoint_proxy_url", "socks5h://127.0.0.1:9050")
+            .put_setting(
+                &acct.account_id,
+                "endpoint_proxy_url",
+                "socks5h://127.0.0.1:9050",
+            )
             .expect("put proxy");
         let (bundle, _) = eng_a
             .store
@@ -356,17 +368,25 @@ mod tls_tests {
         let dir = std::env::temp_dir().join(format!("relaychat-kek-test-{}", uuid::Uuid::new_v4()));
         {
             let e1 = RelayChatEngine::open(Some(&dir)).expect("legacy open");
-            let a = e1.store.create_local_account(Some("VaultOwner")).expect("acct");
+            let a = e1
+                .store
+                .create_local_account(Some("VaultOwner"))
+                .expect("acct");
             assert_eq!(a.display_name.as_deref(), Some("VaultOwner"));
             assert_eq!(std::fs::read(dir.join("vault.key")).unwrap().len(), 32);
         }
         let kek = [0x5Au8; 32];
         {
-            let e2 = RelayChatEngine::open_with_kek(Some(&dir), Some(kek)).expect("migrated kek open");
+            let e2 =
+                RelayChatEngine::open_with_kek(Some(&dir), Some(kek)).expect("migrated kek open");
             let list = e2.store.list_accounts().expect("list");
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].display_name.as_deref(), Some("VaultOwner"));
-            assert!(std::fs::read(dir.join("vault.key")).unwrap().starts_with(b"KEK1"));
+            assert!(
+                std::fs::read(dir.join("vault.key"))
+                    .unwrap()
+                    .starts_with(b"KEK1")
+            );
         }
         // Wrong KEK must fail closed
         assert!(RelayChatEngine::open_with_kek(Some(&dir), Some([0x11u8; 32])).is_err());
@@ -386,7 +406,10 @@ mod tls_tests {
             }
         });
         let eng = RelayChatEngine::open(None).expect("open");
-        let acct = eng.store.create_local_account(Some("FieldOp")).expect("acct");
+        let acct = eng
+            .store
+            .create_local_account(Some("FieldOp"))
+            .expect("acct");
         let probe = eng
             .test_socks5_proxy(&acct.account_id, Some(&format!("socks5h://{socks_addr}")))
             .await
@@ -396,27 +419,91 @@ mod tls_tests {
 
         // 6. SOS Broadcast + 15s rate limit (#3) & Redacted Diagnostics (#4)
         let sos_msg = eng
-            .send_mesh_sos(&acct.account_id, "Sprained ankle", Some(37.7749), Some(-122.4194), Some(10.0))
+            .send_mesh_sos(
+                &acct.account_id,
+                "Sprained ankle",
+                Some(37.7749),
+                Some(-122.4194),
+                Some(10.0),
+            )
             .await
             .expect("sos");
-        assert!(sos_msg.decrypted_body.unwrap().contains("[RELAYCHAT_SOS:37.77490,-122.41940"));
-        assert!(eng.send_mesh_sos(&acct.account_id, "Spam", None, None, None).await.is_err());
+        assert!(
+            sos_msg
+                .decrypted_body
+                .unwrap()
+                .contains("[RELAYCHAT_SOS:37.77490,-122.41940")
+        );
+        assert!(
+            eng.send_mesh_sos(&acct.account_id, "Spam", None, None, None)
+                .await
+                .is_err()
+        );
 
         let diag = eng.run_diagnostics(&acct.account_id).await.expect("diag");
         assert_eq!(diag["vault_ok"], true);
         assert!(!diag.to_string().contains(&acct.mesh_fingerprint));
 
         // 7. Duress PIN silent wipe (#6)
-        eng.set_account_pin(&acct.account_id, "1234").expect("set pin");
-        assert!(eng.set_account_duress_pin(&acct.account_id, "1234", "1234", "wipe").is_err());
-        eng.set_account_duress_pin(&acct.account_id, "1234", "9999", "wipe").expect("set duress");
+        eng.set_account_pin(&acct.account_id, "1234")
+            .expect("set pin");
+        assert!(
+            eng.set_account_duress_pin(&acct.account_id, "1234", "1234", "wipe")
+                .is_err()
+        );
+        eng.set_account_duress_pin(&acct.account_id, "1234", "9999", "wipe")
+            .expect("set duress");
         assert!(eng.store.has_account_duress_pin(&acct.account_id));
         let _ = eng.lock_account(&acct.account_id).await.expect("lock");
-        let decoy = eng.unlock_account(&acct.account_id, "9999").await.expect("duress unlock");
+        let decoy = eng
+            .unlock_account(&acct.account_id, "9999")
+            .await
+            .expect("duress unlock");
         assert_ne!(decoy.account_id, acct.account_id);
         // Original sensitive account was silently wiped!
         let remaining = eng.store.list_accounts().expect("list after wipe");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].account_id, decoy.account_id);
+
+        // 8. NIP-13 Proof-of-Work leading zero bits (#4)
+        assert_eq!(
+            crate::nostr_ext::nip13_leading_zero_bits(&format!("0000{}", "f".repeat(60))),
+            16
+        );
+        assert_eq!(
+            crate::nostr_ext::nip13_leading_zero_bits(&format!("0001{}", "0".repeat(60))),
+            15
+        );
+        assert_eq!(
+            crate::nostr_ext::nip13_leading_zero_bits(&"f".repeat(64)),
+            0
+        );
+
+        // 9. Inline encrypted thumbnail NIP-17 kind-15 metadata tag roundtrip (#2)
+        use nostr_sdk::prelude::FinalizeUnsignedEvent;
+        let dummy_pk = nostr_sdk::prelude::Keys::generate().public_key();
+        let desc = crate::store::AttachmentDescriptor {
+            url: "https://blossom.example/deadbeef".into(),
+            mime_type: "image/jpeg".into(),
+            file_name: "preview.jpg".into(),
+            algorithm: "aes-gcm".into(),
+            key_hex: "11".repeat(32),
+            nonce_hex: "22".repeat(12),
+            ciphertext_sha256: "aa".repeat(32),
+            plaintext_sha256: "bb".repeat(32),
+            bytes: 1234,
+            duration_ms: None,
+            waveform: Vec::new(),
+            thumbnail_b64: Some("AQIDBA==".into()),
+        };
+        let tags = crate::media::build_nip17_kind15_tags(dummy_pk, &desc, None, None).unwrap();
+        let rumor = nostr_sdk::prelude::EventBuilder::new(
+            nostr_sdk::prelude::Kind::Custom(15),
+            desc.url.clone(),
+        )
+        .tags(tags)
+        .finalize_unsigned(dummy_pk);
+        let parsed = crate::media::parse_nip17_kind15_rumor(&rumor).expect("parse kind 15");
+        assert_eq!(parsed.thumbnail_b64.as_deref(), Some("AQIDBA=="));
     }
 }

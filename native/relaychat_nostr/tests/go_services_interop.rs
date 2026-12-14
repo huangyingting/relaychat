@@ -57,26 +57,19 @@ impl Drop for ChildGuard {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls() {
+    relaychat_nostr::ensure_crypto_provider();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let svc_crate_dir = manifest_dir.join("../../services/relaychatd");
-    let mut owned_bin: Option<PathBuf> = None;
     let bin_path = match std::env::var_os("RELAYCHATD_BIN") {
         Some(custom) => PathBuf::from(custom),
         None => {
-            let target_dir = manifest_dir.join("target");
-            fs::create_dir_all(&target_dir).unwrap();
-            let out_bin = target_dir.join(format!("relaychatd_test_bin_{}", Uuid::new_v4()));
-            let status = Command::new("go")
+            let status = Command::new("cargo")
                 .current_dir(&svc_crate_dir)
-                .env("CGO_ENABLED", "0")
-                .args(["build", "-o"])
-                .arg(&out_bin)
-                .arg("./cmd/relaychatd")
+                .args(["build", "--bin", "relaychatd"])
                 .status()
-                .expect("failed to invoke `go build` for relaychatd");
-            assert!(status.success(), "`go build ./cmd/relaychatd` failed");
-            owned_bin = Some(out_bin.clone());
-            out_bin
+                .expect("failed to invoke `cargo build` for relaychatd");
+            assert!(status.success(), "`cargo build --bin relaychatd` failed");
+            svc_crate_dir.join("target/debug/relaychatd")
         }
     };
 
@@ -108,10 +101,7 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
         .spawn()
         .expect("spawn relaychatd");
 
-    let mut cleanup_paths = vec![svc_dir.clone(), dir_alice.clone(), dir_bob.clone()];
-    if let Some(b) = owned_bin {
-        cleanup_paths.push(b);
-    }
+    let cleanup_paths = vec![svc_dir.clone(), dir_alice.clone(), dir_bob.clone()];
     let mut guard = ChildGuard {
         child,
         cleanup_paths,

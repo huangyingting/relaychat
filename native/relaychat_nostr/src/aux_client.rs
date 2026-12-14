@@ -347,6 +347,7 @@ pub async fn aux_upsert_push_registration(
     let norm_provider = match raw_prov.as_str() {
         "apns" | "ios" => "apns",
         "fcm" | "android" | "desktop" | "linux" => "fcm",
+        "unifiedpush" => "unifiedpush",
         _ => return Err(EngineError::InvalidRequest),
     };
     let base = service_base(store, account_id)?;

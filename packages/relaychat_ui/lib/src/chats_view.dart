@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
+import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
@@ -35,6 +36,7 @@ class _ChatsViewState extends State<ChatsView> {
   final _groupRenameCtrl = TextEditingController();
   final _groupAnnouncementCtrl = TextEditingController();
   StreamSubscription<String>? _droppedFilesSub;
+  StreamSubscription<bool>? _pttSub;
   Timer? _draftSaveTimer;
   Timer? _holdRecordTimer;
   Timer? _voicePlaybackTimer;
@@ -110,6 +112,16 @@ class _ChatsViewState extends State<ChatsView> {
     _droppedFilesSub = widget.store.mediaBridge.droppedFiles.listen(
       _handleDroppedFile,
     );
+    _pttSub = widget.store.mediaBridge.pttState.listen(_handleHardwarePtt);
+  }
+
+  void _handleHardwarePtt(bool pressed) {
+    if (!mounted || !widget.store.walkieTalkieEnabled) return;
+    if (pressed) {
+      unawaited(_startHoldToTalk());
+    } else {
+      unawaited(_finishHoldToTalk(cancel: false));
+    }
   }
 
   @override
@@ -118,6 +130,7 @@ class _ChatsViewState extends State<ChatsView> {
     if (oldWidget.store != widget.store) {
       oldWidget.store.removeListener(_onStoreChanged);
       unawaited(_droppedFilesSub?.cancel() ?? Future<void>.value());
+      unawaited(_pttSub?.cancel() ?? Future<void>.value());
       _lastAccountId = widget.store.controller.activeAccount?.accountId;
       _lastSelectedConversationId =
           widget.store.controller.selectedConversationId;
@@ -125,6 +138,7 @@ class _ChatsViewState extends State<ChatsView> {
       _droppedFilesSub = widget.store.mediaBridge.droppedFiles.listen(
         _handleDroppedFile,
       );
+      _pttSub = widget.store.mediaBridge.pttState.listen(_handleHardwarePtt);
     }
   }
 
@@ -161,10 +175,17 @@ class _ChatsViewState extends State<ChatsView> {
         : effLower.endsWith('.pdf')
         ? 'application/pdf'
         : 'application/octet-stream';
+    String? thumbB64;
+    if (mime.startsWith('image/')) {
+      thumbB64 = await widget.store.mediaBridge.makeImageThumbnail(
+        effectivePath,
+      );
+    }
     try {
       await ctrl.sendEncryptedAttachment(
         filePath: effectivePath,
         mimeType: mime,
+        thumbnailB64: thumbB64,
       );
     } finally {
       if (tempCompressedPath != null) {
@@ -228,7 +249,9 @@ class _ChatsViewState extends State<ChatsView> {
           _composerEditingMessageBody != null &&
           _composerCtrl.text == _composerEditingMessageBody;
       if (prevId != null && !shouldClearEdit) {
-        unawaited(widget.store.controller.saveDraft(prevId, _composerCtrl.text));
+        unawaited(
+          widget.store.controller.saveDraft(prevId, _composerCtrl.text),
+        );
       }
       _composerEditingMessageBody = null;
       _lastSelectedConversationId = selectedId;
@@ -317,6 +340,7 @@ class _ChatsViewState extends State<ChatsView> {
   void dispose() {
     widget.store.removeListener(_onStoreChanged);
     unawaited(_droppedFilesSub?.cancel() ?? Future<void>.value());
+    unawaited(_pttSub?.cancel() ?? Future<void>.value());
     _draftSaveTimer?.cancel();
     _holdRecordTimer?.cancel();
     if (_holdRecording) {
@@ -872,7 +896,10 @@ class _ChatsViewState extends State<ChatsView> {
                     padding: const EdgeInsets.symmetric(vertical: 28),
                     child: Center(
                       child: Text(
-                        s.t('当前分类暂无加密媒体记录', 'No encrypted media in this category'),
+                        s.t(
+                          '当前分类暂无加密媒体记录',
+                          'No encrypted media in this category',
+                        ),
                         style: TextStyle(color: pal.textSecondary),
                       ),
                     ),
@@ -998,7 +1025,10 @@ class _ChatsViewState extends State<ChatsView> {
               ),
               child: SelectableText(
                 url,
-                style: const TextStyle(fontSize: 13, color: WeChatColors.linkBlue),
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: WeChatColors.linkBlue,
+                ),
               ),
             ),
           ],
@@ -1032,118 +1062,155 @@ class _ChatsViewState extends State<ChatsView> {
     final ctrl = widget.store.controller;
     final payload = await showDialog<(double, double, String)?>(
       context: context,
-      builder: (ctx) => DialogResourceScope<
-        (TextEditingController, TextEditingController, TextEditingController)
-      >(
-        create: () => (
-          TextEditingController(),
-          TextEditingController(),
-          TextEditingController(),
-        ),
-        dispose: (r) {
-          r.$1.dispose();
-          r.$2.dispose();
-          r.$3.dispose();
-        },
-        builder: (ctx, ctrls) {
-          final (latCtrl, lonCtrl, labelCtrl) = ctrls;
-          return WeChatDialog(
-            key: const Key('send-location-dialog'),
-            title: s.t('发送离线位置坐标', 'Send Offline Coordinates'),
-            icon: Icons.location_on_outlined,
-            iconColor: WeChatColors.brandGreen,
-            maxWidth: 420,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  s.t(
-                    '平时照片默认抹除 GPS，如需在户外/应急时主动分享坐标，请手动确认发送（零地图联网追踪）：',
-                    'Photos strip GPS by default. Explicitly share offline coordinates here with zero external map API calls:',
-                  ),
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: WeChatColors.of(ctx).textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Row(
+      builder: (ctx) =>
+          DialogResourceScope<
+            (
+              TextEditingController,
+              TextEditingController,
+              TextEditingController,
+            )
+          >(
+            create: () => (
+              TextEditingController(),
+              TextEditingController(),
+              TextEditingController(),
+            ),
+            dispose: (r) {
+              r.$1.dispose();
+              r.$2.dispose();
+              r.$3.dispose();
+            },
+            builder: (ctx, ctrls) {
+              final (latCtrl, lonCtrl, labelCtrl) = ctrls;
+              return WeChatDialog(
+                key: const Key('send-location-dialog'),
+                title: s.t('发送离线位置坐标', 'Send Offline Coordinates'),
+                icon: Icons.location_on_outlined,
+                iconColor: WeChatColors.brandGreen,
+                maxWidth: 420,
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      child: TextField(
-                        key: const Key('location-lat-input'),
-                        controller: latCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                          signed: true,
-                        ),
-                        decoration: InputDecoration(
-                          labelText: s.t('纬度', 'Latitude'),
-                          hintText: '37.77490',
-                          isDense: true,
-                        ),
+                    Text(
+                      s.t(
+                        '平时照片默认抹除 GPS，如需在户外/应急时主动分享坐标，请手动确认发送（零地图联网追踪）：',
+                        'Photos strip GPS by default. Explicitly share offline coordinates here with zero external map API calls:',
+                      ),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: WeChatColors.of(ctx).textSecondary,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        key: const Key('location-lon-input'),
-                        controller: lonCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                          signed: true,
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('location-lat-input'),
+                            controller: latCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                              signed: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: s.t('纬度', 'Latitude'),
+                              hintText: '37.77490',
+                              isDense: true,
+                            ),
+                          ),
                         ),
-                        decoration: InputDecoration(
-                          labelText: s.t('经度', 'Longitude'),
-                          hintText: '-122.41940',
-                          isDense: true,
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            key: const Key('location-lon-input'),
+                            controller: lonCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                              signed: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: s.t('经度', 'Longitude'),
+                              hintText: '-122.41940',
+                              isDense: true,
+                            ),
+                          ),
                         ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        key: const Key('location-gps-btn'),
+                        icon: const Icon(Icons.my_location_rounded, size: 16),
+                        label: Text(
+                          s.t('获取离线 GPS 坐标', 'Fill Offline GPS'),
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                        onPressed: () async {
+                          final loc = await widget.store.mediaBridge
+                              .getOfflineLocation();
+                          if (!ctx.mounted) return;
+                          if (loc != null) {
+                            latCtrl.text = loc.lat.toStringAsFixed(5);
+                            lonCtrl.text = loc.lon.toStringAsFixed(5);
+                          } else {
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  s.t(
+                                    '无法获取 GPS 定位，可手动填写坐标',
+                                    'Offline GPS unavailable; enter coordinates manually',
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
+                      key: const Key('location-label-input'),
+                      controller: labelCtrl,
+                      decoration: InputDecoration(
+                        labelText: s.t('地点备注（可选）', 'Label (optional)'),
+                        hintText: s.t('例如：大本营 / 集合点', 'e.g. Base Camp'),
+                        isDense: true,
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const Key('location-label-input'),
-                  controller: labelCtrl,
-                  decoration: InputDecoration(
-                    labelText: s.t('地点备注（可选）', 'Label (optional)'),
-                    hintText: s.t('例如：大本营 / 集合点', 'e.g. Base Camp'),
-                    isDense: true,
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: Text(s.t('取消', 'Cancel')),
                   ),
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: Text(s.t('取消', 'Cancel')),
-              ),
-              FilledButton(
-                key: const Key('location-confirm-send-btn'),
-                onPressed: () {
-                  final lat = double.tryParse(latCtrl.text.trim());
-                  final lon = double.tryParse(lonCtrl.text.trim());
-                  if (lat == null ||
-                      lon == null ||
-                      !lat.isFinite ||
-                      !lon.isFinite ||
-                      lat < -90 ||
-                      lat > 90 ||
-                      lon < -180 ||
-                      lon > 180) {
-                    Navigator.pop(ctx);
-                    return;
-                  }
-                  Navigator.pop(ctx, (lat, lon, labelCtrl.text.trim()));
-                },
-                child: Text(s.t('发送坐标卡', 'Send Coordinates')),
-              ),
-            ],
-          );
-        },
-      ),
+                  FilledButton(
+                    key: const Key('location-confirm-send-btn'),
+                    onPressed: () {
+                      final lat = double.tryParse(latCtrl.text.trim());
+                      final lon = double.tryParse(lonCtrl.text.trim());
+                      if (lat == null ||
+                          lon == null ||
+                          !lat.isFinite ||
+                          !lon.isFinite ||
+                          lat < -90 ||
+                          lat > 90 ||
+                          lon < -180 ||
+                          lon > 180) {
+                        Navigator.pop(ctx);
+                        return;
+                      }
+                      Navigator.pop(ctx, (lat, lon, labelCtrl.text.trim()));
+                    },
+                    child: Text(s.t('发送坐标卡', 'Send Coordinates')),
+                  ),
+                ],
+              );
+            },
+          ),
     );
     if (payload == null || !mounted) return;
     await ctrl.sendOfflineLocationCard(
@@ -1232,7 +1299,11 @@ class _ChatsViewState extends State<ChatsView> {
                       onTap: () => Clipboard.setData(
                         ClipboardData(text: sos.formattedCoords),
                       ),
-                      child: Icon(Icons.copy_rounded, size: 14, color: textColor),
+                      child: Icon(
+                        Icons.copy_rounded,
+                        size: 14,
+                        color: textColor,
+                      ),
                     ),
                   ],
                 ),
@@ -1381,10 +1452,7 @@ class _ChatsViewState extends State<ChatsView> {
                     '（未验证发送方：已禁用交互按钮防钓鱼）',
                     '(Unverified sender: interactive buttons disabled for safety)',
                   ),
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: pal.textSecondary,
-                  ),
+                  style: TextStyle(fontSize: 11.5, color: pal.textSecondary),
                 ),
             ],
           ),
@@ -2101,7 +2169,10 @@ class _ChatsViewState extends State<ChatsView> {
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11.5, color: pal.textSecondary),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: pal.textSecondary,
+                      ),
                     ),
                   ],
                 ),
@@ -2893,9 +2964,7 @@ class _ChatsViewState extends State<ChatsView> {
                                     Icons.bookmark_border_rounded,
                                     size: 17,
                                   ),
-                                  label: Text(
-                                    s.t('文件传输助手', 'Saved Messages'),
-                                  ),
+                                  label: Text(s.t('文件传输助手', 'Saved Messages')),
                                 ),
                               ],
                             ),
@@ -3183,7 +3252,9 @@ class _ChatsViewState extends State<ChatsView> {
             ),
             const SizedBox(height: 18),
             Text(
-              title != null && title.isNotEmpty ? '微联 · $title' : '微联 RelayChat',
+              title != null && title.isNotEmpty
+                  ? '微联 · $title'
+                  : '微联 RelayChat',
               style: TextStyle(
                 fontSize: 17,
                 fontWeight: FontWeight.w600,
@@ -3662,13 +3733,21 @@ class _ChatsViewState extends State<ChatsView> {
                         controller: _inChatSearchCtrl,
                         autofocus: true,
                         onChanged: (_) => setState(() {}),
-                        style: TextStyle(fontSize: 13.5, color: pal.textPrimary),
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: pal.textPrimary,
+                        ),
                         decoration: InputDecoration(
                           filled: true,
                           fillColor: pal.surfaceSubtle,
                           hintText: s.t('在本会话中搜索消息…', 'Search in this chat…'),
-                          prefixIcon: const Icon(Icons.search_rounded, size: 17),
-                          contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                          prefixIcon: const Icon(
+                            Icons.search_rounded,
+                            size: 17,
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 4,
+                          ),
                           border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(9),
                             borderSide: BorderSide.none,
@@ -3689,7 +3768,10 @@ class _ChatsViewState extends State<ChatsView> {
                           '${messages.length} 条匹配',
                           '${messages.length} match(es)',
                         ),
-                        style: TextStyle(fontSize: 12, color: pal.textSecondary),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: pal.textSecondary,
+                        ),
                       ),
                     ),
                   IconButton(
@@ -3868,9 +3950,9 @@ class _ChatsViewState extends State<ChatsView> {
                                 child: TextButton.icon(
                                   key: const Key('load-older-messages-btn'),
                                   style: TextButton.styleFrom(
-                                    foregroundColor: Theme.of(
-                                      context,
-                                    ).colorScheme.secondary,
+                                    foregroundColor: Theme.of(context)
+                                        .colorScheme
+                                        .secondary,
                                   ),
                                   onPressed: ctrl.busy
                                       ? null
@@ -4095,7 +4177,10 @@ class _ChatsViewState extends State<ChatsView> {
                       onPressed: _selectedMessageIds.isEmpty || ctrl.busy
                           ? null
                           : _openBatchForwardDialog,
-                      icon: const Icon(Icons.forward_to_inbox_rounded, size: 16),
+                      icon: const Icon(
+                        Icons.forward_to_inbox_rounded,
+                        size: 16,
+                      ),
                       label: const Text('转发'),
                     ),
                     const SizedBox(width: 8),
@@ -4191,6 +4276,16 @@ class _ChatsViewState extends State<ChatsView> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (ctrl.activeUploadPercent != null)
+                      LinearProgressIndicator(
+                        key: const Key('attachment-upload-progress'),
+                        value: (ctrl.activeUploadPercent! / 100.0).clamp(
+                          0.05,
+                          1.0,
+                        ),
+                        minHeight: 2.5,
+                        color: WeChatColors.brandGreen,
+                      ),
                     Center(
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(
@@ -4214,7 +4309,8 @@ class _ChatsViewState extends State<ChatsView> {
                                     GestureDetector(
                                       onLongPressStart: ctrl.busy
                                           ? null
-                                          : (_) => unawaited(_startHoldToTalk()),
+                                          : (_) =>
+                                                unawaited(_startHoldToTalk()),
                                       onLongPressMoveUpdate: (details) {
                                         if (!_holdRecording) return;
                                         final cancelling =
@@ -4299,10 +4395,7 @@ class _ChatsViewState extends State<ChatsView> {
                                           filled: true,
                                           fillColor: pal.surfaceSubtle,
                                           hintText: conv.plane == 'bitchat'
-                                              ? s.t(
-                                                  '输入简短消息…',
-                                                  'Short message…',
-                                                )
+                                              ? s.t('输入简短消息…', 'Short message…')
                                               : WeChatPlatform.isDesktop()
                                               ? s.t(
                                                   '发消息… (Enter 发送，Shift+Enter 换行)',
@@ -4905,7 +4998,10 @@ class _ChatsViewState extends State<ChatsView> {
                             ),
                           ),
                           Text(
-                            call.sfuUrl != null && call.sfuUrl!.isNotEmpty
+                            widget.store.livekitBridge.isConnected
+                                ? 'LiveKit E2EE Live'
+                                : (call.sfuUrl != null &&
+                                      call.sfuUrl!.isNotEmpty)
                                 ? 'LiveKit SFU'
                                 : 'P2P / Mesh',
                             style: const TextStyle(
@@ -4913,9 +5009,72 @@ class _ChatsViewState extends State<ChatsView> {
                               fontSize: 11,
                             ),
                           ),
+                          if (widget.store.livekitBridge.localVideoTrack !=
+                              null) ...[
+                            const SizedBox(width: 6),
+                            InkWell(
+                              key: const Key('call-flip-camera-btn'),
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: () => unawaited(
+                                widget.store.livekitBridge.switchCamera(),
+                              ),
+                              child: const Padding(
+                                padding: EdgeInsets.all(2),
+                                child: Icon(
+                                  Icons.cameraswitch_rounded,
+                                  size: 15,
+                                  color: Color(0xFF8EF5B8),
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                       const SizedBox(height: 10),
+                      if (widget.store.livekitBridge.localVideoTrack != null ||
+                          widget
+                              .store
+                              .livekitBridge
+                              .remoteVideoTracks
+                              .isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Wrap(
+                            spacing: 10,
+                            runSpacing: 10,
+                            children: [
+                              if (widget.store.livekitBridge.localVideoTrack !=
+                                  null)
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(11),
+                                  child: SizedBox(
+                                    width: 144,
+                                    height: 108,
+                                    child: lk.VideoTrackRenderer(
+                                      widget
+                                          .store
+                                          .livekitBridge
+                                          .localVideoTrack!,
+                                    ),
+                                  ),
+                                ),
+                              for (final r
+                                  in widget
+                                      .store
+                                      .livekitBridge
+                                      .remoteVideoTracks
+                                      .take(4))
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(11),
+                                  child: SizedBox(
+                                    width: 144,
+                                    height: 108,
+                                    child: lk.VideoTrackRenderer(r.track),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
                       Wrap(
                         spacing: 10,
                         runSpacing: 10,
@@ -5098,7 +5257,9 @@ class _ChatsViewState extends State<ChatsView> {
                       minimumSize: const Size(0, 32),
                     ),
                     onPressed: () {
-                      unawaited(widget.store.mediaBridge.setAudioRoute('reset'));
+                      unawaited(
+                        widget.store.mediaBridge.setAudioRoute('reset'),
+                      );
                       unawaited(ctrl.endCall(call.callId));
                     },
                     icon: const Icon(Icons.call_end_rounded, size: 15),
@@ -5657,6 +5818,16 @@ class _ChatsViewState extends State<ChatsView> {
         FileSystemEntity.typeSync(att.localCachePath!, followLinks: false) ==
             FileSystemEntityType.file;
 
+    final downloadPct = ctrl.attachmentProgressFor(att.attachmentId);
+    Uint8List? thumbBytes;
+    if (att.isImage && !hasLocalFile && att.thumbnailB64 != null) {
+      try {
+        thumbBytes = base64Decode(att.thumbnailB64!);
+      } catch (_) {
+        thumbBytes = null;
+      }
+    }
+
     return ConstrainedBox(
       constraints: const BoxConstraints(minWidth: 230, maxWidth: 280),
       child: Column(
@@ -5681,6 +5852,65 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                   ),
                 ),
+              ),
+            )
+          else if (thumbBytes != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Image.memory(
+                      thumbBytes,
+                      key: Key('inline-thumb-${att.attachmentId}'),
+                      height: 110,
+                      width: double.infinity,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.download_rounded,
+                            size: 14,
+                            color: Colors.white,
+                          ),
+                          SizedBox(width: 4),
+                          Text(
+                            'Decrypt Full',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (downloadPct != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: LinearProgressIndicator(
+                key: Key('att-progress-${att.attachmentId}'),
+                value: (downloadPct / 100.0).clamp(0.05, 1.0),
+                minHeight: 3,
+                color: WeChatColors.brandGreen,
               ),
             ),
           Row(
@@ -5834,9 +6064,7 @@ class _ChatsViewState extends State<ChatsView> {
             child: IconButton(
               key: Key('play-voice-${att.attachmentId}'),
               padding: EdgeInsets.zero,
-              tooltip: isPlaying
-                  ? '停止播放'
-                  : (hasLocalFile ? '播放语音' : '下载并播放语音'),
+              tooltip: isPlaying ? '停止播放' : (hasLocalFile ? '播放语音' : '下载并播放语音'),
               icon: Icon(
                 isPlaying
                     ? Icons.pause_rounded

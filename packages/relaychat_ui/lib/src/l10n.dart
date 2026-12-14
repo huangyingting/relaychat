@@ -11,7 +11,8 @@ class RelayChatStrings {
   static RelayChatStrings forPreference(String pref) {
     if (pref == 'en') return const RelayChatStrings._(isEnglish: true);
     if (pref == 'zh') return const RelayChatStrings._(isEnglish: false);
-    final sysLang = PlatformDispatcher.instance.locale.languageCode.toLowerCase();
+    final sysLang = PlatformDispatcher.instance.locale.languageCode
+        .toLowerCase();
     return RelayChatStrings._(isEnglish: sysLang == 'en');
   }
 
@@ -44,7 +45,8 @@ class RelayChatStrings {
   String get relayOffline => t('离线模式', 'Offline mode');
   String get draftPrefix => t('[草稿] ', '[Draft] ');
   String get mentionBadge => t('[有人@我] ', '[Mentioned] ');
-  String get holdToTalkHint => t('松开发送 · 上滑取消', 'Release to send · Slide up to cancel');
+  String get holdToTalkHint =>
+      t('松开发送 · 上滑取消', 'Release to send · Slide up to cancel');
   String get releaseToCancel => t('松开手取消发送', 'Release to cancel');
   String get scanProvisionBtn => t('扫码一键配置服务器', 'Scan Server Provision QR');
   String get exportProvisionBtn => t('导出配置二维码', 'Export Config QR');

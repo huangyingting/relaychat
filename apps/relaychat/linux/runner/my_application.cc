@@ -1,5 +1,6 @@
 #include "my_application.h"
 
+#include <fcntl.h>
 #include <flutter_linux/flutter_linux.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -480,8 +481,111 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
                                  ? fl_value_new_string(exported_path)
                                  : fl_value_new_null();
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
-  } else if (g_strcmp0(method, "compressImage") == 0 ||
-             g_strcmp0(method, "getUnifiedPushEndpoint") == 0) {
+  } else if (g_strcmp0(method, "compressImage") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    g_autofree gchar* out_path = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* p_val = fl_value_lookup_string(args, "path");
+      FlValue* d_val = fl_value_lookup_string(args, "max_dim");
+      FlValue* q_val = fl_value_lookup_string(args, "quality");
+      if (p_val != nullptr && fl_value_get_type(p_val) == FL_VALUE_TYPE_STRING) {
+        const gchar* src = fl_value_get_string(p_val);
+        gint max_dim = (d_val != nullptr && fl_value_get_type(d_val) == FL_VALUE_TYPE_INT)
+                           ? static_cast<gint>(CLAMP(fl_value_get_int(d_val), 320, 4096))
+                           : 1600;
+        gint quality = (q_val != nullptr && fl_value_get_type(q_val) == FL_VALUE_TYPE_INT)
+                           ? static_cast<gint>(CLAMP(fl_value_get_int(q_val), 40, 98))
+                           : 82;
+        GStatBuf st{};
+        if (src != nullptr && strlen(src) <= kMaxFilePathLen &&
+            has_no_control_chars(src) && !has_dotdot_segment(src) &&
+            g_lstat(src, &st) == 0 && !S_ISLNK(st.st_mode) &&
+            S_ISREG(st.st_mode) && st.st_size > 0 &&
+            st.st_size <= kMaxPickedFileBytes) {
+          g_autoptr(GdkPixbuf) scaled = gdk_pixbuf_new_from_file_at_scale(
+              src, max_dim, max_dim, TRUE, nullptr);
+          if (scaled != nullptr) {
+            g_autoptr(GdkPixbuf) oriented =
+                gdk_pixbuf_apply_embedded_orientation(scaled);
+            GdkPixbuf* target = oriented != nullptr ? oriented : scaled;
+            g_autofree gchar* q_str = g_strdup_printf("%d", quality);
+            gchar* jpeg_buf = nullptr;
+            gsize jpeg_len = 0;
+            if (gdk_pixbuf_save_to_buffer(target, &jpeg_buf, &jpeg_len, "jpeg",
+                                          nullptr, "quality", q_str, nullptr) &&
+                jpeg_buf != nullptr && jpeg_len > 0) {
+              g_autofree gchar* cache_dir =
+                  g_build_filename(g_get_user_cache_dir(), "relaychat", nullptr);
+              if (g_mkdir_with_parents(cache_dir, 0700) == 0) {
+                g_chmod(cache_dir, 0700);
+                g_autofree gchar* tmpl =
+                    g_build_filename(cache_dir, "opt_XXXXXX.jpg", nullptr);
+                int fd = g_mkstemp_full(tmpl, O_RDWR | O_CLOEXEC, 0600);
+                if (fd >= 0) {
+                  gsize written = 0;
+                  bool ok = true;
+                  while (written < jpeg_len) {
+                    ssize_t n = write(fd, jpeg_buf + written, jpeg_len - written);
+                    if (n <= 0) {
+                      ok = false;
+                      break;
+                    }
+                    written += static_cast<gsize>(n);
+                  }
+                  close(fd);
+                  if (ok) {
+                    out_path = g_strdup(tmpl);
+                  } else {
+                    g_unlink(tmpl);
+                  }
+                }
+              }
+            }
+            g_free(jpeg_buf);
+          }
+        }
+      }
+    }
+    g_autoptr(FlValue) val = out_path != nullptr ? fl_value_new_string(out_path)
+                                                 : fl_value_new_null();
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "makeImageThumbnail") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    g_autofree gchar* b64_out = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* p_val = fl_value_lookup_string(args, "path");
+      if (p_val != nullptr && fl_value_get_type(p_val) == FL_VALUE_TYPE_STRING) {
+        const gchar* src = fl_value_get_string(p_val);
+        GStatBuf st{};
+        if (src != nullptr && strlen(src) <= kMaxFilePathLen &&
+            has_no_control_chars(src) && !has_dotdot_segment(src) &&
+            g_lstat(src, &st) == 0 && !S_ISLNK(st.st_mode) &&
+            S_ISREG(st.st_mode) && st.st_size > 0 &&
+            st.st_size <= kMaxPickedFileBytes) {
+          g_autoptr(GdkPixbuf) scaled = gdk_pixbuf_new_from_file_at_scale(
+              src, 64, 64, TRUE, nullptr);
+          if (scaled != nullptr) {
+            g_autoptr(GdkPixbuf) oriented =
+                gdk_pixbuf_apply_embedded_orientation(scaled);
+            GdkPixbuf* target = oriented != nullptr ? oriented : scaled;
+            gchar* buf = nullptr;
+            gsize buf_len = 0;
+            if (gdk_pixbuf_save_to_buffer(target, &buf, &buf_len, "jpeg",
+                                          nullptr, "quality", "55", nullptr) &&
+                buf != nullptr && buf_len > 0 && buf_len <= 4096) {
+              b64_out = g_base64_encode(reinterpret_cast<const guchar*>(buf),
+                                        buf_len);
+            }
+            g_free(buf);
+          }
+        }
+      }
+    }
+    g_autoptr(FlValue) val = b64_out != nullptr ? fl_value_new_string(b64_out)
+                                                : fl_value_new_null();
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
+  } else if (g_strcmp0(method, "getUnifiedPushEndpoint") == 0 ||
+             g_strcmp0(method, "getOfflineLocation") == 0) {
     g_autoptr(FlValue) val = fl_value_new_null();
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "requestPermissions") == 0 ||
@@ -494,7 +598,10 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
              g_strcmp0(method, "playCallAudioFrame") == 0 ||
              g_strcmp0(method, "registerUnifiedPush") == 0 ||
              g_strcmp0(method, "isIgnoringBatteryOptimizations") == 0 ||
-             g_strcmp0(method, "requestIgnoreBatteryOptimizations") == 0) {
+             g_strcmp0(method, "requestIgnoreBatteryOptimizations") == 0 ||
+             g_strcmp0(method, "setWalkieTalkiePtt") == 0 ||
+             g_strcmp0(method, "startNsdDiscovery") == 0 ||
+             g_strcmp0(method, "stopNsdDiscovery") == 0) {
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else {

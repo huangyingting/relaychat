@@ -40,6 +40,8 @@ final class RelayChatHostPlugin: NSObject,
     private var initialDeepLinkConsumed: Bool = false
     private var audioPlayer: AVAudioPlayer?
     private var audioRecorder: AVAudioRecorder?
+    private var callAudioEngine: AVAudioEngine?
+    private var callPlayerNode: AVAudioPlayerNode?
     private var activeVoiceTempUrl: URL?
     private var isRecordingVoice: Bool = false
     private var pendingPickResult: FlutterResult?
@@ -286,6 +288,25 @@ final class RelayChatHostPlugin: NSObject,
             let link = initialDeepLink
             initialDeepLink = nil
             result(link)
+
+        case "getOrCreateVaultKek":
+            result(getOrCreateKeychainVaultKek())
+
+        case "startCallAudioStream":
+            let callId = (args?["call_id"] as? String) ?? ""
+            result(startIosCallAudioEngine(callId: callId))
+
+        case "stopCallAudioStream":
+            stopIosCallAudioEngine()
+            result(true)
+
+        case "playCallAudioFrame":
+            if let b64 = args?["frame_b64"] as? String,
+               let pcmData = Data(base64Encoded: b64),
+               !pcmData.isEmpty, pcmData.count <= 32768 {
+                enqueueIosCallPcm(pcmData)
+            }
+            result(true)
 
         case "requestPermissions":
             let scope = (args?["scope"] as? String) ?? "bluetooth"
@@ -730,5 +751,155 @@ final class RelayChatHostPlugin: NSObject,
             "muted": action.isMuted,
         ])
         action.fulfill()
+    }
+
+    // MARK: - Keychain Vault KEK (#11) & Full-Duplex Call Audio (#7)
+
+    private func getOrCreateKeychainVaultKek() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "io.relaychat.vault.kek",
+            kSecAttrAccount as String: "vault_kek_v1",
+            kSecAttrSynchronizable as String: kCFBooleanFalse!,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var existing: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &existing)
+        if status == errSecSuccess, let data = existing as? Data, data.count == 32 {
+            return data.base64EncodedString()
+        }
+        if status != errSecItemNotFound {
+            return nil
+        }
+        var raw = Data(count: 32)
+        let rc = raw.withUnsafeMutableBytes { ptr in
+            SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
+        }
+        guard rc == errSecSuccess else { return nil }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "io.relaychat.vault.kek",
+            kSecAttrAccount as String: "vault_kek_v1",
+            kSecAttrSynchronizable as String: kCFBooleanFalse!,
+            kSecValueData as String: raw,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        guard SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess else { return nil }
+        return raw.base64EncodedString()
+    }
+
+    private func startIosCallAudioEngine(callId: String) -> Bool {
+        stopIosCallAudioEngine()
+        guard !callId.isEmpty else { return false }
+        let engine = AVAudioEngine()
+        let playerNode = AVAudioPlayerNode()
+        guard let captureFmt = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: true
+        ), let playbackFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ) else { return false }
+
+        do {
+            // Configure and activate AVAudioSession BEFORE accessing engine.inputNode so hwFmt is valid.
+            try AVAudioSession.sharedInstance().setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: [.defaultToSpeaker, .allowBluetooth]
+            )
+            try AVAudioSession.sharedInstance().setActive(true)
+
+            engine.attach(playerNode)
+            engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFmt)
+
+            let input = engine.inputNode
+            let hwFmt = input.outputFormat(forBus: 0)
+            guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0,
+                  let converter = AVAudioConverter(from: hwFmt, to: captureFmt)
+            else {
+                return false
+            }
+
+            let ratio = captureFmt.sampleRate / hwFmt.sampleRate
+            input.installTap(onBus: 0, bufferSize: 1024, format: hwFmt) { [weak self] buffer, _ in
+                guard let self = self else { return }
+                let cap = max(512, AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64)
+                guard let outBuf = AVAudioPCMBuffer(pcmFormat: captureFmt, frameCapacity: cap)
+                else { return }
+                var err: NSError?
+                var consumed = false
+                converter.convert(to: outBuf, error: &err) { _, outStatus in
+                    if consumed {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    consumed = true
+                    outStatus.pointee = .haveData
+                    return buffer
+                }
+                if err == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData {
+                    let byteLen = Int(outBuf.frameLength) * 2
+                    let data = Data(bytes: ch[0], count: byteLen)
+                    let b64 = data.base64EncodedString()
+                    DispatchQueue.main.async {
+                        self.mediaChannel?.invokeMethod(
+                            "callAudioCaptured",
+                            arguments: ["call_id": callId, "frame_b64": b64]
+                        )
+                    }
+                }
+            }
+
+            try engine.start()
+            playerNode.play()
+            callAudioEngine = engine
+            callPlayerNode = playerNode
+            return true
+        } catch {
+            engine.inputNode.removeTap(onBus: 0)
+            playerNode.stop()
+            engine.stop()
+            stopIosCallAudioEngine()
+            return false
+        }
+    }
+
+    private func enqueueIosCallPcm(_ pcmData: Data) {
+        guard let playerNode = callPlayerNode,
+              let fmt = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: 16_000,
+                  channels: 1,
+                  interleaved: false
+              )
+        else { return }
+        let frames = AVAudioFrameCount(pcmData.count / 2)
+        guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames),
+              let dst = buf.floatChannelData
+        else { return }
+        buf.frameLength = frames
+        let dstPtr = dst[0]
+        pcmData.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: Int16.self)
+            let count = min(Int(frames), src.count)
+            for i in 0..<count {
+                dstPtr[i] = Float(Int16(littleEndian: src[i])) / 32768.0
+            }
+        }
+        playerNode.scheduleBuffer(buf, completionHandler: nil)
+    }
+
+    private func stopIosCallAudioEngine() {
+        callAudioEngine?.inputNode.removeTap(onBus: 0)
+        callPlayerNode?.stop()
+        callAudioEngine?.stop()
+        callPlayerNode = nil
+        callAudioEngine = nil
     }
 }

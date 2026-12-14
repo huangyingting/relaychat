@@ -22,7 +22,7 @@
 | **Pure-Dart Domain** | `packages/relaychat_core/` | **Dart `3.14+`** — immutable models, ISO 18004 QR encoder, `session_generation`-fenced `RelayChatController` |
 | **3-Isolate FFI Bridge** | `packages/relaychat_native/` | **Dart `dart:ffi`** — `relaychat-ffi-worker`, `relaychat-ffi-realtime`, and zero-polling `relaychat-event-pump` |
 | **Multi-Platform UI** | `packages/relaychat_ui/` & `apps/relaychat/` | **Flutter `3.50+`** (`material_ui`) + Kotlin / Swift / C++ native host plugins (`io.relaychat.app`) |
-| **Optional Backend** | `services/relaychatd/` | **Go `1.27+`** (SQLite WAL & PostgreSQL `pgx/v5`) — NIP-98 auth, wake-only FCM/APNs push, Blossom store, LiveKit Call Admission |
+| **Optional Backend** | `services/relaychatd/` | **Rust (`axum` + `rusqlite`)** — NIP-98/BUD-11 auth, wake-only FCM/APNs/UnifiedPush, Blossom store, LiveKit Call Admission, Team NIP-05, HTTPS `/invite`, & 1-scan terminal QR |
 | **Contracts & Schemas** | `api/`, `schema/`, `tools/` | OpenAPI 3.1, JSON Schema, SQLite/PostgreSQL DDL, and `tools/validate_design.py` |
 
 ![RelayChat Full-Stack Sovereign Architecture](docs/architecture/system-architecture.svg)
@@ -48,10 +48,11 @@ All documentation is organized systematically under [**`docs/README.md`**](docs/
 ## Quick Start
 
 ```sh
-# 1. Build & test Go backend (SQLite + PostgreSQL + Blossom + Push + LiveKit Call Admission)
-(cd services/relaychatd && go test -race ./... && CGO_ENABLED=0 go build -o bin/relaychatd ./cmd/relaychatd)
+# 1. Build & test pure-Rust backend (Blossom + Push + LiveKit Call Admission + Provisioning QR)
+cargo test --manifest-path services/relaychatd/Cargo.toml --locked && \
+  cargo build --manifest-path services/relaychatd/Cargo.toml --locked --release --bin relaychatd
 
-# 2. Build & test Rust multi-plane engine
+# 2. Build & test Rust multi-plane engine (+ relaychat_bot)
 cargo test --manifest-path native/relaychat_nostr/Cargo.toml --locked
 ./scripts/build_mobile_native.sh --linux
 
@@ -62,7 +63,7 @@ cargo test --manifest-path native/relaychat_nostr/Cargo.toml --locked
 (cd apps/relaychat && flutter analyze --fatal-infos && flutter test && flutter build linux --release)
 
 # 4. Launch optional local relaychatd + RelayChat desktop client
-./services/relaychatd/bin/relaychatd -listen 127.0.0.1:8787 &
+./services/relaychatd/target/release/relaychatd --listen 127.0.0.1:8787 &
 ./apps/relaychat/build/linux/x64/release/bundle/relaychat
 ```
 

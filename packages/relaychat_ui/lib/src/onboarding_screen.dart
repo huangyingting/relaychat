@@ -609,7 +609,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                 ),
                                 const SizedBox(height: 10),
                                 OutlinedButton.icon(
-                                  key: const Key('onboarding-scan-provision-btn'),
+                                  key: const Key(
+                                    'onboarding-scan-provision-btn',
+                                  ),
                                   onPressed: ctrl.busy
                                       ? null
                                       : () async {
@@ -621,8 +623,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                                     .store
                                                     .strings
                                                     .scanProvisionBtn,
-                                                hintText:
-                                                    'relaychat://provision?relays=wss://…&service=https://…',
+                                                hintText: 'relaychat://provision?relays=wss://…&service=https://…',
                                               );
                                           if (!mounted || raw == null) return;
                                           final bundle =

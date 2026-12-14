@@ -471,6 +471,7 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
         bytes: 17,
         duration_ms: None,
         waveform: Vec::new(),
+        thumbnail_b64: None,
     };
     let att = engine
         .store

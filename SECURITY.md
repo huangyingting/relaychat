@@ -4,12 +4,13 @@
 
 | Subsystem | Primitive / Standard | Key Scope & Protection |
 |---|---|---|
-| Nostr 1:1 Direct Messages | NIP-17 / NIP-59 GiftWrap (`kind 1059` → `kind 13` Seal → `kind 14/15` Rumor) over NIP-44 v2 | Ephemeral GiftWrap keys + randomized outer timestamps (48h overlap sync) |
-| Nostr Group Chats | Marmot over OpenMLS (RFC 9420, `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519`) | Forward secrecy & post-compromise security on member join/eviction/self-update |
-| Offline BLE / LAN Mesh | RelayMesh v1 Noise XX + Ed25519 signatures + BitChat v1 TLV interop | X25519 static identity pinned via face-to-face QR or 60-digit Safety Numbers |
-| Media & Voice Attachments | Client-side AES-256-GCM per-blob random key + SHA-256 `x`/`ox` verification | Automatic JPEG/PNG EXIF/GPS stripping before encryption on both Nostr & Mesh; compact IMA-ADPCM voice on BLE |
-| E2EE Audio / Video Calls | SFrame per-epoch AEAD (`HKDF-SHA256` ratchet + 64-frame replay window) | LiveKit SFU receives only short-lived admission JWTs — zero media keys |
-| Local Vault at Rest | ChaCha20-Poly1305 length-prefixed AAD v2 + Argon2id (19 MiB, t=2, p=1) | Optional Hardware Keystore / Secret Service KEK (`KEK1`) wrapping `vault.key` + Duress PIN (`wipe`/`decoy`) |
+| Nostr 1:1 Direct Messages | NIP-17 / NIP-59 GiftWrap (`kind 1059` → `kind 13` Seal → `kind 14/15` Rumor) over NIP-44 v2 | Ephemeral GiftWrap keys, 48h overlap sync, optional NIP-13 PoW anti-spam gate, continuous self-addressed multi-device sync |
+| Nostr Group Chats | Marmot over OpenMLS (RFC 9420, `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519`) | Forward secrecy & post-compromise security, deterministic commit priority, automatic stale-epoch Welcome resync |
+| Offline BLE / LAN Mesh | RelayMesh v1 Noise XX + Ed25519 signatures + BitChat v1 TLV interop + NSD mDNS LAN discovery | X25519 static identity pinned via face-to-face QR or 60-digit Safety Numbers |
+| Media & Voice Attachments | Client-side AES-256-GCM per-blob random key + SHA-256 `x`/`ox` verification | Automatic JPEG/PNG EXIF/GPS stripping & EXIF-aware compression on Android/Linux; encrypted inline thumbnails; 8 kHz IMA-ADPCM voice |
+| E2EE Audio / Video Calls | LiveKit WebRTC E2EE (`discardFrameWhenCryptorNotReady: true`) + SFrame per-epoch AEAD (`HKDF-SHA256` ratchet + 64-frame replay window) | LiveKit SFU & Rust `relaychatd` receive only short-lived HS256 admission JWTs — zero media keys |
+| Self-Hosted Backend (`relaychatd`) | Pure Rust (`axum` + `rusqlite` + `nostr` + `ed25519-dalek` + `aes-gcm`) | NIP-98/BUD-11 replay protection, Ed25519 JWS device proofs, refresh-token family revocation, AES-256-GCM at-rest token encryption, FCM/APNs/UnifiedPush wake-only push |
+| Local Vault at Rest | ChaCha20-Poly1305 length-prefixed AAD v2 + Argon2id (19 MiB, t=2, p=1) | Hardware KEK (`KEK1`) via Android Keystore / iOS Keychain / Linux Secret Service + Duress PIN (`wipe`/`decoy`) |
 | Network Anonymity | Canonical `socks5h://` per-account proxy across Nostr, Blossom, Calls, NIP-05, NIP-46 | Remote proxy DNS resolution (zero local DNS leaks); one-tap SOCKS5 self-test |
 
 ## 2. Threat Model & Explicit Boundaries

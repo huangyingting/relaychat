@@ -17,6 +17,7 @@ import 'src/wechat_controls.dart';
 import 'src/wechat_theme.dart';
 
 export 'src/l10n.dart';
+export 'src/livekit_bridge.dart';
 export 'src/lock_screen.dart';
 export 'src/qr_code_view.dart';
 export 'src/store.dart';
@@ -354,7 +355,10 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         builder: (ctx) => WeChatDialog(
           key: const Key('deeplink-confirm-dialog'),
           title: switch (parsed.kind) {
-            DeepLinkKind.provision => s.t('应用服务器配置', 'Apply Server Configuration'),
+            DeepLinkKind.provision => s.t(
+              '应用服务器配置',
+              'Apply Server Configuration',
+            ),
             DeepLinkKind.addContact => s.t('添加链接中的好友', 'Add Contact from Link'),
             DeepLinkKind.joinChannel => s.t('加入公开频道', 'Join Public Channel'),
           },
@@ -486,7 +490,14 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         0,
         ctrl.mesh.enabled,
       ),
-      (3, Icons.person_outline_rounded, Icons.person_rounded, s.tabMe, 0, false),
+      (
+        3,
+        Icons.person_outline_rounded,
+        Icons.person_rounded,
+        s.tabMe,
+        0,
+        false,
+      ),
     ];
 
     return Container(
@@ -758,7 +769,14 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         0,
         ctrl.mesh.enabled,
       ),
-      (3, Icons.person_outline_rounded, Icons.person_rounded, s.tabMe, 0, false),
+      (
+        3,
+        Icons.person_outline_rounded,
+        Icons.person_rounded,
+        s.tabMe,
+        0,
+        false,
+      ),
     ];
 
     return Material(
@@ -988,8 +1006,14 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                               ),
                               Text(
                                 incomingCall.video
-                                    ? s.t('邀请你进行视频通话', 'Incoming encrypted video call')
-                                    : s.t('邀请你进行语音通话', 'Incoming encrypted audio call'),
+                                    ? s.t(
+                                        '邀请你进行视频通话',
+                                        'Incoming encrypted video call',
+                                      )
+                                    : s.t(
+                                        '邀请你进行语音通话',
+                                        'Incoming encrypted audio call',
+                                      ),
                                 style: const TextStyle(
                                   color: Color(0xFFB2B2B2),
                                   fontSize: 12.5,
@@ -1048,9 +1072,9 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                         TextButton(
                           style: TextButton.styleFrom(
                             visualDensity: VisualDensity.compact,
-                            foregroundColor: Theme.of(
-                              context,
-                            ).colorScheme.secondary,
+                            foregroundColor: Theme.of(context)
+                                .colorScheme
+                                .secondary,
                           ),
                           onPressed: ctrl.clearNotifications,
                           child: Text(s.t('知道了', 'Dismiss')),

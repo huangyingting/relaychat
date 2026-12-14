@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use relaychat_nostr::RelayChatEngine;
 use relaychat_nostr::session::parse_peer;
 use relaychat_nostr::store::EndpointConfig;
@@ -27,7 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
-const MAX_HTTP_REQUEST_BYTES: usize = 128 * 1024;
+const MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct WebhookPayload {
@@ -41,6 +43,14 @@ struct WebhookPayload {
     alerts: Option<Vec<Value>>,
     #[serde(default)]
     action_card: Option<ActionCardRequest>,
+    #[serde(default)]
+    image_base64: Option<String>,
+    #[serde(default)]
+    image_mime: Option<String>,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,11 +248,23 @@ async fn handle_conn(
     }
 
     let Some(hdr_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        write_http_json(&mut stream, 400, "Bad Request", &json!({"error": "malformed_http"})).await;
+        write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({"error": "malformed_http"}),
+        )
+        .await;
         return;
     };
     let Ok(hdr_text) = std::str::from_utf8(&buf[..hdr_pos]) else {
-        write_http_json(&mut stream, 400, "Bad Request", &json!({"error": "invalid_utf8"})).await;
+        write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({"error": "invalid_utf8"}),
+        )
+        .await;
         return;
     };
     let mut lines = hdr_text.lines();
@@ -272,12 +294,26 @@ async fn handle_conn(
         }
     }
     if !constant_time_eq(provided_bearer.as_bytes(), auth_token.as_bytes()) {
-        write_http_json(&mut stream, 401, "Unauthorized", &json!({"error": "unauthorized"})).await;
+        write_http_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({"error": "unauthorized"}),
+        )
+        .await;
         return;
     }
 
-    if method != "POST" || (path != "/webhook" && path != "/v1/webhook") {
-        write_http_json(&mut stream, 404, "Not Found", &json!({"error": "not_found"})).await;
+    let is_approval = method == "POST" && (path == "/approval" || path == "/v1/approval");
+    let is_webhook = method == "POST" && (path == "/webhook" || path == "/v1/webhook");
+    if !is_webhook && !is_approval {
+        write_http_json(
+            &mut stream,
+            404,
+            "Not Found",
+            &json!({"error": "not_found"}),
+        )
+        .await;
         return;
     }
 
@@ -285,7 +321,13 @@ async fn handle_conn(
     let payload: WebhookPayload = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(_) => {
-            write_http_json(&mut stream, 400, "Bad Request", &json!({"error": "invalid_json"})).await;
+            write_http_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({"error": "invalid_json"}),
+            )
+            .await;
             return;
         }
     };
@@ -319,7 +361,33 @@ async fn handle_conn(
             return;
         }
     };
-    let Some(text) = format_webhook_message(&payload) else {
+    let mut payload = payload;
+    let mut approval_req_id: Option<String> = None;
+    if let Some(ref mut card) = payload.action_card {
+        let normalized_id: String = if card.request_id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            card.request_id
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .take(64)
+                .collect()
+        };
+        let final_id = if normalized_id.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            normalized_id
+        };
+        card.request_id = final_id.clone();
+        approval_req_id = Some(final_id);
+    }
+    let text_opt = format_webhook_message(&payload);
+    let has_image = payload
+        .image_base64
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if text_opt.is_none() && !has_image {
         write_http_json(
             &mut stream,
             400,
@@ -328,7 +396,7 @@ async fn handle_conn(
         )
         .await;
         return;
-    };
+    }
 
     let conv = match engine
         .create_conversation(
@@ -337,7 +405,7 @@ async fn handle_conn(
             "nip17",
             "direct",
             "Webhook Recipient",
-            &[peer_pk],
+            std::slice::from_ref(&peer_pk),
         )
         .await
     {
@@ -353,30 +421,211 @@ async fn handle_conn(
             return;
         }
     };
-    let cid = format!("bot-{}", Uuid::new_v4());
-    match engine
-        .send_text_in_conversation(&account_id, &conv.conversation_id, &cid, &text, None, None)
-        .await
+
+    // Optional encrypted image / snapshot upload via Blossom (#10)
+    let mut attachment_result: Option<Value> = None;
+    if let Some(ref b64) = payload.image_base64
+        && !b64.trim().is_empty()
     {
-        Ok(op) => {
+        let Ok(raw_img) = BASE64_STD.decode(b64.trim()) else {
             write_http_json(
                 &mut stream,
-                200,
-                "OK",
-                &json!({"delivered": true, "operation": op}),
+                400,
+                "Bad Request",
+                &json!({"error": "invalid_image_base64"}),
             )
             .await;
+            return;
+        };
+        if raw_img.is_empty() || raw_img.len() > 6 * 1024 * 1024 {
+            write_http_json(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &json!({"error": "image_too_large"}),
+            )
+            .await;
+            return;
         }
-        Err(_) => {
+        let mime = payload
+            .image_mime
+            .as_deref()
+            .unwrap_or("image/jpeg")
+            .trim()
+            .to_owned();
+        let ext = if mime.contains("png") { "png" } else { "jpg" };
+        let fname = payload
+            .file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.contains(['/', '\\']))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("snapshot.{ext}"));
+        let tmp_dir = engine.store.data_dir().join("bot_tmp");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let tmp_path = tmp_dir.join(format!("rc_bot_{}_{}", Uuid::new_v4(), fname));
+        let write_ok = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp_path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &raw_img))
+                .is_ok()
+        };
+        if !write_ok {
             write_http_json(
                 &mut stream,
-                502,
-                "Bad Gateway",
-                &json!({"error": "relay_delivery_failed"}),
+                500,
+                "Internal Server Error",
+                &json!({"error": "temp_image_stage_failed"}),
             )
             .await;
+            return;
+        }
+        let cid = format!("bot-att-{}", Uuid::new_v4());
+        let path_s = tmp_path.to_string_lossy().into_owned();
+        let send_att = engine
+            .send_encrypted_attachment_expiring(
+                &account_id,
+                &conv.conversation_id,
+                &cid,
+                &path_s,
+                Some(&mime),
+                None,
+            )
+            .await;
+        let _ = std::fs::remove_file(&tmp_path);
+        match send_att {
+            Ok((op, att)) => {
+                attachment_result = Some(json!({"operation": op, "attachment": att}));
+            }
+            Err(_) => {
+                write_http_json(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    &json!({"error": "attachment_upload_failed"}),
+                )
+                .await;
+                return;
+            }
         }
     }
+
+    let mut op_result: Option<Value> = None;
+    let baseline_seq = engine
+        .wait_events(Some(&account_id), 0, 0)
+        .await
+        .last()
+        .map(|e| e.sequence)
+        .unwrap_or(0);
+
+    if let Some(ref text) = text_opt {
+        let cid = format!("bot-{}", Uuid::new_v4());
+        match engine
+            .send_text_in_conversation(&account_id, &conv.conversation_id, &cid, text, None, None)
+            .await
+        {
+            Ok(op) => op_result = Some(json!(op)),
+            Err(_) => {
+                write_http_json(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    &json!({"error": "relay_delivery_failed"}),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
+    // Bidirectional `/approval` long-poll: await signed APPROVE:<id> or REJECT:<id> NIP-17 reply (#10).
+    if is_approval {
+        let req_id = approval_req_id.unwrap_or_default();
+        let wait_secs = payload.timeout_secs.unwrap_or(30).clamp(1, 300);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        let mut cursor = baseline_seq;
+        let mut decision = "timeout";
+        let approve_prefix = format!("APPROVE:{req_id}");
+        let reject_prefix = format!("REJECT:{req_id}");
+        while tokio::time::Instant::now() < deadline {
+            let rem_ms = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis()
+                .min(1000) as u64;
+            let events = engine.wait_events(Some(&account_id), cursor, rem_ms).await;
+            for ev in events {
+                if ev.sequence > cursor {
+                    cursor = ev.sequence;
+                }
+                if ev.event_type == "timelineChanged"
+                    && let Some(msg) = ev.payload.get("message")
+                    && msg
+                        .get("sender_external_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&peer_pk))
+                    && let Some(body) = msg.get("decrypted_body").and_then(|v| v.as_str())
+                {
+                    let trimmed = body.trim();
+                    let matches_token = |prefix: &str| -> bool {
+                        if let Some(rest) = trimmed.strip_prefix(prefix) {
+                            rest.is_empty()
+                                || rest.starts_with(char::is_whitespace)
+                                || rest.starts_with(':')
+                        } else {
+                            false
+                        }
+                    };
+                    if !req_id.is_empty() && matches_token(&approve_prefix) {
+                        decision = "approved";
+                        break;
+                    } else if !req_id.is_empty() && matches_token(&reject_prefix) {
+                        decision = "rejected";
+                        break;
+                    }
+                }
+            }
+            if decision != "timeout" {
+                break;
+            }
+        }
+        write_http_json(
+            &mut stream,
+            200,
+            "OK",
+            &json!({
+                "delivered": true,
+                "request_id": req_id,
+                "decision": decision,
+                "responder": peer_pk,
+                "operation": op_result,
+            }),
+        )
+        .await;
+        return;
+    }
+
+    write_http_json(
+        &mut stream,
+        200,
+        "OK",
+        &json!({
+            "delivered": true,
+            "operation": op_result,
+            "attachment": attachment_result,
+        }),
+    )
+    .await;
 }
 
 #[tokio::main]
@@ -403,11 +652,12 @@ async fn main() {
     let display_name =
         std::env::var("RELAYCHAT_BOT_NAME").unwrap_or_else(|_| "RelayChat Bot".into());
 
+    let blossom_url = std::env::var("RELAYCHAT_BOT_BLOSSOM").unwrap_or_default();
     let engine = RelayChatEngine::open(Some(&data_dir)).expect("open bot vault");
     let endpoints = EndpointConfig {
         relays: relays.clone(),
         dm_relays: relays,
-        blossom_url: String::new(),
+        blossom_url,
         service_url: String::new(),
         call_url: String::new(),
     };
@@ -438,9 +688,7 @@ async fn main() {
     let listener = TcpListener::bind(&listen)
         .await
         .expect("bind relaychat-bot HTTP listener");
-    eprintln!(
-        "relaychat-bot listening on http://{listen} (bot pubkey: {bot_pubkey})"
-    );
+    eprintln!("relaychat-bot listening on http://{listen} (bot pubkey: {bot_pubkey})");
     loop {
         if let Ok((stream, _)) = listener.accept().await {
             let eng = engine.clone();
@@ -469,6 +717,10 @@ mod tests {
                 "annotations": {"summary": "/data at 96%"}
             })]),
             action_card: None,
+            image_base64: None,
+            image_mime: None,
+            file_name: None,
+            timeout_secs: None,
         };
         let rendered = format_webhook_message(&am).expect("formatted");
         assert!(rendered.contains("[FIRING] DiskFull"));
@@ -486,6 +738,10 @@ mod tests {
                 approve_label: "Approve".into(),
                 reject_label: "Deny".into(),
             }),
+            image_base64: None,
+            image_mime: None,
+            file_name: None,
+            timeout_secs: None,
         };
         let wire = format_webhook_message(&card).expect("card wire");
         assert!(wire.starts_with("[RELAYCHAT_ACTION_CARD:"));

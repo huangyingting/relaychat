@@ -1100,6 +1100,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String filePath,
     String? mimeType,
     int? expiresInMs,
+    String? thumbnailB64,
   }) async {
     final map = await _invoke('attachments_send', {
       'account_id': accountId,
@@ -1109,6 +1110,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       'file_path': filePath,
       if (mimeType != null && mimeType.isNotEmpty) 'mime_type': mimeType,
       if (expiresInMs != null) 'expires_in_ms': expiresInMs,
+      if (thumbnailB64 != null && thumbnailB64.isNotEmpty)
+        'thumbnail_b64': thumbnailB64,
     }) as Map<String, dynamic>;
     return (
       OperationReceipt.fromJson(map['operation'] as Map<String, dynamic>),

@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'livekit_bridge.dart';
+
 import 'l10n.dart';
 
 /// Bridges Android (`BluetoothLeScanner` + `BluetoothGattServer`) and iOS
@@ -182,7 +184,19 @@ class RelayChatMediaHostBridge {
   final StreamController<String> _deepLinksController =
       StreamController<String>.broadcast();
   final StreamController<({String callId, String frameB64})>
-      _capturedCallAudioController = StreamController.broadcast();
+  _capturedCallAudioController = StreamController.broadcast();
+  final StreamController<bool> _pttController =
+      StreamController<bool>.broadcast();
+  final StreamController<String> _nsdPeersController =
+      StreamController<String>.broadcast();
+  final StreamController<String> _unifiedPushEndpointController =
+      StreamController<String>.broadcast();
+  final StreamController<void> _wakeSyncController =
+      StreamController<void>.broadcast();
+  Process? _linuxCallRecProcess;
+  Process? _linuxCallPlayProcess;
+  StreamSubscription<List<int>>? _linuxCallRecSub;
+  int _linuxCallAudioGen = 0;
   String? _bufferedDeepLink;
   bool _incomingHandlerBound = false;
 
@@ -190,6 +204,11 @@ class RelayChatMediaHostBridge {
   Stream<String> get deepLinks => _deepLinksController.stream;
   Stream<({String callId, String frameB64})> get capturedCallAudio =>
       _capturedCallAudioController.stream;
+  Stream<bool> get pttState => _pttController.stream;
+  Stream<String> get nsdPeers => _nsdPeersController.stream;
+  Stream<String> get unifiedPushEndpoints =>
+      _unifiedPushEndpointController.stream;
+  Stream<void> get wakeSyncRequests => _wakeSyncController.stream;
 
   void bindIncomingHostEvents() {
     if (_incomingHandlerBound || !_hasNativeMediaChannel) return;
@@ -198,7 +217,9 @@ class RelayChatMediaHostBridge {
       if (call.method == 'fileDropped') {
         final args = call.arguments;
         final path = args is Map ? args['path']?.toString().trim() : null;
-        if (path != null && path.isNotEmpty && !_droppedFilesController.isClosed) {
+        if (path != null &&
+            path.isNotEmpty &&
+            !_droppedFilesController.isClosed) {
           _droppedFilesController.add(path);
         }
       } else if (call.method == 'deepLinkReceived') {
@@ -219,6 +240,28 @@ class RelayChatMediaHostBridge {
           if (cid.isNotEmpty && b64.isNotEmpty) {
             _capturedCallAudioController.add((callId: cid, frameB64: b64));
           }
+        }
+      } else if (call.method == 'pttPressed') {
+        if (!_pttController.isClosed) _pttController.add(true);
+      } else if (call.method == 'pttReleased') {
+        if (!_pttController.isClosed) _pttController.add(false);
+      } else if (call.method == 'nsdPeerDiscovered') {
+        final args = call.arguments;
+        final addr = args is Map ? args['addr']?.toString().trim() : null;
+        if (addr != null && addr.isNotEmpty && !_nsdPeersController.isClosed) {
+          _nsdPeersController.add(addr);
+        }
+      } else if (call.method == 'unifiedPushEndpointChanged') {
+        final args = call.arguments;
+        final ep = args is Map ? args['endpoint']?.toString().trim() : null;
+        if (ep != null &&
+            ep.isNotEmpty &&
+            !_unifiedPushEndpointController.isClosed) {
+          _unifiedPushEndpointController.add(ep);
+        }
+      } else if (call.method == 'wakeSyncRequested') {
+        if (!_wakeSyncController.isClosed) {
+          _wakeSyncController.add(null);
         }
       }
       return null;
@@ -288,7 +331,7 @@ class RelayChatMediaHostBridge {
     int maxDim = 1600,
     int quality = 82,
   }) async {
-    if (!_hasMobileHostPlugin) return null;
+    if (!_hasNativeMediaChannel) return null;
     try {
       final out = await _media.invokeMethod<String>('compressImage', {
         'path': path,
@@ -299,6 +342,72 @@ class RelayChatMediaHostBridge {
     } catch (_) {
       return null;
     }
+  }
+
+  Future<String?> makeImageThumbnail(String path) async {
+    if (!_hasNativeMediaChannel) return null;
+    try {
+      final b64 = await _media.invokeMethod<String>('makeImageThumbnail', {
+        'path': path,
+      });
+      return (b64 != null && b64.trim().isNotEmpty) ? b64.trim() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<({double lat, double lon, double? accuracyM})?>
+  getOfflineLocation() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      final granted = await requestPermissions('location');
+      if (!granted) return null;
+      final res = await _media.invokeMethod<dynamic>('getOfflineLocation');
+      if (res is Map) {
+        final lat = (res['lat'] as num?)?.toDouble();
+        final lon = (res['lon'] as num?)?.toDouble();
+        final acc = (res['accuracy_m'] as num?)?.toDouble();
+        if (lat != null &&
+            lon != null &&
+            lat.isFinite &&
+            lon.isFinite &&
+            lat >= -90 &&
+            lat <= 90 &&
+            lon >= -180 &&
+            lon <= 180) {
+          return (lat: lat, lon: lon, accuracyM: acc);
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setWalkieTalkiePtt(bool enabled) async {
+    if (!_hasMobileHostPlugin) return;
+    try {
+      await _media.invokeMethod<bool>('setWalkieTalkiePtt', {
+        'enabled': enabled,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> startNsdDiscovery({int? port}) async {
+    if (!_hasMobileHostPlugin) return;
+    try {
+      await _media.invokeMethod<bool>(
+        'startNsdDiscovery',
+        port != null && port > 0 && port <= 65535 ? {'port': port} : null,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> stopNsdDiscovery() async {
+    if (!_hasMobileHostPlugin) return;
+    try {
+      await _media.invokeMethod<bool>('stopNsdDiscovery');
+    } catch (_) {}
   }
 
   Future<String?> exportFileToDownloads(String path, String fileName) async {
@@ -315,31 +424,118 @@ class RelayChatMediaHostBridge {
   }
 
   Future<bool> startCallAudioStream(String callId) async {
-    if (!_hasMobileHostPlugin) return false;
-    try {
-      final ok = await _media.invokeMethod<bool>('startCallAudioStream', {
-        'call_id': callId,
-      });
-      return ok ?? false;
-    } catch (_) {
-      return false;
+    if (_hasMobileHostPlugin) {
+      try {
+        final ok = await _media.invokeMethod<bool>('startCallAudioStream', {
+          'call_id': callId,
+        });
+        return ok ?? false;
+      } catch (_) {
+        return false;
+      }
     }
+    if (!kIsWeb && Platform.isLinux) {
+      await stopCallAudioStream();
+      final gen = ++_linuxCallAudioGen;
+      try {
+        final rec = await Process.start('arecord', const [
+          '-q',
+          '-f',
+          'S16_LE',
+          '-r',
+          '16000',
+          '-c',
+          '1',
+          '-t',
+          'raw',
+        ]);
+        if (gen != _linuxCallAudioGen) {
+          rec.kill();
+          return false;
+        }
+        unawaited(rec.stderr.drain<void>().catchError((_) {}));
+        _linuxCallRecProcess = rec;
+        final pending = <int>[];
+        _linuxCallRecSub = rec.stdout.listen((chunk) {
+          pending.addAll(chunk);
+          while (pending.length >= 640) {
+            final frame = Uint8List.fromList(pending.sublist(0, 640));
+            pending.removeRange(0, 640);
+            if (!_capturedCallAudioController.isClosed) {
+              _capturedCallAudioController.add((
+                callId: callId,
+                frameB64: base64Encode(frame),
+              ));
+            }
+          }
+        }, onError: (_) {});
+        final play = await Process.start('aplay', const [
+          '-q',
+          '-f',
+          'S16_LE',
+          '-r',
+          '16000',
+          '-c',
+          '1',
+          '-t',
+          'raw',
+        ]);
+        if (gen != _linuxCallAudioGen) {
+          play.kill();
+          await stopCallAudioStream();
+          return false;
+        }
+        unawaited(play.stdout.drain<void>().catchError((_) {}));
+        unawaited(play.stderr.drain<void>().catchError((_) {}));
+        unawaited(play.stdin.done.catchError((_) {}));
+        _linuxCallPlayProcess = play;
+        return true;
+      } catch (_) {
+        await stopCallAudioStream();
+        return false;
+      }
+    }
+    return false;
   }
 
   Future<void> stopCallAudioStream() async {
-    if (!_hasMobileHostPlugin) return;
-    try {
-      await _media.invokeMethod<bool>('stopCallAudioStream');
-    } catch (_) {}
+    _linuxCallAudioGen++;
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<bool>('stopCallAudioStream');
+      } catch (_) {}
+      return;
+    }
+    await _linuxCallRecSub?.cancel();
+    _linuxCallRecSub = null;
+    _linuxCallRecProcess?.kill();
+    _linuxCallRecProcess = null;
+    final play = _linuxCallPlayProcess;
+    _linuxCallPlayProcess = null;
+    if (play != null) {
+      try {
+        await play.stdin.close().catchError((_) {});
+      } catch (_) {}
+      play.kill();
+    }
   }
 
   Future<void> playCallAudioFrame(String frameB64) async {
-    if (!_hasMobileHostPlugin || frameB64.isEmpty) return;
-    try {
-      await _media.invokeMethod<bool>('playCallAudioFrame', {
-        'frame_b64': frameB64,
-      });
-    } catch (_) {}
+    if (frameB64.isEmpty) return;
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<bool>('playCallAudioFrame', {
+          'frame_b64': frameB64,
+        });
+      } catch (_) {}
+      return;
+    }
+    final proc = _linuxCallPlayProcess;
+    if (proc != null) {
+      try {
+        proc.stdin.add(base64Decode(frameB64));
+      } catch (_) {}
+    }
   }
 
   Future<String?> getUnifiedPushEndpoint() async {
@@ -398,6 +594,21 @@ class RelayChatMediaHostBridge {
     if (!_capturedCallAudioController.isClosed) {
       unawaited(_capturedCallAudioController.close());
     }
+    if (!_pttController.isClosed) {
+      unawaited(_pttController.close());
+    }
+    if (!_nsdPeersController.isClosed) {
+      unawaited(_nsdPeersController.close());
+    }
+    if (!_unifiedPushEndpointController.isClosed) {
+      unawaited(_unifiedPushEndpointController.close());
+    }
+    if (!_wakeSyncController.isClosed) {
+      unawaited(_wakeSyncController.close());
+    }
+    unawaited(_linuxCallRecSub?.cancel() ?? Future<void>.value());
+    _linuxCallRecProcess?.kill();
+    _linuxCallPlayProcess?.kill();
   }
 
   void _cleanupLinuxRecordTemp() {
@@ -624,7 +835,9 @@ class RelayChatMediaHostBridge {
   /// Starts an interactive hold-to-talk 16 kHz mono PCM recording session.
   /// Returns `true` when real microphone capture started (Android AudioRecord
   /// or Linux `arecord`), or `false` when falling back to synthetic test audio.
-  Future<bool> startInteractiveVoiceRecording({int sampleRateHz = 16000}) async {
+  Future<bool> startInteractiveVoiceRecording({
+    int sampleRateHz = 16000,
+  }) async {
     if (_hasMobileHostPlugin) {
       try {
         final ok = await _media.invokeMethod<bool>('startVoiceRecording', {
@@ -703,11 +916,8 @@ class RelayChatMediaHostBridge {
         if (b64 != null && b64.isNotEmpty) {
           return (
             pcmBase64: b64,
-            durationMs:
-                ((res?['duration_ms'] as num?)?.toInt() ?? elapsedMs).clamp(
-                  300,
-                  60000,
-                ),
+            durationMs: ((res?['duration_ms'] as num?)?.toInt() ?? elapsedMs)
+                .clamp(300, 60000),
           );
         }
       } catch (_) {
@@ -733,10 +943,7 @@ class RelayChatMediaHostBridge {
           if (f.existsSync() && f.lengthSync() > 640) {
             final bytes = await f.readAsBytes();
             _cleanupLinuxRecordTemp();
-            return (
-              pcmBase64: base64Encode(bytes),
-              durationMs: elapsedMs,
-            );
+            return (pcmBase64: base64Encode(bytes), durationMs: elapsedMs);
           }
         } catch (_) {}
         _cleanupLinuxRecordTemp();
@@ -913,23 +1120,42 @@ class RelayChatStore extends ChangeNotifier {
     this.controller, {
     RelayMeshBleHostBridge? bleBridge,
     RelayChatMediaHostBridge? mediaBridge,
+    RelayChatLiveKitBridge? livekitBridge,
   }) : bleBridge = bleBridge ?? RelayMeshBleHostBridge(controller),
-       mediaBridge = mediaBridge ?? RelayChatMediaHostBridge() {
+       mediaBridge = mediaBridge ?? RelayChatMediaHostBridge(),
+       livekitBridge = livekitBridge ?? RelayChatLiveKitBridge() {
     this.mediaBridge.bindIncomingHostEvents();
     controller.addListener(_onControllerChanged);
+    this.livekitBridge.addListener(notifyListeners);
     _callkitEventSub = this.mediaBridge.listenSystemCallActions(
       _handleSystemCallAction,
     );
     _callAudioSub = this.mediaBridge.capturedCallAudio.listen(
       _onCapturedCallAudio,
     );
+    _nsdSub = this.mediaBridge.nsdPeers.listen(_onNsdPeerDiscovered);
+    _upSub = this.mediaBridge.unifiedPushEndpoints.listen(
+      _onUnifiedPushEndpointChanged,
+    );
+    _wakeSub = this.mediaBridge.wakeSyncRequests.listen((_) {
+      if (controller.activeAccount != null && !controller.isAccountLocked) {
+        unawaited(controller.refreshAll());
+      }
+    });
   }
 
   final RelayChatController controller;
   final RelayMeshBleHostBridge bleBridge;
   final RelayChatMediaHostBridge mediaBridge;
+  final RelayChatLiveKitBridge livekitBridge;
   StreamSubscription<dynamic>? _callkitEventSub;
   StreamSubscription<({String callId, String frameB64})>? _callAudioSub;
+  StreamSubscription<String>? _nsdSub;
+  StreamSubscription<String>? _upSub;
+  StreamSubscription<void>? _wakeSub;
+  final Set<String> _discoveredNsdPeers = <String>{};
+  String? _lastRegisteredUpKey;
+  bool _upRegistrationInFlight = false;
   String? _lastSyncedCallId;
   String? _lastActiveCallId;
   int _lastPlayedRxCount = 0;
@@ -1011,9 +1237,70 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _onNsdPeerDiscovered(String addr) {
+    if (_discoveredNsdPeers.length >= 16 || !_discoveredNsdPeers.add(addr)) {
+      return;
+    }
+    final acct = controller.activeAccount;
+    if (acct == null ||
+        controller.isAccountLocked ||
+        !controller.mesh.enabled) {
+      return;
+    }
+    unawaited(
+      controller.configureMesh(
+        mode: controller.mesh.mode,
+        peerUdpAddrs: _discoveredNsdPeers.toList(growable: false),
+      ),
+    );
+  }
+
+  void _onUnifiedPushEndpointChanged(String endpoint) {
+    final ep = endpoint.trim();
+    final acct = controller.activeAccount;
+    final svcUrl = controller.endpoints.serviceUrl.trim();
+    if (ep.isEmpty ||
+        acct == null ||
+        controller.isAccountLocked ||
+        svcUrl.isEmpty ||
+        _upRegistrationInFlight) {
+      return;
+    }
+    final key = '${acct.accountId}|$svcUrl|$ep';
+    if (key == _lastRegisteredUpKey) return;
+    _upRegistrationInFlight = true;
+    unawaited(
+      controller
+          .registerPushToken(deviceId: '', platform: 'unifiedpush', token: ep)
+          .then((_) {
+            if (controller.errorMessage == null) {
+              _lastRegisteredUpKey = key;
+            }
+          })
+          .catchError((_) {})
+          .whenComplete(() {
+            _upRegistrationInFlight = false;
+          }),
+    );
+  }
+
+  void _reconcileUnifiedPush() {
+    final acct = controller.activeAccount;
+    final svcUrl = controller.endpoints.serviceUrl.trim();
+    if (acct == null || controller.isAccountLocked || svcUrl.isEmpty) return;
+    unawaited(
+      mediaBridge.getUnifiedPushEndpoint().then((ep) {
+        if (ep != null && ep.isNotEmpty) {
+          _onUnifiedPushEndpointChanged(ep);
+        }
+      }),
+    );
+  }
+
   void setWalkieTalkieEnabled(bool enabled) {
     if (_walkieTalkieEnabled == enabled) return;
     _walkieTalkieEnabled = enabled;
+    unawaited(mediaBridge.setWalkieTalkiePtt(enabled));
     unawaited(
       controller.saveLocalSetting('ui_walkie_talkie', enabled ? '1' : '0'),
     );
@@ -1069,9 +1356,7 @@ class RelayChatStore extends ChangeNotifier {
 
   void setAvatarPath(String? path) {
     _avatarPath = (path != null && path.trim().isNotEmpty) ? path.trim() : null;
-    unawaited(
-      controller.saveLocalSetting('ui_avatar_path', _avatarPath ?? ''),
-    );
+    unawaited(controller.saveLocalSetting('ui_avatar_path', _avatarPath ?? ''));
     notifyListeners();
   }
 
@@ -1154,7 +1439,10 @@ class RelayChatStore extends ChangeNotifier {
         _prefsLoadedForAccountId = acct.accountId;
         _userStatus = null;
         _avatarPath = null;
+        _lastRegisteredUpKey = null;
+        _discoveredNsdPeers.clear();
         unawaited(_loadPersistedPreferences(acct.accountId));
+        _reconcileUnifiedPush();
       }
       final unread = controller.totalUnreadCount;
       if (unread != _lastUnreadCount) {
@@ -1185,25 +1473,34 @@ class RelayChatStore extends ChangeNotifier {
         ),
       );
     }
-    final activeCallId =
-        (acct != null && !controller.isAccountLocked)
-        ? controller.activeCall?.callId
+    final activeCall = (acct != null && !controller.isAccountLocked)
+        ? controller.activeCall
         : null;
+    final activeCallId = activeCall?.callId;
+    final usingLiveKitSfu =
+        activeCall != null &&
+        RelayChatLiveKitBridge.isConnectableSfuUrl(activeCall.sfuUrl) &&
+        (activeCall.joinToken?.trim().isNotEmpty ?? false);
+    unawaited(livekitBridge.syncCall(activeCall));
     if (controller.receivedMeshCallFramesCount < _lastPlayedRxCount) {
       _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
     }
-    if (_lastActiveCallId != null && activeCallId == null) {
+    final desiredPcmCallId = usingLiveKitSfu ? null : activeCallId;
+    if (_lastActiveCallId != null && desiredPcmCallId == null) {
       unawaited(mediaBridge.stopCallAudioStream());
-      unawaited(mediaBridge.setAudioRoute('reset'));
+      if (activeCallId == null) {
+        unawaited(mediaBridge.setAudioRoute('reset'));
+      }
       _callSframeTxCount = 0;
       _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
-    } else if (_lastActiveCallId != activeCallId && activeCallId != null) {
+    } else if (_lastActiveCallId != desiredPcmCallId &&
+        desiredPcmCallId != null) {
       _callSframeTxCount = 0;
       _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
-      unawaited(mediaBridge.startCallAudioStream(activeCallId));
+      unawaited(mediaBridge.startCallAudioStream(desiredPcmCallId));
     }
-    _lastActiveCallId = activeCallId;
-    if (activeCallId != null &&
+    _lastActiveCallId = desiredPcmCallId;
+    if (desiredPcmCallId != null &&
         controller.receivedMeshCallFramesCount > _lastPlayedRxCount) {
       _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
       final rxFrame = controller.lastMeshCallFrame;
@@ -1221,6 +1518,17 @@ class RelayChatStore extends ChangeNotifier {
     if (desiredBleMode != _lastSyncedBleMode) {
       _lastSyncedBleMode = desiredBleMode;
       unawaited(bleBridge.syncWithMode(desiredBleMode));
+      if (desiredBleMode == 'off') {
+        _discoveredNsdPeers.clear();
+        unawaited(mediaBridge.stopNsdDiscovery());
+      } else {
+        final udpAddr = controller.mesh.localUdpAddr ?? '';
+        final colonIdx = udpAddr.lastIndexOf(':');
+        final boundPort = colonIdx != -1
+            ? int.tryParse(udpAddr.substring(colonIdx + 1))
+            : null;
+        unawaited(mediaBridge.startNsdDiscovery(port: boundPort));
+      }
     }
     notifyListeners();
   }
@@ -1287,11 +1595,17 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    livekitBridge.removeListener(notifyListeners);
+    livekitBridge.dispose();
     unawaited(mediaBridge.stopCallAudioStream());
     unawaited(mediaBridge.stopAudioPlayback());
     mediaBridge.dispose();
     unawaited(_callAudioSub?.cancel() ?? Future<void>.value());
     unawaited(_callkitEventSub?.cancel() ?? Future<void>.value());
+    unawaited(_nsdSub?.cancel() ?? Future<void>.value());
+    unawaited(_upSub?.cancel() ?? Future<void>.value());
+    unawaited(_wakeSub?.cancel() ?? Future<void>.value());
+    unawaited(mediaBridge.stopNsdDiscovery());
     unawaited(bleBridge.stop());
     super.dispose();
   }

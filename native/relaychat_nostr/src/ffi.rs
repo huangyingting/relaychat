@@ -270,6 +270,8 @@ enum Request {
         mime_type: Option<String>,
         #[serde(default)]
         expires_in_ms: Option<u64>,
+        #[serde(default)]
+        thumbnail_b64: Option<String>,
     },
     AttachmentsDownload {
         engine_handle: u64,
@@ -1312,17 +1314,19 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             file_path,
             mime_type,
             expires_in_ms,
+            thumbnail_b64,
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             let (op, att) = inst
-                .send_encrypted_attachment_expiring(
+                .send_encrypted_attachment_with_thumbnail(
                     &account_id,
                     &conversation_id,
                     &client_id,
                     &file_path,
                     mime_type.as_deref(),
                     expires_in_ms,
+                    thumbnail_b64.as_deref(),
                 )
                 .await?;
             Ok(json!({"operation": op, "attachment": att}))
@@ -1665,6 +1669,16 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 crate::set_active_socks5_proxy(Some(&account_id), parsed_proxy);
                 let endpoints = inst.store.get_endpoints(&account_id)?;
                 inst.configure_endpoints(&account_id, endpoints).await?;
+            } else if name.starts_with("pinned_msg:")
+                || name.starts_with("group_announcement:")
+                || matches!(name.as_str(), "privacy.dm_policy" | "privacy.nip13_min_pow")
+            {
+                let inst_clone = inst.clone();
+                let aid_clone = account_id.clone();
+                let sync_msg = json!({"kind": "setting", "name": name, "value": value});
+                tokio::spawn(async move {
+                    inst_clone.publish_self_sync(&aid_clone, sync_msg).await;
+                });
             }
             Ok(json!({"revision": rev}))
         }
@@ -2235,7 +2249,8 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             let duress_pin = Zeroizing::new(duress_pin);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let ok = inst.set_account_duress_pin(&account_id, &primary_pin, &duress_pin, &action)?;
+            let ok =
+                inst.set_account_duress_pin(&account_id, &primary_pin, &duress_pin, &action)?;
             Ok(json!({"configured": ok, "action": action}))
         }
         Request::AccountsClearDuressPin {

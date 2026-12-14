@@ -1,0 +1,559 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::routing::post;
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL_NP};
+use ed25519_dalek::{Signer, SigningKey};
+use nostr::event::FinalizeEvent;
+use nostr::prelude::{EventBuilder, Keys, Kind, Tag, Timestamp};
+use relaychatd::auth::{ensure_crypto_provider, now_unix_secs, sha256_hex};
+use relaychatd::db::Store;
+use relaychatd::qr;
+use relaychatd::server::{Config, Server};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn make_nip98(keys: &Keys, url: &str, method: &str, body: &[u8]) -> String {
+    let mut tags = vec![
+        Tag::parse(["u", url]).unwrap(),
+        Tag::parse(["method", method]).unwrap(),
+    ];
+    if !body.is_empty() {
+        let h = sha256_hex(body);
+        tags.push(Tag::parse(["payload", &h]).unwrap());
+    }
+    let ev = EventBuilder::new(Kind::Custom(27235), "")
+        .tags(tags)
+        .custom_created_at(Timestamp::from(now_unix_secs() as u64))
+        .finalize(keys)
+        .unwrap();
+    format!("Nostr {}", B64_STD.encode(serde_json::to_vec(&ev).unwrap()))
+}
+
+fn make_bud11(keys: &Keys, action: &str, origin: &str, sha256: Option<&str>) -> String {
+    let exp = (now_unix_secs() + 300).to_string();
+    let mut tags = vec![
+        Tag::parse(["t", action]).unwrap(),
+        Tag::parse(["expiration", &exp]).unwrap(),
+        Tag::parse(["server", origin]).unwrap(),
+    ];
+    if let Some(x) = sha256 {
+        tags.push(Tag::parse(["x", x]).unwrap());
+    }
+    let ev = EventBuilder::new(Kind::Custom(24242), "blossom")
+        .tags(tags)
+        .custom_created_at(Timestamp::from(now_unix_secs() as u64))
+        .finalize(keys)
+        .unwrap();
+    format!("Nostr {}", B64_STD.encode(serde_json::to_vec(&ev).unwrap()))
+}
+
+fn make_device_jws(
+    sk: &SigningKey,
+    pub_b64: &str,
+    challenge_id: &str,
+    nonce: &str,
+    audience: &str,
+    nostr_pub: &str,
+) -> String {
+    let hdr = B64_URL_NP.encode(json!({"alg": "EdDSA", "typ": "JWT"}).to_string().as_bytes());
+    let payload = B64_URL_NP.encode(
+        json!({
+            "challenge_id": challenge_id,
+            "nonce": nonce,
+            "aud": audience,
+            "nostr_public_key": nostr_pub,
+            "device_public_key": pub_b64,
+            "exp": now_unix_secs() + 180,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let signing_input = format!("{hdr}.{payload}");
+    let sig = sk.sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", B64_URL_NP.encode(sig.to_bytes()))
+}
+
+async fn spawn_test_server(mut cfg: Config) -> (String, Arc<Server>, std::path::PathBuf) {
+    ensure_crypto_provider();
+    let dir = std::env::temp_dir().join(format!("relaychatd_rs_test_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.blob_dir = dir.join("blobs");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    if cfg.public_base_url.is_empty() {
+        cfg.public_base_url = base.clone();
+    }
+    let store = Store::open(dir.join("relaychatd.sqlite3").to_str().unwrap()).unwrap();
+    let srv = Server::new(store, cfg).unwrap();
+    let app = srv
+        .router()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base, srv, dir)
+}
+
+#[tokio::test]
+async fn auxiliary_sessions_devices_prefs_unifiedpush_and_replay_revocation() {
+    let up_hits = Arc::new(AtomicUsize::new(0));
+    let up_hits_clone = Arc::clone(&up_hits);
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_app = Router::new().route(
+        "/up/abc1234567890",
+        post(move || {
+            let hits = Arc::clone(&up_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::ACCEPTED
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    let (base, srv, dir) = spawn_test_server(Config {
+        allow_insecure_unifiedpush_for_tests: true,
+        ..Config::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let alice = Keys::generate();
+    let alice_pk = alice.public_key().to_hex();
+    let dev_sk = SigningKey::from_bytes(&[7u8; 32]);
+    let dev_pub_b64 = B64_URL_NP.encode(dev_sk.verifying_key().as_bytes());
+
+    // 1. Challenge
+    let ch: Value = client
+        .post(format!("{base}/v1/sessions/challenges"))
+        .json(&json!({
+            "nostr_public_key": alice_pk,
+            "device_public_key": dev_pub_b64,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cid = ch["challenge_id"].as_str().unwrap();
+    let nonce = ch["nonce"].as_str().unwrap();
+    let aud = ch["audience"].as_str().unwrap();
+
+    // 2. Establish session
+    let jws = make_device_jws(&dev_sk, &dev_pub_b64, cid, nonce, aud, &alice_pk);
+    let body = serde_json::to_vec(&json!({
+        "challenge_id": cid,
+        "nostr_public_key": alice_pk,
+        "device_public_key": dev_pub_b64,
+        "device_label": "Rust Phone",
+        "device_proof_jws": jws,
+    }))
+    .unwrap();
+    let sess_url = format!("{base}/v1/sessions");
+    let auth = make_nip98(&alice, &sess_url, "POST", &body);
+    let resp = client
+        .post(&sess_url)
+        .header("Authorization", auth)
+        .header("Idempotency-Key", "idem-establish-0001")
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let tok: Value = resp.json().await.unwrap();
+    let access1 = tok["access_token"].as_str().unwrap().to_owned();
+    let refresh1 = tok["refresh_token"].as_str().unwrap().to_owned();
+    let device_id = tok["device_id"].as_str().unwrap().to_owned();
+
+    // 3. Rename device with CAS ETag
+    let bad_cas = client
+        .patch(format!("{base}/v1/devices/{device_id}"))
+        .bearer_auth(&access1)
+        .header("If-Match", "\"99\"")
+        .json(&json!({"label": "Wrong"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cas.status().as_u16(), 412);
+
+    let ok_cas = client
+        .patch(format!("{base}/v1/devices/{device_id}"))
+        .bearer_auth(&access1)
+        .header("If-Match", "\"1\"")
+        .json(&json!({"label": "Primary Rust Phone"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_cas.status().as_u16(), 200);
+    assert_eq!(ok_cas.headers().get("etag").unwrap(), "\"2\"");
+
+    // 4. Register UnifiedPush endpoint & dispatch wake push
+    let up_url = format!("http://{up_addr}/up/abc1234567890");
+    let reg = client
+        .post(format!("{base}/v1/devices/{device_id}/push"))
+        .bearer_auth(&access1)
+        .header("Idempotency-Key", "idem-up-register-0001")
+        .json(&json!({
+            "provider": "unifiedpush",
+            "token": up_url,
+            "consent": true,
+            "consented_at": "2026-04-15T00:00:00Z",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status().as_u16(), 201);
+
+    let wake_body =
+        serde_json::to_vec(&json!({"recipients": [alice_pk], "reason": "sync"})).unwrap();
+    let wake_url = format!("{base}/v1/push/wake");
+    let wake_resp = client
+        .post(&wake_url)
+        .header(
+            "Authorization",
+            make_nip98(&alice, &wake_url, "POST", &wake_body),
+        )
+        .header("Content-Type", "application/json")
+        .body(wake_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wake_resp.status().as_u16(), 202);
+    let wake_json: Value = wake_resp.json().await.unwrap();
+    assert_eq!(wake_json["dispatched"], 1);
+    assert_eq!(up_hits.load(Ordering::SeqCst), 1);
+
+    // 5. Refresh rotation + replay revokes entire session family!
+    let r1 = client
+        .post(format!("{base}/v1/sessions/refresh"))
+        .header("Idempotency-Key", "idem-refresh-rot-0001")
+        .json(&json!({"refresh_token": refresh1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 200);
+    let r1_json: Value = r1.json().await.unwrap();
+    let access2 = r1_json["access_token"].as_str().unwrap().to_owned();
+
+    // Replaying refresh1 with a new Idempotency-Key MUST revoke family (including access2)!
+    let replay = client
+        .post(format!("{base}/v1/sessions/refresh"))
+        .header("Idempotency-Key", "idem-refresh-replay-02")
+        .json(&json!({"refresh_token": refresh1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status().as_u16(), 409);
+
+    let after_revoke = client
+        .get(format!("{base}/v1/sessions/current"))
+        .bearer_auth(&access2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status().as_u16(), 401);
+
+    assert!(srv.prune_expired(now_unix_secs() + 100_000_000).unwrap() >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn blossom_range_multi_owner_delete_and_call_eviction() {
+    let lk_kicks = Arc::new(AtomicUsize::new(0));
+    let lk_deletes = Arc::new(AtomicUsize::new(0));
+    let k1 = Arc::clone(&lk_kicks);
+    let d1 = Arc::clone(&lk_deletes);
+    let lk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lk_addr = lk_listener.local_addr().unwrap();
+    let lk_app = Router::new()
+        .route(
+            "/twirp/livekit.RoomService/RemoveParticipant",
+            post(move || {
+                let c = Arc::clone(&k1);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    "{}"
+                }
+            }),
+        )
+        .route(
+            "/twirp/livekit.RoomService/DeleteRoom",
+            post(move || {
+                let c = Arc::clone(&d1);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    "{}"
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(lk_listener, lk_app).await;
+    });
+
+    let cfg = Config {
+        livekit_api_url: format!("http://{lk_addr}"),
+        sfu_url: "wss://sfu.test.local".to_owned(),
+        ..Config::default()
+    };
+    let (base, _srv, dir) = spawn_test_server(cfg).await;
+    let client = reqwest::Client::new();
+    let alice = Keys::generate();
+    let bob = Keys::generate();
+
+    // Blossom upload by BOTH Alice and Bob (same ciphertext)
+    let blob = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let sha = sha256_hex(blob);
+    for uploader in [&alice, &bob] {
+        let resp = client
+            .put(format!("{base}/upload"))
+            .header(
+                "Authorization",
+                make_bud11(uploader, "upload", &base, Some(&sha)),
+            )
+            .header("X-SHA-256", &sha)
+            .body(blob.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // HTTP Range partial fetch (206)
+    let partial = client
+        .get(format!("{base}/{sha}"))
+        .header("Range", "bytes=10-19")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status().as_u16(), 206);
+    assert_eq!(partial.bytes().await.unwrap().as_ref(), b"abcdefghij");
+
+    // Alice deletes -> blob MUST stay alive for Bob!
+    let del_a = client
+        .delete(format!("{base}/{sha}"))
+        .header(
+            "Authorization",
+            make_bud11(&alice, "delete", &base, Some(&sha)),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_a.status().as_u16(), 204);
+    assert_eq!(
+        client
+            .get(format!("{base}/{sha}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Bob deletes -> blob now unlinked (404)!
+    let del_b = client
+        .delete(format!("{base}/{sha}"))
+        .header(
+            "Authorization",
+            make_bud11(&bob, "delete", &base, Some(&sha)),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_b.status().as_u16(), 204);
+    assert_eq!(
+        client
+            .get(format!("{base}/{sha}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+
+    // Call Admission + LiveKit eviction + room delete
+    let cap = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let cap_digest = sha256_hex(cap.as_bytes());
+    let create_body = serde_json::to_vec(&json!({
+        "client_call_id": Uuid::new_v4().to_string(),
+        "invitees": [bob.public_key().to_hex()],
+        "join_capability_digest": cap_digest,
+        "video": true,
+        "media_e2ee_required": true,
+    }))
+    .unwrap();
+    let create_url = format!("{base}/v1/calls");
+    let c_resp = client
+        .post(&create_url)
+        .header(
+            "Authorization",
+            make_nip98(&alice, &create_url, "POST", &create_body),
+        )
+        .header("Idempotency-Key", "idem-call-create-0001")
+        .header("Content-Type", "application/json")
+        .body(create_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c_resp.status().as_u16(), 201);
+    let call_id = c_resp.json::<Value>().await.unwrap()["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let bob_pid = Uuid::new_v4().to_string();
+    let join_body = serde_json::to_vec(&json!({
+        "participant_id": bob_pid,
+        "invitation_capability": cap,
+        "expected_revision": 1,
+        "media_e2ee_supported": true,
+    }))
+    .unwrap();
+    let join_url = format!("{base}/v1/calls/{call_id}/join");
+    let j_resp = client
+        .post(&join_url)
+        .header(
+            "Authorization",
+            make_nip98(&bob, &join_url, "POST", &join_body),
+        )
+        .header("Idempotency-Key", "idem-call-join-bob-001")
+        .header("Content-Type", "application/json")
+        .body(join_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(j_resp.status().as_u16(), 200);
+    let j_json: Value = j_resp.json().await.unwrap();
+    assert_eq!(j_json["sfu_url"], "wss://sfu.test.local");
+    assert_eq!(j_json["jwt"].as_str().unwrap().split('.').count(), 3);
+
+    // Alice evicts Bob -> LiveKit RemoveParticipant called!
+    let cap2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let upd_body = serde_json::to_vec(&json!({
+        "invitees": [alice.public_key().to_hex()],
+        "join_capability_digest": sha256_hex(cap2.as_bytes()),
+        "key_epoch": 2,
+    }))
+    .unwrap();
+    let upd_url = format!("{base}/v1/calls/{call_id}");
+    let u_resp = client
+        .patch(&upd_url)
+        .header(
+            "Authorization",
+            make_nip98(&alice, &upd_url, "PATCH", &upd_body),
+        )
+        .header("If-Match", "\"1\"")
+        .header("Content-Type", "application/json")
+        .body(upd_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(u_resp.status().as_u16(), 200);
+    assert_eq!(lk_kicks.load(Ordering::SeqCst), 1);
+
+    // Alice ends call -> LiveKit DeleteRoom called!
+    let end_resp = client
+        .delete(&upd_url)
+        .header("Authorization", make_nip98(&alice, &upd_url, "DELETE", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(end_resp.status().as_u16(), 204);
+    assert_eq!(lk_deletes.load(Ordering::SeqCst), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn self_host_provision_nip05_invite_app_links_and_terminal_qr() {
+    let alice_pk = "a".repeat(64);
+    let bob_pk = "b".repeat(64);
+    let mut dir_map = HashMap::new();
+    dir_map.insert("alice".to_owned(), alice_pk.clone());
+    dir_map.insert("bob".to_owned(), bob_pk.clone());
+    let cfg = Config {
+        bootstrap_relays: vec!["wss://relay.acme.example".to_owned()],
+        nip05_directory: dir_map,
+        android_package_cert_sha256: "AA:BB:CC:DD".to_owned(),
+        apple_app_id: "TEAMID1234.io.relaychat.app".to_owned(),
+        ..Config::default()
+    };
+    let (base, _srv, dir) = spawn_test_server(cfg).await;
+    let client = reqwest::Client::new();
+
+    let prov: Value = client
+        .get(format!("{base}/v1/provision"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let uri = prov["provision_uri"].as_str().unwrap();
+    assert!(uri.starts_with("relaychat://provision?"));
+
+    let mat = qr::encode_matrix(uri).unwrap();
+    assert!(mat.len() >= 21 && mat.len() == mat[0].len());
+    let art = qr::render_terminal(uri).unwrap();
+    assert!(art.contains('█') && art.lines().count() >= 12);
+
+    let n5: Value = client
+        .get(format!("{base}/.well-known/nostr.json?name=alice"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(n5["names"]["alice"], alice_pk);
+    assert!(n5["names"].get("bob").is_none());
+
+    let inv_html = client
+        .get(format!(
+            "{base}/invite?id={alice_pk}&name=%3Cscript%3Ealert(1)%3C/script%3E"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!inv_html.contains("<script>"));
+    assert!(inv_html.contains("relaychat://add?"));
+
+    let asset: Value = client
+        .get(format!("{base}/.well-known/assetlinks.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(asset[0]["target"]["package_name"], "io.relaychat.app");
+
+    let aasa: Value = client
+        .get(format!("{base}/.well-known/apple-app-site-association"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        aasa["applinks"]["details"][0]["appIDs"][0],
+        "TEAMID1234.io.relaychat.app"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

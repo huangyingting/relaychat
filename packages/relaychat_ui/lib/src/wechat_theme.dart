@@ -166,7 +166,11 @@ class WeChatSurfaceColors {
       BoxShadow(color: Color(0x30000000), blurRadius: 16, offset: Offset(0, 4)),
     ],
     elevatedShadow: <BoxShadow>[
-      BoxShadow(color: Color(0x48000000), blurRadius: 30, offset: Offset(0, 12)),
+      BoxShadow(
+        color: Color(0x48000000),
+        blurRadius: 30,
+        offset: Offset(0, 12),
+      ),
     ],
   );
 }
@@ -1634,7 +1638,8 @@ class WeChatBubbleContainer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pal = WeChatColors.of(context);
-    final fill = color ?? (outgoing ? pal.outgoingBubbleTop : pal.incomingBubble);
+    final fill =
+        color ?? (outgoing ? pal.outgoingBubbleTop : pal.incomingBubble);
     return CustomPaint(
       painter: _WeChatBubblePainter(
         outgoing: outgoing,

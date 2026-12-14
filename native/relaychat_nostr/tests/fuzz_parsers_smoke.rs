@@ -25,7 +25,9 @@ fn fuzz_all_untrusted_binary_parsers_never_panic() {
     let seeds: Vec<Vec<u8>> = vec![
         vec![],
         vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01],
-        vec![0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF, b'E', b'x', b'i', b'f', 0, 0],
+        vec![
+            0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF, b'E', b'x', b'i', b'f', 0, 0,
+        ],
         b"\x89PNG\r\n\x1a\n\xFF\xFF\xFF\xFFIHDR\x00\x00\x00\x00".to_vec(),
         b"RIFF\xFF\xFF\xFF\xFFWAVEfmt \x14\x00\x00\x00\x11\x00\x01\x00\x40\x1F\x00\x00".to_vec(),
         vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00],

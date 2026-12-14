@@ -301,7 +301,10 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                           color: pal.textPrimary,
                                         ),
                                         decoration: InputDecoration(
-                                          hintText: s.t('填写锁屏密码', 'Enter vault PIN'),
+                                          hintText: s.t(
+                                            '填写锁屏密码',
+                                            'Enter vault PIN',
+                                          ),
                                           filled: false,
                                           border: InputBorder.none,
                                           enabledBorder: InputBorder.none,
@@ -363,7 +366,9 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                           style: TextButton.styleFrom(
                             foregroundColor: WeChatColors.linkBlue,
                           ),
-                          onPressed: ctrl.busy ? null : widget.onAddAnotherAccount,
+                          onPressed: ctrl.busy
+                              ? null
+                              : widget.onAddAnotherAccount,
                           child: Text(s.t('切换账号', 'Switch Account')),
                         ),
                       ],

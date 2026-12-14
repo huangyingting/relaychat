@@ -1048,7 +1048,15 @@ pub async fn nip46_rpc_call(
     timeout_ms: u64,
 ) -> Result<String, EngineError> {
     let fallback_proxy = crate::active_socks5_proxy().map(|(_, addr)| addr);
-    nip46_rpc_call_with_proxy(client_keys, bunker, method, params, timeout_ms, fallback_proxy).await
+    nip46_rpc_call_with_proxy(
+        client_keys,
+        bunker,
+        method,
+        params,
+        timeout_ms,
+        fallback_proxy,
+    )
+    .await
 }
 
 pub async fn nip46_rpc_call_with_proxy(
@@ -1059,8 +1067,7 @@ pub async fn nip46_rpc_call_with_proxy(
     timeout_ms: u64,
     proxy_addr: Option<std::net::SocketAddr>,
 ) -> Result<String, EngineError> {
-    let mut cb = Client::builder()
-        .authenticator(SignerAuthenticator::new(client_keys.clone()));
+    let mut cb = Client::builder().authenticator(SignerAuthenticator::new(client_keys.clone()));
     if let Some(addr) = proxy_addr {
         cb = cb.proxy(nostr_sdk::proxy::Proxy::all(addr));
     }
@@ -1157,7 +1164,8 @@ pub async fn nip46_rpc_call_with_proxy(
                     .map(zeroize::Zeroizing::new) else {
                         continue;
                     };
-                    let Ok(rpc_res) = serde_json::from_str::<Nip46RpcResponse>(plain.as_str()) else {
+                    let Ok(rpc_res) = serde_json::from_str::<Nip46RpcResponse>(plain.as_str())
+                    else {
                         continue;
                     };
                     if rpc_res.id != req_id {
@@ -1469,6 +1477,27 @@ pub async fn spawn_nip46_bunker_daemon(
     });
 
     Ok((uri, handle))
+}
+
+/// Counts leading zero bits of a 64-character Nostr event ID hex string per NIP-13 Proof-of-Work.
+pub fn nip13_leading_zero_bits(event_id_hex: &str) -> u8 {
+    let trimmed = event_id_hex.trim();
+    if trimmed.len() != 64 {
+        return 0;
+    }
+    let Ok(bytes) = hex::decode(trimmed) else {
+        return 0;
+    };
+    let mut bits = 0u8;
+    for b in bytes {
+        if b == 0 {
+            bits = bits.saturating_add(8);
+        } else {
+            bits = bits.saturating_add(b.leading_zeros() as u8);
+            break;
+        }
+    }
+    bits
 }
 
 fn urlencoding_simple(input: &str) -> String {

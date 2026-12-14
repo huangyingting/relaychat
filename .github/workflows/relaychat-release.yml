@@ -300,9 +300,32 @@ jobs:
           path: apps/relaychat/dist/*.ipa
           if-no-files-found: error
 
+  services:
+    name: Rust Self-Host Services (relaychatd & relaychat_bot)
+    needs: meta
+    if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust relaychatd & relaychat_bot release binaries
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cargo build --manifest-path services/relaychatd/Cargo.toml --locked --release --bin relaychatd
+          cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --bin relaychat_bot
+          mkdir -p dist-services
+          cp services/relaychatd/target/release/relaychatd "dist-services/relaychatd-${VERSION}-linux-x64"
+          cp native/relaychat_nostr/target/release/relaychat_bot "dist-services/relaychat-bot-${VERSION}-linux-x64"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-services
+          path: dist-services/*
+          if-no-files-found: error
+
   publish:
     name: Checksums & GitHub Release
-    needs: [meta, android, linux, windows, macos, ios]
+    needs: [meta, android, linux, windows, macos, ios, services]
     if: ${{ always() && needs.meta.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     permissions:

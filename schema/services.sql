@@ -124,7 +124,7 @@ CREATE TABLE service_push_subscriptions (
     subscription_id uuid PRIMARY KEY,
     user_id uuid NOT NULL,
     device_id uuid NOT NULL,
-    provider text NOT NULL CHECK (provider IN ('apns', 'fcm')),
+    provider text NOT NULL CHECK (provider IN ('apns', 'fcm', 'unifiedpush')),
     token_cipher bytea NOT NULL CHECK (octet_length(token_cipher) >= 16),
     consented_at timestamptz NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),

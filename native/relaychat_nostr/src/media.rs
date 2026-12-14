@@ -119,8 +119,8 @@ async fn validate_and_build_pinned_blossom_client(
     let port = parsed.port_or_known_default().unwrap_or(default_port);
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
 
-    let use_remote_proxy = account_proxy_url.is_some()
-        && !crate::calls::is_loopback_http_host(host);
+    let use_remote_proxy =
+        account_proxy_url.is_some() && !crate::calls::is_loopback_http_host(host);
     let mut safe_addrs: Vec<SocketAddr> = Vec::new();
     let mut all_loopback = true;
     if use_remote_proxy {
@@ -393,7 +393,11 @@ fn server_origin_string(blossom_url: &str) -> Result<String, EngineError> {
 /// metadata or is not a well-formed JPEG/PNG (fail-safe: never corrupts images).
 pub fn strip_image_metadata(mime_type: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let lower = mime_type.to_ascii_lowercase();
-    if (lower == "image/jpeg" || lower == "image/jpg") && bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+    if (lower == "image/jpeg" || lower == "image/jpg")
+        && bytes.len() >= 4
+        && bytes[0] == 0xFF
+        && bytes[1] == 0xD8
+    {
         return strip_jpeg_metadata(bytes);
     }
     if lower == "image/png" && bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -546,12 +550,9 @@ fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 8usize;
     let mut stripped_any = false;
     while pos + 12 <= bytes.len() {
-        let chunk_len = u32::from_be_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]) as usize;
+        let chunk_len =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
         let total = 12usize.checked_add(chunk_len)?;
         if pos.checked_add(total)? > bytes.len() {
             return None;
@@ -650,12 +651,12 @@ pub async fn encrypt_and_upload_attachment(
             )
             .await
             {
-                    Ok(v) => v,
-                    Err(e) => {
-                        last_err = e;
-                        continue;
-                    }
-                };
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
             let allow_loopback_http = Url::parse(&origin)
                 .ok()
                 .and_then(|u| u.host_str().map(crate::calls::is_loopback_http_host))
@@ -766,6 +767,12 @@ pub async fn encrypt_and_upload_attachment(
         (None, Vec::new())
     };
 
+    let thumbnail_b64 = if mime_type.starts_with("image/") && plaintext.len() <= 4096 {
+        Some(base64::engine::general_purpose::STANDARD.encode(&*plaintext))
+    } else {
+        None
+    };
+
     Ok(PreparedAttachment {
         descriptor: AttachmentDescriptor {
             url: blob_url,
@@ -779,6 +786,7 @@ pub async fn encrypt_and_upload_attachment(
             bytes: encrypted.ciphertext.len() as u64,
             duration_ms,
             waveform,
+            thumbnail_b64,
         },
         local_cache_path: cached_plain_path,
     })
@@ -820,6 +828,7 @@ pub async fn download_and_decrypt_attachment(
                 local_cache_path: Some(path_str.clone()),
                 duration_ms: desc.duration_ms,
                 waveform: desc.waveform.clone(),
+                thumbnail_b64: desc.thumbnail_b64.clone(),
             });
         }
         store.safe_remove_cached_attachment(path_str);
@@ -873,13 +882,14 @@ pub async fn download_and_decrypt_attachment(
         let mut fetched = None;
         let mut saw_ssrf_or_size_err: Option<EngineError> = None;
         for candidate in candidate_urls {
-            let (parsed_url, http, is_trusted_origin) = match validate_and_build_pinned_blossom_client(
-                &candidate,
-                &configured_origins,
-                account_proxy.as_deref(),
-            )
-            .await
-            {
+            let (parsed_url, http, is_trusted_origin) =
+                match validate_and_build_pinned_blossom_client(
+                    &candidate,
+                    &configured_origins,
+                    account_proxy.as_deref(),
+                )
+                .await
+                {
                     Ok(v) => v,
                     Err(e) => {
                         saw_ssrf_or_size_err.get_or_insert(e);
@@ -970,6 +980,7 @@ pub async fn download_and_decrypt_attachment(
         local_cache_path: Some(out_path_str),
         duration_ms: desc.duration_ms,
         waveform: desc.waveform.clone(),
+        thumbnail_b64: desc.thumbnail_b64.clone(),
     })
 }
 
@@ -1175,8 +1186,10 @@ pub fn encode_compact_adpcm_wav(
         return Err(EngineError::EmptyMessage);
     }
     let raw_samples: Vec<i16> = pcm_16le[..even]
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes(*c))
         .collect();
     // Downsample >= 16 kHz to 8 kHz mono for low-bandwidth voice clarity
     let (out_rate, samples): (u32, Vec<i16>) = if sample_rate_hz >= 16_000 {
@@ -1263,9 +1276,8 @@ pub fn encode_compact_adpcm_wav(
 
     let data_len = data_out.len() as u32;
     let total_samples_u32 = samples.len().min(u32::MAX as usize) as u32;
-    let avg_bytes_per_sec = ((u64::from(out_rate) * BLOCK_ALIGN as u64)
-        / SAMPLES_PER_BLOCK as u64)
-        .max(1) as u32;
+    let avg_bytes_per_sec =
+        ((u64::from(out_rate) * BLOCK_ALIGN as u64) / SAMPLES_PER_BLOCK as u64).max(1) as u32;
     // RIFF header (12) + fmt chunk (28) + fact chunk (12) + data header (8) + data
     let riff_size = (4 + 28 + 12 + 8u32).saturating_add(data_len);
     let mut wav = Vec::with_capacity(60 + data_out.len());
@@ -1396,7 +1408,13 @@ fn parse_wav_chunks(wav: &[u8]) -> Option<(u16, usize, u32, usize, &[u8])> {
     if !found_fmt || channels == 0 || sample_rate == 0 {
         return None;
     }
-    Some((format_tag, channels, sample_rate, bits_per_sample, data_slice?))
+    Some((
+        format_tag,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        data_slice?,
+    ))
 }
 
 /// Writes a compact IMA-ADPCM voice note WAV (used automatically on low-bandwidth RelayMesh/BLE).
@@ -1449,7 +1467,10 @@ pub fn write_compact_voice_note_wav(
             if even_len == 0 {
                 return Err(EngineError::EmptyMessage);
             }
-            (sample_rate_hz.clamp(8_000, 48_000), raw_pcm[..even_len].to_vec())
+            (
+                sample_rate_hz.clamp(8_000, 48_000),
+                raw_pcm[..even_len].to_vec(),
+            )
         }
         None => {
             let r = sample_rate_hz.clamp(8_000, 48_000);
@@ -1502,6 +1523,12 @@ pub fn build_attachment_metadata_tags(
             Tag::parse(["waveform-hex", &hex::encode(&desc.waveform)])
                 .map_err(|_| EngineError::InvalidRequest)?,
         );
+    }
+    if let Some(ref thumb) = desc.thumbnail_b64
+        && !thumb.is_empty()
+        && thumb.len() <= 6144
+    {
+        tags.push(Tag::parse(["thumb", thumb]).map_err(|_| EngineError::InvalidRequest)?);
     }
     Ok(tags)
 }
@@ -1620,6 +1647,11 @@ pub fn parse_attachment_descriptor_from_tags(
             v
         })
         .unwrap_or_default();
+    let thumbnail_b64 = find_tag("thumb").filter(|s| {
+        !s.is_empty()
+            && s.len() <= 6144
+            && base64::engine::general_purpose::STANDARD.decode(s).is_ok()
+    });
     Some(AttachmentDescriptor {
         url,
         mime_type,
@@ -1632,6 +1664,7 @@ pub fn parse_attachment_descriptor_from_tags(
         bytes,
         duration_ms,
         waveform,
+        thumbnail_b64,
     })
 }
 

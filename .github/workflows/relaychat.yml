@@ -14,21 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: 'stable'
-          cache-dependency-path: services/relaychatd/go.mod
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Go Auxiliary, Blossom & Call Admission service checks
-        working-directory: services/relaychatd
+      - name: Rust Auxiliary, Blossom & Call Admission service checks (relaychatd)
         run: |
-          gofmt -l . | (! grep .)
-          go vet ./...
-          go test -race ./...
-          CGO_ENABLED=0 go build -o bin/relaychatd ./cmd/relaychatd
-      - name: Rust multi-plane engine, OpenMLS, RelayMesh, and Go interop checks
+          cargo fmt --manifest-path services/relaychatd/Cargo.toml --check
+          cargo clippy --manifest-path services/relaychatd/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path services/relaychatd/Cargo.toml --locked
+          cargo build --manifest-path services/relaychatd/Cargo.toml --locked --release --bin relaychatd
+      - name: Rust multi-plane engine, OpenMLS, RelayMesh, and relaychatd interop checks
         run: |
           cargo fmt --manifest-path native/relaychat_nostr/Cargo.toml --check
           cargo clippy --manifest-path native/relaychat_nostr/Cargo.toml --all-targets --locked -- -D warnings

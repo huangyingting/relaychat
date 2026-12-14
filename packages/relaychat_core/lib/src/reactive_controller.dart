@@ -47,10 +47,13 @@ class RelayChatController {
   final Map<String, String> _pinnedMessages = {};
   String _proxyUrl = '';
   String _dmPolicy = 'requests'; // 'requests' | 'everyone' | 'contacts_only'
+  int _nip13MinPow = 0; // 0 | 8 | 12 | 16
   bool _hasDuressPin = false;
   ProxyTestResult? _lastProxyTest;
   DiagnosticsReport? _lastDiagnostics;
   final Map<String, String> _safetyNumbers = {};
+  final Map<String, int> _attachmentProgressPercent = {};
+  int? _activeUploadPercent;
 
   String _searchQuery = '';
   List<MessageItem> _searchResults = const [];
@@ -131,19 +134,26 @@ class RelayChatController {
   List<CallSessionView> get calls => _calls;
   String get proxyUrl => _proxyUrl;
   String get dmPolicy => _dmPolicy;
+  int get nip13MinPow => _nip13MinPow;
   bool get hasDuressPin => _hasDuressPin;
   ProxyTestResult? get lastProxyTest => _lastProxyTest;
   DiagnosticsReport? get lastDiagnostics => _lastDiagnostics;
+  int? get activeUploadPercent => _activeUploadPercent;
+  int? attachmentProgressFor(String attachmentId) =>
+      _attachmentProgressPercent[attachmentId];
 
   String? cachedSafetyNumberFor(String peerKey, {String? plane}) =>
-      _safetyNumbers['${(plane ?? '').toLowerCase()}:${peerKey.trim().toLowerCase()}'];
+      _safetyNumbers[
+          '${(plane ?? '').toLowerCase()}:${peerKey.trim().toLowerCase()}'];
 
   /// Returns `true` when [conv] is a direct conversation from an unknown/unaccepted
   /// sender (excluding Saved Messages / self-conversations) under `requests` or `contacts_only`.
   bool isConversationMessageRequest(ConversationSummary conv) {
     final acct = _activeAccount;
     if (acct == null || _dmPolicy == 'everyone') return false;
-    if (conv.kind != 'direct' || acct.ownsExternalId(conv.externalId)) return false;
+    if (conv.kind != 'direct' || acct.ownsExternalId(conv.externalId)) {
+      return false;
+    }
     final matchingPeer = _peers
         .where(
           (p) =>
@@ -173,8 +183,9 @@ class RelayChatController {
     );
   }
 
-  int get messageRequestsCount =>
-      _conversations.where((c) => !c.archived && isConversationMessageRequest(c)).length;
+  int get messageRequestsCount => _conversations
+      .where((c) => !c.archived && isConversationMessageRequest(c))
+      .length;
 
   String draftFor(String conversationId) => _drafts[conversationId] ?? '';
 
@@ -256,6 +267,7 @@ class RelayChatController {
     final merged = <MessageItem>[...base, ...extra]..sort(_compareMessages);
     return merged;
   }
+
   CallSessionView? get activeCall =>
       _calls.where((c) => c.isActive).firstOrNull;
   IncomingCallInvitation? get incomingCall => _incomingCall;
@@ -487,10 +499,13 @@ class RelayChatController {
     _pinnedMessages.clear();
     _proxyUrl = '';
     _dmPolicy = 'requests';
+    _nip13MinPow = 0;
     _hasDuressPin = false;
     _lastProxyTest = null;
     _lastDiagnostics = null;
     _safetyNumbers.clear();
+    _attachmentProgressPercent.clear();
+    _activeUploadPercent = null;
     _relayHealth = const RelayHealth();
     _selectedConversationId = null;
     _searchQuery = '';
@@ -961,12 +976,23 @@ class RelayChatController {
   Future<void> setDmPolicy(String policy) async {
     final acct = _activeAccount;
     if (acct == null || acct.locked) return;
-    if (policy != 'requests' && policy != 'everyone' && policy != 'contacts_only') {
+    if (policy != 'requests' &&
+        policy != 'everyone' &&
+        policy != 'contacts_only') {
       return;
     }
     _dmPolicy = policy;
     _notify();
     await saveLocalSetting('privacy.dm_policy', policy);
+  }
+
+  Future<void> setNip13MinPow(int bits) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final clamped = bits.clamp(0, 24);
+    _nip13MinPow = clamped;
+    _notify();
+    await saveLocalSetting('privacy.nip13_min_pow', clamped.toString());
   }
 
   Future<void> acceptMessageRequest(ConversationSummary conv) async {
@@ -975,7 +1001,8 @@ class RelayChatController {
           (p) =>
               p.externalId.toLowerCase() == conv.externalId.toLowerCase() ||
               (p.fingerprint != null &&
-                  p.fingerprint!.toLowerCase() == conv.externalId.toLowerCase()),
+                  p.fingerprint!.toLowerCase() ==
+                      conv.externalId.toLowerCase()),
         )
         .firstOrNull;
     if (peer != null) {
@@ -989,7 +1016,8 @@ class RelayChatController {
           (p) =>
               p.externalId.toLowerCase() == conv.externalId.toLowerCase() ||
               (p.fingerprint != null &&
-                  p.fingerprint!.toLowerCase() == conv.externalId.toLowerCase()),
+                  p.fingerprint!.toLowerCase() ==
+                      conv.externalId.toLowerCase()),
         )
         .firstOrNull;
     if (peer != null) {
@@ -1245,9 +1273,8 @@ class RelayChatController {
     }
     await updateEndpoints(bundle.toEndpointConfig());
     if (_errorMessage == null) {
-      _statusMessage = bundle.label.isNotEmpty
-          ? '已应用服务器配置：${bundle.label}'
-          : '已应用一键服务器配置';
+      _statusMessage =
+          bundle.label.isNotEmpty ? '已应用服务器配置：${bundle.label}' : '已应用一键服务器配置';
       _notify();
       return true;
     }
@@ -1492,27 +1519,36 @@ class RelayChatController {
   Future<void> sendEncryptedAttachment({
     required String filePath,
     String? mimeType,
+    String? thumbnailB64,
   }) async {
     final acct = _activeAccount;
     final convId = _selectedConversationId;
     if (acct == null || convId == null) return;
     final ttl = _disappearingTtlMs;
-    await _runGuarded(() async {
-      await gateway.sendAttachment(
-        accountId: acct.accountId,
-        sessionGeneration: acct.sessionGeneration,
-        conversationId: convId,
-        clientId: _generateClientId(),
-        filePath: filePath,
-        mimeType: mimeType,
-        expiresInMs: ttl,
-      );
-      if (_isCurrentSession(acct)) {
-        await _loadConversationDetails(acct, convId);
-        await _refreshSnapshotFor(acct);
-        _statusMessage = '已完成 AES-256-GCM 端到端加密附件上传与发送';
-      }
-    });
+    _activeUploadPercent = 10;
+    _notify();
+    try {
+      await _runGuarded(() async {
+        await gateway.sendAttachment(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          conversationId: convId,
+          clientId: _generateClientId(),
+          filePath: filePath,
+          mimeType: mimeType,
+          expiresInMs: ttl,
+          thumbnailB64: thumbnailB64,
+        );
+        if (_isCurrentSession(acct)) {
+          await _loadConversationDetails(acct, convId);
+          await _refreshSnapshotFor(acct);
+          _statusMessage = 'Encrypted attachment uploaded & sent (AES-256-GCM)';
+        }
+      });
+    } finally {
+      _activeUploadPercent = null;
+      _notify();
+    }
   }
 
   Future<AttachmentSummary?> downloadAttachment(String attachmentId) async {
@@ -2487,6 +2523,14 @@ class RelayChatController {
               savedPolicy == 'contacts_only')) {
         _dmPolicy = savedPolicy!;
       }
+      final savedPow = await gateway.getSetting(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        name: 'privacy.nip13_min_pow',
+      );
+      if (_isCurrentSession(acct) && savedPow != null) {
+        _nip13MinPow = (int.tryParse(savedPow.trim()) ?? 0).clamp(0, 24);
+      }
       final duress = await gateway.hasDuressPin(
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
@@ -2560,8 +2604,7 @@ class RelayChatController {
       final conv = _conversations
           .where((c) => c.conversationId == conversationId)
           .firstOrNull;
-      final linked =
-          conv == null ? null : linkedCounterpartConversation(conv);
+      final linked = conv == null ? null : linkedCounterpartConversation(conv);
       if (linked != null && !_timelines.containsKey(linked.conversationId)) {
         final linkedPage = await gateway.loadTimeline(
           accountId: acct.accountId,
@@ -2643,6 +2686,22 @@ class RelayChatController {
       _timelineCursors.removeWhere((k, _) => k != keep);
       _timelineHasMore.removeWhere((k, _) => k != keep);
       _members.removeWhere((k, _) => k != keep);
+    } else if (event.type == 'attachmentProgress') {
+      final dir = event.payload['direction']?.toString();
+      final pct = (event.payload['percent'] as num?)?.toInt();
+      final aid = event.payload['attachment_id']?.toString();
+      if (dir == 'upload') {
+        _activeUploadPercent = (pct != null && pct < 100) ? pct : null;
+      } else if (aid != null && aid.isNotEmpty) {
+        if (pct != null && pct < 100) {
+          _attachmentProgressPercent[aid] = pct;
+        } else {
+          _attachmentProgressPercent.remove(aid);
+        }
+      }
+      _notify();
+    } else if (event.type == 'syncApplied') {
+      unawaited(refreshAll());
     } else if (event.type == 'callInviteReceived' ||
         event.type == 'incomingCall') {
       _incomingCall = IncomingCallInvitation.fromJson(event.payload);
@@ -3539,6 +3598,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String filePath,
     String? mimeType,
     int? expiresInMs,
+    String? thumbnailB64,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -4884,10 +4944,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     String? proxyUrl,
   }) async {
     _requireAccount(accountId, sessionGeneration);
-    final url = (proxyUrl ??
-            _settings['$accountId:endpoint_proxy_url'] ??
-            '')
-        .trim();
+    final url =
+        (proxyUrl ?? _settings['$accountId:endpoint_proxy_url'] ?? '').trim();
     if (url.isEmpty) return const ProxyTestResult();
     return ProxyTestResult(
       configured: true,
@@ -4943,8 +5001,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final acct = _requireAccount(accountId, sessionGeneration);
     final isMesh = plane == 'relaymesh' || plane == 'bitchat';
     final localKey = isMesh ? acct.meshFingerprint : acct.primaryExternalId;
-    final pair = [localKey.toLowerCase(), peerKey.trim().toLowerCase()]
-      ..sort();
+    final pair = [localKey.toLowerCase(), peerKey.trim().toLowerCase()]..sort();
     var h = 0x811c9dc5;
     for (final b in utf8.encode('${pair[0]}:${pair[1]}')) {
       h ^= b;
@@ -4979,7 +5036,8 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final coords = (lat != null && lon != null)
         ? '${lat.toStringAsFixed(5)},${lon.toStringAsFixed(5)}'
         : 'none';
-    final desc = note.trim().isEmpty ? 'Emergency assistance requested' : note.trim();
+    final desc =
+        note.trim().isEmpty ? 'Emergency assistance requested' : note.trim();
     final body = '[RELAYCHAT_SOS:$coords|$desc]';
     final msgId = 'msg-sos-${_seq++}';
     final now = DateTime.now().millisecondsSinceEpoch;

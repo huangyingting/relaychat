@@ -70,7 +70,8 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
                 if (liveListener != null) {
                     liveListener.invoke()
                 } else {
-                    // UI is backgrounded/killed: show a strictly lockscreen-redacted wake notification.
+                    // UI is backgrounded/killed: schedule immediate background job + show redacted wake notification.
+                    RelayChatBackgroundSyncService.scheduleImmediate(context)
                     showRedactedWakeNotification(context)
                 }
             }

@@ -362,6 +362,7 @@ fn v7_pass02_crash_recovery_forged_receipt_guard_full_backup_and_locked_sweep() 
             bytes: 21,
             duration_ms: Some(1200),
             waveform: vec![40; 32],
+            thumbnail_b64: None,
         };
         store
             .insert_attachment(

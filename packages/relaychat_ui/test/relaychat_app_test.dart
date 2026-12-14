@@ -2184,13 +2184,15 @@ void main() {
       expect(activeAcct.ownsExternalId(activeAcct.primaryExternalId), isTrue);
       expect(activeAcct.ownsExternalId('unrelated-peer'), isFalse);
       expect(
-        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell))).brightness,
+        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell)))
+            .brightness,
         Brightness.light,
       );
       await tester.tap(find.byKey(const Key('desktop-theme-toggle-btn')));
       await tester.pumpAndSettle();
       expect(
-        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell))).brightness,
+        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell)))
+            .brightness,
         Brightness.dark,
       );
 
@@ -2206,7 +2208,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(
-        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell))).brightness,
+        Theme.of(tester.element(find.byType(RelayChatAdaptiveShell)))
+            .brightness,
         Brightness.light,
       );
 
@@ -2300,7 +2303,10 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('group-announcement-save-btn')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('group-announcement-banner')), findsOneWidget);
+      expect(
+        find.byKey(const Key('group-announcement-banner')),
+        findsOneWidget,
+      );
       expect(find.text('群公告：All hands at 15:00'), findsOneWidget);
 
       // Typing '@' displays group mention picker
@@ -2479,7 +2485,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('conv-media-gallery-item')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('chat-media-gallery-dialog')), findsOneWidget);
+      expect(
+        find.byKey(const Key('chat-media-gallery-dialog')),
+        findsOneWidget,
+      );
       await tester.tap(find.text('Close'));
       await tester.pumpAndSettle();
 
@@ -2610,7 +2619,10 @@ void main() {
 
       await tester.tap(find.text('OpsBot'));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('contact-safety-number-card')), findsOneWidget);
+      expect(
+        find.byKey(const Key('contact-safety-number-card')),
+        findsOneWidget,
+      );
 
       // 2. Discover: toggle Walkie-Talkie and send signed SOS Emergency Broadcast
       await tester.tap(find.byKey(const Key('nav-tab-2')));
@@ -2620,9 +2632,15 @@ void main() {
       await tester.tap(find.byKey(const Key('send-mesh-sos-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('sos-broadcast-dialog')), findsOneWidget);
-      await tester.enterText(find.byKey(const Key('sos-note-input')), 'Trail blocked');
+      await tester.enterText(
+        find.byKey(const Key('sos-note-input')),
+        'Trail blocked',
+      );
       await tester.enterText(find.byKey(const Key('sos-lat-input')), '37.7749');
-      await tester.enterText(find.byKey(const Key('sos-lon-input')), '-122.4194');
+      await tester.enterText(
+        find.byKey(const Key('sos-lon-input')),
+        '-122.4194',
+      );
       await tester.tap(find.byKey(const Key('sos-confirm-send-btn')));
       await tester.pumpAndSettle();
 
@@ -2635,9 +2653,18 @@ void main() {
       await tester.tap(find.byKey(const Key('plus-action-location')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('send-location-dialog')), findsOneWidget);
-      await tester.enterText(find.byKey(const Key('location-lat-input')), '31.2304');
-      await tester.enterText(find.byKey(const Key('location-lon-input')), '121.4737');
-      await tester.enterText(find.byKey(const Key('location-label-input')), 'Camp Alpha');
+      await tester.enterText(
+        find.byKey(const Key('location-lat-input')),
+        '31.2304',
+      );
+      await tester.enterText(
+        find.byKey(const Key('location-lon-input')),
+        '121.4737',
+      );
+      await tester.enterText(
+        find.byKey(const Key('location-label-input')),
+        'Camp Alpha',
+      );
       await tester.tap(find.byKey(const Key('location-confirm-send-btn')));
       await tester.pumpAndSettle();
       expect(find.text('Camp Alpha'), findsWidgets);
@@ -2658,7 +2685,10 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('composer-send-btn')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('action-card-approve-deploy-7')), findsOneWidget);
+      expect(
+        find.byKey(const Key('action-card-approve-deploy-7')),
+        findsOneWidget,
+      );
       await tester.tap(find.byKey(const Key('action-card-approve-deploy-7')));
       await tester.pumpAndSettle();
       expect(find.textContaining('APPROVE:deploy-7'), findsWidgets);
@@ -2668,31 +2698,88 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('me-security-cell')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('settings-dm-policy-segmented')), findsOneWidget);
+      expect(
+        find.byKey(const Key('settings-dm-policy-segmented')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('settings-nip13-pow-segmented')),
+        findsOneWidget,
+      );
+      expect(
+        RelayChatLiveKitBridge.isConnectableSfuUrl(
+          'wss://sfu.relaychat.example',
+        ),
+        isFalse,
+      );
+      expect(
+        RelayChatLiveKitBridge.isConnectableSfuUrl('wss://sfu.myteam.org'),
+        isTrue,
+      );
+      final fakeCall = const CallSessionView(
+        callId: 'c-1',
+        conversationId: 'conv-1',
+        state: 'active',
+        mediaE2ee: true,
+        muted: false,
+        cameraEnabled: true,
+        revision: 1,
+        keyEpoch: 3,
+        keyFingerprint: 'abcd1234',
+        invitationCapability: 'cap-xyz',
+      );
+      expect(
+        RelayChatLiveKitBridge.deriveEpochKeyMaterial(fakeCall),
+        contains('relaychat-sframe-v1:c-1:3:abcd1234:cap-xyz'),
+      );
 
-      await tester.enterText(find.byKey(const Key('settings-pin-input')), '1357');
+      await tester.enterText(
+        find.byKey(const Key('settings-pin-input')),
+        '1357',
+      );
       await tester.tap(find.byKey(const Key('settings-set-pin-btn')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('settings-duress-pin-input')), findsOneWidget);
-      await tester.enterText(find.byKey(const Key('settings-pin-input')), '1357');
-      await tester.enterText(find.byKey(const Key('settings-duress-pin-input')), '2468');
-      await tester.ensureVisible(find.byKey(const Key('settings-set-duress-pin-btn')));
+      expect(
+        find.byKey(const Key('settings-duress-pin-input')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings-pin-input')),
+        '1357',
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings-duress-pin-input')),
+        '2468',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-set-duress-pin-btn')),
+      );
       await tester.tap(find.byKey(const Key('settings-set-duress-pin-btn')));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.byKey(const Key('settings-proxy-tor-preset-btn')));
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-proxy-tor-preset-btn')),
+      );
       await tester.tap(find.byKey(const Key('settings-proxy-tor-preset-btn')));
       await tester.tap(find.byKey(const Key('settings-test-proxy-btn')));
       await tester.pumpAndSettle();
       expect(find.textContaining('SOCKS5'), findsWidgets);
 
-      await tester.ensureVisible(find.byKey(const Key('settings-run-diagnostics-btn')));
+      await tester.ensureVisible(
+        find.byKey(const Key('settings-run-diagnostics-btn')),
+      );
       await tester.tap(find.byKey(const Key('settings-run-diagnostics-btn')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('settings-diagnostics-card')), findsOneWidget);
-      expect(find.byKey(const Key('settings-copy-diagnostics-btn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('settings-diagnostics-card')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('settings-copy-diagnostics-btn')),
+        findsOneWidget,
+      );
 
       await tester.pumpWidget(const SizedBox());
     },

@@ -123,17 +123,35 @@ def validate_links(root):
 
 
 def validate_go_openapi_parity(root):
-    server_go = root / "services/relaychatd/internal/server/server.go"
-    if not server_go.is_file():
+    server_rs = root / "services/relaychatd/src/server.rs"
+    if not server_rs.is_file():
         return
-    go_routes = set()
-    for method, route in re.findall(
-        r's\.mux\.HandleFunc\("([A-Z]+)\s+([^"]+)"',
-        server_go.read_text(encoding="utf-8"),
-    ):
-        go_routes.add((method.lower(), route))
-        if method == "GET" and route == "/{sha256}":
-            go_routes.add(("head", route))
+    src = server_rs.read_text(encoding="utf-8")
+    rust_routes = set()
+    idx = 0
+    while True:
+        pos = src.find(".route(", idx)
+        if pos == -1:
+            break
+        start = pos + len(".route(")
+        depth = 1
+        end = start
+        while end < len(src) and depth > 0:
+            if src[end] == "(":
+                depth += 1
+            elif src[end] == ")":
+                depth -= 1
+            end += 1
+        call_body = src[start : end - 1]
+        idx = end
+        m_route = re.match(r'\s*"([^"]+)"\s*,(.*)', call_body, re.S)
+        if not m_route:
+            continue
+        route, chain = m_route.group(1), m_route.group(2)
+        for method in re.findall(r'\b(get|head|post|put|patch|delete)\s*\(', chain):
+            rust_routes.add((method.lower(), route))
+            if method.lower() == "get" and route == "/{sha256}":
+                rust_routes.add(("head", route))
 
     spec_routes = set()
     for path in sorted((root / "api").glob("*.openapi.yaml")):
@@ -143,11 +161,11 @@ def validate_go_openapi_parity(root):
                 if method in METHODS:
                     spec_routes.add((method, route))
 
-    missing_in_spec = sorted(go_routes - spec_routes)
-    missing_in_go = sorted(spec_routes - go_routes)
-    if missing_in_spec or missing_in_go:
+    missing_in_spec = sorted(rust_routes - spec_routes)
+    missing_in_rust = sorted(spec_routes - rust_routes)
+    if missing_in_spec or missing_in_rust:
         raise ValueError(
-            f"Go/OpenAPI route drift: missing_in_spec={missing_in_spec}, missing_in_go={missing_in_go}"
+            f"relaychatd/OpenAPI route drift: missing_in_spec={missing_in_spec}, missing_in_rust={missing_in_rust}"
         )
 
 

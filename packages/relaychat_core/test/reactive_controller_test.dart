@@ -987,8 +987,10 @@ void main() {
         'Renamed Squad',
       );
 
-      await ctrl.saveGroupAnnouncement(grp.conversationId, 'Weekly sync at 10am');
-      expect(ctrl.groupAnnouncementFor(grp.conversationId), 'Weekly sync at 10am');
+      await ctrl.saveGroupAnnouncement(
+          grp.conversationId, 'Weekly sync at 10am');
+      expect(
+          ctrl.groupAnnouncementFor(grp.conversationId), 'Weekly sync at 10am');
 
       await ctrl.saveDraft(grp.conversationId, 'unsent draft text');
       expect(ctrl.draftFor(grp.conversationId), 'unsent draft text');
@@ -1021,7 +1023,11 @@ void main() {
       // Saved Messages (File Transfer Assistant) + Pinned Message + SOCKS5 proxy
       final saved = await ctrl.openSavedMessages(title: 'Saved Messages');
       expect(saved, isNotNull);
-      expect(saved!.pinned || ctrl.allConversations.any((c) => c.conversationId == saved.conversationId && c.pinned), isTrue);
+      expect(
+          saved!.pinned ||
+              ctrl.allConversations.any(
+                  (c) => c.conversationId == saved.conversationId && c.pinned),
+          isTrue);
 
       // Reject private RFC1918/metadata IPs & embedded credentials in ProvisioningBundle
       expect(
@@ -1040,7 +1046,8 @@ void main() {
       await ctrl.sendComposerText('Important pinned note');
       final firstMsg = ctrl.timelineFor(saved.conversationId).first;
       await ctrl.setPinnedMessage(saved.conversationId, firstMsg.messageId);
-      expect(ctrl.pinnedMessageFor(saved.conversationId)?.messageId, firstMsg.messageId);
+      expect(ctrl.pinnedMessageFor(saved.conversationId)?.messageId,
+          firstMsg.messageId);
 
       // Redacting the pinned message automatically clears the pinned banner entry
       await ctrl.redactMessage(firstMsg.messageId);
@@ -1053,12 +1060,17 @@ void main() {
       expect(ctrl.proxyUrl, 'socks5h://127.0.0.1:9050');
 
       // v0.5+ structured cards (#3, #10), Message Requests (#4), Safety Number (#4), Diagnostics (#4), Proxy Test (#6), Duress PIN (#6)
-      final loc = OfflineLocationCard(latitude: 37.7749, longitude: -122.4194, altitudeM: 12, label: 'Base Camp');
+      final loc = OfflineLocationCard(
+          latitude: 37.7749,
+          longitude: -122.4194,
+          altitudeM: 12,
+          label: 'Base Camp');
       final parsedLoc = OfflineLocationCard.tryParse(loc.encode());
       expect(parsedLoc?.label, 'Base Camp');
       expect(parsedLoc?.latitude, closeTo(37.7749, 0.0001));
 
-      final sos = SosBroadcastCard.tryParse('[RELAYCHAT_SOS:37.77490,-122.41940,±10m|Need water]');
+      final sos = SosBroadcastCard.tryParse(
+          '[RELAYCHAT_SOS:37.77490,-122.41940,±10m|Need water]');
       expect(sos?.hasCoords, isTrue);
       expect(sos?.note, 'Need water');
 
@@ -1078,11 +1090,16 @@ void main() {
       expect(sn?.split(' ').length, 12);
 
       await ctrl.setPinCode('1234');
-      expect(await ctrl.setDuressPin(primaryPin: '1234', duressPin: '9999', action: 'wipe'), isTrue);
+      expect(
+          await ctrl.setDuressPin(
+              primaryPin: '1234', duressPin: '9999', action: 'wipe'),
+          isTrue);
       expect(ctrl.hasDuressPin, isTrue);
 
-      final sosItem = await ctrl.sendMeshSos(note: 'Test SOS', lat: 31.23, lon: 121.47);
-      expect(SosBroadcastCard.tryParse(sosItem!.decryptedBody!)?.note, 'Test SOS');
+      final sosItem =
+          await ctrl.sendMeshSos(note: 'Test SOS', lat: 31.23, lon: 121.47);
+      expect(
+          SosBroadcastCard.tryParse(sosItem!.decryptedBody!)?.note, 'Test SOS');
 
       await ctrl.dispose();
       await gw.close();

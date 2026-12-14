@@ -277,9 +277,9 @@ class _SettingsViewState extends State<SettingsView> {
                                 child: Icon(
                                   Icons.copy_rounded,
                                   size: 14.5,
-                                  color: Theme.of(
-                                    context,
-                                  ).colorScheme.secondary,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .secondary,
                                 ),
                               ),
                             ),
@@ -700,6 +700,30 @@ class _SettingsViewState extends State<SettingsView> {
               onChanged: (v) => unawaited(ctrl.setDmPolicy(v)),
             ),
           ),
+          const SizedBox(height: 12),
+          Text(
+            s.t('NIP-13 防垃圾算力门槛 (PoW)', 'NIP-13 Anti-Spam PoW Difficulty'),
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: pal.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: WeChatSegmentedControl<int>(
+              key: const Key('settings-nip13-pow-segmented'),
+              selected: ctrl.nip13MinPow,
+              options: [
+                WeChatSegmentOption(value: 0, label: s.t('关闭', 'Off')),
+                const WeChatSegmentOption(value: 8, label: '8 bits'),
+                const WeChatSegmentOption(value: 12, label: '12 bits'),
+                const WeChatSegmentOption(value: 16, label: '16 bits'),
+              ],
+              onChanged: (v) => unawaited(ctrl.setNip13MinPow(v)),
+            ),
+          ),
           if (acct.hasPin) ...[
             const SizedBox(height: 14),
             Divider(height: 1, color: pal.divider),
@@ -714,10 +738,7 @@ class _SettingsViewState extends State<SettingsView> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    s.t(
-                      '应急安全密码 (Duress PIN)',
-                      'Emergency Duress PIN',
-                    ),
+                    s.t('应急安全密码 (Duress PIN)', 'Emergency Duress PIN'),
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w600,
@@ -765,7 +786,10 @@ class _SettingsViewState extends State<SettingsView> {
                     enableSuggestions: false,
                     autocorrect: false,
                     decoration: InputDecoration(
-                      labelText: s.t('设置应急密码（须与主密码不同）', 'Set Duress PIN (distinct from primary)'),
+                      labelText: s.t(
+                        '设置应急密码（须与主密码不同）',
+                        'Set Duress PIN (distinct from primary)',
+                      ),
                       isDense: true,
                     ),
                   ),
@@ -1208,8 +1232,9 @@ class _SettingsViewState extends State<SettingsView> {
               const SizedBox(width: 8),
               OutlinedButton(
                 key: const Key('settings-proxy-tor-preset-btn'),
-                onPressed: () =>
-                    setState(() => _proxyCtrl.text = 'socks5h://127.0.0.1:9050'),
+                onPressed: () => setState(
+                  () => _proxyCtrl.text = 'socks5h://127.0.0.1:9050',
+                ),
                 child: const Text('Tor'),
               ),
               const SizedBox(width: 6),
@@ -1284,7 +1309,10 @@ class _SettingsViewState extends State<SettingsView> {
             children: [
               Expanded(
                 child: Text(
-                  s.t('发送图片质量（始终自动抹除 GPS/EXIF）', 'Image Upload Quality (EXIF always stripped)'),
+                  s.t(
+                    '发送图片质量（始终自动抹除 GPS/EXIF）',
+                    'Image Upload Quality (EXIF always stripped)',
+                  ),
                   style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
                 ),
               ),
@@ -1372,7 +1400,10 @@ class _SettingsViewState extends State<SettingsView> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    s.t('系统与网络诊断结果（不含任何私钥或聊天内容）', 'Diagnostics (Zero Secrets / Zero Message Data)'),
+                    s.t(
+                      '系统与网络诊断结果（不含任何私钥或聊天内容）',
+                      'Diagnostics (Zero Secrets / Zero Message Data)',
+                    ),
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -1437,8 +1468,7 @@ class _SettingsViewState extends State<SettingsView> {
                           context: context,
                           store: widget.store,
                           title: widget.store.strings.scanProvisionBtn,
-                          hintText:
-                              'relaychat://provision?relays=wss://…&service=https://…',
+                          hintText: 'relaychat://provision?relays=wss://…&service=https://…',
                         );
                         if (!mounted || raw == null) return;
                         final ok = await ctrl.applyProvisioningUri(raw);
@@ -2105,10 +2135,7 @@ class _SettingsViewState extends State<SettingsView> {
                       ? s.t('锁屏密码已开启', 'Vault PIN Active')
                       : s.t('未设置锁屏密码', 'No PIN Set'),
                   hint: widget.store.screenPrivacyEnabled
-                      ? s.t(
-                          '防偷窥与端到端加密已生效',
-                          'Screen privacy & E2EE active',
-                        )
+                      ? s.t('防偷窥与端到端加密已生效', 'Screen privacy & E2EE active')
                       : s.t('可随时设置应用锁', 'Set an app PIN anytime'),
                   onTap: () => setState(() {
                     _desktopSection = 'security';
@@ -2166,7 +2193,10 @@ class _SettingsViewState extends State<SettingsView> {
                   accent: WeChatColors.indigoAccent,
                   label: s.t('消息与网络节点', 'Network & Relays'),
                   value: relayCount > 0
-                      ? s.t('已配置 $relayCount 个节点', '$relayCount relay(s) configured')
+                      ? s.t(
+                          '已配置 $relayCount 个节点',
+                          '$relayCount relay(s) configured',
+                        )
                       : s.t('自动优化连接', 'Auto-Optimized'),
                   hint: s.t(
                     '联网自动中继 · 断网自动无网直连',

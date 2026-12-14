@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -112,6 +113,24 @@ class MainActivity : FlutterActivity() {
         }
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val plugin = hostPlugin
+        if (plugin != null &&
+            plugin.isWalkieTalkiePttEnabled() &&
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                plugin.dispatchPttKey(pressed = true)
+                return true
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                plugin.dispatchPttKey(pressed = false)
+                return true
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {

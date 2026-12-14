@@ -712,11 +712,8 @@ impl RelayChatEngine {
             giftwrap_filter =
                 giftwrap_filter.since(Timestamp::from_secs(sync_secs.saturating_sub(172_800)));
         }
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.subscribe(giftwrap_filter),
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), client.subscribe(giftwrap_filter)).await;
         let _ = self.store.put_setting(
             account_id,
             "nostr_giftwrap_sync_secs",
@@ -930,6 +927,71 @@ impl RelayChatEngine {
                 return Ok(());
             }
             let rumor_id = rumor.id().to_hex();
+
+            // Advance NIP-59 sync cursor incrementally as new GiftWraps arrive (#9).
+            let _ = self.store.put_setting(
+                account_id,
+                "nostr_giftwrap_sync_secs",
+                &Timestamp::now().as_secs().to_string(),
+            );
+
+            // NIP-13 Proof-of-Work anti-spam check for unknown senders (#4).
+            if sender_hex != my_pubkey_hex
+                && let Ok(Some(raw_pow)) =
+                    self.store.get_setting(account_id, "privacy.nip13_min_pow")
+                && let Ok(min_pow) = raw_pow.trim().parse::<u8>()
+                && min_pow > 0
+            {
+                let clamped_pow = min_pow.min(28);
+                let is_known_trusted = self
+                    .store
+                    .list_peers(account_id, Some("nostr"))
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|p| {
+                        p.external_id.eq_ignore_ascii_case(&sender_hex)
+                            && matches!(p.trust.as_str(), "verified" | "pinned")
+                    });
+                if !is_known_trusted {
+                    let wrap_pow = crate::nostr_ext::nip13_leading_zero_bits(&event.id.to_hex());
+                    let rumor_pow = crate::nostr_ext::nip13_leading_zero_bits(&rumor_id);
+                    if wrap_pow.max(rumor_pow) < clamped_pow {
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Continuous self-addressed NIP-17 multi-device encrypted sync (#9).
+            if sender_hex == my_pubkey_hex
+                && rumor.kind == Kind::PrivateDirectMessage
+                && let Some(sync_json) = rumor.content.trim().strip_prefix("__relaychat_sync_v1__:")
+            {
+                self.apply_inbound_self_sync(
+                    account_id,
+                    acct.session_generation,
+                    sync_json,
+                    rumor.created_at.as_secs(),
+                );
+                return Ok(());
+            }
+
+            // OpenMLS stale-epoch auto-Welcome resync request (#9).
+            if sender_hex != my_pubkey_hex
+                && rumor.kind == Kind::PrivateDirectMessage
+                && let Some(resync_json) = rumor
+                    .content
+                    .trim()
+                    .strip_prefix("__relaychat_mls_resync_v1__:")
+            {
+                self.handle_inbound_mls_resync_request(
+                    account_id,
+                    &my_pubkey_hex,
+                    &sender_hex,
+                    resync_json,
+                )
+                .await;
+                return Ok(());
+            }
 
             // Marmot OpenMLS Welcome (`kind 444`)
             if rumor.kind == Kind::Custom(KIND_MLS_WELCOME_RUMOR) {
@@ -2107,7 +2169,12 @@ impl RelayChatEngine {
                     }),
                 );
             }
-            Ok(ProcessedMarmotOutcome::IgnoredOwnMessage) | Err(_) => {}
+            Ok(ProcessedMarmotOutcome::IgnoredOwnMessage) => {}
+            Err(_) => {
+                // Stale/diverged OpenMLS epoch: emit a rate-limited resync request to group owner (#9).
+                self.maybe_request_mls_epoch_resync(account_id, my_pubkey_hex, routing_id)
+                    .await;
+            }
         }
         Ok(())
     }
@@ -3422,6 +3489,29 @@ impl RelayChatEngine {
         mime_type: Option<&str>,
         expires_in_ms: Option<u64>,
     ) -> Result<(OperationDto, AttachmentView), EngineError> {
+        self.send_encrypted_attachment_with_thumbnail(
+            account_id,
+            conversation_id,
+            client_id,
+            file_path,
+            mime_type,
+            expires_in_ms,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_encrypted_attachment_with_thumbnail(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        client_id: &str,
+        file_path: &str,
+        mime_type: Option<&str>,
+        expires_in_ms: Option<u64>,
+        thumbnail_b64: Option<&str>,
+    ) -> Result<(OperationDto, AttachmentView), EngineError> {
         let acct = self.store.get_account(account_id)?;
         let conv = self.store.get_conversation(account_id, conversation_id)?;
         if conv.kind == "direct"
@@ -3536,7 +3626,20 @@ impl RelayChatEngine {
             ));
         }
 
-        let prepared = encrypt_and_upload_attachment(
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "attachmentProgress",
+            json!({
+                "conversation_id": conversation_id,
+                "client_id": client_id,
+                "direction": "upload",
+                "state": "uploading",
+                "percent": 20,
+            }),
+        );
+
+        let mut prepared = encrypt_and_upload_attachment(
             &self.store,
             account_id,
             signer.as_ref(),
@@ -3545,6 +3648,26 @@ impl RelayChatEngine {
             mime_type,
         )
         .await?;
+        if prepared.descriptor.thumbnail_b64.is_none()
+            && let Some(raw_thumb) = thumbnail_b64.map(str::trim)
+            && !raw_thumb.is_empty()
+            && raw_thumb.len() <= 6144
+            && BASE64_STD.decode(raw_thumb).is_ok()
+        {
+            prepared.descriptor.thumbnail_b64 = Some(raw_thumb.to_owned());
+        }
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "attachmentProgress",
+            json!({
+                "conversation_id": conversation_id,
+                "client_id": client_id,
+                "direction": "upload",
+                "state": "available",
+                "percent": 100,
+            }),
+        );
 
         let mkind = message_kind_for_mime(&prepared.descriptor.mime_type);
         let outbox = self.store.enqueue_or_load_outbox(
@@ -3882,6 +4005,12 @@ impl RelayChatEngine {
         let acct = self.store.get_account(account_id)?;
         let signer = self.store.account_nostr_signer(account_id).ok().flatten();
         let endpoints = self.store.get_endpoints(account_id)?;
+        self.events.emit(
+            account_id,
+            acct.session_generation,
+            "attachmentProgress",
+            json!({"attachment_id": attachment_id, "direction": "download", "state": "downloading", "percent": 25}),
+        );
         let view = download_and_decrypt_attachment(
             &self.store,
             account_id,
@@ -3894,7 +4023,7 @@ impl RelayChatEngine {
             account_id,
             acct.session_generation,
             "attachmentProgress",
-            json!({"attachment_id": attachment_id, "state": "available", "local_cache_path": view.local_cache_path}),
+            json!({"attachment_id": attachment_id, "direction": "download", "state": "available", "percent": 100, "local_cache_path": view.local_cache_path}),
         );
         Ok(view)
     }
@@ -4112,6 +4241,19 @@ impl RelayChatEngine {
             }
             _ => {}
         }
+        if matches!(conv.plane.as_str(), "nostr" | "marmot") && !endpoints.relays.is_empty() {
+            let eng = Arc::clone(self);
+            let aid = account_id.to_owned();
+            let payload = json!({
+                "kind": "read_watermark",
+                "plane": conv.plane,
+                "external_id": conv.external_id,
+                "read_at_ms": msg.created_at_ms,
+            });
+            tokio::spawn(async move {
+                eng.publish_self_sync(&aid, payload).await;
+            });
+        }
         Ok(())
     }
 
@@ -4127,12 +4269,7 @@ impl RelayChatEngine {
         let conv = self.store.get_conversation(account_id, conversation_id)?;
         let updated = self
             .store
-            .update_conversation_title(
-                account_id,
-                &conv.plane,
-                &conv.external_id,
-                new_title,
-            )?
+            .update_conversation_title(account_id, &conv.plane, &conv.external_id, new_title)?
             .ok_or(EngineError::InvalidRequest)?;
         self.events.emit(
             account_id,
@@ -4251,10 +4388,8 @@ impl RelayChatEngine {
                         let _ = std_sock.set_nonblocking(true);
                         let _ = std_sock.set_multicast_loop_v4(false);
                         let _ = std_sock.set_multicast_ttl_v4(1);
-                        let _ = std_sock.join_multicast_v4(
-                            &LAN_MCAST_GROUP,
-                            &std::net::Ipv4Addr::UNSPECIFIED,
-                        );
+                        let _ = std_sock
+                            .join_multicast_v4(&LAN_MCAST_GROUP, &std::net::Ipv4Addr::UNSPECIFIED);
                         let Ok(disc_sock) = UdpSocket::from_std(std_sock) else {
                             return;
                         };
@@ -6156,6 +6291,303 @@ impl RelayChatEngine {
         Self::open_with_kek(p.as_deref(), vault_kek)
     }
 
+    /// Publishes an encrypted self-addressed NIP-17 multi-device sync envelope (`__relaychat_sync_v1__`)
+    /// so paired sibling devices stay synchronized on pinned messages, group announcements,
+    /// anti-spam settings, and read watermarks (#9).
+    pub async fn publish_self_sync(
+        self: &Arc<Self>,
+        account_id: &str,
+        sync_payload: serde_json::Value,
+    ) {
+        let Ok(acct) = self.store.get_account(account_id) else {
+            return;
+        };
+        let Some(ref my_hex) = acct.nostr_public_key else {
+            return;
+        };
+        let Ok(my_pk) = PublicKey::from_hex(my_hex) else {
+            return;
+        };
+        let endpoints = self.store.get_endpoints(account_id).unwrap_or_default();
+        if endpoints.relays.is_empty() {
+            return;
+        }
+        let Some((client, keys)) = self.get_connected_nostr(account_id).await else {
+            return;
+        };
+        let body = format!("__relaychat_sync_v1__:{sync_payload}");
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, body)
+            .tag(Tag::public_key(my_pk))
+            .finalize_unsigned(my_pk);
+        if let Ok(wrap) = keys.wrap_nip59_gift(my_pk, rumor).await {
+            let _ = send_event_to_relays_or_all(&client, &endpoints.dm_relays, &wrap).await;
+        }
+    }
+
+    fn apply_inbound_self_sync(
+        &self,
+        account_id: &str,
+        session_generation: u64,
+        sync_json: &str,
+        rumor_created_at_secs: u64,
+    ) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(sync_json) else {
+            return;
+        };
+        match val.get("kind").and_then(|v| v.as_str()) {
+            Some("setting") => {
+                let Some(name) = val.get("name").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let Some(value) = val.get("value").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let allowed = name.starts_with("pinned_msg:")
+                    || name.starts_with("group_announcement:")
+                    || matches!(
+                        name,
+                        "privacy.dm_policy"
+                            | "privacy.nip13_min_pow"
+                            | "ui_theme_mode"
+                            | "ui_locale"
+                    );
+                if allowed
+                    && name.len() <= 128
+                    && !name.chars().any(char::is_control)
+                    && value.len() <= 4096
+                {
+                    // Enforce monotonic per-setting timestamp so 48h NIP-59 replay never reverts newer state.
+                    let ts_key = format!("sync_ts:{name}");
+                    if let Ok(Some(prev)) = self.store.get_setting(account_id, &ts_key)
+                        && let Ok(prev_ts) = prev.parse::<u64>()
+                        && rumor_created_at_secs <= prev_ts
+                    {
+                        return;
+                    }
+                    if self.store.put_setting(account_id, name, value).is_ok() {
+                        let _ = self.store.put_setting(
+                            account_id,
+                            &ts_key,
+                            &rumor_created_at_secs.to_string(),
+                        );
+                        self.events.emit(
+                            account_id,
+                            session_generation,
+                            "syncApplied",
+                            json!({"kind": "setting", "name": name}),
+                        );
+                    }
+                }
+            }
+            Some("read_watermark") => {
+                let Some(plane) = val.get("plane").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let Some(ext_id) = val.get("external_id").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let Some(read_at_ms) = val.get("read_at_ms").and_then(|v| v.as_u64()) else {
+                    return;
+                };
+                if let Ok(convs) = self.store.list_conversations(account_id, true)
+                    && let Some(conv) = convs
+                        .into_iter()
+                        .find(|c| c.plane == plane && c.external_id.eq_ignore_ascii_case(ext_id))
+                    && self
+                        .store
+                        .mark_conversation_read_up_to(account_id, &conv.conversation_id, read_at_ms)
+                        .is_ok()
+                {
+                    self.events.emit(
+                        account_id,
+                        session_generation,
+                        "syncApplied",
+                        json!({"kind": "read_watermark", "conversation_id": conv.conversation_id}),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn maybe_request_mls_epoch_resync(
+        self: &Arc<Self>,
+        account_id: &str,
+        my_pubkey_hex: &str,
+        routing_id: &str,
+    ) {
+        let Ok(Some((conv_id, _, local_epoch))) = self
+            .store
+            .lookup_mls_group_by_routing(account_id, routing_id)
+        else {
+            return;
+        };
+        let role = self
+            .store
+            .get_mls_group_meta(account_id, &conv_id)
+            .ok()
+            .flatten()
+            .map(|(_, _, _, r)| r)
+            .unwrap_or_else(|| "member".into());
+        if role == "owner" {
+            return;
+        }
+        // Rate-limit resync requests to at most once every 60s per group.
+        let key = format!("mls_resync_ts:{routing_id}");
+        let now = now_ms();
+        if let Ok(Some(prev)) = self.store.get_setting(account_id, &key)
+            && let Ok(prev_ms) = prev.parse::<u64>()
+            && now.saturating_sub(prev_ms) < 60_000
+        {
+            return;
+        }
+        let _ = self.store.put_setting(account_id, &key, &now.to_string());
+
+        let owner_pk_hex = match self
+            .store
+            .list_participants(account_id, &conv_id)
+            .ok()
+            .and_then(|ps| {
+                ps.into_iter()
+                    .find(|p| {
+                        p.role == "owner"
+                            && p.membership == "join"
+                            && p.external_id != my_pubkey_hex
+                    })
+                    .map(|p| p.external_id)
+            }) {
+            Some(pk) => pk,
+            None => return,
+        };
+        let Ok((_, kp_b64)) =
+            self.mls
+                .generate_key_package_b64(&self.store, account_id, my_pubkey_hex)
+        else {
+            return;
+        };
+        let Some((client, keys)) = self.get_connected_nostr(account_id).await else {
+            return;
+        };
+        let Ok(my_pk) = PublicKey::from_hex(my_pubkey_hex) else {
+            return;
+        };
+        let Ok(owner_pk) = PublicKey::from_hex(&owner_pk_hex) else {
+            return;
+        };
+        let req = json!({
+            "routing_id": routing_id,
+            "local_epoch": local_epoch,
+            "key_package_b64": kp_b64,
+        });
+        let rumor = EventBuilder::new(
+            Kind::PrivateDirectMessage,
+            format!("__relaychat_mls_resync_v1__:{req}"),
+        )
+        .tag(Tag::public_key(owner_pk))
+        .finalize_unsigned(my_pk);
+        let endpoints = self.store.get_endpoints(account_id).unwrap_or_default();
+        let owner_relays = self
+            .discover_recipient_dm_relays(account_id, &client, owner_pk, &endpoints)
+            .await;
+        if let Ok(wrap) = keys.wrap_nip59_gift(owner_pk, rumor).await {
+            let _ = send_event_to_relays_or_all(&client, &owner_relays, &wrap).await;
+        }
+    }
+
+    async fn handle_inbound_mls_resync_request(
+        self: &Arc<Self>,
+        account_id: &str,
+        my_pubkey_hex: &str,
+        sender_hex: &str,
+        resync_json: &str,
+    ) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(resync_json) else {
+            return;
+        };
+        let Some(routing_id) = val.get("routing_id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(kp_b64) = val.get("key_package_b64").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Ok(Some((conv_id, _, _))) = self
+            .store
+            .lookup_mls_group_by_routing(account_id, routing_id)
+        else {
+            return;
+        };
+        let role = self
+            .store
+            .get_mls_group_meta(account_id, &conv_id)
+            .ok()
+            .flatten()
+            .map(|(_, _, _, r)| r)
+            .unwrap_or_default();
+        if role != "owner" {
+            return;
+        }
+        // Only heal existing authorized group members (never add strangers!).
+        let is_member = self
+            .store
+            .list_participants(account_id, &conv_id)
+            .unwrap_or_default()
+            .iter()
+            .any(|p| p.membership == "join" && p.external_id.eq_ignore_ascii_case(sender_hex));
+        if !is_member {
+            return;
+        }
+        if crate::mls::MarmotEngine::validate_peer_key_package_b64(kp_b64, Some(sender_hex))
+            .is_err()
+        {
+            return;
+        }
+        // Rate-limit owner-side healing per (group, member) to once every 60s.
+        let rl_key = format!("mls_heal_ts:{routing_id}:{sender_hex}");
+        let now = now_ms();
+        if let Ok(Some(prev)) = self.store.get_setting(account_id, &rl_key)
+            && let Ok(prev_ms) = prev.parse::<u64>()
+            && now.saturating_sub(prev_ms) < 60_000
+        {
+            return;
+        }
+        let _ = self
+            .store
+            .put_setting(account_id, &rl_key, &now.to_string());
+
+        let Ok((_, commits, welcome_env)) = self.mls.resync_member_in_group(
+            &self.store,
+            account_id,
+            my_pubkey_hex,
+            &conv_id,
+            sender_hex,
+            kp_b64,
+        ) else {
+            return;
+        };
+        let Some((client, keys)) = self.get_connected_nostr(account_id).await else {
+            return;
+        };
+        for commit_b64 in commits {
+            let _ = publish_marmot_group_frame(&client, routing_id, commit_b64).await;
+        }
+        if let (Ok(my_pk), Ok(peer_pk), Ok(content)) = (
+            PublicKey::from_hex(my_pubkey_hex),
+            PublicKey::from_hex(sender_hex),
+            serde_json::to_string(&welcome_env),
+        ) {
+            let rumor = EventBuilder::new(Kind::Custom(KIND_MLS_WELCOME_RUMOR), content)
+                .tag(Tag::public_key(peer_pk))
+                .finalize_unsigned(my_pk);
+            let endpoints = self.store.get_endpoints(account_id).unwrap_or_default();
+            let peer_relays = self
+                .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
+                .await;
+            if let Ok(wrap) = keys.wrap_nip59_gift(peer_pk, rumor).await {
+                let _ = send_event_to_relays_or_all(&client, &peer_relays, &wrap).await;
+            }
+        }
+    }
+
     pub fn set_account_duress_pin(
         &self,
         account_id: &str,
@@ -6173,7 +6605,8 @@ impl RelayChatEngine {
         account_id: &str,
         primary_pin: &str,
     ) -> Result<bool, EngineError> {
-        self.store.clear_account_duress_pin(account_id, primary_pin)?;
+        self.store
+            .clear_account_duress_pin(account_id, primary_pin)?;
         Ok(true)
     }
 
@@ -6185,7 +6618,10 @@ impl RelayChatEngine {
     ) -> Result<String, EngineError> {
         let acct = self.store.get_account(account_id)?;
         let clean_peer = peer_key.trim();
-        if clean_peer.is_empty() || clean_peer.len() > 256 || clean_peer.chars().any(char::is_control) {
+        if clean_peer.is_empty()
+            || clean_peer.len() > 256
+            || clean_peer.chars().any(char::is_control)
+        {
             return Err(EngineError::InvalidRequest);
         }
         let is_mesh = plane.is_some_and(|p| matches!(p.trim(), "relaymesh" | "bitchat"));
@@ -6259,9 +6695,12 @@ impl RelayChatEngine {
     ) -> Result<serde_json::Value, EngineError> {
         let acct = self.store.get_account(account_id)?;
         let endpoints = self.store.get_endpoints(account_id)?;
-        let proxy = self.test_socks5_proxy(account_id, None).await.unwrap_or_else(|_| {
-            json!({"configured": false, "reachable": false, "rtt_ms": 0, "proxy_url": ""})
-        });
+        let proxy = self
+            .test_socks5_proxy(account_id, None)
+            .await
+            .unwrap_or_else(
+                |_| json!({"configured": false, "reachable": false, "rtt_ms": 0, "proxy_url": ""}),
+            );
         let mut relay_rows = Vec::new();
         {
             let map = self.nostr_runtimes.read().await;

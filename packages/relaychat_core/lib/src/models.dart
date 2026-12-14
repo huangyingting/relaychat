@@ -407,6 +407,7 @@ class AttachmentSummary {
     this.localCachePath,
     this.durationMs,
     this.waveform = const [],
+    this.thumbnailB64,
   });
 
   factory AttachmentSummary.fromJson(Map<String, dynamic> json) {
@@ -429,6 +430,10 @@ class AttachmentSummary {
       waveform: (json['waveform'] as List<dynamic>? ?? const [])
           .map((e) => (e as num).toInt().clamp(0, 255))
           .toList(growable: false),
+      thumbnailB64:
+          (json['thumbnail_b64'] as String?)?.trim().isNotEmpty == true
+              ? (json['thumbnail_b64'] as String).trim()
+              : null,
     );
   }
 
@@ -443,6 +448,7 @@ class AttachmentSummary {
   final String? localCachePath;
   final int? durationMs;
   final List<int> waveform;
+  final String? thumbnailB64;
 
   bool get isDownloaded => localCachePath != null && localCachePath!.isNotEmpty;
   bool get isImage => mimeType.toLowerCase().startsWith('image/');
@@ -544,15 +550,20 @@ class MessageItem {
     final text = displayText;
     if (!text.contains('@')) return false;
     final lower = text.toLowerCase();
-    if (lower.contains('@all') || text.contains('@所有人') || text.contains('@我')) {
+    if (lower.contains('@all') ||
+        text.contains('@所有人') ||
+        text.contains('@我')) {
       return true;
     }
     final name = acct.displayName?.trim();
-    if (name != null && name.isNotEmpty && lower.contains('@${name.toLowerCase()}')) {
+    if (name != null &&
+        name.isNotEmpty &&
+        lower.contains('@${name.toLowerCase()}')) {
       return true;
     }
     return false;
   }
+
   bool isExpiredAt(int nowMs) => expiresAtMs != null && expiresAtMs! <= nowMs;
 
   String get displayText {
@@ -882,7 +893,9 @@ class ProvisioningBundle {
     }
     if (uri.scheme == 'wss') return true;
     return uri.scheme == 'ws' &&
-        (uri.host == '127.0.0.1' || uri.host == 'localhost' || uri.host == '::1');
+        (uri.host == '127.0.0.1' ||
+            uri.host == 'localhost' ||
+            uri.host == '::1');
   }
 
   static bool _isSafeHttpUrl(String raw) {
@@ -899,7 +912,9 @@ class ProvisioningBundle {
     }
     if (uri.scheme == 'https') return true;
     return uri.scheme == 'http' &&
-        (uri.host == '127.0.0.1' || uri.host == 'localhost' || uri.host == '::1');
+        (uri.host == '127.0.0.1' ||
+            uri.host == 'localhost' ||
+            uri.host == '::1');
   }
 
   static ProvisioningBundle? tryParse(String raw) {
@@ -1326,8 +1341,9 @@ class OfflineLocationCard {
 
   String encode() {
     final cleanLabel = _sanitizeDisplayLabel(label).replaceAll(']', '');
-    final altPart =
-        altitudeM != null && altitudeM!.isFinite ? ',${altitudeM!.toStringAsFixed(0)}' : '';
+    final altPart = altitudeM != null && altitudeM!.isFinite
+        ? ',${altitudeM!.toStringAsFixed(0)}'
+        : '';
     return '[RELAYCHAT_LOC:${latitude.toStringAsFixed(5)},${longitude.toStringAsFixed(5)}$altPart|$cleanLabel]';
   }
 
@@ -1337,7 +1353,8 @@ class OfflineLocationCard {
     final inner = t.substring(15, t.length - 1);
     final pipe = inner.indexOf('|');
     final coordPart = pipe == -1 ? inner : inner.substring(0, pipe);
-    final labelPart = pipe == -1 ? '' : _sanitizeDisplayLabel(inner.substring(pipe + 1));
+    final labelPart =
+        pipe == -1 ? '' : _sanitizeDisplayLabel(inner.substring(pipe + 1));
     final parts = coordPart.split(',');
     if (parts.length < 2) return null;
     final lat = double.tryParse(parts[0].trim());
@@ -1438,12 +1455,15 @@ class ApprovalActionCard {
     try {
       final decoded = jsonDecode(jsonPart);
       if (decoded is! Map<String, dynamic>) return null;
-      final reqId = _sanitizeDisplayLabel((decoded['request_id'] ?? '').toString());
+      final reqId =
+          _sanitizeDisplayLabel((decoded['request_id'] ?? '').toString());
       final title = _sanitizeDisplayLabel((decoded['title'] ?? '').toString());
       final summary = (decoded['summary'] ?? '').toString().trim();
       if (reqId.isEmpty || title.isEmpty) return null;
-      final app = _sanitizeDisplayLabel((decoded['approve_label'] ?? 'Approve').toString());
-      final rej = _sanitizeDisplayLabel((decoded['reject_label'] ?? 'Reject').toString());
+      final app = _sanitizeDisplayLabel(
+          (decoded['approve_label'] ?? 'Approve').toString());
+      final rej = _sanitizeDisplayLabel(
+          (decoded['reject_label'] ?? 'Reject').toString());
       return ApprovalActionCard(
         requestId: reqId,
         title: title,
@@ -1465,7 +1485,8 @@ class ProxyTestResult {
     this.proxyUrl = '',
   });
 
-  factory ProxyTestResult.fromJson(Map<String, dynamic> json) => ProxyTestResult(
+  factory ProxyTestResult.fromJson(Map<String, dynamic> json) =>
+      ProxyTestResult(
         configured: json['configured'] as bool? ?? false,
         reachable: json['reachable'] as bool? ?? false,
         rttMs: _nonNegativeInt(json['rtt_ms'] as num?),

@@ -191,6 +191,7 @@ abstract interface class RelayChatEngineGateway {
     required String filePath,
     String? mimeType,
     int? expiresInMs,
+    String? thumbnailB64,
   });
 
   Future<AttachmentSummary> downloadAttachment({

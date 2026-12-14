@@ -263,6 +263,7 @@ async fn v5_blossom_ssrf_file_url_confinement_and_bud11_base64url() {
         bytes: 128,
         duration_ms: None,
         waveform: Vec::new(),
+        thumbnail_b64: None,
     };
     let evil_att = engine
         .store
@@ -296,6 +297,7 @@ async fn v5_blossom_ssrf_file_url_confinement_and_bud11_base64url() {
         bytes: 64,
         duration_ms: None,
         waveform: Vec::new(),
+        thumbnail_b64: None,
     };
     let ssrf_att = engine
         .store

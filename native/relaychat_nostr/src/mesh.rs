@@ -4287,6 +4287,11 @@ fn persist_mesh_inline_attachment(
     } else {
         (inline.duration_ms, Vec::new())
     };
+    let inline_thumb = if safe_mime.starts_with("image/") && raw_bytes.len() <= 4096 {
+        Some(BASE64_STD.encode(raw_bytes))
+    } else {
+        None
+    };
     let desc = AttachmentDescriptor {
         url: format!("mesh://inline/{sha_lower}"),
         mime_type: safe_mime,
@@ -4299,6 +4304,7 @@ fn persist_mesh_inline_attachment(
         bytes: raw_bytes.len() as u64,
         duration_ms,
         waveform,
+        thumbnail_b64: inline_thumb,
     };
     let _ =
         store.insert_attachment(account_id, message_id, &desc, Some(&cache_str), "available")?;
