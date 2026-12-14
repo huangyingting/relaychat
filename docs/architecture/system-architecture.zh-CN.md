@@ -28,7 +28,7 @@
 | `native/relaychat_nostr/` | **Rust `1.100+` (`edition = "2024"`, `cdylib` + `staticlib`)** | 核心密码学与协议引擎：完整实现 Nostr（`NIP-00/02/05/17/28/42/44/46/49/59/65/98`）、Marmot（`openmls 0.9.2` RFC 9420, `kind 443/444/445`）、`RelayMesh v1`（`Noise XX` + CBOR + 512 GATT 分片 + 离线信使）、`BitChat v1`（`13B/14B` + `LZ4`）、Blossom `AES-256-GCM` 媒体加解密、实时通话 `AES-256-GCM` SFrame 媒体棘轮、加密 SQLite 存储与 C-ABI 接口。 |
 | `packages/relaychat_core/` | **Dart `3.14+`** | 纯领域模型、ISO 18004 二维码编码器（`QrCodeMatrix`）、统一错误码分类、`RelayChatEngineGateway` 抽象契约、增量 Patch + 乐观发送 `RelayChatController`（带 `ControllerChangeTopics` 修订号与代数围栏），以及内存仿真网关 `InMemoryMultiPlaneGateway`。 |
 | `packages/relaychat_native/` | **Dart `dart:ffi` + 五后台 `Isolate`** | 跨平台动态库加载器、C-ABI 指针安全绑定，以及后台常驻 `WorkerIsolateEngineGateway`（四条并行工作通道：`relaychat-ffi-command` / `media` / `sync` / `realtime` + 零轮询阻塞推送通道 `relaychat-event-pump`）。 |
-| `packages/relaychat_ui/` | **Flutter `3.50+` (微信风格 UI)** | 微信风格（`微联`）零门槛客户端组件库：细粒度 `ValueNotifier` 切片（`RelayChatShellSlice` / `timeline` / `calls` / `transfers` 等）、零同步 I/O `UiAssetCache`、`RepaintBoundary` 隔离、全平台内嵌 SIL OFL 1.1 字体栈（`Inter` + `NotoSansSC` + `JetBrainsMono`）、原生深色模式与中英双语切换、语音波形播放、锁屏/应急密码与原生宿主桥接。 |
+| `packages/relaychat_ui/` | **Flutter `3.50+` (微信 4.0 极简扁平 UI)** | 去阴影、去渐变的微信风格（`微联`）客户端组件库：细粒度 `ValueNotifier` 切片（`RelayChatShellSlice` / `timeline` / `calls` / `transfers` 等）、零同步 I/O `UiAssetCache`、`RepaintBoundary` 隔离、轻量化 SIL OFL 1.1 字体栈（内嵌 `Inter` + `JetBrainsMono` 仅 ~1.5 MB + 系统原生中文）、中性灰浅/炭黑深色模式与中英双语切换、语音波形播放、锁屏/应急密码与原生宿主桥接。 |
 | `apps/relaychat/` | **Flutter + Kotlin + Swift + C++** | 多平台可发布宿主工程（`io.relaychat.app`）：覆盖 Android（`RelayMeshBlePlugin.kt`、`RelayChatHostPlugin.kt`、`RelayChatConnectionService.kt`）、iOS（`RelayMeshBlePlugin.swift`、`RelayChatHostPlugin.swift`）、Linux、macOS 与 Windows 桌面端。 |
 | `services/relaychatd/` | **Rust (`axum` + 内置 `rusqlite` WAL)** | 可选自托管单二进制零明文守护进程：`NIP-98` 签名鉴权、严格 `Ed25519` JWS 与原子事务刷新令牌轮换、AES-256-GCM 静态加密盲推送唤醒（FCM v1 / APNs / UnifiedPush）、Blossom 密文存储网关（`BUD-01/02/06/11`）、LiveKit `HS256` JoinGrant + Twirp 强踢/销毁房间、团队 NIP-05、`/invite` 邀请页与一键扫码配置。 |
 | `api/` | **OpenAPI 3.1 & JSON Schema** | 机器校验契约：`api/native-bridge.json`、`api/native-types.schema.json`、`api/nostr-surface.json`、`api/relaychat-services.openapi.yaml`、`api/relaychat-calls.openapi.yaml`。 |
@@ -69,7 +69,7 @@
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-关于四通道路由矩阵、增量事件零全量重拉机制、乐观发送对账与失败重试、`ValueNotifier` 切片隔离、`UiAssetCache` 缓存策略以及内嵌 `Inter + NotoSansSC + JetBrainsMono` 字体选型权衡，请查阅专项设计文档：[**客户端响应式架构与设计权衡**](client-reactive-and-design-considerations.md)。
+关于四通道路由矩阵、增量事件零全量重拉机制、乐观发送对账与失败重试、`ValueNotifier` 切片隔离、`UiAssetCache` 缓存策略以及无阴影扁平视觉与轻量化 `Inter + JetBrainsMono` + 原生中文字体选型权衡，请查阅专项设计文档：[**客户端响应式架构与设计权衡**](client-reactive-and-design-considerations.md)。
 
 ### 3.2 极简内存安全 C-ABI 接口（`api/native-bridge.json`）
 

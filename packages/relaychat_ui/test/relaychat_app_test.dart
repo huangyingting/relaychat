@@ -1887,7 +1887,7 @@ void main() {
   testWidgets(
     'Custom Chinese typography & WeChatControls kit: CJK theme metrics, WeChatSelectField, WeChatSwitch, WeChatCheckbox, WeChatSegmentedControl, WeChatPopupMenu (including nullable values), WeChatChoicePill, and WeChatDialog',
     (tester) async {
-      // 1. Latin-first bundled Inter + platform-aware Chinese fallback (PingFang SC -> NotoSansSC on Apple; NotoSansSC first elsewhere) + JetBrainsMono
+      // 1. Lightweight Latin-first bundled Inter + native platform Chinese fallback + JetBrainsMono
       expect(
         WeChatTypography.primaryFontFamily(TargetPlatform.macOS),
         WeChatTypography.sansFamily,
@@ -1901,29 +1901,34 @@ void main() {
         WeChatTypography.sansFamily,
       );
       expect(
-        WeChatTypography.platformFontFallback(TargetPlatform.macOS).take(2),
-        ['PingFang SC', WeChatTypography.cjkFamily],
+        WeChatTypography.platformFontFallback(TargetPlatform.macOS).first,
+        'PingFang SC',
+      );
+      expect(
+        WeChatTypography.platformFontFallback(TargetPlatform.windows).first,
+        'Microsoft YaHei UI',
       );
       expect(
         WeChatTypography.platformFontFallback(TargetPlatform.linux).first,
-        WeChatTypography.cjkFamily,
+        'Noto Sans CJK SC',
       );
       expect(
         WeChatTypography.platformFontFallback(TargetPlatform.android).first,
-        WeChatTypography.cjkFamily,
+        'HarmonyOS Sans SC',
       );
       expect(WeChatTypography.mono().fontFamily, WeChatTypography.monoFamily);
       expect(WeChatTypography.mono().fontFeatures, WeChatTypography.tabular);
+      expect(WeChatColors.cardShadow, isEmpty);
 
       final macTheme = buildWeChatTheme(targetPlatform: TargetPlatform.macOS);
       expect(
         macTheme.textTheme.bodyMedium?.fontFamily,
         WeChatTypography.sansFamily,
       );
-      expect(macTheme.textTheme.bodyMedium?.fontFamilyFallback?.take(2), [
+      expect(
+        macTheme.textTheme.bodyMedium?.fontFamilyFallback?.first,
         'PingFang SC',
-        WeChatTypography.cjkFamily,
-      ]);
+      );
       expect(macTheme.textTheme.bodyMedium?.locale, const Locale('zh', 'CN'));
       expect(
         macTheme.textTheme.bodyMedium?.leadingDistribution,

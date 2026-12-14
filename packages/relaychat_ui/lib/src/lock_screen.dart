@@ -140,44 +140,30 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
     final pal = WeChatColors.of(context);
     return Scaffold(
       backgroundColor: pal.canvasBg,
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: pal.backdropGradient,
-          ),
-        ),
+      body: ColoredBox(
+        color: pal.canvasBg,
         child: SafeArea(
           child: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.all(24),
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 396),
+                constraints: const BoxConstraints(maxWidth: 388),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Container(
-                      padding: const EdgeInsets.all(4),
-                      decoration: BoxDecoration(
-                        color: pal.surface,
-                        borderRadius: BorderRadius.circular(24),
-                        boxShadow: pal.cardShadow,
-                      ),
-                      child: WeChatAvatar(
-                        label: acct?.title ?? s.t('微联', 'RelayChat'),
-                        seed: acct?.accountId,
-                        imagePath: widget.store.avatarPath,
-                        size: 74,
-                      ),
+                    WeChatAvatar(
+                      label: acct?.title ?? s.t('微联', 'RelayChat'),
+                      seed: acct?.accountId,
+                      imagePath: widget.store.avatarPath,
+                      size: 70,
                     ),
                     const SizedBox(height: 16),
                     Text(
                       acct?.title ?? s.t('我的账号', 'My Account'),
                       style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.3,
+                        fontSize: 21,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.25,
                         color: pal.textPrimary,
                       ),
                     ),
@@ -204,13 +190,12 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                     Container(
                       decoration: BoxDecoration(
                         color: pal.surface,
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: pal.cardBorder, width: 0.9),
-                        boxShadow: pal.elevatedShadow,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: pal.cardBorder, width: 0.7),
                       ),
                       child: Material(
                         color: Colors.transparent,
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: BorderRadius.circular(10),
                         clipBehavior: Clip.antiAlias,
                         child: Padding(
                           padding: const EdgeInsets.all(22),

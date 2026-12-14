@@ -403,38 +403,20 @@ class _NearbyViewState extends State<NearbyView> {
         ? null
         : Container(
             margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: pal.isDark
-                    ? const [Color(0xFF132D20), Color(0xFF15271E)]
-                    : const [Color(0xFFE5F9EE), Color(0xFFF1FCF6)],
-              ),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: const Color(0x5507C160), width: 0.9),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x1407C160),
-                  blurRadius: 10,
-                  offset: Offset(0, 3),
-                ),
-              ],
+              color: pal.chipSelectedBg,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0x4007C160), width: 0.7),
             ),
             child: Row(
               children: [
                 Container(
-                  width: 10,
-                  height: 10,
+                  width: 8,
+                  height: 8,
                   decoration: const BoxDecoration(
                     color: WeChatColors.brandGreen,
                     shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Color(0x6607C160),
-                        blurRadius: 6,
-                        spreadRadius: 1,
-                      ),
-                    ],
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -493,14 +475,9 @@ class _NearbyViewState extends State<NearbyView> {
               : Container(
                   padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
                   decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: pal.heroGradient,
-                    ),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: pal.cardBorder, width: 0.9),
-                    boxShadow: pal.cardShadow,
+                    color: pal.surface,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: pal.cardBorder, width: 0.7),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -1042,19 +1019,10 @@ class _NearbyViewState extends State<NearbyView> {
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
                         decoration: BoxDecoration(
-                          color: pal.surface,
+                          color: pal.chromeBg,
                           border: Border(
-                            bottom: BorderSide(color: pal.divider, width: 0.8),
+                            bottom: BorderSide(color: pal.divider, width: 0.6),
                           ),
-                          boxShadow: pal.isDark
-                              ? null
-                              : const [
-                                  BoxShadow(
-                                    color: Color(0x060F172A),
-                                    blurRadius: 8,
-                                    offset: Offset(0, 2),
-                                  ),
-                                ],
                         ),
                         child: Row(
                           children: [
@@ -1102,17 +1070,12 @@ class _NearbyViewState extends State<NearbyView> {
                                     child: Row(
                                       children: [
                                         Container(
-                                          width: 52,
-                                          height: 52,
+                                          width: 48,
+                                          height: 48,
                                           decoration: BoxDecoration(
-                                            gradient: const LinearGradient(
-                                              colors: [
-                                                Color(0xFF14D26E),
-                                                WeChatColors.brandGreen,
-                                              ],
-                                            ),
+                                            color: WeChatColors.brandGreen,
                                             borderRadius: BorderRadius.circular(
-                                              15,
+                                              8,
                                             ),
                                           ),
                                           child: const Icon(

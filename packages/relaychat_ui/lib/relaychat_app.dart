@@ -502,17 +502,10 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     ];
 
     return Container(
-      width: 72,
+      width: 68,
       decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            WeChatColors.desktopRailBg,
-            WeChatColors.desktopRailBgBottom,
-          ],
-        ),
-        border: Border(right: BorderSide(color: Color(0xFF282C34), width: 0.8)),
+        color: WeChatColors.desktopRailBg,
+        border: Border(right: BorderSide(color: Color(0xFF242424), width: 0.6)),
       ),
       child: Material(
         color: Colors.transparent,
@@ -525,49 +518,33 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                 child: Tooltip(
                   key: const Key('desktop-relay-health-tooltip'),
                   message: '${acct.title} · $statusLabel',
-                  child: Container(
-                    padding: const EdgeInsets.all(2),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.14),
-                        width: 1,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      WeChatAvatar(
+                        label: acct.title,
+                        seed: acct.accountId,
+                        imagePath: widget.store.avatarPath,
+                        size: 38,
                       ),
-                    ),
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        WeChatAvatar(
-                          label: acct.title,
-                          seed: acct.accountId,
-                          imagePath: widget.store.avatarPath,
-                          size: 38,
-                        ),
-                        Positioned(
-                          right: -3,
-                          bottom: -3,
-                          child: Container(
-                            key: const Key('relay-health-dot'),
-                            width: 12,
-                            height: 12,
-                            decoration: BoxDecoration(
-                              color: statusDotColor,
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: WeChatColors.desktopRailBg,
-                                width: 2,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: statusDotColor.withValues(alpha: 0.45),
-                                  blurRadius: 6,
-                                ),
-                              ],
+                      Positioned(
+                        right: -3,
+                        bottom: -3,
+                        child: Container(
+                          key: const Key('relay-health-dot'),
+                          width: 11,
+                          height: 11,
+                          decoration: BoxDecoration(
+                            color: statusDotColor,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: WeChatColors.desktopRailBg,
+                              width: 1.8,
                             ),
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),

@@ -42,7 +42,7 @@ Launching RelayChat for the first time requires no phone number, no SMS code, an
 
 ## 2. Chats (`消息`): Instant Optimistic Messaging, Markdown, Voice, Files & Saved Messages
 
-The **Chats (`消息`)** workspace uses authentic WeChat visual cues paired with bundled **`Inter` + `Noto Sans SC` + `JetBrains Mono`** typography: a dark-charcoal left icon sidebar on desktop, a clean conversation list with rounded-square avatars and red unread badges, and a smooth non-blocking chat room with white incoming bubbles and `#95EC69` WeChat-green outgoing bubbles.
+The **Chats (`消息`)** workspace adopts authentic shadow-free WeChat 4.0 visual cues paired with bundled **`Inter` + `JetBrains Mono`** (~1.5 MB) and OS-native Chinese typography (`PingFang SC` / `HarmonyOS Sans` / `Microsoft YaHei UI` / `Noto Sans CJK`): a flat `#2E2E2E` left icon sidebar on desktop, compact full-width conversation rows with classic square-rounded avatars, and a crisp `#EDEDED` chat canvas with solid white incoming bubbles, `#95EC69` outgoing bubbles, and flat neutral reply quote chips.
 
 ![PC WeChat Split-Screen Chat Workspace](screenshots/02-chats-multi-plane.png)
 

@@ -218,61 +218,37 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               ),
             )
           : null,
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: pal.backdropGradient,
-          ),
-        ),
+      body: ColoredBox(
+        color: pal.canvasBg,
         child: SafeArea(
           child: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 430),
+                constraints: const BoxConstraints(maxWidth: 420),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Container(
-                      width: 76,
-                      height: 76,
+                      width: 68,
+                      height: 68,
                       decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            WeChatColors.brandGreenBright,
-                            WeChatColors.brandGreenDark,
-                          ],
-                        ),
-                        borderRadius: BorderRadius.circular(22),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.35),
-                          width: 1.2,
-                        ),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Color(0x3D07C160),
-                            blurRadius: 24,
-                            offset: Offset(0, 10),
-                          ),
-                        ],
+                        color: WeChatColors.brandGreen,
+                        borderRadius: BorderRadius.circular(14),
                       ),
                       child: const Icon(
                         Icons.forum_rounded,
                         color: Colors.white,
-                        size: 38,
+                        size: 36,
                       ),
                     ),
                     const SizedBox(height: 18),
                     Text(
                       widget.store.strings.welcomeTitle,
                       style: TextStyle(
-                        fontSize: 26,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.4,
+                        fontSize: 25,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.35,
                         color: pal.textPrimary,
                       ),
                     ),
@@ -282,17 +258,16 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 14, color: pal.textSecondary),
                     ),
-                    const SizedBox(height: 28),
+                    const SizedBox(height: 26),
                     Container(
                       decoration: BoxDecoration(
                         color: pal.surface,
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: pal.cardBorder, width: 0.9),
-                        boxShadow: pal.elevatedShadow,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: pal.cardBorder, width: 0.7),
                       ),
                       child: Material(
                         color: Colors.transparent,
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: BorderRadius.circular(10),
                         clipBehavior: Clip.antiAlias,
                         child: Padding(
                           padding: const EdgeInsets.all(24),

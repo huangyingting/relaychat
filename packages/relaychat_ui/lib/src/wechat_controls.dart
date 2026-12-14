@@ -173,20 +173,11 @@ class _WeChatSelectFieldState<T> extends State<WeChatSelectField<T>> {
                       : _hovered
                       ? pal.surfaceElevated
                       : pal.surfaceSubtle,
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(8),
                   border: Border.all(
                     color: borderColor,
-                    width: _open ? 1.5 : 1.0,
+                    width: _open ? 1.2 : 0.8,
                   ),
-                  boxShadow: _open
-                      ? const [
-                          BoxShadow(
-                            color: Color(0x1F07C160),
-                            blurRadius: 10,
-                            spreadRadius: 1,
-                          ),
-                        ]
-                      : null,
                 ),
                 child: Row(
                   children: [
@@ -471,31 +462,12 @@ class WeChatSwitch extends StatelessWidget {
               height: 26,
               padding: const EdgeInsets.all(2.5),
               decoration: BoxDecoration(
-                gradient: value
-                    ? const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          WeChatColors.brandGreenBright,
-                          WeChatColors.brandGreen,
-                        ],
-                      )
-                    : null,
                 color: value
-                    ? null
+                    ? WeChatColors.brandGreen
                     : (pal.isDark
-                          ? const Color(0xFF334155)
-                          : const Color(0xFFD5DCE5)),
+                          ? const Color(0xFF3A3A3A)
+                          : const Color(0xFFD8D8D8)),
                 borderRadius: BorderRadius.circular(13),
-                boxShadow: value
-                    ? const [
-                        BoxShadow(
-                          color: Color(0x3307C160),
-                          blurRadius: 6,
-                          offset: Offset(0, 2),
-                        ),
-                      ]
-                    : null,
               ),
               child: AnimatedAlign(
                 duration: const Duration(milliseconds: 210),
@@ -507,13 +479,6 @@ class WeChatSwitch extends StatelessWidget {
                   decoration: const BoxDecoration(
                     color: Colors.white,
                     shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Color(0x280F172A),
-                        blurRadius: 4,
-                        offset: Offset(0, 1.5),
-                      ),
-                    ],
                   ),
                 ),
               ),
@@ -635,35 +600,16 @@ class WeChatCheckbox extends StatelessWidget {
               width: 20,
               height: 20,
               decoration: BoxDecoration(
-                gradient: value
-                    ? const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          WeChatColors.brandGreenBright,
-                          WeChatColors.brandGreen,
-                        ],
-                      )
-                    : null,
-                color: value ? null : pal.surface,
-                borderRadius: BorderRadius.circular(6),
+                color: value ? WeChatColors.brandGreen : pal.surface,
+                borderRadius: BorderRadius.circular(4),
                 border: Border.all(
                   color: value
                       ? WeChatColors.brandGreen
                       : (pal.isDark
-                            ? const Color(0xFF475569)
-                            : const Color(0xFFC5CFD9)),
-                  width: value ? 1.2 : 1.4,
+                            ? const Color(0xFF4D4D4D)
+                            : const Color(0xFFC7C7C7)),
+                  width: 1.2,
                 ),
-                boxShadow: value
-                    ? const [
-                        BoxShadow(
-                          color: Color(0x2B07C160),
-                          blurRadius: 5,
-                          offset: Offset(0, 1.5),
-                        ),
-                      ]
-                    : null,
               ),
               child: AnimatedScale(
                 scale: value ? 1.0 : 0.4,
@@ -864,15 +810,9 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7.5),
           decoration: BoxDecoration(
             color: selected ? pal.surfaceElevated : Colors.transparent,
-            borderRadius: BorderRadius.circular(9),
-            boxShadow: selected
-                ? const [
-                    BoxShadow(
-                      color: Color(0x180F172A),
-                      blurRadius: 6,
-                      offset: Offset(0, 2),
-                    ),
-                  ]
+            borderRadius: BorderRadius.circular(6),
+            border: selected
+                ? Border.all(color: pal.cardBorder, width: 0.6)
                 : null,
           ),
           child: Row(
@@ -962,22 +902,13 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
                     : _hovered
                     ? pal.surfaceElevated
                     : pal.chipBg,
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(6),
                 border: Border.all(
                   color: widget.selected
-                      ? const Color(0x8807C160)
+                      ? const Color(0x7007C160)
                       : pal.cardBorder,
-                  width: widget.selected ? 1.15 : 0.9,
+                  width: 0.8,
                 ),
-                boxShadow: widget.selected
-                    ? const [
-                        BoxShadow(
-                          color: Color(0x1407C160),
-                          blurRadius: 6,
-                          offset: Offset(0, 2),
-                        ),
-                      ]
-                    : null,
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,

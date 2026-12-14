@@ -247,9 +247,8 @@ class _ContactsViewState extends State<ContactsView> {
             key: Key('contact-profile-card-${peer.peerId}'),
             decoration: BoxDecoration(
               color: pal.surface,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: pal.cardBorder, width: 0.9),
-              boxShadow: pal.elevatedShadow,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: pal.cardBorder, width: 0.7),
             ),
             clipBehavior: Clip.antiAlias,
             child: Column(
@@ -258,29 +257,13 @@ class _ContactsViewState extends State<ContactsView> {
               children: [
                 Container(
                   padding: const EdgeInsets.fromLTRB(26, 26, 26, 22),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: pal.heroGradient,
-                    ),
-                  ),
+                  color: pal.surface,
                   child: Row(
                     children: [
-                      Container(
-                        padding: const EdgeInsets.all(2.5),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(18),
-                          border: Border.all(
-                            color: const Color(0x3307C160),
-                            width: 1.5,
-                          ),
-                        ),
-                        child: WeChatAvatar(
-                          label: peer.displayName,
-                          seed: peer.externalId,
-                          size: 64,
-                        ),
+                      WeChatAvatar(
+                        label: peer.displayName,
+                        seed: peer.externalId,
+                        size: 64,
                       ),
                       const SizedBox(width: 16),
                       Expanded(
@@ -1318,19 +1301,10 @@ class _ContactsViewState extends State<ContactsView> {
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
                         decoration: BoxDecoration(
-                          color: pal.surface,
+                          color: pal.chromeBg,
                           border: Border(
-                            bottom: BorderSide(color: pal.divider, width: 0.8),
+                            bottom: BorderSide(color: pal.divider, width: 0.6),
                           ),
-                          boxShadow: pal.isDark
-                              ? null
-                              : const [
-                                  BoxShadow(
-                                    color: Color(0x060F172A),
-                                    blurRadius: 8,
-                                    offset: Offset(0, 2),
-                                  ),
-                                ],
                         ),
                         child: Row(
                           children: [

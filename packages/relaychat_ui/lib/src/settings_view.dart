@@ -179,19 +179,14 @@ class _SettingsViewState extends State<SettingsView> {
       return Container(
         margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: pal.heroGradient,
-          ),
-          borderRadius: BorderRadius.circular(18),
+          color: pal.surface,
+          borderRadius: BorderRadius.circular(8),
           border: Border.all(
             color: wide && _desktopSection == 'profile'
                 ? const Color(0x6607C160)
                 : pal.cardBorder,
-            width: 0.9,
+            width: 0.7,
           ),
-          boxShadow: pal.elevatedShadow,
         ),
         clipBehavior: Clip.antiAlias,
         child: Material(
@@ -1649,21 +1644,18 @@ class _SettingsViewState extends State<SettingsView> {
           Row(
             children: [
               Container(
-                width: 30,
-                height: 30,
+                width: 28,
+                height: 28,
                 decoration: BoxDecoration(
-                  gradient: WeChatColors.avatarGradientFor(
-                    '',
-                    baseColor: WeChatColors.indigoAccent,
-                  ),
-                  borderRadius: BorderRadius.circular(8),
+                  color: WeChatColors.indigoAccent,
+                  borderRadius: BorderRadius.circular(6),
                 ),
                 child: Icon(
                   pal.isDark
                       ? Icons.dark_mode_rounded
                       : Icons.light_mode_rounded,
                   color: Colors.white,
-                  size: 17,
+                  size: 16.5,
                 ),
               ),
               const SizedBox(width: 12),
@@ -1708,19 +1700,16 @@ class _SettingsViewState extends State<SettingsView> {
           Row(
             children: [
               Container(
-                width: 30,
-                height: 30,
+                width: 28,
+                height: 28,
                 decoration: BoxDecoration(
-                  gradient: WeChatColors.avatarGradientFor(
-                    '',
-                    baseColor: WeChatColors.blueAccent,
-                  ),
-                  borderRadius: BorderRadius.circular(8),
+                  color: WeChatColors.blueAccent,
+                  borderRadius: BorderRadius.circular(6),
                 ),
                 child: const Icon(
                   Icons.translate_rounded,
                   color: Colors.white,
-                  size: 17,
+                  size: 16.5,
                 ),
               ),
               const SizedBox(width: 12),
@@ -1870,34 +1859,21 @@ class _SettingsViewState extends State<SettingsView> {
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
       decoration: BoxDecoration(
         color: pal.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: pal.cardBorder, width: 0.9),
-        boxShadow: pal.elevatedShadow,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: pal.cardBorder, width: 0.7),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
-            padding: const EdgeInsets.fromLTRB(28, 26, 28, 22),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: pal.heroGradient,
-              ),
-            ),
+            padding: const EdgeInsets.fromLTRB(26, 24, 26, 20),
+            color: pal.surface,
             child: Row(
               children: [
                 Container(
-                  padding: const EdgeInsets.all(3),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: const Color(0x3307C160),
-                      width: 1.5,
-                    ),
-                  ),
+                  padding: EdgeInsets.zero,
+                  decoration: const BoxDecoration(),
                   child: WeChatAvatar(
                     label: acct.title,
                     seed: acct.accountId,
@@ -2298,19 +2274,10 @@ class _SettingsViewState extends State<SettingsView> {
                         height: WeChatLayout.desktopHeaderHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 20),
                         decoration: BoxDecoration(
-                          color: pal.surface,
+                          color: pal.chromeBg,
                           border: Border(
-                            bottom: BorderSide(color: pal.divider, width: 0.8),
+                            bottom: BorderSide(color: pal.divider, width: 0.6),
                           ),
-                          boxShadow: pal.isDark
-                              ? null
-                              : const [
-                                  BoxShadow(
-                                    color: Color(0x060F172A),
-                                    blurRadius: 8,
-                                    offset: Offset(0, 2),
-                                  ),
-                                ],
                         ),
                         child: Row(
                           children: [

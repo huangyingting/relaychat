@@ -55,7 +55,7 @@ This document summarizes RelayChat's threat model, enforced security invariants 
 | **v8–v9 (2 × 100 Passes)** | Deep 10-layer stress audits | Protocol wire framing, native Android/iOS/Desktop hosts, state isolation, and fuzz/edge cases |
 | **Post-v0.2.1 Convergence (Passes 1–29)** | Cross-account & release hardening | Cross-account call isolation, fail-closed lock/disabled checks, Android/iOS host concurrency & ANR fixes, Dart lock sync, Linux file picker fix, CLI response zeroization, and release verification |
 | **Pure-Rust `relaychatd` & Full-Stack Review (`23dfedcc`)** | 31 cross-layer fixes across 30 files | Pure-Rust `relaychatd` (`axum` + SQLite WAL), atomic SQLite idempotency, strict Ed25519 verification, Marmot buffered `kind 445` sort fix, NIP-42 re-subscribe, ISO 18004 Copy 1 QR format-bit fix, SSRF `.local`/`.internal` proxy guard, LiveKit SFrame fallback, and Linux/iOS host hardening |
-| **Reactive UI, 4-Lane FFI, Bundled Typography & WebStack (`e8c8a016`–`2c839bb8`)** | Architecture & production polish | 5-Isolate / 4-Lane FFI gateway, zero-refetch delta-patch event engine, optimistic concurrent messaging, fine-grained `ValueNotifier` slices, zero-sync-I/O `UiAssetCache`, bundled SIL OFL `Inter`+`NotoSansSC`+`JetBrainsMono` typography, Dark Mode contrast fixes, and automated WebStack VM CI/CD |
+| **Reactive UI, 4-Lane FFI, Flat WeChat 4.0 Style, Slim Typography & WebStack** | Architecture & production polish | 5-Isolate / 4-Lane FFI gateway, zero-refetch delta-patch event engine, optimistic concurrent messaging, fine-grained `ValueNotifier` slices, zero-sync-I/O `UiAssetCache`, shadow-free WeChat 4.0 flat design, ~1.5 MB bundled `Inter`+`JetBrainsMono` + OS-native CJK, and automated WebStack VM CI/CD |
 
 ---
 

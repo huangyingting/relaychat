@@ -107,20 +107,23 @@ Wrapping the root `MaterialApp` (`relaychat_app.dart`) and `RelayChatAdaptiveShe
 
 ---
 
-## 6. Bundled Latin-First SIL OFL 1.1 Typography (`WeChatTypography`)
+## 6. Lightweight Latin-First Typography & Shadow-Free WeChat 4.0 Visual System (`WeChatTypography` & `WeChatColors`)
 
 ### Problem Solved
-Using CJK fonts (`Noto Sans CJK SC` / `Microsoft YaHei UI`) as `ThemeData.fontFamily` forced English letters, timestamps, and numbers to render with loose CJK Latin glyphs, while Linux, Windows, and fragmented Android devices lacked consistent `Medium (500)` / `SemiBold (600)` / `Bold (700)` Chinese stroke weights.
+1. **Typography Bloat vs. Crisp Latin Rendering**: Using CJK fonts as `ThemeData.fontFamily` forced English letters, timestamps, and numbers to render with loose CJK Latin glyphs, while bundling three static 8 MB CJK OTFs bloated app binaries by ~25 MB even though every major OS already ships high-quality native Simplified Chinese typefaces.
+2. **Flat WeChat Visual Discipline**: Excessive `BoxShadow` glows, decorative gradients, and curved left borders on rounded reply quotes felt like a generic SaaS web app rather than native WeChat 4.0.
 
 ### Chosen Stack & Engineering Rationale
-- **Bundled Static Assets (`packages/relaychat_ui/assets/fonts/`, all SIL OFL 1.1)**:
-  - **Primary Latin / Numerals**: `Inter v4.1` (`400 / 500 / 600 / 700`, 1.67 MB)
-  - **Simplified Chinese Fallback**: Official `Noto Sans SC` SubsetOTF (`400 / 500 / 700`, 25.2 MB)
-  - **Monospace Technical Text**: `JetBrains Mono v2.304` (`400 / 500`, 0.54 MB) via `WeChatTypography.mono()` with `FontFeature.tabularFigures()`
-- **Why Static Weights Instead of a Variable CJK Font?**
-  - RelayChat contains 125+ inline `TextStyle(fontWeight: FontWeight.w500 / w600 / w700)` declarations. In Flutter's Skia/Impeller text engine, `fontWeight` selects registered static faces in `pubspec.yaml` automatically, whereas variable fonts in `fontFamilyFallback` require explicit `FontVariation('wght', ...)` on every `TextStyle` to avoid falling back to regular weight or synthetic faux-bold.
+- **Ultra-Lean Bundled Assets (`packages/relaychat_ui/assets/fonts/`, ~1.5 MB total, SIL OFL 1.1)**:
+  - **Primary Latin / Numerals**: `Inter v4.1` (`400 / 500 / 600`, ~1.2 MB)
+  - **Monospace Technical Text**: `JetBrains Mono v2.304` (`400`, ~268 KB) via `WeChatTypography.mono()` with `FontFeature.tabularFigures()`
+  - **Simplified Chinese Fallback (OS-Native, 0 MB bundled)**: `PingFang SC` (macOS/iOS), `HarmonyOS Sans SC` / `MiSans` / `Noto Sans CJK SC` (Android), `Microsoft YaHei UI` (Windows), and `Noto Sans CJK SC` / `Source Han Sans SC` / `WenQuanYi Micro Hei` (Linux).
 - **Why Explicit `'packages/relaychat_ui/<Family>'` Names Without `TextStyle(package: ...)`?**
-  - Setting `package: 'relaychat_ui'` on `TextStyle` prefixes *every* string in `fontFamilyFallback`, which would break system `'PingFang SC'` on Apple platforms and system `'Apple Color Emoji'` / `'Noto Color Emoji'`. Using explicit package-qualified family constants preserves native `PingFang SC` first on macOS/iOS while guaranteeing bundled `NotoSansSC` on Linux, Windows, and Android.
+  - Setting `package: 'relaychat_ui'` on `TextStyle` prefixes *every* string in `fontFamilyFallback`, which would break system `'PingFang SC'`, `'Noto Sans CJK SC'`, and system Emoji fallbacks. Explicit package-qualified constants keep bundled `Inter` and `JetBrainsMono` resolvable while preserving all OS-native CJK and Emoji fonts unprefixed.
+- **Shadow-Free WeChat 4.0 Flat Hierarchy**:
+  - Inline surfaces use zero drop shadows (`WeChatColors.cardShadow == const []`) and zero decorative gradients, relying on neutral WeChat gray separation (`#EDEDED` canvas / `#F5F5F5` chrome / `#FFFFFF` cards & incoming bubbles / `#95EC69` outgoing bubbles; neutral charcoal `#111111` / `#1E1E1E` / `#2C2C2C` / `#2BA245` in Dark Mode) plus `0.5–0.7px` dividers.
+  - Restrained `elevatedShadow` is reserved strictly for floating overlays (select dropdowns, popup menus, modal dialogs).
+  - Reply quotes render as authentic flat neutral gray `4px` chips (`#E1E1E1` / `#232323`) with zero left-border arc artifacts.
 
 ---
 
@@ -132,4 +135,4 @@ Using CJK fonts (`Noto Sans CJK SC` / `Microsoft YaHei UI`) as `ThemeData.fontFa
 | **Single-Host WebStack Deployment** | Host Caddy `:443` multiplexing `/* -> relaychatd (127.0.0.1:10007)` and `/relay* -> nostr-rs-relay (127.0.0.1:10008)` | Works cleanly behind strict HTTP/HTTPS-only NSG firewalls (ports 80/443) with automatic Let's Encrypt TLS and ~24 MiB combined RAM; full WebRTC UDP media SFU remains optional when UDP `3478`/`30000-30100`/`50000-50100` are opened (clients gracefully use SFrame fallback otherwise). |
 | **Protocol-Honest Delivery Status** | Explicit labels (`加密发送中…`, `待发队列`, `中继已接收`, `信使携行中`, `对端已送达`, `对端已读`) | Avoids deceptive double-checkmarks when a relay only accepted an event or BLE broadcast has no receipt. |
 | **Trust-Gated Interactive Cards** | `ApprovalActionCard` buttons activate only for `verified`/`pinned`/self senders | Prevents social-engineering/phishing prompts from unknown Nostr or nearby mesh senders while preserving safe readability. |
-| **Bundled CJK SubsetOTF Size (~27 MB)** | Static `Inter` + `NotoSansSC` SubsetOTF + `JetBrainsMono` | Adds ~17 MB compressed to distribution artifacts in exchange for identical zero-faux-bold Chinese/English legibility across Linux, Windows, Android, macOS, and iOS with zero runtime network font downloads (critical for offline-first privacy). |
+| **Lightweight Typography (~1.5 MB)** | Bundled `Inter` (400/500/600) + `JetBrainsMono` (400) + OS-native CJK (`PingFang SC` / `HarmonyOS Sans SC` / `Microsoft YaHei UI` / `Noto Sans CJK SC`) | Cuts ~25 MB from repository & app packages compared to bundling multi-weight CJK OTFs while preserving sharp Latin/numeric metrics and authentic OS-native Chinese rendering with zero runtime network font downloads. |
