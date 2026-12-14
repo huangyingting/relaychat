@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
 
 import '../relaychat_core.dart' show MessagingException, MessagingFailure;
@@ -65,6 +66,24 @@ class RelayChatController {
   List<CapabilitySet> _capabilities = const [];
   List<ConversationSummary> _conversations = const [];
   List<PeerSummary> _peers = const [];
+  List<PeerSummary>? _indexedPeers;
+  final _peersByAddress = <String, PeerSummary>{};
+
+  PeerSummary? _peerByAddress(String id) {
+    if (!identical(_indexedPeers, _peers)) {
+      _indexedPeers = _peers;
+      _peersByAddress.clear();
+      for (final peer in _peers) {
+        _peersByAddress.putIfAbsent(peer.externalId.toLowerCase(), () => peer);
+        final fp = peer.fingerprint;
+        if (fp != null && fp.isNotEmpty) {
+          _peersByAddress.putIfAbsent(fp.toLowerCase(), () => peer);
+        }
+      }
+    }
+    return _peersByAddress[id.toLowerCase()];
+  }
+
   MeshStatus _mesh = const MeshStatus();
   RelayHealth _relayHealth = const RelayHealth();
   List<CallSessionView> _calls = const [];
@@ -80,6 +99,64 @@ class RelayChatController {
   final Map<String, String> _drafts = {};
   final Map<String, String> _groupAnnouncements = {};
   final Map<String, String> _pinnedMessages = {};
+  final _reminders = <String, ({String conversation, int due, int? expiry})>{};
+  Timer? _reminderTimer;
+  final _reminderEvents = StreamController<String>.broadcast();
+  Stream<String> get reminderEvents => _reminderEvents.stream;
+  bool hasReminder(String id) => _reminders.containsKey(id);
+
+  Future<void> setReminder(MessageItem message, DateTime? due) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final time = due?.millisecondsSinceEpoch;
+    if (time == null) {
+      _reminders.remove(message.messageId);
+    } else {
+      if (message.isRedacted ||
+          time <= DateTime.now().millisecondsSinceEpoch ||
+          (message.expiresAtMs != null && time >= message.expiresAtMs!)) {
+        throw ArgumentError('Reminder outside message lifetime');
+      }
+      _reminders[message.messageId] = (
+        conversation: message.conversationId,
+        due: time,
+        expiry: message.expiresAtMs
+      );
+    }
+    _armReminders();
+    await _saveReminders();
+  }
+
+  Future<void> _saveReminders() => saveLocalSetting(
+      'ui.reminders',
+      jsonEncode({
+        for (final e in _reminders.entries)
+          e.key: [e.value.conversation, e.value.due, e.value.expiry],
+      }));
+
+  void _armReminders() {
+    _reminderTimer?.cancel();
+    if (_reminders.isEmpty || _disposed || isAccountLocked) return;
+    final next =
+        _reminders.values.map((r) => r.due).reduce((a, b) => a < b ? a : b);
+    _reminderTimer = Timer(
+        DateTime.fromMillisecondsSinceEpoch(next).difference(DateTime.now()),
+        () {
+      if (_disposed || isAccountLocked) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      _reminders.removeWhere((id, r) {
+        if (now < r.due) return false;
+        if ((r.expiry == null || now < r.expiry!) &&
+            _conversations.any((c) => c.conversationId == r.conversation)) {
+          _reminderEvents.add(id);
+        }
+        return true;
+      });
+      unawaited(_saveReminders());
+      _armReminders();
+    });
+  }
+
   bool _unifiedDualPlaneEnabled = true;
   final Map<String, Set<String>> _starredByConversation = {};
   final Map<String, String> _contactAliases = {};
@@ -217,15 +294,7 @@ class RelayChatController {
     if (conv.kind != 'direct' || acct.ownsExternalId(conv.externalId)) {
       return false;
     }
-    final matchingPeer = _peers
-        .where(
-          (p) =>
-              p.externalId.toLowerCase() == conv.externalId.toLowerCase() ||
-              (p.fingerprint != null &&
-                  p.fingerprint!.toLowerCase() ==
-                      conv.externalId.toLowerCase()),
-        )
-        .firstOrNull;
+    final matchingPeer = _peerByAddress(conv.externalId);
     if (matchingPeer == null) return false;
     return matchingPeer.trust == 'unknown';
   }
@@ -286,19 +355,46 @@ class RelayChatController {
     return tail.any((m) => m.mentionsAccount(_activeAccount));
   }
 
-  IdentityBindingSummary? bindingForConversation(ConversationSummary conv) {
-    if (conv.kind != 'direct') return null;
-    for (final b in _identityBindings) {
-      if (conv.plane == 'nostr' &&
-          b.nostrPubkey.toLowerCase() == conv.externalId.toLowerCase()) {
-        return b;
-      }
-      if ((conv.plane == 'relaymesh' || conv.plane == 'bitchat') &&
-          b.meshFingerprint.toLowerCase() == conv.externalId.toLowerCase()) {
-        return b;
+  List<IdentityBindingSummary>? _indexedBindings;
+  final _bindingsByAddress = <(String, String), IdentityBindingSummary>{};
+  List<ConversationSummary>? _indexedConversations;
+  final _directByAddress = <(String, String), ConversationSummary>{};
+  final _byConversationId = <String, ConversationSummary>{};
+
+  void _indexConversations() {
+    if (identical(_indexedConversations, _conversations)) return;
+    _indexedConversations = _conversations;
+    _byConversationId.clear();
+    _directByAddress.clear();
+    for (final c in _conversations) {
+      _byConversationId[c.conversationId] = c;
+      if (c.kind == 'direct') {
+        _directByAddress
+            .putIfAbsent((c.plane, c.externalId.toLowerCase()), () => c);
       }
     }
-    return null;
+  }
+
+  IdentityBindingSummary? bindingForConversation(ConversationSummary conv) {
+    if (conv.kind != 'direct') return null;
+    if (!identical(_indexedBindings, _identityBindings)) {
+      _indexedBindings = _identityBindings;
+      _bindingsByAddress.clear();
+      for (final b in _identityBindings) {
+        _bindingsByAddress
+            .putIfAbsent(('nostr', b.nostrPubkey.toLowerCase()), () => b);
+        _bindingsByAddress.putIfAbsent(
+            ('relaymesh', b.meshFingerprint.toLowerCase()), () => b);
+      }
+    }
+    final binding = _bindingsByAddress[(
+      conv.plane == 'bitchat' ? 'relaymesh' : conv.plane,
+      conv.externalId.toLowerCase()
+    )];
+    final expiry = binding?.expiresAtMs;
+    return expiry != null && expiry <= DateTime.now().millisecondsSinceEpoch
+        ? null
+        : binding;
   }
 
   ConversationSummary? linkedCounterpartConversation(ConversationSummary conv) {
@@ -307,14 +403,8 @@ class RelayChatController {
     final wantPlane = conv.plane == 'nostr' ? 'relaymesh' : 'nostr';
     final wantExternal =
         conv.plane == 'nostr' ? binding.meshFingerprint : binding.nostrPubkey;
-    for (final c in _conversations) {
-      if (c.kind == 'direct' &&
-          c.plane == wantPlane &&
-          c.externalId.toLowerCase() == wantExternal.toLowerCase()) {
-        return c;
-      }
-    }
-    return null;
+    _indexConversations();
+    return _directByAddress[(wantPlane, wantExternal.toLowerCase())];
   }
 
   bool get unifiedDualPlaneEnabled => _unifiedDualPlaneEnabled;
@@ -402,13 +492,8 @@ class RelayChatController {
   String displayNameForPeer(String externalId, {String? fallback}) {
     final alias = contactAliasFor(externalId);
     if (alias != null && alias.isNotEmpty) return alias;
-    final clean = externalId.trim().toLowerCase();
-    for (final p in _peers) {
-      if (p.externalId.trim().toLowerCase() == clean &&
-          p.displayName.trim().isNotEmpty) {
-        return p.displayName.trim();
-      }
-    }
+    final name = _peerByAddress(externalId.trim())?.displayName.trim();
+    if (name != null && name.isNotEmpty) return name;
     if (fallback != null && fallback.trim().isNotEmpty) {
       return fallback.trim();
     }
@@ -438,18 +523,32 @@ class RelayChatController {
   String? transcriptForAttachment(String attachmentId) =>
       _voiceTranscripts[attachmentId];
 
+  final _mergedPages = Expando<Expando<List<MessageItem>>>();
+  final _votes = Expando<Map<String, List<(String, List<int>)>>>();
+
   List<MessageItem> unifiedTimelineFor(String conversationId) {
     final base = _timelines[conversationId] ?? const <MessageItem>[];
-    final conv = _conversations
-        .where((c) => c.conversationId == conversationId)
-        .firstOrNull;
+    _indexConversations();
+    final conv = _byConversationId[conversationId];
     if (conv == null) return base;
     final linked = linkedCounterpartConversation(conv);
     if (linked == null) return base;
     final extra = _timelines[linked.conversationId];
     if (extra == null || extra.isEmpty) return base;
-    final merged = <MessageItem>[...base, ...extra]..sort(_compareMessages);
-    return merged;
+    if (base.isEmpty) return extra;
+    // Immutable pages are replaced on every delta. Weak keys follow LRU eviction.
+    final cache = _mergedPages[base] ??= Expando<List<MessageItem>>();
+    final cached = cache[extra];
+    if (cached != null) return cached;
+    var i = 0, j = 0;
+    final merged = <MessageItem>[];
+    while (i < base.length && j < extra.length) {
+      merged.add(
+          _compareMessages(base[i], extra[j]) <= 0 ? base[i++] : extra[j++]);
+    }
+    merged.addAll(base.skip(i));
+    merged.addAll(extra.skip(j));
+    return cache[extra] = List<MessageItem>.unmodifiable(merged);
   }
 
   CallSessionView? get activeCall =>
@@ -695,6 +794,8 @@ class RelayChatController {
   void _purgeSensitiveSessionState() {
     _conversations = const [];
     _peers = const [];
+    _indexedPeers = null;
+    _peersByAddress.clear();
     _calls = const [];
     _capabilities = const [];
     _mesh = const MeshStatus();
@@ -706,6 +807,8 @@ class RelayChatController {
     _drafts.clear();
     _groupAnnouncements.clear();
     _pinnedMessages.clear();
+    _reminderTimer?.cancel();
+    _reminders.clear();
     _starredByConversation.clear();
     _contactAliases.clear();
     _contactTags.clear();
@@ -743,6 +846,11 @@ class RelayChatController {
     _localDevices = const [];
     _serviceDevices = const [];
     _identityBindings = const [];
+    _indexedBindings = null;
+    _indexedConversations = null;
+    _bindingsByAddress.clear();
+    _directByAddress.clear();
+    _byConversationId.clear();
     _lastDevicePairingToken = null;
     _syncedPreferences = null;
     _lastOutboxFlush = null;
@@ -1739,17 +1847,104 @@ class RelayChatController {
     await saveLocalSetting('starred_messages', payload);
   }
 
-  /// Issue #13: Exports decrypted local conversation history as sanitized Markdown or JSON.
+  Future<String> exportFullHistory(
+    String conversationId, {
+    required String format,
+    required bool Function() cancelled,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) throw StateError('Locked');
+    _indexConversations();
+    final conv = _byConversationId[conversationId];
+    if (conv == null) throw StateError('Conversation unavailable');
+    final linked =
+        _unifiedDualPlaneEnabled ? linkedCounterpartConversation(conv) : null;
+    final messages = <(String, String), MessageItem>{};
+    for (final id in [
+      conversationId,
+      if (linked != null) linked.conversationId
+    ]) {
+      String? cursor;
+      final seen = <String>{};
+      do {
+        final page = await gateway.loadTimeline(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          conversationId: id,
+          limit: 200,
+          cursor: cursor,
+        );
+        if (cancelled() ||
+            !_isCurrentSession(acct) ||
+            isAccountLocked ||
+            (linked != null &&
+                (!_unifiedDualPlaneEnabled ||
+                    linkedCounterpartConversation(conv)?.conversationId !=
+                        linked.conversationId))) {
+          throw StateError('Export cancelled');
+        }
+        for (final m in page.items) {
+          messages[(id, m.messageId)] = m;
+        }
+        if (!page.hasMore) break;
+        cursor = page.nextCursor;
+        if (cursor == null || cursor.isEmpty || !seen.add(cursor)) {
+          throw StateError('Invalid history cursor');
+        }
+      } while (true);
+    }
+    final items = messages.values.toList();
+    final aliases = Map<String, String>.of(_contactAliases);
+    final stars = starredMessageIds;
+    final result = await _renderExport(
+        conversationId, format, acct, conv, items, aliases, stars);
+    if (cancelled() || !_isCurrentSession(acct) || isAccountLocked) {
+      throw StateError('Export cancelled');
+    }
+    return result;
+  }
+
+  // A static boundary prevents capturing the gateway or UI listener closures.
+  static Future<String> _renderExport(
+      String id,
+      String format,
+      AccountSummary acct,
+      ConversationSummary conv,
+      List<MessageItem> items,
+      Map<String, String> aliases,
+      Set<String> stars) async {
+    String render() => _formatHistory(
+        id, format, acct, conv, items..sort(_compareMessages), aliases, stars);
+    if (items.length <= 80) return render();
+    return Isolate.run(render);
+  }
+
   String exportConversationHistory(
     String conversationId, {
     String format = 'markdown',
   }) {
     final acct = _activeAccount;
     if (acct == null || acct.locked) return '';
-    final conv = _conversations
-        .where((c) => c.conversationId == conversationId)
-        .firstOrNull;
-    final messages = effectiveTimelineFor(conversationId);
+    _indexConversations();
+    return _formatHistory(
+        conversationId,
+        format,
+        acct,
+        _byConversationId[conversationId],
+        effectiveTimelineFor(conversationId),
+        _contactAliases,
+        starredMessageIds);
+  }
+
+  static String _formatHistory(
+      String conversationId,
+      String format,
+      AccountSummary acct,
+      ConversationSummary? conv,
+      List<MessageItem> messages,
+      Map<String, String> aliases,
+      Set<String> stars) {
+    String? contactAliasFor(String id) => aliases[id.trim().toLowerCase()];
     if (format == 'json') {
       return const JsonEncoder.withIndent('  ').convert({
         'conversation_id': conversationId,
@@ -1765,7 +1960,7 @@ class RelayChatController {
                   contactAliasFor(m.senderExternalId) ?? m.senderExternalId,
               'created_at_ms': m.createdAtMs,
               'delivery_state': m.deliveryState,
-              'starred': isMessageStarred(m.messageId),
+              'starred': stars.contains(m.messageId),
               'body': m.displayText,
               if (m.attachments.isNotEmpty)
                 'attachments': [for (final a in m.attachments) a.fileName],
@@ -1785,7 +1980,7 @@ class RelayChatController {
       final who = acct.ownsExternalId(m.senderExternalId)
           ? (acct.title)
           : (contactAliasFor(m.senderExternalId) ?? m.senderExternalId);
-      final star = isMessageStarred(m.messageId) ? ' ★' : '';
+      final star = stars.contains(m.messageId) ? ' ★' : '';
       final body = m.displayText.replaceAll('\n', '\n  ');
       buf.writeln('- **[$ts] $who**$star (`${m.plane}`): $body');
       for (final a in m.attachments) {
@@ -1845,7 +2040,12 @@ class RelayChatController {
     required String question,
     required List<String> options,
     bool multiSelect = false,
+    String purpose = 'poll',
   }) async {
+    if (selectedConversation?.encryptionEnabled != true ||
+        _editingMessage != null) {
+      return;
+    }
     final cleanQ = question.trim();
     final cleanOpts =
         options.map((o) => o.trim()).where((o) => o.isNotEmpty).toList();
@@ -1855,6 +2055,7 @@ class RelayChatController {
       question: cleanQ,
       options: cleanOpts,
       multiSelect: multiSelect,
+      purpose: purpose,
     );
     await sendComposerText(poll.encode());
   }
@@ -1864,7 +2065,12 @@ class RelayChatController {
     required String pollId,
     required List<int> selectedOptions,
   }) async {
-    if (pollId.trim().isEmpty || selectedOptions.isEmpty) return;
+    if (pollId.trim().isEmpty ||
+        selectedOptions.isEmpty ||
+        selectedConversation?.encryptionEnabled != true ||
+        _editingMessage != null) {
+      return;
+    }
     final vote = PollVotePayload(
       pollId: pollId.trim(),
       selectedOptions: selectedOptions,
@@ -1876,16 +2082,27 @@ class RelayChatController {
   PollTally tallyPollVotes(String conversationId, EncryptedPollCard poll) {
     final timeline = effectiveTimelineFor(conversationId);
     final latestBySender = <String, List<int>>{};
-    for (final m in timeline) {
-      if (m.isRedacted) continue;
-      final vote = PollVotePayload.tryParse(m.displayText);
-      if (vote == null || vote.pollId != poll.pollId) continue;
-      final valid = vote.selectedOptions
+    var index = _votes[timeline];
+    if (index == null) {
+      index = {};
+      for (final m in timeline) {
+        if (m.isRedacted) continue;
+        final vote = PollVotePayload.tryParse(m.displayText);
+        if (vote != null) {
+          (index[vote.pollId] ??= [])
+              .add((m.senderExternalId.toLowerCase(), vote.selectedOptions));
+        }
+      }
+      _votes[timeline] = index;
+    }
+    for (final (sender, options)
+        in index[poll.pollId] ?? const <(String, List<int>)>[]) {
+      final valid = options
+          .toSet()
           .where((i) => i >= 0 && i < poll.options.length)
           .toList(growable: false);
       if (valid.isEmpty) continue;
-      latestBySender[m.senderExternalId.toLowerCase()] =
-          poll.multiSelect ? valid : <int>[valid.first];
+      latestBySender[sender] = poll.multiSelect ? valid : <int>[valid.first];
     }
     final counts = List<int>.filled(poll.options.length, 0);
     final mySel = <int>{};
@@ -1901,23 +2118,36 @@ class RelayChatController {
       counts: List.unmodifiable(counts),
       totalVoters: latestBySender.length,
       mySelections: Set.unmodifiable(mySel),
+      respondents: Map.unmodifiable(
+          {for (final e in latestBySender.entries) e.key: e.value.first}),
     );
   }
 
   /// Issue #16: Generates a time-bounded, revocable Group Invite QR token.
-  GroupInviteToken? createGroupInviteToken(
+  Future<GroupInviteToken?> createGroupInviteToken(
     String conversationId, {
     Duration ttl = const Duration(hours: 24),
     int maxUses = 10,
-  }) {
+  }) async {
     final acct = _activeAccount;
-    if (acct == null || acct.locked) return null;
+    if (acct == null ||
+        acct.locked ||
+        !acct.isNostr ||
+        maxUses < 1 ||
+        maxUses > 100 ||
+        ttl.inMilliseconds <= 0) {
+      return null;
+    }
     final conv = _conversations
         .where((c) => c.conversationId == conversationId)
         .firstOrNull;
-    if (conv == null) return null;
+    if (conv == null ||
+        !conv.isMarmotGroup ||
+        !_manages(acct, membersFor(conversationId))) {
+      return null;
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
-    return GroupInviteToken(
+    final token = GroupInviteToken(
       conversationId: conv.conversationId,
       groupTitle: conv.displayTitle,
       inviterPubkey: acct.primaryExternalId,
@@ -1926,12 +2156,114 @@ class RelayChatController {
       expiresAtMs: now + ttl.inMilliseconds,
       maxUses: maxUses,
     );
+    await _runScoped('invite_issue', () async {
+      await gateway.putSetting(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          name: 'invite:${token.nonce}',
+          value: token.encode());
+    });
+    return _isCurrentSession(acct) && _errorMessage == null ? token : null;
+  }
+
+  bool _manages(AccountSummary account, List<ParticipantSummary> members) =>
+      members.any((m) =>
+          account.ownsExternalId(m.externalId) &&
+          const {'join', 'active'}.contains(m.membership) &&
+          const {'owner', 'moderator'}.contains(m.role));
+
+  static final _joinPattern =
+      RegExp(r'^\[RELAYCHAT_JOIN:(cid-[a-zA-Z0-9_-]{16})\]$');
+  static String? joinNonce(MessageItem message) =>
+      message.plane == 'nostr' && !message.isRedacted
+          ? _joinPattern.firstMatch(message.displayText)?.group(1)
+          : null;
+
+  Future<GroupInviteToken?> issuedInvite(String nonce) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
+    final raw = await loadLocalSetting('invite:$nonce');
+    if (!_isCurrentSession(acct) || raw == null) return null;
+    final token = validateGroupInviteToken(raw);
+    return token != null &&
+            token.nonce == nonce &&
+            acct.ownsExternalId(token.inviterPubkey)
+        ? token
+        : null;
+  }
+
+  Future<bool> approveGroupRequest(MessageItem request) async {
+    final acct = _activeAccount;
+    final nonce = joinNonce(request);
+    final sender = request.senderExternalId;
+    final dm = _conversations
+        .where((c) => c.conversationId == request.conversationId)
+        .firstOrNull;
+    if (acct == null ||
+        acct.locked ||
+        nonce == null ||
+        acct.ownsExternalId(sender) ||
+        dm == null ||
+        dm.kind != 'direct' ||
+        dm.cryptoSuite != 'nip17' ||
+        dm.externalId != sender ||
+        isOperationActive('admit:$nonce')) {
+      return false;
+    }
+    var admitted = false;
+    await _runScoped('admit:$nonce', () async {
+      final token = await issuedInvite(nonce);
+      if (token == null || !_isCurrentSession(acct)) return;
+      final members = await gateway.listMembers(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          conversationId: token.conversationId);
+      if (!_manages(acct, members)) return;
+      final used = await gateway.getSetting(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          name: 'redeemed:$nonce');
+      final peers = used == null
+          ? <String>{}
+          : (jsonDecode(used) as List).cast<String>().toSet();
+      if (!_isCurrentSession(acct) ||
+          validateGroupInviteToken(token.encode()) == null ||
+          peers.contains(sender) ||
+          peers.length >= token.maxUses ||
+          _peers.any((p) =>
+              p.externalId == sender &&
+              (p.trust == 'blocked' || p.isQuarantined))) {
+        return;
+      }
+      // Reserve before the MLS commit: an interrupted commit must never exceed quota.
+      peers.add(sender);
+      await gateway.putSetting(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          name: 'redeemed:$nonce',
+          value: jsonEncode(peers.toList()));
+      if (!_isCurrentSession(acct) ||
+          validateGroupInviteToken(token.encode()) == null) {
+        return;
+      }
+      await gateway.modifyMembership(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          conversationId: token.conversationId,
+          action: 'add',
+          peer: sender);
+      if (!_isCurrentSession(acct)) return;
+      admitted = true;
+      await _refreshSnapshotFor(acct);
+    }, topics: ControllerChangeTopics.all);
+    return admitted;
   }
 
   Future<void> revokeGroupInviteToken(String nonce) async {
     final clean = nonce.trim();
     if (clean.isEmpty) return;
     _revokedGroupInviteNonces.add(clean);
+    await saveLocalSetting('invite:$clean', '');
     _statusMessage = '已撤销该群邀请二维码';
     _notify(ControllerChangeTopics.status);
     await saveLocalSetting(
@@ -1960,17 +2292,34 @@ class RelayChatController {
       _notify(ControllerChangeTopics.status);
       return false;
     }
-    await publishMlsKeyPackage();
-    await gateway.upsertPeer(
-      accountId: acct.accountId,
-      sessionGeneration: acct.sessionGeneration,
-      plane: 'nostr',
-      externalId: token.inviterPubkey,
-      name: token.groupTitle,
-    );
-    _statusMessage = '已发布最新 OpenMLS KeyPackage 并向群主发起入群验证（${token.groupTitle}）';
-    _notify(ControllerChangeTopics.status);
-    return true;
+    if (acct.ownsExternalId(token.inviterPubkey) ||
+        !acct.isNostr ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(token.inviterPubkey) ||
+        !_joinPattern.hasMatch('[RELAYCHAT_JOIN:${token.nonce}]')) {
+      return false;
+    }
+    if (await publishMlsKeyPackage() == null || !_isCurrentSession(acct)) {
+      return false;
+    }
+    final dm = await createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        invitees: [token.inviterPubkey]);
+    if (dm == null || !_isCurrentSession(acct)) return false;
+    var sent = false;
+    await _runScoped('request:${token.nonce}', () async {
+      final receipt = await gateway.sendTextMessage(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          conversationId: dm.conversationId,
+          clientId: _generateClientId(),
+          text: '[RELAYCHAT_JOIN:${token.nonce}]');
+      if (!_isCurrentSession(acct)) return;
+      sent = receipt.state != 'failed';
+      _statusMessage = '入群申请：${receipt.state}（等待管理员批准）';
+    });
+    return sent;
   }
 
   /// Issue #17: Encodes a ≤220-byte compact LoRa bridge frame.
@@ -2030,10 +2379,13 @@ class RelayChatController {
 
   /// Issue #18: Loads or caches on-device offline voice transcripts inside local encrypted SQLite.
   Future<String?> loadAttachmentTranscript(String attachmentId) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return null;
     if (_voiceTranscripts.containsKey(attachmentId)) {
       return _voiceTranscripts[attachmentId];
     }
     final saved = await loadLocalSetting('voice_transcript:$attachmentId');
+    if (!_isCurrentSession(acct) || isAccountLocked) return null;
     if (saved != null && saved.trim().isNotEmpty) {
       _voiceTranscripts[attachmentId] = saved.trim();
       _notify(ControllerChangeTopics.timeline);
@@ -2125,7 +2477,16 @@ class RelayChatController {
               fp == binding.meshFingerprint.toLowerCase();
           return matches && (p.trust == 'blocked' || p.isQuarantined);
         });
-        if (!blockedOrQuarantined) {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final recentlySeen = _peers.any((p) =>
+            p.plane == 'relaymesh' &&
+            p.trust == 'verified' &&
+            p.lastSeenMs != null &&
+            p.lastSeenMs! <= now &&
+            now - p.lastSeenMs! <= 120000 &&
+            (p.fingerprint ?? p.externalId).toLowerCase() ==
+                binding.meshFingerprint.toLowerCase());
+        if (!blockedOrQuarantined && recentlySeen && replying == null) {
           var meshConv = linkedCounterpartConversation(effectiveConv);
           if (meshConv == null) {
             try {
@@ -2251,37 +2612,24 @@ class RelayChatController {
     final body = failedMsg.decryptedBody;
     if (body == null || body.trim().isEmpty) return;
     final convId = failedMsg.conversationId;
-    final oldClientId = failedMsg.clientId;
-    final newClientId = _generateClientId();
-    final newTempId = 'optimistic-$newClientId';
+    final clientId = failedMsg.clientId;
+    if (clientId == null ||
+        failedMsg.messageId != 'optimistic-$clientId' ||
+        !timelineFor(convId).any((m) =>
+            m.messageId == failedMsg.messageId &&
+            m.deliveryState == 'failed')) {
+      return;
+    }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final ttl = failedMsg.expiresAtMs != null
-        ? (failedMsg.expiresAtMs! - failedMsg.createdAtMs)
-            .clamp(1000, 604800000)
-        : null;
+    final ttl =
+        failedMsg.expiresAtMs == null ? null : failedMsg.expiresAtMs! - nowMs;
+    if (ttl != null && ttl < 1000) return;
 
     _patchMessageById(
       convId,
       failedMsg.messageId,
-      (m) => m.copyWith(
-        messageId: newTempId,
-        clientId: newClientId,
-        createdAtMs: nowMs,
-        deliveryState: 'sending',
-      ),
+      (m) => m.copyWith(deliveryState: 'sending'),
     );
-    if (oldClientId != null) {
-      _patchMessageByClientId(
-        convId,
-        oldClientId,
-        (m) => m.copyWith(
-          messageId: newTempId,
-          clientId: newClientId,
-          createdAtMs: nowMs,
-          deliveryState: 'sending',
-        ),
-      );
-    }
     _errorMessage = null;
     _inFlightSends++;
     _notify(ControllerChangeTopics.timeline | ControllerChangeTopics.status);
@@ -2291,19 +2639,20 @@ class RelayChatController {
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
         conversationId: convId,
-        clientId: newClientId,
+        clientId: clientId,
         text: body,
         replyTo: failedMsg.replyToId,
         expiresInMs: ttl,
       );
       if (_isCurrentSession(acct)) {
-        _reconcileOptimisticReceipt(convId, newClientId, newTempId, receipt);
+        _reconcileOptimisticReceipt(
+            convId, clientId, failedMsg.messageId, receipt);
       }
     } catch (error) {
       if (_isCurrentSession(acct)) {
         _patchMessageByClientId(
           convId,
-          newClientId,
+          clientId,
           (m) => m.copyWith(deliveryState: 'failed'),
         );
         _errorMessage = error.toString();
@@ -3409,6 +3758,8 @@ class RelayChatController {
 
   Future<void> dispose() async {
     _disposed = true;
+    _reminderTimer?.cancel();
+    await _reminderEvents.close();
     await _eventSub?.cancel();
     _listeners.clear();
   }
@@ -3422,6 +3773,24 @@ class RelayChatController {
     _purgeSensitiveSessionState();
     _activeAccount = acct;
     await _refreshSnapshotFor(acct);
+    if (!_isCurrentSession(acct) || acct.locked) return;
+    final saved = await loadLocalSetting('ui.reminders');
+    if (!_isCurrentSession(acct) || isAccountLocked) return;
+    if (saved != null) {
+      try {
+        final decoded = jsonDecode(saved);
+        if (decoded is Map<String, dynamic>) {
+          for (final e in decoded.entries) {
+            if (e.value case [String cid, int due, int? expiry]) {
+              _reminders[e.key] = (conversation: cid, due: due, expiry: expiry);
+            }
+          }
+        }
+      } on FormatException {
+        // An invalid preference must not stop account activation.
+      }
+      _armReminders();
+    }
     if (_conversations.isNotEmpty) {
       _selectedConversationId = _conversations.first.conversationId;
       await _loadConversationDetails(acct, _selectedConversationId!);
@@ -3818,12 +4187,17 @@ class RelayChatController {
       idx = list.indexWhere((m) => m.clientId == msg.clientId);
     }
     final isNew = idx == -1;
-    if (isNew) {
-      list.add(msg);
-    } else {
-      list[idx] = msg;
+    if (!isNew) list.removeAt(idx);
+    var lo = 0, hi = list.length;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (_compareMessages(list[mid], msg) < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
-    list.sort(_compareMessages);
+    list.insert(lo, msg);
     _touchTimelineCache(conversationId, List.unmodifiable(list));
     return isNew;
   }

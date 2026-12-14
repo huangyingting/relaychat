@@ -800,9 +800,145 @@ pub async fn encrypt_and_upload_attachment(
     })
 }
 
-/// Downloads ciphertext from Blossom (with automatic BUD-03 mirror failover across configured
-/// Blossom bases) or `file://` local staging, verifies `SHA256(ciphertext) == x` BEFORE decryption,
-/// decrypts AES-256-GCM, verifies `ox`, and stores decrypted file in cache.
+// Only ciphertext is checkpointed. The descriptor hash binds the complete
+// download across retries, even if a different mirror supplies the suffix.
+async fn fetch_ciphertext(
+    mut request: reqwest::RequestBuilder,
+    checkpoint: &Path,
+    hash: &str,
+) -> Result<Vec<u8>, EngineError> {
+    const LIMIT: u64 = MAX_ATTACHMENT_BYTES + 64;
+    let mut bytes = match fs::symlink_metadata(checkpoint) {
+        Ok(m) if m.is_file() && m.len() <= LIMIT => fs::read(checkpoint).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if !bytes.is_empty() {
+        request = request.header("Range", format!("bytes={}-", bytes.len()));
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| EngineError::RelayRejected)?;
+    let expected = match response.status().as_u16() {
+        200 => {
+            bytes.clear();
+            response.content_length()
+        }
+        206 if !bytes.is_empty() => {
+            let range = response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let total = range
+                .split_once('/')
+                .and_then(|(_, s)| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if total <= bytes.len() as u64
+                || range != format!("bytes {}-{}/{total}", bytes.len(), total - 1)
+            {
+                let _ = fs::remove_file(checkpoint);
+                return Err(EngineError::RelayRejected);
+            }
+            Some(total)
+        }
+        416 => {
+            let _ = fs::remove_file(checkpoint);
+            return Err(EngineError::RelayRejected);
+        }
+        _ => return Err(EngineError::RelayRejected),
+    };
+    if expected.is_some_and(|size| size > LIMIT) {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if (bytes.len() + chunk.len()) as u64 > LIMIT {
+                    return Err(EngineError::PayloadTooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) if expected.is_none_or(|n| n == bytes.len() as u64) => break,
+            _ => {
+                if !bytes.is_empty() {
+                    write_private_file(checkpoint, &bytes)?;
+                }
+                return Err(EngineError::RelayRejected);
+            }
+        }
+    }
+    let _ = fs::remove_file(checkpoint);
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(hash) {
+        return Err(EngineError::CryptoFailure);
+    }
+    Ok(bytes)
+}
+
+#[tokio::test]
+async fn interrupted_ciphertext_resumes_and_rejects_corruption() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let checkpoint = dir.join("cipher.part");
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/blob", server.local_addr().unwrap());
+    let sender = tokio::spawn(async move {
+        for (i, body) in ["abc", "def", "xyz"].iter().enumerate() {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut buf = [0_u8; 4096];
+            let mut n = 0;
+            while !buf[..n].ends_with(b"\r\n\r\n") {
+                let size = stream.read(&mut buf[n..]).await.unwrap();
+                assert!(size > 0);
+                n += size;
+            }
+            let headers = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert_eq!(headers.contains("range: bytes=3-"), i != 0);
+            let status = if i == 0 {
+                "200 OK\r\nContent-Length: 6"
+            } else {
+                "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3"
+            };
+            stream
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}").as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap();
+    let hash = sha256_hex(b"abcdef");
+    assert!(
+        fetch_ciphertext(http.get(&url), &checkpoint, &hash)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&checkpoint).unwrap(), b"abc");
+    assert_eq!(
+        fetch_ciphertext(http.get(&url), &checkpoint, &hash)
+            .await
+            .unwrap(),
+        b"abcdef"
+    );
+    assert!(!checkpoint.exists());
+    write_private_file(&checkpoint, b"abc").unwrap();
+    assert!(matches!(
+        fetch_ciphertext(http.get(&url), &checkpoint, &hash).await,
+        Err(EngineError::CryptoFailure)
+    ));
+    sender.await.unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+/// Downloads ciphertext from Blossom mirrors or local staging, authenticates
+/// and decrypts it, and stores the verified plaintext in the attachment cache.
 pub async fn download_and_decrypt_attachment(
     store: &ClientStore,
     account_id: &str,
@@ -888,6 +1024,11 @@ pub async fn download_and_decrypt_attachment(
             .and_then(|raw| crate::engine::parse_socks5_proxy_addr(&raw).ok().flatten())
             .map(|addr| format!("socks5h://{addr}"));
         let mut fetched = None;
+        let checkpoint = store
+            .data_dir()
+            .join("attachments")
+            .join(account_id)
+            .join(format!(".{}.part", desc.ciphertext_sha256));
         let mut saw_ssrf_or_size_err: Option<EngineError> = None;
         for candidate in candidate_urls {
             let (parsed_url, http, is_trusted_origin) =
@@ -919,34 +1060,13 @@ pub async fn download_and_decrypt_attachment(
             {
                 req = req.header("Authorization", auth);
             }
-            if let Ok(mut resp) = req.send().await
-                && resp.status().is_success()
-            {
-                if let Some(cl) = resp.content_length()
-                    && cl > MAX_ATTACHMENT_BYTES + 64
-                {
-                    return Err(EngineError::PayloadTooLarge);
-                }
-                let mut body_buf = Vec::new();
-                let mut stream_ok = true;
-                loop {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
-                            if (body_buf.len() + chunk.len()) as u64 > MAX_ATTACHMENT_BYTES + 64 {
-                                return Err(EngineError::PayloadTooLarge);
-                            }
-                            body_buf.extend_from_slice(&chunk);
-                        }
-                        Ok(None) => break,
-                        Err(_) => {
-                            stream_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if stream_ok {
-                    fetched = Some(body_buf);
+            match fetch_ciphertext(req, &checkpoint, &desc.ciphertext_sha256).await {
+                Ok(bytes) => {
+                    fetched = Some(bytes);
                     break;
+                }
+                Err(e) => {
+                    saw_ssrf_or_size_err.get_or_insert(e);
                 }
             }
         }

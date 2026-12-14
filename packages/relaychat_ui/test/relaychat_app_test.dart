@@ -13,6 +13,62 @@ import 'package:relaychat_ui/relaychat_app.dart';
 import 'package:relaychat_ui/src/chats_view.dart';
 
 void main() {
+  testWidgets('Mesh PTT only sends during a press and always respects mute', (
+    tester,
+  ) async {
+    final gw = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gw);
+    final store = RelayChatStore(
+      ctrl,
+      mediaBridge: RelayChatMediaHostBridge(mobileHostOverride: true),
+    );
+    addTearDown(() async {
+      store.dispose();
+      await ctrl.dispose();
+      await gw.close();
+    });
+    await ctrl.initialize();
+    await ctrl.createNostrAccount(displayName: 'PTT');
+    final chat = await ctrl.createConversation(
+      plane: 'relaymesh',
+      cryptoSuite: 'noise',
+      kind: 'direct',
+      invitees: ['f' * 64],
+    );
+    final call = await ctrl.startCall(
+      conversationId: chat!.conversationId,
+      video: false,
+    );
+    store.setWalkieTalkieEnabled(true);
+    const channel = MethodChannel('io.relaychat.media/host');
+    Future<void> frame() async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(
+          MethodCall('callAudioCaptured', {
+            'call_id': call!.callId,
+            'frame_b64': 'AAAA',
+          }),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    await frame();
+    expect(store.callSframeTxCount, 0);
+    store.holdMeshPtt(true);
+    await frame();
+    expect(store.callSframeTxCount, 1);
+    store.holdMeshPtt(false);
+    await frame();
+    expect(store.callSframeTxCount, 1);
+    await ctrl.setCallMuteExplicit(call!.callId, true);
+    store.holdMeshPtt(true);
+    await frame();
+    expect(store.callSframeTxCount, 1);
+  });
+
   testWidgets(
     'Full U01-U15 multi-plane user journey across Chats, Nearby Mesh, Contacts, and Settings',
     (tester) async {
@@ -3178,12 +3234,12 @@ void main() {
       await tester.tap(find.byKey(const Key('group-invite-token-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('group-invite-qr-card')), findsOneWidget);
-      final validTokenJson = ctrl
-          .createGroupInviteToken(groupConv.conversationId)!
-          .encode();
-      final revokedToken = ctrl.createGroupInviteToken(
+      final validTokenJson = (await ctrl.createGroupInviteToken(
         groupConv.conversationId,
-      )!;
+      ))!.encode();
+      final revokedToken = (await ctrl.createGroupInviteToken(
+        groupConv.conversationId,
+      ))!;
       await ctrl.revokeGroupInviteToken(revokedToken.nonce);
       await tester.tap(find.byKey(const Key('group-invite-revoke-btn')));
       await tester.pumpAndSettle();
@@ -3258,6 +3314,7 @@ void main() {
         find.byKey(const Key('lora-encode-input')),
         'Summit SOS OK',
       );
+      await tester.pump();
       await tester.tap(find.byKey(const Key('lora-encode-sample-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('lora-encoded-preview')), findsOneWidget);

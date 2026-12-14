@@ -737,6 +737,14 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
+    fun requestWifiDirectPermission(done: (Boolean) -> Unit) {
+        requestRuntimePermissions("wifi_direct", object : MethodChannel.Result {
+            override fun success(result: Any?) = done(result == true)
+            override fun error(code: String, message: String?, details: Any?) = done(false)
+            override fun notImplemented() = done(false)
+        })
+    }
+
     private fun requestRuntimePermissions(scope: String, result: MethodChannel.Result) {
         val needed = when (scope) {
             "bluetooth" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -747,6 +755,11 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 )
             } else {
                 listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            "wifi_direct" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+            } else {
+                listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             }
             "microphone" -> listOf(Manifest.permission.RECORD_AUDIO)
             "camera" -> listOf(Manifest.permission.CAMERA)
@@ -784,7 +797,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
         pendingPermResult = result
         pendingPermScope = scope
         try {
-            activity.requestPermissions(missing.toTypedArray(), REQ_RUNTIME_PERMS)
+            // Android 12 requires coarse alongside fine, even when upgrading approximate access.
+            val request = if (scope == "wifi_direct") needed else missing
+            activity.requestPermissions(request.toTypedArray(), REQ_RUNTIME_PERMS)
         } catch (_: Exception) {
             pendingPermResult = null
             pendingPermScope = null

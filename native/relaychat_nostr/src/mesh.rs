@@ -722,7 +722,10 @@ impl MeshSubsystem {
         let mut guard = self.state.lock().map_err(|_| EngineError::SessionClosed)?;
         guard.enabled = enabled;
         if let Some(m) = mode {
-            if !matches!(m, "off" | "foreground" | "balanced" | "emergency") {
+            if !matches!(
+                m,
+                "off" | "foreground" | "balanced" | "emergency" | "long_range"
+            ) {
                 return Err(EngineError::InvalidRequest);
             }
             guard.mode = m.to_owned();

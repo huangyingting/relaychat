@@ -1815,6 +1815,17 @@ class _SettingsViewState extends State<SettingsView> {
                     ),
                   ],
                 ),
+                if (Platform.isLinux)
+                  WeChatSwitchRow(
+                    key: const Key('auto-transcribe-ac'),
+                    title: s.t('接电时自动转写', 'Auto-transcribe on AC power'),
+                    subtitle: s.t(
+                      '仅当前加密会话中新收到并已下载的非限时语音',
+                      'New downloaded, non-expiring voice notes in the open encrypted chat only',
+                    ),
+                    value: widget.store.autoTranscribe,
+                    onChanged: widget.store.setAutoTranscribe,
+                  ),
                 if (_cohereDownloading) ...[
                   const SizedBox(height: 8),
                   LinearProgressIndicator(

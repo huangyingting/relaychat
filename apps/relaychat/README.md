@@ -33,3 +33,22 @@ flutter build linux --release
 
 For cross-compilation (`--android`, `--ios`, `--macos`, `--windows`), signing secrets, and standardized release artifact naming, see [Build & Release Guide](../../docs/developer/build-and-release.md).
 
+### Optional Linux offline transcription
+
+Set `RELAYCHAT_CRISPASR_LIB_DIR` to an absolute path to a trusted, locally supplied
+VoxBar `lib/` directory before `flutter build linux --release`. The bundle will
+include `libvoxbar_crispasr.so` and `crispasr/*.so*` with their relative layout
+intact. Without this setting no third-party runtime is bundled. Check redistribution
+rights before shipping. The 339 MB Cohere Nano Q5_K model is a separate opt-in
+download. Discovered VoxBar and `RELAYCHAT_COHERE_NANO_MODEL` files are read-only.
+
+For a real CPU smoke test, prepare a local directory with `lib/` as above (tested:
+[VoxBar v1.4.47](https://github.com/huangyingting/voxbar/releases/tag/v1.4.47)),
+the verified Q5_K model as `nano.gguf`, [JFK](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav)
+as `en.wav`, and [FunASR](https://github.com/modelscope/FunASR/blob/main/runtime/funasr_api/asr_example.wav)
+as `zh.wav`. From `packages/relaychat_ui`, run:
+
+```sh
+RELAYCHAT_NANO_FIXTURES=/absolute/path/to/fixtures flutter test test/cohere_transcribe_nano_test.dart
+```
+

@@ -550,20 +550,39 @@ void main() {
 
     // #16: Real Rust OpenMLS promote / demote + non-admin permission denial
     final memberPk = cMember.activeAccount!.nostrPublicKey!;
-    await cMember.publishMlsKeyPackage();
-    await Future<void>.delayed(const Duration(milliseconds: 150));
-
     final group = await cOwner.createConversation(
       plane: 'marmot',
       cryptoSuite: 'marmot',
       kind: 'group',
       title: 'Admin Role Squad',
-      invitees: [memberPk],
     );
     expect(group, isNotNull);
+    final ticket =
+        await cOwner.createGroupInviteToken(group!.conversationId, maxUses: 1);
+    expect(ticket, isNotNull, reason: cOwner.errorMessage);
+    expect(await cMember.acceptGroupInviteToken(ticket!.encode()), isTrue,
+        reason: cMember.errorMessage);
+    MessageItem? request;
+    for (var i = 0; i < 60 && request == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final dm = cOwner.allConversations
+          .where((c) => c.kind == 'direct' && c.plane == 'nostr')
+          .firstOrNull;
+      if (dm == null) continue;
+      await cOwner.selectConversation(dm.conversationId);
+      request = cOwner
+          .timelineFor(dm.conversationId)
+          .where((m) => RelayChatController.joinNonce(m) == ticket.nonce)
+          .firstOrNull;
+    }
+    expect(request, isNotNull);
+    expect(await cOwner.approveGroupRequest(request!), isTrue,
+        reason: cOwner.errorMessage);
+    expect(await cOwner.approveGroupRequest(request), isFalse);
+    await cOwner.selectConversation(group.conversationId);
 
     await cOwner.modifyGroupMembership(
-      conversationId: group!.conversationId,
+      conversationId: group.conversationId,
       action: 'promote',
       peer: memberPk,
     );

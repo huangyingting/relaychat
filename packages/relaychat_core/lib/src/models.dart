@@ -1,6 +1,7 @@
 // Immutable multi-plane domain models matching Rust `relaychat_nostr` FFI DTOs.
 
 import 'dart:convert';
+import 'dart:math' as math;
 
 final RegExp _bidiOverrideControls = RegExp(
   r'[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]',
@@ -1523,6 +1524,26 @@ class OfflineLocationCard {
   final double? altitudeM;
   final String label;
 
+  /// Great-circle distance and initial true bearing, not a walkable route.
+  ({double meters, double? bearing}) from(double lat, double lon) {
+    const rad = math.pi / 180;
+    final a = lat * rad;
+    final b = latitude * rad;
+    final delta = (longitude - lon) * rad;
+    final h = math.pow(math.sin((b - a) / 2), 2) +
+        math.cos(a) * math.cos(b) * math.pow(math.sin(delta / 2), 2);
+    final distance = 12742000 * math.asin(math.sqrt(h.clamp(0, 1)));
+    final x =
+        math.cos(a) * math.sin(b) - math.sin(a) * math.cos(b) * math.cos(delta);
+    final y = math.sin(delta) * math.cos(b);
+    return (
+      meters: distance,
+      bearing: x.abs() + y.abs() < 1e-12
+          ? null
+          : (math.atan2(y, x) / rad + 360) % 360
+    );
+  }
+
   String get formattedCoords =>
       '${latitude.toStringAsFixed(5)}, ${longitude.toStringAsFixed(5)}'
       '${altitudeM != null ? ' (${altitudeM!.toStringAsFixed(0)}m)' : ''}';
@@ -1762,12 +1783,14 @@ class EncryptedPollCard {
     required this.question,
     required this.options,
     this.multiSelect = false,
+    this.purpose = 'poll',
   });
 
   final String pollId;
   final String question;
   final List<String> options;
   final bool multiSelect;
+  final String purpose;
 
   String encode() => '[RELAYCHAT_POLL:${jsonEncode({
             'poll_id': pollId,
@@ -1778,6 +1801,7 @@ class EncryptedPollCard {
                 .take(8)
                 .toList(growable: false),
             'multi_select': multiSelect,
+            if (purpose != 'poll') 'purpose': purpose,
           })}]';
 
   static EncryptedPollCard? tryParse(String raw) {
@@ -1805,6 +1829,11 @@ class EncryptedPollCard {
         question: question,
         options: List.unmodifiable(options),
         multiSelect: decoded['multi_select'] == true,
+        purpose: switch (decoded['purpose']) {
+          'notice' => 'notice',
+          'checkin' => 'checkin',
+          _ => 'poll',
+        },
       );
     } catch (_) {
       return null;
@@ -1864,11 +1893,13 @@ class PollTally {
     required this.counts,
     required this.totalVoters,
     required this.mySelections,
+    this.respondents = const {},
   });
 
   final List<int> counts;
   final int totalVoters;
   final Set<int> mySelections;
+  final Map<String, int> respondents;
 }
 
 /// Time-bounded, revocable OpenMLS group invite QR token (Issue #16).

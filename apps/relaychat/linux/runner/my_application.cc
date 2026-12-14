@@ -1,4 +1,5 @@
 #include "my_application.h"
+#include "system_tray.h"
 
 #include <fcntl.h>
 #include <flutter_linux/flutter_linux.h>
@@ -356,26 +357,23 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
     send_dbus_notification(title, body);
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
-  } else if (g_strcmp0(method, "setUnreadBadge") == 0) {
+  } else if (g_strcmp0(method, "setUnreadBadge") == 0 ||
+             g_strcmp0(method, "updateTrayStatus") == 0) {
     FlValue* args = fl_method_call_get_args(method_call);
     gint64 count = 0;
     if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
-      FlValue* c = fl_value_lookup_string(args, "count");
+      const bool status = g_strcmp0(method, "updateTrayStatus") == 0;
+      FlValue* c = fl_value_lookup_string(args, status ? "unread" : "count");
       if (c != nullptr && fl_value_get_type(c) == FL_VALUE_TYPE_INT) {
         count = fl_value_get_int(c);
       }
+      FlValue* locked = fl_value_lookup_string(args, "locked");
+      if (locked && fl_value_get_type(locked) == FL_VALUE_TYPE_BOOL &&
+          fl_value_get_bool(locked)) {
+        count = 0;
+      }
     }
-    g_autofree gchar* win_title =
-        count > 0 ? g_strdup_printf("(%" G_GINT64_FORMAT ") 微联 RelayChat",
-                                    count > 99 ? 99 : count)
-                  : g_strdup("微联 RelayChat");
-    GtkWidget* titlebar = gtk_window_get_titlebar(parent_window);
-    if (titlebar != nullptr && GTK_IS_HEADER_BAR(titlebar)) {
-      gtk_header_bar_set_title(GTK_HEADER_BAR(titlebar), win_title);
-    } else {
-      gtk_window_set_title(parent_window, win_title);
-    }
-    gtk_window_set_urgency_hint(parent_window, count > 0);
+    update_unread_status(parent_window, count);
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "getInitialDeepLink") == 0) {
@@ -608,32 +606,7 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
         enabled = fl_value_get_bool(en);
       }
     }
-    if (parent_window != nullptr) {
-      g_object_set_data(G_OBJECT(parent_window), "relaychat_minimize_to_tray",
-                        GINT_TO_POINTER(enabled ? 1 : 0));
-    }
-    g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
-  } else if (g_strcmp0(method, "updateTrayStatus") == 0) {
-    FlValue* args = fl_method_call_get_args(method_call);
-    int64_t unread = 0;
-    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
-      FlValue* u = fl_value_lookup_string(args, "unread");
-      if (u != nullptr && fl_value_get_type(u) == FL_VALUE_TYPE_INT) {
-        unread = fl_value_get_int(u);
-      }
-    }
-    if (parent_window != nullptr) {
-      g_autofree gchar* title =
-          unread > 0 ? g_strdup_printf("微联 RelayChat (%lld)",
-                                       static_cast<long long>(unread))
-                     : g_strdup("微联 RelayChat");
-      gtk_window_set_title(parent_window, title);
-      GtkWidget* titlebar = gtk_window_get_titlebar(parent_window);
-      if (titlebar != nullptr && GTK_IS_HEADER_BAR(titlebar)) {
-        gtk_header_bar_set_title(GTK_HEADER_BAR(titlebar), title);
-      }
-    }
+    set_tray_enabled(parent_window, enabled);
     g_autoptr(FlValue) val = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "requestPermissions") == 0 ||
@@ -668,18 +641,6 @@ struct _MyApplication {
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
-
-static gboolean on_window_delete_event(GtkWidget* widget,
-                                       GdkEvent* /*event*/,
-                                       gpointer /*user_data*/) {
-  gboolean tray = GPOINTER_TO_INT(
-      g_object_get_data(G_OBJECT(widget), "relaychat_minimize_to_tray")) != 0;
-  if (tray) {
-    gtk_window_iconify(GTK_WINDOW(widget));
-    return TRUE;
-  }
-  return FALSE;
-}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {

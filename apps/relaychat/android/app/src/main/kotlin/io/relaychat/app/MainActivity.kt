@@ -87,8 +87,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        blePlugin = RelayMeshBlePlugin.registerWith(flutterEngine, this)
-        hostPlugin = RelayChatHostPlugin.registerWith(flutterEngine, this)
+        val host = RelayChatHostPlugin.registerWith(flutterEngine, this)
+        hostPlugin = host
+        blePlugin = RelayMeshBlePlugin.registerWith(flutterEngine, this, host::requestWifiDirectPermission)
         pendingDeepLink?.let {
             hostPlugin?.setInitialDeepLink(it)
             pendingDeepLink = null
@@ -134,7 +135,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        blePlugin?.stopAll()
+        blePlugin?.dispose()
         RelayChatMeshService.stop(this)
         hostPlugin?.dispose()
         super.onDestroy()

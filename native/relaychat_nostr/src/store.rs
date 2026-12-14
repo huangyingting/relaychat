@@ -158,6 +158,12 @@ CREATE TABLE IF NOT EXISTS engine_account_duress_locks (
 CREATE INDEX IF NOT EXISTS messages_expiry
     ON messages(account_id, expires_at_ms)
     WHERE expires_at_ms IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS messages_search_order
+    ON messages(account_id, created_at_ms DESC, message_id DESC)
+    WHERE content_state = 'available';
+CREATE INDEX IF NOT EXISTS attachments_by_message
+    ON attachments(account_id, message_id);
 "#;
 
 pub fn now_ms() -> u64 {
@@ -412,6 +418,15 @@ pub struct MessageBodyEnvelope {
     pub reactions: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub edited: bool,
+}
+
+fn matches_search(body: &str, filenames: impl Iterator<Item = String>, tokens: &[String]) -> bool {
+    let mut text = body.to_lowercase();
+    for name in filenames {
+        text.push(' ');
+        text.push_str(&name.to_lowercase());
+    }
+    tokens.iter().all(|token| text.contains(token))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3756,7 +3771,8 @@ impl ClientStore {
         })
     }
 
-    /// Authorized in-memory decrypted search: sweeps expired messages first and never writes plaintext FTS tables to disk.
+    /// Keyset-scan ciphertext in bounded pages; only matching messages need full DTOs.
+    /// No text, filenames or search terms are sent to SQLite.
     pub fn search_messages(
         &self,
         account_id: &str,
@@ -3772,64 +3788,118 @@ impl ClientStore {
         }
         let tokens: Vec<String> = trimmed
             .split_whitespace()
-            .take(8)
             .map(|t| t.to_lowercase())
-            .filter(|t| !t.is_empty())
             .collect();
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.sweep_expired(account_id)?;
         let cap = limit.clamp(1, 100);
-        let secrets = self.load_account_secrets(account_id)?;
-        let pk = secrets.projection_key()?;
-        let now_ts = now_ms() as i64;
-        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT message_id, conversation_id, plane, provider_event_id, client_id,
-                        sender_external_id, kind, body_cipher, content_state,
-                        relation_target_external_id, created_at_ms, expires_at_ms, delivery_state
-                 FROM messages
-                 WHERE account_id = ?1 AND content_state = 'available'
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
-                 ORDER BY created_at_ms DESC
-                 LIMIT 2000",
-            )
-            .map_err(|_| EngineError::CryptoFailure)?;
-        let mapped = stmt
-            .query_map(params![account_id, now_ts], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                    r.get(11)?,
-                    r.get(12)?,
-                ))
-            })
-            .map_err(|_| EngineError::CryptoFailure)?;
-        let mut matches = Vec::new();
-        for item in mapped {
-            let row = item.map_err(|_| EngineError::CryptoFailure)?;
-            let dto = self.decode_message_row(account_id, &pk, &conn, row)?;
-            if dto.decrypted_body.as_ref().is_some_and(|b| {
-                let lower = b.to_lowercase();
-                tokens.iter().all(|tok| lower.contains(tok))
-            }) {
-                matches.push(dto);
-                if matches.len() >= cap {
-                    break;
+        let pk = self.load_account_secrets(account_id)?.projection_key()?;
+        self.sweep_expired(account_id)?;
+        let mut cursor = (i64::MAX, None::<String>);
+        let mut ids = Vec::with_capacity(cap);
+        const PAGE_SIZE: usize = 128;
+        while ids.len() < cap {
+            self.ensure_unlocked(account_id)?;
+            let page = {
+                let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+                // A BLOB sorts after every TEXT id, including at the maximum timestamp.
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT m.created_at_ms, m.message_id, m.body_cipher,
+                            EXISTS(SELECT 1 FROM attachments a
+                                   WHERE a.account_id = m.account_id AND a.message_id = m.message_id
+                                     AND a.state <> 'deleted')
+                     FROM messages m
+                     WHERE m.account_id = ?1 AND m.content_state = 'available'
+                       AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?2)
+                       AND (m.created_at_ms, m.message_id) < (?3, COALESCE(?4, x''))
+                     ORDER BY m.created_at_ms DESC, m.message_id DESC LIMIT ?5",
+                    )
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                let mut attachments = conn
+                    .prepare_cached(
+                        "SELECT attachment_id, descriptor_cipher FROM attachments
+                     WHERE account_id = ?1 AND message_id = ?2 AND state <> 'deleted'",
+                    )
+                    .map_err(|_| EngineError::CryptoFailure)?;
+                stmt.query_map(
+                    params![
+                        account_id,
+                        now_ms() as i64,
+                        cursor.0,
+                        cursor.1,
+                        PAGE_SIZE as i64
+                    ],
+                    |r| {
+                        let mid: String = r.get(1)?;
+                        let files = if r.get::<_, bool>(3)? {
+                            attachments
+                                .query_map(params![account_id, mid], |a| {
+                                    Ok((a.get::<_, String>(0)?, a.get::<_, Vec<u8>>(1)?))
+                                })?
+                                .collect::<rusqlite::Result<Vec<_>>>()?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((r.get::<_, i64>(0)?, mid, r.get::<_, Vec<u8>>(2)?, files))
+                    },
+                )
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|_| EngineError::CryptoFailure)?
+            };
+            let last_page = page.len() < PAGE_SIZE;
+            if let Some((created, mid, ..)) = page.last() {
+                cursor = (*created, Some(mid.clone()));
+            }
+            for (_, mid, cipher, files) in page {
+                let Some(body) = decrypt_field(&pk, account_id, "messages", &mid, &cipher)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<MessageBodyEnvelope>(&raw).ok())
+                else {
+                    continue;
+                };
+                let names = files.into_iter().filter_map(|(aid, descriptor)| {
+                    #[derive(Deserialize)]
+                    struct Filename {
+                        file_name: String,
+                    }
+                    let raw =
+                        decrypt_field(&pk, account_id, "attachments", &aid, &descriptor).ok()?;
+                    Some(serde_json::from_slice::<Filename>(&raw).ok()?.file_name)
+                });
+                if matches_search(&body.text, names, &tokens) {
+                    ids.push(mid);
+                    if ids.len() == cap {
+                        break;
+                    }
                 }
             }
+            if last_page {
+                break;
+            }
         }
+        // History may have been edited, redacted or expired during a long scan.
+        let mut matches = Vec::with_capacity(ids.len());
+        for mid in ids {
+            let dto = match self.get_message(account_id, &mid) {
+                Ok(dto) => dto,
+                Err(EngineError::InvalidRequest) => continue,
+                Err(err) => return Err(err),
+            };
+            if let Some(body) = &dto.decrypted_body
+                && matches_search(
+                    body,
+                    dto.attachments
+                        .iter()
+                        .filter(|a| a.state != "deleted")
+                        .map(|a| a.file_name.clone()),
+                    &tokens,
+                )
+            {
+                matches.push(dto);
+            }
+        }
+        self.ensure_unlocked(account_id)?;
+        let now = now_ms();
+        matches.retain(|m| m.expires_at_ms.is_none_or(|exp| exp > now));
         Ok(matches)
     }
 

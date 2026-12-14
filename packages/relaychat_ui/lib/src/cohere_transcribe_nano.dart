@@ -2,51 +2,76 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:ffi/ffi.dart' as pkg_ffi;
 import 'package:flutter/foundation.dart';
 
-typedef _VoxbarTranscribeNative = ffi.Int32 Function(
+// huangyingting/voxbar ba370e97 app/native/voxbar_ffi_shim.c:628.
+// Despite the symbol name the input is normalized float32, not int16.
+typedef _VoxbarTranscribeNative = ffi.Pointer<pkg_ffi.Utf8> Function(
   ffi.Pointer<pkg_ffi.Utf8> modelPath,
-  ffi.Pointer<ffi.Int16> samples,
-  ffi.IntPtr sampleCount,
+  ffi.Pointer<ffi.Float> samples,
+  ffi.Int32 sampleCount,
+  ffi.Int32 sampleRate,
   ffi.Pointer<pkg_ffi.Utf8> language,
-  ffi.Pointer<ffi.Pointer<pkg_ffi.Utf8>> outText,
-  ffi.Pointer<ffi.Pointer<pkg_ffi.Utf8>> outError,
+  ffi.Int32 threads,
 );
-typedef _VoxbarTranscribeDart = int Function(
+typedef _VoxbarTranscribeDart = ffi.Pointer<pkg_ffi.Utf8> Function(
   ffi.Pointer<pkg_ffi.Utf8> modelPath,
-  ffi.Pointer<ffi.Int16> samples,
+  ffi.Pointer<ffi.Float> samples,
   int sampleCount,
+  int sampleRate,
   ffi.Pointer<pkg_ffi.Utf8> language,
-  ffi.Pointer<ffi.Pointer<pkg_ffi.Utf8>> outText,
-  ffi.Pointer<ffi.Pointer<pkg_ffi.Utf8>> outError,
+  int threads,
 );
 typedef _VoxbarFreeNative = ffi.Void Function(ffi.Pointer<pkg_ffi.Utf8>);
 typedef _VoxbarFreeDart = void Function(ffi.Pointer<pkg_ffi.Utf8>);
 
 typedef _CrispOpenNative = ffi.Pointer<ffi.Void> Function(
   ffi.Pointer<pkg_ffi.Utf8> modelPath,
+  ffi.Int32 threads,
 );
 typedef _CrispOpenDart = ffi.Pointer<ffi.Void> Function(
   ffi.Pointer<pkg_ffi.Utf8> modelPath,
+  int threads,
 );
-typedef _CrispTranscribeNative = ffi.Pointer<pkg_ffi.Utf8> Function(
+typedef _CrispTranscribeNative = ffi.Pointer<ffi.Void> Function(
   ffi.Pointer<ffi.Void> session,
   ffi.Pointer<ffi.Float> samples,
-  ffi.IntPtr sampleCount,
+  ffi.Int32 sampleCount,
   ffi.Pointer<pkg_ffi.Utf8> language,
 );
-typedef _CrispTranscribeDart = ffi.Pointer<pkg_ffi.Utf8> Function(
+typedef _CrispTranscribeDart = ffi.Pointer<ffi.Void> Function(
   ffi.Pointer<ffi.Void> session,
   ffi.Pointer<ffi.Float> samples,
   int sampleCount,
   ffi.Pointer<pkg_ffi.Utf8> language,
 );
+typedef _CrispAutoNative = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Float>,
+  ffi.Int32,
+);
+typedef _CrispAutoDart = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Float>,
+  int,
+);
 typedef _CrispCloseNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
 typedef _CrispCloseDart = void Function(ffi.Pointer<ffi.Void>);
+typedef _CountNative = ffi.Int32 Function(ffi.Pointer<ffi.Void>);
+typedef _CountDart = int Function(ffi.Pointer<ffi.Void>);
+typedef _SegmentNative = ffi.Pointer<pkg_ffi.Utf8> Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Int32,
+);
+typedef _SegmentDart = ffi.Pointer<pkg_ffi.Utf8> Function(
+  ffi.Pointer<ffi.Void>,
+  int,
+);
 
 /// Result of downloading or removing the local Cohere Transcribe 2.0 Nano model.
 @immutable
@@ -154,11 +179,16 @@ class CohereTranscribeNanoService {
     this.customModelPaths = const [],
     this.customLibraryPaths = const [],
     this.loopbackServerUrl,
+    this.idleTimeout = const Duration(minutes: 2),
+    this.inferenceTimeout = const Duration(minutes: 2),
   });
 
   final List<String> customModelPaths;
   final List<String> customLibraryPaths;
   final String? loopbackServerUrl;
+  final Duration idleTimeout;
+  final Duration inferenceTimeout;
+  String? _downloadedPath;
 
   /// Normalizes BCP-47 locales (`zh-CN`, `en-US`, `system`) to Cohere's
   /// short language code (`zh`, `en`, `auto`).
@@ -195,7 +225,7 @@ class CohereTranscribeNanoService {
     if (host != '127.0.0.1' && host != 'localhost' && host != '::1') {
       return null;
     }
-    return uri;
+    return host == 'localhost' ? uri.replace(host: '127.0.0.1') : uri;
   }
 
   /// Returns candidate local paths where `cohere-transcribe-2-nano-q5_k.gguf`
@@ -206,6 +236,7 @@ class CohereTranscribeNanoService {
     final envPath = Platform.environment['RELAYCHAT_COHERE_NANO_MODEL']?.trim();
     if (envPath != null && envPath.isNotEmpty) out.add(envPath);
     out.addAll(customModelPaths);
+    out.addAll([?_downloadedPath, defaultInstallPath()]);
     final home =
         Platform.environment['HOME']?.trim() ??
         Platform.environment['USERPROFILE']?.trim() ??
@@ -220,7 +251,7 @@ class CohereTranscribeNanoService {
         '$home${sep}Library${sep}Application Support${sep}VoxBar${sep}models$sep$fn',
       ]);
     }
-    return out;
+    return out.toSet().toList();
   }
 
   /// Resolves the first existing local GGUF model path on disk.
@@ -238,7 +269,6 @@ class CohereTranscribeNanoService {
 
   /// Default local installation path for `cohere-transcribe-2-nano-q5_k.gguf`.
   String defaultInstallPath() {
-    if (customModelPaths.isNotEmpty) return customModelPaths.first;
     final home =
         Platform.environment['HOME']?.trim() ??
         Platform.environment['USERPROFILE']?.trim() ??
@@ -280,13 +310,21 @@ class CohereTranscribeNanoService {
             .toLowerCase();
     final destPath = destinationPathOverride ?? defaultInstallPath();
     final destFile = File(destPath);
-    final partFile = File('$destPath.part');
-    await destFile.parent.create(recursive: true);
+    Directory? staging;
 
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20);
     IOSink? sink;
     try {
+      await destFile.parent.create(recursive: true);
+      if (await destFile.parent.resolveSymbolicLinks() !=
+              destFile.parent.absolute.path ||
+          await FileSystemEntity.isLink(destPath)) {
+        return const CohereModelDownloadResult(
+          ok: false,
+          reason: 'shared_model_path',
+        );
+      }
       final req = await client.getUrl(uri);
       final resp = await req.close().timeout(const Duration(minutes: 15));
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
@@ -298,6 +336,10 @@ class CohereTranscribeNanoService {
       final totalBytes = resp.contentLength > 0
           ? resp.contentLength
           : CohereTranscribeNanoSpec.sizeBytes;
+      staging = await destFile.parent.createTemp('.nano-');
+      final partFile = File(
+        '${staging.path}${Platform.pathSeparator}model.part',
+      );
       sink = partFile.openWrite();
       final digestSink = _SingleDigestSink();
       final hasher = crypto.sha256.startChunkedConversion(digestSink);
@@ -316,8 +358,7 @@ class CohereTranscribeNanoService {
       hasher.close();
 
       final actualHash = digestSink.digest.toString().toLowerCase();
-      if (expectedHash.isNotEmpty && actualHash != expectedHash) {
-        if (await partFile.exists()) await partFile.delete();
+      if (actualHash != expectedHash) {
         return CohereModelDownloadResult(
           ok: false,
           sha256: actualHash,
@@ -325,8 +366,9 @@ class CohereTranscribeNanoService {
           reason: 'sha256_mismatch',
         );
       }
-      if (await destFile.exists()) await destFile.delete();
       await partFile.rename(destFile.path);
+      cancelPending();
+      _downloadedPath = destFile.path;
       onProgress?.call(1.0);
       return CohereModelDownloadResult(
         ok: true,
@@ -340,25 +382,28 @@ class CohereTranscribeNanoService {
           await sink.close();
         } catch (_) {}
       }
-      if (await partFile.exists()) {
-        try {
-          await partFile.delete();
-        } catch (_) {}
-      }
       return CohereModelDownloadResult(ok: false, reason: 'download_failed:$e');
     } finally {
       client.close(force: true);
+      try {
+        await staging?.delete(recursive: true);
+      } on FileSystemException {
+        // A cleanup error must not turn a verified install into a failure.
+      }
     }
   }
 
-  /// Deletes the installed local GGUF model file if present.
+  /// Discovery paths (e.g. VoxBar, environment overrides) are read-only.
   Future<bool> deleteInstalledModel() async {
-    final p = await resolveInstalledModelPath();
-    if (p == null) return false;
+    final p = _downloadedPath ?? defaultInstallPath();
     try {
       final f = File(p);
-      if (await f.exists()) {
+      if (await FileSystemEntity.type(p, followLinks: false) ==
+              FileSystemEntityType.file &&
+          await f.resolveSymbolicLinks() == f.absolute.path) {
+        cancelPending();
         await f.delete();
+        _downloadedPath = null;
         return true;
       }
     } catch (_) {}
@@ -381,8 +426,11 @@ class CohereTranscribeNanoService {
         wavBytes[11] != 0x45) {
       return null;
     }
+    final end = bd.getUint32(4, Endian.little) + 8;
+    if (end > wavBytes.length) return null;
     var offset = 12;
-    while (offset + 8 <= wavBytes.length) {
+    var hasFormat = false;
+    while (offset + 8 <= end) {
       final isData =
           wavBytes[offset] == 0x64 &&
           wavBytes[offset + 1] == 0x61 &&
@@ -390,10 +438,22 @@ class CohereTranscribeNanoService {
           wavBytes[offset + 3] == 0x61;
       final chunkSize = bd.getUint32(offset + 4, Endian.little);
       final dataStart = offset + 8;
+      if (dataStart + chunkSize > end) return null;
+      if (bd.getUint32(offset) == 0x666d7420) {
+        // "fmt "
+        if (chunkSize < 16 ||
+            bd.getUint16(dataStart, Endian.little) != 1 ||
+            bd.getUint16(dataStart + 2, Endian.little) != 1 ||
+            bd.getUint32(dataStart + 4, Endian.little) != 16000 ||
+            bd.getUint16(dataStart + 12, Endian.little) != 2 ||
+            bd.getUint16(dataStart + 14, Endian.little) != 16) {
+          return null;
+        }
+        hasFormat = true;
+      }
       if (isData) {
-        final avail = wavBytes.length - dataStart;
-        final clamped = chunkSize <= avail ? chunkSize : avail;
-        final sampleCount = clamped ~/ 2;
+        if (!hasFormat || chunkSize.isOdd) return null;
+        final sampleCount = chunkSize ~/ 2;
         if (sampleCount <= 0) return null;
         final out = Int16List(sampleCount);
         for (var i = 0; i < sampleCount; i++) {
@@ -435,9 +495,11 @@ class CohereTranscribeNanoService {
           : '当前设备暂无法完成离线语音转写。',
   };
 
-  ffi.DynamicLibrary? _openCrispAsrLibrary() {
+  static ffi.DynamicLibrary? _openCrispAsrLibrary(
+    List<String> customLibraryPaths,
+  ) {
     if (kIsWeb) return null;
-    final libNames = Platform.isLinux
+    final libNames = Platform.isLinux || Platform.isAndroid
         ? const ['libvoxbar_crispasr.so', 'libcrispasr.so']
         : Platform.isMacOS
         ? const ['libvoxbar_crispasr.dylib', 'libcrispasr.dylib']
@@ -449,17 +511,36 @@ class CohereTranscribeNanoService {
       if (Platform.environment['RELAYCHAT_CRISPASR_LIB']?.trim().isNotEmpty ==
           true)
         Platform.environment['RELAYCHAT_CRISPASR_LIB']!.trim(),
+      if (Platform.isLinux)
+        for (final name in libNames)
+          '${File(Platform.resolvedExecutable).parent.path}/lib/$name',
       ...libNames,
     ];
     for (final candidate in candidates) {
       try {
         final lib = ffi.DynamicLibrary.open(candidate);
-        final hasShim = lib.providesSymbol('voxbar_crispasr_transcribe_pcm16');
-        final hasDirect =
-            lib.providesSymbol('crispasr_session_open') &&
-            lib.providesSymbol('crispasr_session_transcribe') &&
-            lib.providesSymbol('crispasr_session_close');
-        if (hasShim || hasDirect) return lib;
+        if (lib.providesSymbol('voxbar_crispasr_transcribe_pcm16')) {
+          if (lib.providesSymbol('voxbar_free_string') &&
+              lib.providesSymbol('voxbar_release_cached_models') &&
+              lib.providesSymbol('voxbar_shim_capabilities')) {
+            final capabilities = lib
+                .lookupFunction<ffi.Int32 Function(), int Function()>(
+                  'voxbar_shim_capabilities',
+                );
+            const crispAsrCapability = 1 << 3;
+            if (capabilities() & crispAsrCapability != 0) return lib;
+          }
+        } else if (const [
+          'crispasr_session_open',
+          'crispasr_session_transcribe',
+          'crispasr_session_result_n_segments',
+          'crispasr_session_result_segment_text',
+          'crispasr_session_result_free',
+          'crispasr_session_close',
+        ].every(lib.providesSymbol)) {
+          return lib;
+        }
+        lib.close();
       } catch (_) {}
     }
     return null;
@@ -467,127 +548,134 @@ class CohereTranscribeNanoService {
 
   /// Probes whether an in-process `libcrispasr` / `libvoxbar_crispasr` native
   /// library is loadable with CrispASR session symbols.
-  bool probeCrispAsrFfiAvailable() => _openCrispAsrLibrary() != null;
+  bool probeCrispAsrFfiAvailable() => _probe(customLibraryPaths);
+
+  static bool _probe(List<String> paths) {
+    final lib = _openCrispAsrLibrary(paths);
+    lib?.close();
+    return lib != null;
+  }
+
+  // These handles never cross the worker isolate boundary.
+  ffi.DynamicLibrary? _library;
+  ffi.Pointer<ffi.Void> _session = ffi.nullptr;
+  String? _sessionModel;
+
+  void _releaseModel() {
+    final lib = _library;
+    if (lib == null) return;
+    if (lib.providesSymbol('voxbar_release_cached_models')) {
+      lib.lookupFunction<ffi.Void Function(), void Function()>(
+        'voxbar_release_cached_models',
+      )();
+    } else if (_session != ffi.nullptr) {
+      lib.lookupFunction<_CrispCloseNative, _CrispCloseDart>(
+        'crispasr_session_close',
+      )(_session);
+      _session = ffi.nullptr;
+    }
+    lib.close();
+    _library = null;
+  }
 
   Future<OfflineTranscriptResult?> _transcribeViaCrispAsrFfi(
     String modelPath,
     String wavPath,
     String language,
   ) async {
-    final lib = _openCrispAsrLibrary();
+    final lib = _library ??= _openCrispAsrLibrary(customLibraryPaths);
     if (lib == null) return null;
     final wavBytes = await File(wavPath).readAsBytes();
+    if (_stopping) return null;
     final pcm16 = extractPcm16Samples(wavBytes);
-    if (pcm16 == null || pcm16.isEmpty) return null;
+    if (pcm16 == null || pcm16.isEmpty) {
+      return const OfflineTranscriptResult(ok: false, reason: 'invalid_wav');
+    }
 
-    if (lib.providesSymbol('voxbar_crispasr_transcribe_pcm16')) {
-      final transcribe = lib
-          .lookupFunction<_VoxbarTranscribeNative, _VoxbarTranscribeDart>(
-            'voxbar_crispasr_transcribe_pcm16',
-          );
-      final freeStr = lib.providesSymbol('voxbar_crispasr_free_string')
-          ? lib.lookupFunction<_VoxbarFreeNative, _VoxbarFreeDart>(
-              'voxbar_crispasr_free_string',
-            )
-          : null;
-      final modelPtr = modelPath.toNativeUtf8();
-      final langPtr = language.toNativeUtf8();
-      final pcmPtr = pkg_ffi.calloc<ffi.Int16>(pcm16.length);
-      final outTextPtr = pkg_ffi.calloc<ffi.Pointer<pkg_ffi.Utf8>>();
-      final outErrPtr = pkg_ffi.calloc<ffi.Pointer<pkg_ffi.Utf8>>();
-      try {
-        pcmPtr.asTypedList(pcm16.length).setAll(0, pcm16);
-        final rc = transcribe(
+    return pkg_ffi.using((arena) {
+      final modelPtr = modelPath.toNativeUtf8(allocator: arena);
+      final langPtr = language.toNativeUtf8(allocator: arena);
+      final pcmPtr = arena<ffi.Float>(pcm16.length);
+      final floats = pcmPtr.asTypedList(pcm16.length);
+      for (var i = 0; i < pcm16.length; i++) {
+        floats[i] = pcm16[i] / 32768.0;
+      }
+      const threads = 4;
+      String text;
+      if (lib.providesSymbol('voxbar_crispasr_transcribe_pcm16')) {
+        final transcribe = lib
+            .lookupFunction<_VoxbarTranscribeNative, _VoxbarTranscribeDart>(
+              'voxbar_crispasr_transcribe_pcm16',
+            );
+        final freeStr = lib.lookupFunction<_VoxbarFreeNative, _VoxbarFreeDart>(
+          'voxbar_free_string',
+        );
+        final ptr = transcribe(
           modelPtr,
           pcmPtr,
           pcm16.length,
+          16000,
           langPtr,
-          outTextPtr,
-          outErrPtr,
+          threads,
         );
-        final textPtr = outTextPtr.value;
-        final errPtr = outErrPtr.value;
+        if (ptr == ffi.nullptr) return null;
         try {
-          if (rc == 0 && textPtr != ffi.nullptr) {
-            final text = _extractTranscriptText(textPtr.toDartString());
-            if (text.isNotEmpty) {
-              return OfflineTranscriptResult(
-                ok: true,
-                text: text,
-                backend: 'crispasr-ffi:cohere-transcribe-2-nano',
-              );
-            }
-          }
+          text = ptr.toDartString().trim();
         } finally {
-          if (freeStr != null) {
-            if (textPtr != ffi.nullptr) freeStr(textPtr);
-            if (errPtr != ffi.nullptr) freeStr(errPtr);
-          }
+          freeStr(ptr);
         }
-      } catch (_) {
-      } finally {
-        pkg_ffi.calloc.free(modelPtr);
-        pkg_ffi.calloc.free(langPtr);
-        pkg_ffi.calloc.free(pcmPtr);
-        pkg_ffi.calloc.free(outTextPtr);
-        pkg_ffi.calloc.free(outErrPtr);
-      }
-      return null;
-    }
-
-    if (lib.providesSymbol('crispasr_session_open') &&
-        lib.providesSymbol('crispasr_session_transcribe') &&
-        lib.providesSymbol('crispasr_session_close')) {
-      final openFn = lib.lookupFunction<_CrispOpenNative, _CrispOpenDart>(
-        'crispasr_session_open',
-      );
-      final transFn = lib
-          .lookupFunction<_CrispTranscribeNative, _CrispTranscribeDart>(
-            'crispasr_session_transcribe',
-          );
-      final closeFn = lib.lookupFunction<_CrispCloseNative, _CrispCloseDart>(
-        'crispasr_session_close',
-      );
-      final freeFn = lib.providesSymbol('crispasr_free_string')
-          ? lib.lookupFunction<_VoxbarFreeNative, _VoxbarFreeDart>(
-              'crispasr_free_string',
-            )
-          : null;
-      final modelPtr = modelPath.toNativeUtf8();
-      final langPtr = language.toNativeUtf8();
-      final floatPtr = pkg_ffi.calloc<ffi.Float>(pcm16.length);
-      ffi.Pointer<ffi.Void> session = ffi.nullptr;
-      try {
-        final floats = floatPtr.asTypedList(pcm16.length);
-        for (var i = 0; i < pcm16.length; i++) {
-          floats[i] = pcm16[i] / 32768.0;
+      } else {
+        final openFn = lib.lookupFunction<_CrispOpenNative, _CrispOpenDart>(
+          'crispasr_session_open',
+        );
+        final closeFn = lib.lookupFunction<_CrispCloseNative, _CrispCloseDart>(
+          'crispasr_session_close',
+        );
+        final count = lib.lookupFunction<_CountNative, _CountDart>(
+          'crispasr_session_result_n_segments',
+        );
+        final segment = lib.lookupFunction<_SegmentNative, _SegmentDart>(
+          'crispasr_session_result_segment_text',
+        );
+        final freeResult = lib
+            .lookupFunction<_CrispCloseNative, _CrispCloseDart>(
+              'crispasr_session_result_free',
+            );
+        if (_session == ffi.nullptr || _sessionModel != modelPath) {
+          if (_session != ffi.nullptr) closeFn(_session);
+          _session = openFn(modelPtr, threads);
+          _sessionModel = modelPath;
+          if (_session == ffi.nullptr) return null;
         }
-        session = openFn(modelPtr);
-        if (session == ffi.nullptr) return null;
-        final resPtr = transFn(session, floatPtr, pcm16.length, langPtr);
+        final result =
+            language != 'auto' &&
+                lib.providesSymbol('crispasr_session_transcribe_lang')
+            ? lib.lookupFunction<_CrispTranscribeNative, _CrispTranscribeDart>(
+                'crispasr_session_transcribe_lang',
+              )(_session, pcmPtr, pcm16.length, langPtr)
+            : lib.lookupFunction<_CrispAutoNative, _CrispAutoDart>(
+                'crispasr_session_transcribe',
+              )(_session, pcmPtr, pcm16.length);
+        if (result == ffi.nullptr) return null;
         try {
-          if (resPtr != ffi.nullptr) {
-            final text = _extractTranscriptText(resPtr.toDartString());
-            if (text.isNotEmpty) {
-              return OfflineTranscriptResult(
-                ok: true,
-                text: text,
-                backend: 'crispasr-ffi:cohere-transcribe-2-nano',
-              );
-            }
+          final parts = <String>[];
+          final n = count(result);
+          for (var i = 0; i < n; i++) {
+            final ptr = segment(result, i);
+            if (ptr != ffi.nullptr) parts.add(ptr.toDartString().trim());
           }
+          text = parts.join(' ').trim();
         } finally {
-          if (freeFn != null && resPtr != ffi.nullptr) freeFn(resPtr);
+          freeResult(result);
         }
-      } catch (_) {
-      } finally {
-        if (session != ffi.nullptr) closeFn(session);
-        pkg_ffi.calloc.free(modelPtr);
-        pkg_ffi.calloc.free(langPtr);
-        pkg_ffi.calloc.free(floatPtr);
       }
-    }
-    return null;
+      if (text.isEmpty) return null;
+      return OfflineTranscriptResult(
+        ok: true,
+        text: text,
+        backend: 'crispasr-ffi:cohere-transcribe-2-nano',
+      );
+    });
   }
 
   Future<String?> resolveCrispAsrCliPath() async {
@@ -619,18 +707,35 @@ class CohereTranscribeNanoService {
     );
     return CohereNanoRuntimeStatus(
       modelPath: modelPath,
-      crispAsrFfiReady: probeCrispAsrFfiAvailable(),
+      crispAsrFfiReady: await compute(_probe, customLibraryPaths),
       crispAsrCliPath: cliPath,
       loopbackServerUrl: loopback?.toString(),
     );
   }
 
-  /// Transcribes a local 16 kHz WAV file strictly offline using Cohere
-  /// Transcribe 2.0 Nano (`crispasr` loopback HTTP server or `crispasr` CLI).
+  _NanoWorker? _worker;
+
+  /// Completes the caller immediately. Synchronous native calls cannot safely
+  /// be interrupted; the worker drains and unloads before accepting more work.
+  void cancelPending() => _worker?.stop('transcription_cancelled');
+
+  /// One in-flight request, no backlog of voice notes or unbounded isolates.
   Future<OfflineTranscriptResult> transcribeWavFile(
     String wavPath, {
     String? locale,
-  }) async {
+  }) {
+    final worker = _worker ??= _NanoWorker(this, () => _worker = null);
+    return worker.submit(wavPath, locale);
+  }
+
+  bool _stopping = false;
+  HttpClient? _http;
+  Process? _cli;
+
+  Future<OfflineTranscriptResult> _transcribe(
+    String wavPath,
+    String? locale,
+  ) async {
     final trimmed = wavPath.trim();
     if (trimmed.isEmpty ||
         await FileSystemEntity.type(trimmed, followLinks: false) !=
@@ -641,6 +746,12 @@ class CohereTranscribeNanoService {
       );
     }
     final lang = normalizeLanguageCode(locale);
+    if (await File(trimmed).length() > 16000 * 2 * 120 + 65536) {
+      return const OfflineTranscriptResult(
+        ok: false,
+        reason: 'audio_too_large',
+      );
+    }
 
     // 1. Localhost-only CrispASR HTTP server (strictly loopback-verified).
     final rawServerUrl =
@@ -654,7 +765,7 @@ class CohereTranscribeNanoService {
         reason: 'non_loopback_server_rejected',
       );
     }
-    if (loopback != null) {
+    if (!_stopping && loopback != null) {
       final httpRes = await _transcribeViaLoopbackServer(
         loopback,
         trimmed,
@@ -665,14 +776,14 @@ class CohereTranscribeNanoService {
 
     // 2. In-process CrispASR FFI (libvoxbar_crispasr / libcrispasr) with local GGUF.
     final modelPath = await resolveInstalledModelPath();
-    if (modelPath != null) {
+    if (!_stopping && modelPath != null) {
       final ffiRes = await _transcribeViaCrispAsrFfi(modelPath, trimmed, lang);
       if (ffiRes != null) return ffiRes;
     }
 
     // 3. Local CrispASR CLI with Cohere Transcribe 2.0 Nano Q5_K GGUF.
     final cliPath = await resolveCrispAsrCliPath();
-    if (modelPath != null && cliPath != null) {
+    if (!_stopping && modelPath != null && cliPath != null) {
       try {
         final args = <String>[
           '--model',
@@ -680,12 +791,14 @@ class CohereTranscribeNanoService {
           if (lang != 'auto') ...['--language', lang],
           trimmed,
         ];
-        final proc = await Process.run(
-          cliPath,
-          args,
-        ).timeout(const Duration(seconds: 60));
-        if (proc.exitCode == 0) {
-          final out = _extractTranscriptText(proc.stdout.toString());
+        final proc = _cli = await Process.start(cliPath, args);
+        if (_stopping) proc.kill(ProcessSignal.sigkill);
+        final output = await Future.wait([
+          _readText(proc.stdout),
+          proc.stderr.drain<String>(''),
+        ], eagerError: true);
+        if (await proc.exitCode == 0) {
+          final out = _extractTranscriptText(output.first);
           if (out.isNotEmpty) {
             return OfflineTranscriptResult(
               ok: true,
@@ -694,7 +807,11 @@ class CohereTranscribeNanoService {
             );
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        _cli?.kill(ProcessSignal.sigkill);
+      } finally {
+        _cli = null;
+      }
     }
 
     if (modelPath == null) {
@@ -709,6 +826,17 @@ class CohereTranscribeNanoService {
     );
   }
 
+  static Future<String> _readText(Stream<List<int>> stream) async {
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      if (bytes.length + chunk.length > 1024 * 1024) {
+        throw const FormatException('Transcript too large');
+      }
+      bytes.add(chunk);
+    }
+    return utf8.decode(bytes.takeBytes());
+  }
+
   static String _extractTranscriptText(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return '';
@@ -716,8 +844,7 @@ class CohereTranscribeNanoService {
       try {
         final decoded = jsonDecode(trimmed);
         if (decoded is Map<String, dynamic>) {
-          final text = (decoded['text'] ?? '').toString().trim();
-          if (text.isNotEmpty) return text;
+          return (decoded['text'] ?? '').toString().trim();
         }
       } catch (_) {}
     }
@@ -729,7 +856,9 @@ class CohereTranscribeNanoService {
     String wavPath,
     String language,
   ) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final client = _http = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..findProxy = (_) => 'DIRECT';
     try {
       final endpoint = baseUri.path.contains('/audio/transcriptions')
           ? baseUri
@@ -763,13 +892,14 @@ class CohereTranscribeNanoService {
         ..add(utf8.encode('\r\n--$boundary--\r\n'));
 
       final req = await client.postUrl(endpoint);
+      req.followRedirects = false;
       req.headers.set(
         HttpHeaders.contentTypeHeader,
         'multipart/form-data; boundary=$boundary',
       );
       req.add(body.takeBytes());
       final resp = await req.close().timeout(const Duration(seconds: 45));
-      final respText = await resp.transform(utf8.decoder).join();
+      final respText = await _readText(resp);
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
         final text = _extractTranscriptText(respText);
         if (text.isNotEmpty) {
@@ -785,7 +915,119 @@ class CohereTranscribeNanoService {
       return null;
     } finally {
       client.close(force: true);
+      _http = null;
     }
+  }
+}
+
+typedef _WorkerInit = (SendPort, List<String>, List<String>, String?);
+typedef _Job = (String, String?);
+
+class _NanoWorker {
+  _NanoWorker(this.owner, this.onExit) {
+    replies.listen(_receive);
+    Isolate.spawn<_WorkerInit>(
+      _run,
+      (
+        replies.sendPort,
+        owner.candidateModelPaths(),
+        owner.customLibraryPaths,
+        owner.loopbackServerUrl,
+      ),
+      onExit: replies.sendPort,
+      debugName: 'cohere-nano',
+    ).then<void>((_) {}, onError: (Object _) => _receive(null));
+  }
+
+  final CohereTranscribeNanoService owner;
+  final VoidCallback onExit;
+  final replies = ReceivePort();
+  SendPort? _commands;
+  Timer? _timer;
+  Completer<OfflineTranscriptResult>? _pending;
+  _Job? _job;
+  bool _stopping = false;
+
+  Future<OfflineTranscriptResult> submit(String path, String? locale) {
+    if (_pending != null || _stopping) {
+      return Future.value(
+        const OfflineTranscriptResult(ok: false, reason: 'transcription_busy'),
+      );
+    }
+    _timer?.cancel();
+    _timer = Timer(owner.inferenceTimeout, () => stop('transcription_timeout'));
+    final pending = _pending = Completer<OfflineTranscriptResult>();
+    _job = (path, locale);
+    _commands?.send(_job);
+    return pending.future;
+  }
+
+  void stop(String reason) {
+    if (_stopping) return;
+    _stopping = true;
+    _timer?.cancel();
+    _pending?.complete(OfflineTranscriptResult(ok: false, reason: reason));
+    _pending = null;
+    _job = null;
+    _commands?.send(null);
+  }
+
+  void _receive(dynamic message) {
+    if (message == null) {
+      stop('transcription_failed');
+      replies.close();
+      onExit();
+    } else if (message is SendPort) {
+      _commands = message;
+      message.send(_job);
+    } else if (!_stopping && message is OfflineTranscriptResult) {
+      _timer?.cancel();
+      _timer = Timer(owner.idleTimeout, () => stop('idle'));
+      _pending!.complete(message);
+      _pending = null;
+      _job = null;
+    }
+  }
+
+  static void _run(_WorkerInit init) {
+    final (reply, models, libraries, url) = init;
+    final service = CohereTranscribeNanoService(
+      customModelPaths: models,
+      customLibraryPaths: libraries,
+      loopbackServerUrl: url,
+    );
+    final commands = ReceivePort();
+    reply.send(commands.sendPort);
+    var running = false;
+    void shutdown() {
+      service._releaseModel();
+      commands.close();
+    }
+
+    commands.listen((message) async {
+      if (message == null) {
+        service._stopping = true;
+        service._http?.close(force: true);
+        service._cli?.kill(ProcessSignal.sigkill);
+        if (!running) shutdown();
+        return;
+      }
+      running = true;
+      try {
+        final (path, locale) = message as _Job;
+        reply.send(await service._transcribe(path, locale));
+      } catch (_) {
+        reply.send(
+          const OfflineTranscriptResult(
+            ok: false,
+            reason: 'transcription_failed',
+          ),
+        );
+      } finally {
+        running = false;
+        if (service._stopping) shutdown();
+      }
+    });
   }
 }
 

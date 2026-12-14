@@ -1314,12 +1314,11 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             limit,
         } => {
             let inst = engine(engine_handle)?;
-            inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.search_messages(
-                &account_id,
-                &query,
-                limit.clamp(1, 100)
-            )?))
+            let account = inst.verify_generation(&account_id, session_generation)?;
+            let matches = inst.search_messages(&account_id, &query, limit.clamp(1, 100))?;
+            // The account may have been locked and reopened between history pages.
+            inst.verify_generation(&account_id, Some(account.session_generation))?;
+            Ok(json!(matches))
         }
         Request::AttachmentsSend {
             engine_handle,

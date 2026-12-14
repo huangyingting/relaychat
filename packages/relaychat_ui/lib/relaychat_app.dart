@@ -395,6 +395,13 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                 '加入公开讨论频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}」？',
                 'Join public channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}"?',
               ),
+              DeepLinkKind.invite
+                  when parsed.groupTitle.isNotEmpty &&
+                      parsed.targetId.isEmpty =>
+                s.t(
+                  '「${parsed.groupTitle}」仅提供群名，不能用于入群。请向管理员索取限时群邀请码。',
+                  'A name alone cannot grant admission to ${parsed.groupTitle}. Ask an admin for a timed invite code.',
+                ),
               DeepLinkKind.invite => s.t(
                 '应用邀请链接：${parsed.provisioning != null ? "配置专属服务器 + " : ""}${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
                 'Accept invite: ${parsed.provisioning != null ? "configure server + " : ""}${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
@@ -440,8 +447,13 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
           );
           if (mounted) setState(() => _tabIndex = 0);
         case DeepLinkKind.invite:
+          if (parsed.groupTitle.isNotEmpty && parsed.targetId.isEmpty) return;
           if (parsed.provisioning != null) {
-            await ctrl.applyProvisioningUri(parsed.provisioning!.toUri());
+            if (!await ctrl.applyProvisioningUri(
+              parsed.provisioning!.toUri(),
+            )) {
+              return;
+            }
           }
           if (parsed.targetId.isNotEmpty) {
             await ctrl.addOrUpdateContact(
@@ -455,15 +467,6 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               kind: 'direct',
               title: parsed.displayName,
               invitees: [parsed.targetId],
-            );
-            if (mounted) setState(() => _tabIndex = 0);
-          } else if (parsed.groupTitle.isNotEmpty) {
-            await ctrl.createConversation(
-              plane: 'marmot',
-              cryptoSuite: 'mls',
-              kind: 'group',
-              title: parsed.groupTitle,
-              invitees: const [],
             );
             if (mounted) setState(() => _tabIndex = 0);
           } else if (parsed.channelId.isNotEmpty) {
@@ -493,6 +496,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) widget.store.holdMeshPtt(false);
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {

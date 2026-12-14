@@ -33,6 +33,49 @@ class RelayMeshBleHostBridge {
   Timer? _outboundPump;
   bool _active = false;
   bool _draining = false;
+  int _idleMs = 120;
+  int _radioSession = 0;
+  bool _wakePending = false;
+
+  void wakeOutbound() {
+    if (!_active) return;
+    _idleMs = 120;
+    if (_draining) {
+      _wakePending = true;
+      return;
+    }
+    _outboundPump?.cancel();
+    _outboundPump = Timer(Duration.zero, _drain);
+  }
+
+  Future<void> _drain() async {
+    if (!_active || _draining) return;
+    final session = _radioSession;
+    _draining = true;
+    _wakePending = false;
+    try {
+      final frames = await controller.gateway.drainGattFrames();
+      if (!_active || session != _radioSession) return;
+      _idleMs = frames.isEmpty ? (_idleMs * 2).clamp(120, 3000) : 120;
+      for (final frame in frames) {
+        if (!_active || session != _radioSession) break;
+        await _control.invokeMethod<void>('broadcastFrame', {
+          'frame_b64': frame,
+        });
+      }
+    } on Exception {
+      _idleMs = 1000;
+    } finally {
+      _draining = false;
+      if (_active) {
+        _outboundPump = Timer(
+          Duration(milliseconds: _wakePending ? 0 : _idleMs),
+          _drain,
+        );
+      }
+    }
+  }
+
   int _generation = 0;
   final Map<String, int> _peerRssi = <String, int>{};
 
@@ -118,29 +161,12 @@ class RelayMeshBleHostBridge {
                     sourceTag: sourceTag,
                     frameBase64: frameB64,
                   )
+                  .then((_) => wakeOutbound())
                   .catchError((Object _) {}),
             );
           }
         }, onError: (Object _) {});
-        _outboundPump = Timer.periodic(const Duration(milliseconds: 120), (
-          _,
-        ) async {
-          if (_draining || !_active) return;
-          _draining = true;
-          try {
-            final frames = await controller.gateway.drainGattFrames();
-            for (final frameB64 in frames) {
-              if (!_active) break;
-              await _control.invokeMethod<void>('broadcastFrame', {
-                'frame_b64': frameB64,
-              });
-            }
-          } catch (_) {
-            // Ignore transient native/BLE errors during radio state transitions.
-          } finally {
-            _draining = false;
-          }
-        });
+        wakeOutbound();
       }
     } on MissingPluginException {
       // Running in widget tests or desktop targets without mobile BLE plugin.
@@ -155,7 +181,7 @@ class RelayMeshBleHostBridge {
     _active = false;
     _outboundPump?.cancel();
     _outboundPump = null;
-    _draining = false;
+    _radioSession++;
     await _frameSub?.cancel();
     _frameSub = null;
     _peerRssi.clear();
@@ -1340,6 +1366,20 @@ class RelayChatStore extends ChangeNotifier {
 
     this.mediaBridge.bindIncomingHostEvents();
     controller.addListener(_onControllerChanged);
+    _reminderSub = controller.reminderEvents.listen((_) {
+      if (controller.activeAccount == null || controller.isAccountLocked) {
+        return;
+      }
+      unawaited(
+        this.mediaBridge.showMessageNotification(
+          title: strings.t('消息提醒', 'Message reminder'),
+          body: strings.t(
+            '请打开微联查看提醒的消息',
+            'Open RelayChat to review your message.',
+          ),
+        ),
+      );
+    });
     this.livekitBridge.addListener(_onLiveKitChanged);
     _callkitEventSub = this.mediaBridge.listenSystemCallActions(
       _handleSystemCallAction,
@@ -1433,6 +1473,7 @@ class RelayChatStore extends ChangeNotifier {
   StreamSubscription<String>? _nsdSub;
   StreamSubscription<String>? _upSub;
   StreamSubscription<void>? _wakeSub;
+  late final StreamSubscription<String> _reminderSub;
   final Set<String> _discoveredNsdPeers = <String>{};
   String? _lastRegisteredUpKey;
   String? _lastObservedServiceUrl;
@@ -1454,6 +1495,102 @@ class RelayChatStore extends ChangeNotifier {
   bool _walkieTalkieEnabled = false;
   bool _minimizeToTray = false;
   bool _wifiDirectEnabled = false;
+  bool _autoTranscribe = false;
+  bool get autoTranscribe => _autoTranscribe;
+  String? _lastAutoAttachment;
+  bool _autoBusy = false;
+  (String, int)? _hostSession;
+  String? _pttCallId;
+  bool get transmitting => _pttCallId != null;
+
+  bool get meshPtt =>
+      _walkieTalkieEnabled &&
+      controller.activeCall != null &&
+      controller.allConversations.any(
+        (c) =>
+            c.conversationId == controller.activeCall?.conversationId &&
+            c.plane == 'relaymesh',
+      );
+
+  void holdMeshPtt(bool pressed) {
+    final call = controller.activeCall;
+    final id =
+        pressed &&
+            meshPtt &&
+            call != null &&
+            !call.muted &&
+            !controller.isAccountLocked
+        ? call.callId
+        : null;
+    if (id == _pttCallId) return;
+    _pttCallId = id;
+    _callsNotifier.value++;
+  }
+
+  void setAutoTranscribe(bool enabled) {
+    _autoTranscribe = enabled;
+    unawaited(
+      controller.saveLocalSetting('ui_auto_transcribe', enabled ? '1' : '0'),
+    );
+    _statusNotifier.value++;
+  }
+
+  Future<void> _maybeTranscribe() async {
+    if (!Platform.isLinux ||
+        !_autoTranscribe ||
+        _autoBusy ||
+        controller.activeCall != null) {
+      return;
+    }
+    final conv = controller.selectedConversation;
+    final account = controller.activeAccount;
+    if (conv == null ||
+        account == null ||
+        account.locked ||
+        !conv.encryptionEnabled ||
+        controller.isConversationMessageRequest(conv)) {
+      return;
+    }
+    final message = controller.timelineFor(conv.conversationId).lastOrNull;
+    if (message == null ||
+        message.isRedacted ||
+        message.expiresAtMs != null ||
+        account.ownsExternalId(message.senderExternalId)) {
+      return;
+    }
+    final att = message.attachments
+        .where((a) => a.isAudio && a.isDownloaded && a.bytes <= 3905536)
+        .firstOrNull;
+    if (att == null ||
+        att.attachmentId == _lastAutoAttachment ||
+        controller.transcriptForAttachment(att.attachmentId) != null) {
+      return;
+    }
+    _lastAutoAttachment = att.attachmentId;
+    final session = _hostSession;
+    _autoBusy = true;
+    try {
+      await for (final device in Directory('/sys/class/power_supply').list()) {
+        final type = await File('${device.path}/type').readAsString();
+        if (type.trim() != 'Battery') continue;
+        final state = (await File(
+          '${device.path}/status',
+        ).readAsString()).trim();
+        if (state != 'Charging' && state != 'Full') return;
+      }
+      if (_autoTranscribe &&
+          session == _hostSession &&
+          controller.activeCall == null &&
+          controller.selectedConversationId == conv.conversationId) {
+        await transcribeVoiceAttachment(att);
+      }
+    } on FileSystemException {
+      // Do not start background inference when power state cannot be determined.
+    } finally {
+      _autoBusy = false;
+    }
+  }
+
   String? _userStatus;
   String? _avatarPath;
 
@@ -1485,7 +1622,8 @@ class RelayChatStore extends ChangeNotifier {
         acct.locked ||
         active == null ||
         active.callId != frame.callId ||
-        active.muted) {
+        active.muted ||
+        (meshPtt && active.callId != _pttCallId)) {
       return;
     }
     _callSframeTxCount += 1;
@@ -1502,7 +1640,8 @@ class RelayChatStore extends ChangeNotifier {
               callId: active.callId,
               frameBase64: frame.frameB64,
             )
-            .catchError((_) => 0),
+            .then((_) => bleBridge.wakeOutbound())
+            .catchError((Object _) {}),
       );
     } else {
       unawaited(
@@ -1598,6 +1737,7 @@ class RelayChatStore extends ChangeNotifier {
 
   void setWalkieTalkieEnabled(bool enabled) {
     if (_walkieTalkieEnabled == enabled) return;
+    holdMeshPtt(false);
     _walkieTalkieEnabled = enabled;
     unawaited(mediaBridge.setWalkieTalkiePtt(enabled));
     unawaited(
@@ -1620,8 +1760,15 @@ class RelayChatStore extends ChangeNotifier {
   }
 
   Future<void> setWifiDirectEnabled(bool enabled) async {
+    final session = _hostSession;
+    if (enabled && (session == null || !controller.mesh.enabled)) return;
+    final ok = await bleBridge.setWifiDirectEnabled(enabled);
+    if (enabled && (session != _hostSession || !controller.mesh.enabled)) {
+      await bleBridge.setWifiDirectEnabled(false);
+      return;
+    }
+    if (!ok && enabled) return;
     _wifiDirectEnabled = enabled;
-    unawaited(bleBridge.setWifiDirectEnabled(enabled));
     _meshPeersNotifier.value++;
     _statusNotifier.value++;
     notifyListeners();
@@ -1630,6 +1777,20 @@ class RelayChatStore extends ChangeNotifier {
   Future<OfflineTranscriptResult> transcribeVoiceAttachment(
     AttachmentSummary att,
   ) async {
+    final account = controller.activeAccount;
+    bool current() =>
+        account != null &&
+        !controller.isAccountLocked &&
+        controller.activeAccount?.accountId == account.accountId &&
+        controller.activeAccount?.sessionGeneration ==
+            account.sessionGeneration;
+    const stale = OfflineTranscriptResult(ok: false, reason: 'session_changed');
+    if (!current()) return stale;
+    final cached = await controller.loadAttachmentTranscript(att.attachmentId);
+    if (!current()) return stale;
+    if (cached != null && cached.isNotEmpty) {
+      return OfflineTranscriptResult(ok: true, text: cached);
+    }
     final path = att.localCachePath;
     if (path == null || path.isEmpty) {
       return const OfflineTranscriptResult(
@@ -1642,6 +1803,7 @@ class RelayChatStore extends ChangeNotifier {
       locale: _localePreference,
       cohereNano: cohereNanoService,
     );
+    if (!current()) return stale;
     if (res.ok && res.text != null && res.text!.trim().isNotEmpty) {
       await controller.saveAttachmentTranscript(att.attachmentId, res.text!);
     }
@@ -1739,6 +1901,7 @@ class RelayChatStore extends ChangeNotifier {
       controller.loadLocalSetting('ui_walkie_talkie'),
       controller.loadLocalSetting('ui_visual_style'),
       controller.loadLocalSetting('ui_minimize_to_tray'),
+      controller.loadLocalSetting('ui_auto_transcribe'),
     ]);
     final themeRaw = results[0];
     final localeRaw = results[1];
@@ -1749,8 +1912,12 @@ class RelayChatStore extends ChangeNotifier {
     final wtRaw = results[6];
     final styleRaw = results[7];
     final trayRaw = results[8];
-    if (controller.activeAccount?.accountId != accountId) return;
-    var changed = false;
+    if (controller.activeAccount?.accountId != accountId ||
+        controller.isAccountLocked) {
+      return;
+    }
+    var changed = _autoTranscribe != (results[9] == '1');
+    _autoTranscribe = results[9] == '1';
     var localeChanged = false;
     var avatarChanged = false;
     var walkieChanged = false;
@@ -1896,12 +2063,29 @@ class RelayChatStore extends ChangeNotifier {
 
   void _onControllerChanged() {
     final acct = controller.activeAccount;
+    final session = acct == null || acct.locked
+        ? null
+        : (acct.accountId, acct.sessionGeneration);
+    if (session != _hostSession) {
+      cohereNanoService.cancelPending();
+      _hostSession = session;
+      _lastAutoAttachment = null;
+      _autoTranscribe = false;
+      _prefsLoadedForAccountId = null;
+      _pttCallId = null;
+      _wifiDirectEnabled = false;
+    }
+    if (controller.activeCall?.callId != _pttCallId ||
+        controller.activeCall?.muted == true) {
+      _pttCallId = null;
+    }
     if (acct == null || controller.isAccountLocked) {
       unawaited(mediaBridge.stopAudioPlayback());
       unawaited(mediaBridge.setWalkieTalkiePtt(false));
       if (_lastUnreadCount != 0) {
         _lastUnreadCount = 0;
         unawaited(mediaBridge.setUnreadBadge(0));
+        unawaited(mediaBridge.updateTrayStatus(unread: 0, locked: true));
       }
     } else {
       final curSvcUrl = controller.endpoints.serviceUrl.trim();
@@ -1964,6 +2148,7 @@ class RelayChatStore extends ChangeNotifier {
       _lastSyncedBleMode = desiredBleMode;
       unawaited(bleBridge.syncWithMode(desiredBleMode));
       if (desiredBleMode == 'off') {
+        _wifiDirectEnabled = false;
         _discoveredNsdPeers.clear();
         unawaited(mediaBridge.stopNsdDiscovery());
       } else {
@@ -1987,10 +2172,13 @@ class RelayChatStore extends ChangeNotifier {
       _conversationsNotifier.value++;
     }
     if (controller.timelineRev != _lastTimelineRev) {
+      bleBridge.wakeOutbound();
       _lastTimelineRev = controller.timelineRev;
+      unawaited(_maybeTranscribe());
       _timelineNotifier.value++;
     }
     if (controller.callsRev != _lastCallsRev) {
+      bleBridge.wakeOutbound();
       _lastCallsRev = controller.callsRev;
       _callsNotifier.value++;
     }
@@ -2072,6 +2260,10 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    _hostSession = null;
+    _autoTranscribe = false;
+    unawaited(_reminderSub.cancel());
+    cohereNanoService.cancelPending();
     livekitBridge.removeListener(_onLiveKitChanged);
     livekitBridge.dispose();
     unawaited(mediaBridge.stopCallAudioStream());

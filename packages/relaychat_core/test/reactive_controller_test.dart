@@ -5,6 +5,13 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('Offline bearing crosses the date line and handles arrival', () {
+    const point = OfflineLocationCard(latitude: 0, longitude: -179.9);
+    final east = point.from(0, 179.9);
+    expect(east.meters, closeTo(22239, 1));
+    expect(east.bearing, closeTo(90, 0.01));
+    expect(point.from(0, -179.9).bearing, isNull);
+  });
   test(
       'reactive controller manages multi-plane chats, OpenMLS ratchet, QR trust, calls, and backup',
       () async {
@@ -274,6 +281,17 @@ void main() {
     await ctrl.selectConversation(dm!.conversationId);
     expect(ctrl.timelineFor(dm.conversationId).length, 80);
     expect(ctrl.hasMoreTimelineFor(dm.conversationId), isTrue);
+    final history = await ctrl.exportFullHistory(dm.conversationId,
+        format: 'json', cancelled: () => false);
+    final rows = jsonDecode(history)['messages'] as List;
+    expect(rows.length, 95);
+    expect(rows.first['body'], 'Message #1');
+    expect(rows.last['body'], 'Message #95');
+    expect(ctrl.timelineFor(dm.conversationId), hasLength(80));
+    await expectLater(
+        ctrl.exportFullHistory(dm.conversationId,
+            format: 'markdown', cancelled: () => true),
+        throwsStateError);
 
     await ctrl.loadOlderMessages(dm.conversationId);
     expect(ctrl.timelineFor(dm.conversationId).length, 95);
@@ -1460,6 +1478,11 @@ void main() {
           .timelineFor(convId)
           .firstWhere((m) => m.decryptedBody == 'Retry Me');
       expect(retried.deliveryState, 'accepted');
+      expect(retried.clientId, failedMsg.clientId);
+      await ctrl.retryOptimisticMessage(failedMsg);
+      expect(
+          ctrl.timelineFor(convId).where((m) => m.decryptedBody == 'Retry Me'),
+          hasLength(1));
       expect(retried.messageId.startsWith('optimistic-'), isFalse);
 
       await ctrl.dispose();
@@ -1530,6 +1553,8 @@ void main() {
       await ctrl.refreshAll();
       await ctrl.sendComposerText('Hello auto-failover mesh');
       final unified = ctrl.effectiveTimelineFor(nostrDm.conversationId);
+      expect(ctrl.effectiveTimelineFor(nostrDm.conversationId), same(unified));
+      expect(() => unified.clear(), throwsUnsupportedError);
       expect(
         unified.any((m) =>
             m.decryptedBody == 'Hello auto-failover mesh' &&
@@ -1603,8 +1628,26 @@ void main() {
       expect(tally.totalVoters, 2);
       expect(tally.counts, [0, 2]);
       expect(tally.mySelections, {1});
+      expect(tally.respondents[bobPubkey], 1);
+      await ctrl.sendEncryptedPoll(
+          question: 'Camp 2, 17:00',
+          purpose: 'checkin',
+          options: ['Arrived', 'On my way']);
+      final checkin = ctrl.timelineFor(grp.conversationId).firstWhere((m) =>
+          EncryptedPollCard.tryParse(m.displayText)?.purpose == 'checkin');
+      final due = DateTime.now().add(const Duration(hours: 1));
+      await ctrl.setReminder(checkin, due);
+      expect(ctrl.hasReminder(checkin.messageId), isTrue);
+      await ctrl.setReminder(checkin, null);
+      expect(ctrl.hasReminder(checkin.messageId), isFalse);
+      final reminder = ctrl.reminderEvents.first;
+      await ctrl.setReminder(
+          checkin, DateTime.now().add(const Duration(milliseconds: 50)));
+      expect(await reminder.timeout(const Duration(seconds: 2)),
+          checkin.messageId);
+      expect(ctrl.hasReminder(checkin.messageId), isFalse);
 
-      final invToken = ctrl.createGroupInviteToken(grp.conversationId)!;
+      final invToken = (await ctrl.createGroupInviteToken(grp.conversationId))!;
       expect(ctrl.validateGroupInviteToken(invToken.encode()), isNotNull);
       // Expired token rejected deterministically
       expect(

@@ -727,7 +727,7 @@ class _NearbyViewState extends State<NearbyView> {
                     Expanded(
                       child: Text(
                         mesh.enabled
-                            ? '实时近场信号雷达 · ${mesh.mode == 'long_range' ? 'BLE 5.0 Coded PHY (100–400m)' : 'BLE / LAN 发现中'}'
+                            ? '实时近场信号雷达 · ${mesh.mode == 'long_range' ? '优先使用 Coded PHY' : 'BLE / LAN 发现中'}'
                             : '最近发现的近场信号 (${liveRssiEntries.length})',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
@@ -842,19 +842,10 @@ class _NearbyViewState extends State<NearbyView> {
                                 color: pal.textSecondary,
                               ),
                             ),
-                            if (widget.store.bleBridge.peerRssi.isNotEmpty) ...[
+                            if (widget.store.bleBridge.peerRssi[peer.externalId]
+                                case final int rssi) ...[
                               const SizedBox(width: 8),
-                              _RssiSignalBars(
-                                rssi:
-                                    widget.store.bleBridge.peerRssi[peer
-                                        .externalId] ??
-                                    widget
-                                        .store
-                                        .bleBridge
-                                        .peerRssi
-                                        .values
-                                        .first,
-                              ),
+                              _RssiSignalBars(rssi: rssi),
                             ],
                           ],
                         ),
@@ -958,9 +949,12 @@ class _NearbyViewState extends State<NearbyView> {
           WeChatSwitchRow(
             key: const Key('mesh-wifi-direct-switch'),
             title: 'Wi-Fi Direct / P2P 高带宽通道',
-            subtitle: '附近传大图/语音时优先通过直连 Wi-Fi（空旷 ~100–200m，无需路由器）',
+            subtitle: 'Android · 开启附近组网后发现设备，发现不代表已连接',
             value: widget.store.wifiDirectEnabled,
-            onChanged: ctrl.busy
+            onChanged:
+                ctrl.busy ||
+                    !mesh.enabled ||
+                    !widget.store.bleBridge.isSupportedMobilePlatform
                 ? null
                 : (v) => unawaited(widget.store.setWifiDirectEnabled(v)),
           ),
@@ -1048,7 +1042,7 @@ class _NearbyViewState extends State<NearbyView> {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        'LoRa / Meshtastic 远距离桥接（≤220B · 2–15 km）',
+                        'LoRa 手动帧工具（≤220 B）',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -1062,7 +1056,7 @@ class _NearbyViewState extends State<NearbyView> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '将精简文本、SOS 或离线坐标打包为 ≤220 字节紧凑帧，经外接 LoRa 电台透传至数公里外节点，也可将收到的 Base64 帧注入本地消息时间线。',
+                  '仅编码或导入帧，不会自动发射。Base64 不是加密，发送者未经验证，请勿输入敏感内容。',
                   style: TextStyle(fontSize: 12, color: pal.textSecondary),
                 ),
                 const SizedBox(height: 8),
@@ -1075,7 +1069,7 @@ class _NearbyViewState extends State<NearbyView> {
                         onChanged: (_) => setState(() {}),
                         decoration: InputDecoration(
                           labelText:
-                              '发送内容（${utf8.encode(_loraEncodeCtrl.text).length}/198 B）',
+                              '发送内容（${utf8.encode(_loraEncodeCtrl.text.trim()).length}/200 B）',
                           hintText: '输入要编码为 LoRa 帧的短消息或坐标…',
                           isDense: true,
                         ),
@@ -1084,21 +1078,24 @@ class _NearbyViewState extends State<NearbyView> {
                     const SizedBox(width: 8),
                     FilledButton.icon(
                       key: const Key('lora-encode-sample-btn'),
-                      onPressed: () async {
-                        final text = _loraEncodeCtrl.text.trim().isEmpty
-                            ? 'RelayChat LoRa Beacon OK'
-                            : _loraEncodeCtrl.text.trim();
-                        final encoded = await ctrl.encodeLoraMessage(
-                          text,
-                          hopTtl: 4,
-                        );
-                        if (encoded != null && mounted) {
-                          setState(() => _lastLoraFrame = encoded);
-                          await Clipboard.setData(
-                            ClipboardData(text: encoded.frameBase64),
-                          );
-                        }
-                      },
+                      onPressed:
+                          _loraEncodeCtrl.text.trim().isEmpty ||
+                              utf8.encode(_loraEncodeCtrl.text.trim()).length >
+                                  200
+                          ? null
+                          : () async {
+                              final text = _loraEncodeCtrl.text.trim();
+                              final encoded = await ctrl.encodeLoraMessage(
+                                text,
+                                hopTtl: 4,
+                              );
+                              if (encoded != null && mounted) {
+                                setState(() => _lastLoraFrame = encoded);
+                                await Clipboard.setData(
+                                  ClipboardData(text: encoded.frameBase64),
+                                );
+                              }
+                            },
                       icon: const Icon(Icons.upload_rounded, size: 15),
                       label: const Text('编码并复制'),
                     ),

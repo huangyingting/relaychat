@@ -3,8 +3,10 @@ package io.relaychat.app
 import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.*
+import android.content.BroadcastReceiver
 import android.content.Context
-import android.net.wifi.p2p.WifiP2pManager
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -20,11 +22,17 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Dual-role Android BLE Central + Peripheral GATT bridge for RelayMesh v1 & BitChat.
- * Bridges raw GATT write/notify chunks to Flutter -> WorkerIsolate -> Rust (`mesh_ingest_ble_frame`).
+ * Dual-role Android BLE GATT bridge with an opt-in Wi-Fi Direct link. Both carry the
+ * same opaque Mesh chunks on broadcastFrame / ble_frames. A true broadcast result
+ * means a transport accepted the chunk, not that a remote user received it.
+ * wifi_direct_active indicates successful discovery startup; wifi_direct_connected_peers
+ * counts handshaken links. coded_phy_active describes advertising, not negotiated links.
  */
 @SuppressLint("MissingPermission")
-class RelayMeshBlePlugin(private val context: Context) :
+class RelayMeshBlePlugin(
+    private val context: Context,
+    private val requestWifiPermission: ((Boolean) -> Unit) -> Unit
+) :
     MethodChannel.MethodCallHandler,
     EventChannel.StreamHandler {
 
@@ -47,16 +55,22 @@ class RelayMeshBlePlugin(private val context: Context) :
         fun onAdaptivePowerProfileChanged(profile: String) {
             val inst = activeInstance ?: return
             inst.mainHandler.post {
-                if (inst.scanning || inst.advertising) {
+                if (inst.requestedMode == "foreground" && (inst.scanning || inst.advertising)) {
                     if (inst.hasBleRuntimePermissions()) {
                         inst.applyPowerMode(profile)
+                    } else {
+                        inst.stopAll()
                     }
                 }
             }
         }
 
-        fun registerWith(flutterEngine: FlutterEngine, context: Context): RelayMeshBlePlugin {
-            val plugin = RelayMeshBlePlugin(context.applicationContext)
+        fun registerWith(
+            flutterEngine: FlutterEngine,
+            context: Context,
+            requestWifiPermission: ((Boolean) -> Unit) -> Unit
+        ): RelayMeshBlePlugin {
+            val plugin = RelayMeshBlePlugin(context.applicationContext, requestWifiPermission)
             activeInstance = plugin
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
                 .setMethodCallHandler(plugin)
@@ -77,6 +91,9 @@ class RelayMeshBlePlugin(private val context: Context) :
     private var bitchatCharacteristic: BluetoothGattCharacteristic? = null
     private val connectedCentrals = ConcurrentHashMap.newKeySet<BluetoothDevice>()
     private val clientGatts = ConcurrentHashMap<String, BluetoothGatt>()
+    private val readyClients = ConcurrentHashMap.newKeySet<BluetoothGatt>()
+    private val codedClients = mutableSetOf<BluetoothGatt>()
+    private val subscriptions = ConcurrentHashMap.newKeySet<Pair<BluetoothDevice, UUID>>()
     private val cccdLock = Any()
     private val pendingCccdWrites = HashMap<String, ArrayDeque<BluetoothGattDescriptor>>()
     private val serverServiceLock = Any()
@@ -85,56 +102,36 @@ class RelayMeshBlePlugin(private val context: Context) :
     private val sessionSalt = ByteArray(16).also { SecureRandom().nextBytes(it) }
     private var scanning = false
     private var advertising = false
+    private var requestedMode = "off"
+    private var radioMode = "off"
+    private var advertiseCallback: AdvertiseCallback? = null
+    private var scanCallback: ScanCallback? = null
+    @Volatile private var session = 0
+    private var wifiGeneration = 0
     private var codedPhyActive = false
     private var extendedAdvCallback: AdvertisingSetCallback? = null
-    private var wifiP2pManager: WifiP2pManager? = null
-    private var wifiP2pChannel: WifiP2pManager.Channel? = null
-    private var wifiDirectActive = false
-
-    private fun isCodedPhySupported(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            (adapter?.isLeCodedPhySupported == true)
-
-    private fun hasWifiDirectRuntimePermission(): Boolean {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            android.Manifest.permission.NEARBY_WIFI_DEVICES
-        } else {
-            android.Manifest.permission.ACCESS_FINE_LOCATION
+    private val wifiDirect = RelayMeshWifiDirect(context) { bytes, tag ->
+        emitInboundFrame(bytes, null, tag)
+    }
+    private var watchingAdapter = false
+    private val adapterReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED &&
+                (!hasBleRuntimePermissions() || adapter?.isEnabled != true)) {
+                stopAll()
+                RelayChatMeshService.stop(context)
+            }
         }
-        return context.checkSelfPermission(perm) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
-    private fun startWifiDirectDiscovery(): Boolean {
-        if (!hasWifiDirectRuntimePermission()) {
-            wifiDirectActive = false
-            return false
-        }
-        val mgr = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager ?: return false
-        wifiP2pManager = mgr
-        val ch = wifiP2pChannel ?: mgr.initialize(context, Looper.getMainLooper(), null)
-        wifiP2pChannel = ch ?: return false
-        runCatching {
-            mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    wifiDirectActive = true
-                }
-                override fun onFailure(reason: Int) {
-                    wifiDirectActive = false
-                }
-            })
-        }
-        wifiDirectActive = true
-        return true
-    }
+    private fun isCodedPhySupported(): Boolean = runCatching {
+        adapter?.isLeCodedPhySupported == true && adapter?.isLeExtendedAdvertisingSupported == true
+    }.getOrDefault(false)
 
-    private fun stopWifiDirectDiscovery() {
-        val mgr = wifiP2pManager
-        val ch = wifiP2pChannel
-        if (mgr != null && ch != null) {
-            runCatching { mgr.stopPeerDiscovery(ch, null) }
-        }
-        wifiDirectActive = false
+    fun dispose() {
+        if (activeInstance === this) activeInstance = null
+        eventSink = null
+        stopAll()
     }
 
     private fun peerSourceTag(address: String?): String {
@@ -174,6 +171,7 @@ class RelayMeshBlePlugin(private val context: Context) :
         when (call.method) {
             "startMesh", "setMode" -> {
                 val mode = call.argument<String>("mode") ?: "foreground"
+                requestedMode = mode
                 if (mode != "off" && !hasBleRuntimePermissions()) {
                     stopAll()
                     RelayChatMeshService.stop(context)
@@ -197,33 +195,45 @@ class RelayMeshBlePlugin(private val context: Context) :
                 val bt = adapter
                 val state = when {
                     bt == null -> "unsupported"
+                    !hasBleRuntimePermissions() -> "unauthorized"
                     !bt.isEnabled -> "poweredOff"
                     else -> "poweredOn"
                 }
                 result.success(
                     mapOf(
                         "state" to state,
-                        "advertising" to advertising,
+                        "advertising" to (advertising || codedPhyActive),
                         "scanning" to scanning,
                         "coded_phy_supported" to isCodedPhySupported(),
                         "coded_phy_active" to codedPhyActive,
-                        "wifi_direct_supported" to (context.getSystemService(Context.WIFI_P2P_SERVICE) != null),
-                        "wifi_direct_active" to wifiDirectActive,
-                        "connected_peers" to (connectedCentrals.size + clientGatts.size)
+                        "coded_phy_connected_peers" to codedClients.count { it in readyClients },
+                        "wifi_direct_supported" to wifiDirect.supported,
+                        "wifi_direct_active" to wifiDirect.active,
+                        "wifi_direct_connected_peers" to if (wifiDirect.connected) 1 else 0,
+                        "connected_peers" to (connectedCentrals.size + readyClients.size)
                     )
                 )
             }
             "startWifiDirect" -> {
-                result.success(startWifiDirectDiscovery())
+                if (requestedMode == "off" || !wifiDirect.supported) {
+                    result.success(false)
+                    return
+                }
+                val generation = wifiGeneration
+                requestWifiPermission { granted ->
+                    if (!granted || generation != wifiGeneration) result.success(false)
+                    else wifiDirect.start { result.success(it) }
+                }
             }
             "stopWifiDirect" -> {
-                stopWifiDirectDiscovery()
+                wifiGeneration++
+                wifiDirect.stop()
                 result.success(true)
             }
             "broadcastFrame" -> {
                 val b64 = call.argument<String>("frame_b64")
                     ?: call.argument<String>("frameBase64")
-                if (b64.isNullOrEmpty()) {
+                if (b64.isNullOrEmpty() || b64.length > 88000) {
                     result.error("invalid_argument", "frame_b64 required", null)
                     return
                 }
@@ -237,34 +247,55 @@ class RelayMeshBlePlugin(private val context: Context) :
                     result.error("invalid_argument", "BLE frame size out of bounds", null)
                     return
                 }
-                broadcastChunk(bytes)
-                result.success(true)
+                val accepted = wifiDirect.send(bytes)
+                val ble = hasBleRuntimePermissions() && broadcastChunk(bytes)
+                result.success(accepted || ble)
             }
             else -> result.notImplemented()
         }
     }
 
     private fun applyPowerMode(mode: String): String {
-        val bt = adapter ?: return "unsupported"
+        if (mode == "off") {
+            stopAll()
+            return "off"
+        }
+        val bt = adapter ?: run {
+            stopAll()
+            return "unsupported"
+        }
         if (!bt.isEnabled) {
             stopAll()
             return "poweredOff"
         }
-        if (mode == "off") {
-            stopAll()
-            return "poweredOn"
+        if (mode == radioMode && scanning && (advertising || codedPhyActive)) return "poweredOn"
+        if (!watchingAdapter) {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            watchingAdapter = runCatching {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    // Bluetooth broadcasts originate from a privileged non-system UID.
+                    context.registerReceiver(adapterReceiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    context.registerReceiver(adapterReceiver, filter)
+                }
+                true
+            }.getOrDefault(false)
         }
-
-        ensureGattServer()
+        radioMode = mode
+        runCatching { ensureGattServer() }
         startAdvertising(mode)
         startScanning(mode)
+        if (!scanning && advertiseCallback == null && extendedAdvCallback == null) {
+            stopAll()
+            return "unsupported"
+        }
         return "poweredOn"
     }
 
     private fun ensureGattServer() {
         if (gattServer != null) return
         val mgr = bluetoothManager ?: return
-        val server = mgr.openGattServer(context, gattServerCallback) ?: return
+        val server = mgr.openGattServer(context, serverCallbacks(session)) ?: return
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
 
         val rx = BluetoothGattCharacteristic(
@@ -330,12 +361,18 @@ class RelayMeshBlePlugin(private val context: Context) :
         }
     }
 
+    private fun stopAdvertising() {
+        advertiseCallback?.let { cb -> runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertising(cb) } }
+        extendedAdvCallback?.let { cb -> runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(cb) } }
+        advertiseCallback = null
+        extendedAdvCallback = null
+        advertising = false
+        codedPhyActive = false
+    }
+
     private fun startAdvertising(mode: String) {
-        val advertiser = adapter?.bluetoothLeAdvertiser ?: return
-        if (advertising) {
-            advertiser.stopAdvertising(advertiseCallback)
-            advertising = false
-        }
+        stopAdvertising()
+        val advertiser = runCatching { adapter?.bluetoothLeAdvertiser }.getOrNull() ?: return
         val advMode = when (mode) {
             "foreground" -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
             "emergency", "long_range" -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
@@ -352,15 +389,7 @@ class RelayMeshBlePlugin(private val context: Context) :
             .addServiceUuid(ParcelUuid(BITCHAT_SERVICE_UUID))
             .build()
 
-        // Issue #17: Enable BLE 5.0 Coded PHY (Long Range, 200-400m outdoor single hop)
-        // on Android 8+ when supported and requested by long_range/emergency modes.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            isCodedPhySupported() &&
-            (mode == "long_range" || mode == "emergency")
-        ) {
-            extendedAdvCallback?.let { cb ->
-                runCatching { advertiser.stopAdvertisingSet(cb) }
-            }
+        if (isCodedPhySupported() && (mode == "long_range" || mode == "emergency")) {
             val extParams = AdvertisingSetParameters.Builder()
                 .setLegacyMode(false)
                 .setConnectable(true)
@@ -370,32 +399,59 @@ class RelayMeshBlePlugin(private val context: Context) :
                 .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
                 .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
                 .build()
-            val cb = object : AdvertisingSetCallback() {}
+            val cb = object : AdvertisingSetCallback() {
+                override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
+                    if (extendedAdvCallback !== this) {
+                        if (set != null) runCatching { advertiser.stopAdvertisingSet(this) }
+                        return
+                    }
+                    codedPhyActive = status == ADVERTISE_SUCCESS && set != null
+                    if (!codedPhyActive) extendedAdvCallback = null
+                }
+
+                override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
+                    if (extendedAdvCallback === this) {
+                        extendedAdvCallback = null
+                        codedPhyActive = false
+                    }
+                }
+            }
             extendedAdvCallback = cb
             runCatching {
                 advertiser.startAdvertisingSet(extParams, data, null, null, null, cb)
-                codedPhyActive = true
             }.onFailure {
-                codedPhyActive = false
+                extendedAdvCallback = null
             }
-        } else {
-            codedPhyActive = false
         }
 
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(advMode)
             .setConnectable(true)
             .build()
-        advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback)
-        advertising = true
+        val legacy = object : AdvertiseCallback() {
+            override fun onStartSuccess(settings: AdvertiseSettings) {
+                if (advertiseCallback === this) advertising = true
+                else runCatching { advertiser.stopAdvertising(this) }
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                if (advertiseCallback === this) advertiseCallback = null
+            }
+        }
+        advertiseCallback = legacy
+        runCatching { advertiser.startAdvertising(settings, data, scanResponse, legacy) }
+            .onFailure { advertiseCallback = null }
     }
 
-    private fun startScanning(mode: String) {
-        val scanner = adapter?.bluetoothLeScanner ?: return
-        if (scanning) {
-            scanner.stopScan(scanCallback)
-            scanning = false
-        }
+    private fun stopScanning() {
+        scanCallback?.let { cb -> runCatching { adapter?.bluetoothLeScanner?.stopScan(cb) } }
+        scanCallback = null
+        scanning = false
+    }
+
+    private fun startScanning(mode: String, legacy: Boolean = false) {
+        stopScanning()
+        val scanner = runCatching { adapter?.bluetoothLeScanner }.getOrNull() ?: return
         val scanMode = when (mode) {
             "foreground" -> ScanSettings.SCAN_MODE_LOW_LATENCY
             "emergency", "long_range" -> ScanSettings.SCAN_MODE_BALANCED
@@ -409,49 +465,113 @@ class RelayMeshBlePlugin(private val context: Context) :
             .build()
         val settingsBuilder = ScanSettings.Builder()
             .setScanMode(scanMode)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isCodedPhySupported()) {
+        val coded = !legacy && isCodedPhySupported() && (mode == "long_range" || mode == "emergency")
+        if (coded) {
             settingsBuilder
                 .setLegacy(false)
                 .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
         }
-        scanner.startScan(listOf(meshFilter, bitchatFilter), settingsBuilder.build(), scanCallback)
+        val callback = object : ScanCallback() {
+            override fun onScanFailed(errorCode: Int) {
+                if (scanCallback !== this) return
+                scanning = false
+                scanCallback = null
+                if (coded) startScanning(mode, legacy = true)
+            }
+
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (scanCallback !== this || !hasBleRuntimePermissions()) return
+                val device = result.device ?: return
+                val addr = device.address ?: return
+                if (clientGatts.containsKey(addr)) {
+                    deviceRssiMap[addr] = result.rssi
+                    return
+                }
+                if (clientGatts.size >= 8) return
+                val phy = if (coded && result.primaryPhy == BluetoothDevice.PHY_LE_CODED) {
+                    BluetoothDevice.PHY_LE_CODED_MASK
+                } else BluetoothDevice.PHY_LE_1M_MASK
+                val gatt = runCatching {
+                    device.connectGatt(context, false, clientGattCallback, BluetoothDevice.TRANSPORT_LE, phy, mainHandler)
+                }.getOrNull() ?: return
+                deviceRssiMap[addr] = result.rssi
+                clientGatts[addr] = gatt
+                mainHandler.postDelayed({
+                    if (clientGatts[addr] === gatt && !readyClients.contains(gatt)) dropClient(gatt)
+                }, 30_000)
+            }
+        }
+        scanCallback = callback
         scanning = true
+        runCatching { scanner.startScan(listOf(meshFilter, bitchatFilter), settingsBuilder.build(), callback) }
+            .onFailure { callback.onScanFailed(ScanCallback.SCAN_FAILED_INTERNAL_ERROR) }
+    }
+
+    // Android permits a single outstanding write/notification per connection.
+    private val pendingWrites = mutableMapOf<Any, ArrayDeque<() -> Boolean>>()
+
+    private fun enqueue(peer: Any, write: () -> Boolean): Boolean {
+        val queue = pendingWrites.getOrPut(peer) { ArrayDeque() }
+        if (queue.size >= 128) return false
+        queue.addLast(write)
+        if (queue.size > 1) return true
+        if (runCatching(write).getOrDefault(false)) return true
+        pendingWrites.remove(peer)
+        return false
+    }
+
+    private fun advance(peer: Any) {
+        val queue = pendingWrites[peer] ?: return
+        queue.removeFirstOrNull()
+        while (queue.isNotEmpty()) {
+            if (runCatching(queue.first()).getOrDefault(false)) return
+            queue.removeFirst()
+        }
+        pendingWrites.remove(peer)
     }
 
     @Suppress("DEPRECATION")
-    private fun broadcastChunk(bytes: ByteArray) {
+    private fun broadcastChunk(bytes: ByteArray): Boolean {
+        if (bytes.size > 512) return false
+        var accepted = false
         val server = gattServer
         if (server != null) {
-            for (ch in listOfNotNull(txCharacteristic, bitchatCharacteristic)) {
-                for (device in connectedCentrals) {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                        server.notifyCharacteristicChanged(device, ch, false, bytes)
+            for (device in connectedCentrals) {
+                val ch = listOfNotNull(txCharacteristic, bitchatCharacteristic)
+                    .firstOrNull { (device to it.uuid) in subscriptions } ?: continue
+                val sent = enqueue(device) {
+                    if ((device to ch.uuid) !in subscriptions) false
+                    else if (Build.VERSION.SDK_INT >= 33) {
+                        server.notifyCharacteristicChanged(device, ch, false, bytes) == BluetoothStatusCodes.SUCCESS
                     } else {
                         ch.value = bytes
                         server.notifyCharacteristicChanged(device, ch, false)
                     }
                 }
+                accepted = accepted || sent
             }
         }
-        for (gatt in clientGatts.values) {
+        for (gatt in readyClients) {
             val rx = gatt.getService(SERVICE_UUID)?.getCharacteristic(RX_CHAR_UUID)
                 ?: gatt.getService(BITCHAT_SERVICE_UUID)?.getCharacteristic(BITCHAT_CHAR_UUID)
                 ?: continue
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeCharacteristic(
-                    rx,
-                    bytes,
-                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                )
-            } else {
-                rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                rx.value = bytes
-                gatt.writeCharacteristic(rx)
+            val sent = enqueue(gatt) {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    gatt.writeCharacteristic(rx, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
+                        BluetoothStatusCodes.SUCCESS
+                } else {
+                    rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    rx.value = bytes
+                    gatt.writeCharacteristic(rx)
+                }
             }
+            accepted = accepted || sent
         }
+        return accepted
     }
 
     private fun emitInboundFrame(bytes: ByteArray, rssi: Int?, sourceTag: String = "ble-peer") {
+        val generation = session
         val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val payload = mapOf(
             "source_tag" to sourceTag,
@@ -459,31 +579,28 @@ class RelayMeshBlePlugin(private val context: Context) :
             "frameBase64" to encoded,
             "rssi" to rssi
         )
-        mainHandler.post { eventSink?.success(payload) }
+        if (Looper.myLooper() === Looper.getMainLooper()) eventSink?.success(payload)
+        else mainHandler.post { if (session == generation) eventSink?.success(payload) }
     }
 
     fun stopAll() {
-        if (scanning) {
-            try {
-                adapter?.bluetoothLeScanner?.stopScan(scanCallback)
-            } catch (_: Exception) {
-            }
-            scanning = false
-        }
-        if (advertising) {
-            try {
-                adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
-            } catch (_: Exception) {
-            }
-            advertising = false
-        }
+        session++
+        wifiGeneration++
+        if (watchingAdapter) runCatching { context.unregisterReceiver(adapterReceiver) }
+        watchingAdapter = false
+        requestedMode = "off"
+        radioMode = "off"
+        wifiDirect.stop()
+        stopScanning()
+        stopAdvertising()
         for (g in clientGatts.values) {
-            try {
-                g.disconnect()
-                g.close()
-            } catch (_: Exception) {
-            }
+            runCatching { g.disconnect() }
+            runCatching { g.close() }
         }
+        pendingWrites.clear()
+        subscriptions.clear()
+        readyClients.clear()
+        codedClients.clear()
         clientGatts.clear()
         synchronized(cccdLock) { pendingCccdWrites.clear() }
         synchronized(serverServiceLock) { pendingServerServices.clear() }
@@ -498,51 +615,57 @@ class RelayMeshBlePlugin(private val context: Context) :
         bitchatCharacteristic = null
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartFailure(errorCode: Int) {
-            advertising = false
-        }
-    }
-
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanFailed(errorCode: Int) {
-            scanning = false
-        }
-
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val device = result.device ?: return
-            val addr = device.address ?: return
-            deviceRssiMap[addr] = result.rssi
-            if (!clientGatts.containsKey(addr) && clientGatts.size < 8) {
-                val gatt = device.connectGatt(context, false, clientGattCallback, BluetoothDevice.TRANSPORT_LE)
-                if (gatt != null) {
-                    clientGatts[addr] = gatt
-                }
-            }
-        }
+    private fun dropClient(gatt: BluetoothGatt) {
+        val addr = gatt.device.address
+        if (!clientGatts.remove(addr, gatt)) return
+        pendingWrites.remove(gatt)
+        readyClients.remove(gatt)
+        codedClients.remove(gatt)
+        synchronized(cccdLock) { pendingCccdWrites.remove(addr) }
+        deviceRssiMap.remove(addr)
+        runCatching { gatt.disconnect() }
+        runCatching { gatt.close() }
     }
 
     private val clientGattCallback = object : BluetoothGattCallback() {
+        override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            if (clientGatts[gatt.device.address] !== gatt || status != BluetoothGatt.GATT_SUCCESS) return
+            if (txPhy == BluetoothDevice.PHY_LE_CODED && rxPhy == BluetoothDevice.PHY_LE_CODED) {
+                codedClients.add(gatt)
+            } else {
+                codedClients.remove(gatt)
+            }
+        }
+
+        override fun onPhyRead(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            onPhyUpdate(gatt, txPhy, rxPhy, status)
+        }
+
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                if (!gatt.requestMtu(512)) {
-                    gatt.discoverServices()
+            if (clientGatts[gatt.device.address] !== gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                dropClient(gatt)
+            } else if (newState == BluetoothProfile.STATE_CONNECTED) {
+                if (radioMode in listOf("long_range", "emergency") && isCodedPhySupported()) {
+                    runCatching {
+                        gatt.setPreferredPhy(
+                            BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK,
+                            BluetoothDevice.PHY_OPTION_S8
+                        )
+                    }
                 }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                clientGatts.remove(gatt.device.address)
-                synchronized(cccdLock) { pendingCccdWrites.remove(gatt.device.address) }
-                deviceRssiMap.remove(gatt.device.address)
-                gatt.close()
+                if (!runCatching { gatt.requestMtu(512) || gatt.discoverServices() }.getOrDefault(false))
+                    dropClient(gatt)
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (!gatt.discoverServices()) {
-                clientGatts.remove(gatt.device.address)
-                synchronized(cccdLock) { pendingCccdWrites.remove(gatt.device.address) }
-                gatt.disconnect()
-                gatt.close()
-            }
+            if (clientGatts[gatt.device.address] !== gatt || gatt in readyClients) return
+            if (!runCatching { gatt.discoverServices() }.getOrDefault(false)) dropClient(gatt)
+        }
+
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+            advance(gatt)
         }
 
         @Suppress("DEPRECATION")
@@ -554,42 +677,39 @@ class RelayMeshBlePlugin(private val context: Context) :
                     pendingCccdWrites.remove(gatt.device.address)
                 }
                 item
-            } ?: return
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeDescriptor(next, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            } else {
-                next.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                gatt.writeDescriptor(next)
             }
+            if (next == null) {
+                readyClients.add(gatt)
+                if (isCodedPhySupported()) runCatching { gatt.readPhy() }
+                return
+            }
+            val started = runCatching {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    gatt.writeDescriptor(next, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                        BluetoothStatusCodes.SUCCESS
+                } else {
+                    next.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    gatt.writeDescriptor(next)
+                }
+            }.getOrDefault(false)
+            if (!started) dropClient(gatt)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                clientGatts.remove(gatt.device.address)
-                synchronized(cccdLock) { pendingCccdWrites.remove(gatt.device.address) }
-                gatt.disconnect()
-                gatt.close()
-                return
-            }
+            if (clientGatts[gatt.device.address] !== gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS) return dropClient(gatt)
             val notifyChars = listOfNotNull(
                 gatt.getService(SERVICE_UUID)?.getCharacteristic(TX_CHAR_UUID),
                 gatt.getService(BITCHAT_SERVICE_UUID)?.getCharacteristic(BITCHAT_CHAR_UUID)
             )
-            if (notifyChars.isEmpty()) {
-                clientGatts.remove(gatt.device.address)
-                gatt.disconnect()
-                gatt.close()
-                return
-            }
             val descriptors = ArrayDeque<BluetoothGattDescriptor>()
             for (ch in notifyChars) {
-                gatt.setCharacteristicNotification(ch, true)
+                if (!runCatching { gatt.setCharacteristicNotification(ch, true) }.getOrDefault(false)) continue
                 ch.getDescriptor(CCCD_UUID)?.let { descriptors.addLast(it) }
             }
-            if (descriptors.isNotEmpty()) {
-                synchronized(cccdLock) { pendingCccdWrites[gatt.device.address] = descriptors }
-                writeNextCccd(gatt)
-            }
+            if (descriptors.isEmpty()) return dropClient(gatt)
+            synchronized(cccdLock) { pendingCccdWrites[gatt.device.address] = descriptors }
+            writeNextCccd(gatt)
         }
 
         override fun onDescriptorWrite(
@@ -597,7 +717,8 @@ class RelayMeshBlePlugin(private val context: Context) :
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
-            writeNextCccd(gatt)
+            if (clientGatts[gatt.device.address] !== gatt) return
+            if (status == BluetoothGatt.GATT_SUCCESS) writeNextCccd(gatt) else dropClient(gatt)
         }
 
         @Deprecated("Deprecated in API 33")
@@ -608,7 +729,7 @@ class RelayMeshBlePlugin(private val context: Context) :
         ) {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return
             val value = characteristic.value ?: return
-            if (value.isNotEmpty()) {
+            if (clientGatts[gatt.device.address] === gatt && value.isNotEmpty()) {
                 emitInboundFrame(
                     value,
                     deviceRssiMap[gatt.device.address],
@@ -622,7 +743,7 @@ class RelayMeshBlePlugin(private val context: Context) :
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            if (value.isNotEmpty()) {
+            if (clientGatts[gatt.device.address] === gatt && value.isNotEmpty()) {
                 emitInboundFrame(
                     value,
                     deviceRssiMap[gatt.device.address],
@@ -632,13 +753,19 @@ class RelayMeshBlePlugin(private val context: Context) :
         }
     }
 
-    private val gattServerCallback = object : BluetoothGattServerCallback() {
+    private fun serverCallbacks(generation: Int) = object : BluetoothGattServerCallback() {
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            mainHandler.post { if (session == generation) advance(device) }
+        }
+
         override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            if (session != generation) return
             val server = gattServer ?: return
-            addNextPendingServerService(server)
+            runCatching { addNextPendingServerService(server) }
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (session != generation) return
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 if (connectedCentrals.size < 16) {
                     connectedCentrals.add(device)
@@ -647,6 +774,8 @@ class RelayMeshBlePlugin(private val context: Context) :
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedCentrals.remove(device)
+                subscriptions.removeAll { it.first == device }
+                mainHandler.post { if (session == generation) pendingWrites.remove(device) }
             }
         }
 
@@ -656,6 +785,7 @@ class RelayMeshBlePlugin(private val context: Context) :
             offset: Int,
             characteristic: BluetoothGattCharacteristic
         ) {
+            if (session != generation) return
             if (characteristic.uuid == BITCHAT_CHAR_UUID || characteristic.uuid == TX_CHAR_UUID) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, ByteArray(0))
             } else {
@@ -669,12 +799,15 @@ class RelayMeshBlePlugin(private val context: Context) :
             offset: Int,
             descriptor: BluetoothGattDescriptor
         ) {
+            if (session != generation) return
             gattServer?.sendResponse(
                 device,
                 requestId,
                 BluetoothGatt.GATT_SUCCESS,
                 0,
-                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                if ((device to descriptor.characteristic.uuid) in subscriptions)
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
             )
         }
 
@@ -687,6 +820,7 @@ class RelayMeshBlePlugin(private val context: Context) :
             offset: Int,
             value: ByteArray?
         ) {
+            if (session != generation) return
             if (descriptor.uuid != CCCD_UUID) {
                 if (responseNeeded) {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
@@ -698,6 +832,17 @@ class RelayMeshBlePlugin(private val context: Context) :
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
                 }
                 return
+            }
+            val subscription = device to descriptor.characteristic.uuid
+            when {
+                value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) -> subscriptions.add(subscription)
+                value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE) -> subscriptions.remove(subscription)
+                else -> {
+                    if (responseNeeded) gattServer?.sendResponse(
+                        device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null
+                    )
+                    return
+                }
             }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
@@ -713,6 +858,7 @@ class RelayMeshBlePlugin(private val context: Context) :
             offset: Int,
             value: ByteArray?
         ) {
+            if (session != generation) return
             if (characteristic.uuid != RX_CHAR_UUID && characteristic.uuid != BITCHAT_CHAR_UUID) {
                 if (responseNeeded) {
                     gattServer?.sendResponse(

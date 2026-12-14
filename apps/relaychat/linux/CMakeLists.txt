@@ -108,6 +108,20 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/relaychat.desktop"
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# Opt-in offline ASR. Keep the VoxBar shim's $ORIGIN/crispasr dependency layout.
+if(DEFINED ENV{RELAYCHAT_CRISPASR_LIB_DIR})
+  set(CRISPASR_LIB_DIR "$ENV{RELAYCHAT_CRISPASR_LIB_DIR}")
+  if(NOT EXISTS "${CRISPASR_LIB_DIR}/libvoxbar_crispasr.so" OR
+     NOT EXISTS "${CRISPASR_LIB_DIR}/crispasr/libcrispasr.so.1")
+    message(FATAL_ERROR "Expected a VoxBar lib directory with shim and crispasr/ runtime")
+  endif()
+  install(FILES "${CRISPASR_LIB_DIR}/libvoxbar_crispasr.so"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+  install(DIRECTORY "${CRISPASR_LIB_DIR}/crispasr"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime
+    FILES_MATCHING PATTERN "*.so*")
+endif()
+
 foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
   install(FILES "${bundled_library}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
