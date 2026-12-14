@@ -2822,6 +2822,116 @@ void main() {
     await ctrl.dispose();
     await gw.close();
   });
+
+  testWidgets(
+    'reactive UI refactor: fine-grained store slices isolate MaterialApp & shell rebuilds and UiAssetCache caches thumbnail decoding',
+    (tester) async {
+      // 1. UiAssetCache decodes identical base64 thumbnail only once (LRU hit).
+      final cache = UiAssetCache(maxThumbnails: 4);
+      const png1x1B64 =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      final img1 = cache.thumbnailImage('att-1', png1x1B64);
+      final img2 = cache.thumbnailImage('att-1', png1x1B64);
+      expect(img1, isNotNull);
+      expect(identical(img1, img2), isTrue);
+      expect(cache.thumbnailDecodeCount, 1);
+
+      // 2. Fine-grained slice isolation on RelayChatStore.
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      final store = RelayChatStore(ctrl, assetCache: cache);
+      addTearDown(() async {
+        store.dispose();
+        await ctrl.dispose();
+        await gw.close();
+      });
+
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+      final dm = await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Bob',
+        invitees: ['b' * 64],
+      );
+      expect(dm, isNotNull);
+      final acct = ctrl.activeAccount!;
+
+      var themeTicks = 0;
+      var shellTicks = 0;
+      var convTicks = 0;
+      var timelineTicks = 0;
+      var callTicks = 0;
+      var transferTicks = 0;
+
+      store.themeModeListenable.addListener(() => themeTicks++);
+      store.shellListenable.addListener(() => shellTicks++);
+      store.conversationsListenable.addListener(() => convTicks++);
+      store.timelineListenable.addListener(() => timelineTicks++);
+      store.callsListenable.addListener(() => callTicks++);
+      store.transfersListenable.addListener(() => transferTicks++);
+
+      // High-frequency upload progress tick must fire ONLY transfersListenable!
+      gw.emitTestEvent(
+        BridgeEvent(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          sequence: 3001,
+          type: 'attachmentProgress',
+          payload: const {
+            'direction': 'upload',
+            'state': 'uploading',
+            'percent': 60,
+          },
+        ),
+      );
+      await tester.pump();
+      expect(transferTicks, 1);
+      expect(themeTicks, 0);
+      expect(shellTicks, 0);
+      expect(convTicks, 0);
+      expect(timelineTicks, 0);
+      expect(callTicks, 0);
+
+      // High-frequency SFrame audio frame must fire ONLY callsListenable!
+      gw.emitTestEvent(
+        BridgeEvent(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          sequence: 3002,
+          type: 'callMediaFrame',
+          payload: const {'call_id': 'c1', 'frame_b64': 'AAAA'},
+        ),
+      );
+      await tester.pump();
+      expect(callTicks, 1);
+      expect(themeTicks, 0);
+      expect(shellTicks, 0);
+      expect(convTicks, 0);
+      expect(timelineTicks, 0);
+      expect(transferTicks, 1);
+
+      // Sending a message inside the open conversation must NEVER rebuild
+      // MaterialApp (themeModeListenable) or Shell chrome (shellListenable)!
+      await ctrl.sendComposerText('Scoped slice message');
+      await tester.pump();
+      expect(timelineTicks, greaterThan(0));
+      expect(themeTicks, 0);
+      expect(shellTicks, 0);
+
+      // Theme change fires ONLY themeModeListenable (not timeline/conv/call/transfer)!
+      final beforeTimeline = timelineTicks;
+      final beforeConv = convTicks;
+      final beforeCall = callTicks;
+      store.setThemeMode(ThemeMode.dark);
+      await tester.pump();
+      expect(themeTicks, 1);
+      expect(timelineTicks, beforeTimeline);
+      expect(convTicks, beforeConv);
+      expect(callTicks, beforeCall);
+    },
+  );
 }
 
 class _FlakyFirstInitGateway extends InMemoryMultiPlaneGateway {

@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
@@ -15,6 +17,29 @@ class QrCodeView extends StatelessWidget {
     this.semanticLabel,
   });
 
+  static final LinkedHashMap<String, QrCodeMatrix> _matrixCache =
+      LinkedHashMap<String, QrCodeMatrix>();
+  static const int _maxCachedMatrices = 32;
+
+  static QrCodeMatrix? _cachedMatrixFor(String data) {
+    if (data.isEmpty || data.length > 3500) return null;
+    final hit = _matrixCache.remove(data);
+    if (hit != null) {
+      _matrixCache[data] = hit;
+      return hit;
+    }
+    try {
+      final created = QrCodeMatrix.fromString(data);
+      _matrixCache[data] = created;
+      while (_matrixCache.length > _maxCachedMatrices) {
+        _matrixCache.remove(_matrixCache.keys.first);
+      }
+      return created;
+    } catch (_) {
+      return null;
+    }
+  }
+
   final String data;
   final double size;
   final int quietZoneModules;
@@ -24,14 +49,7 @@ class QrCodeView extends StatelessWidget {
   Widget build(BuildContext context) {
     final effectiveSize = size < 48 ? 48.0 : size;
     final effectiveQuietZone = quietZoneModules.clamp(1, 8);
-    QrCodeMatrix? matrix;
-    try {
-      if (data.isNotEmpty && data.length <= 3500) {
-        matrix = QrCodeMatrix.fromString(data);
-      }
-    } catch (_) {
-      matrix = null;
-    }
+    final matrix = _cachedMatrixFor(data);
 
     if (matrix == null) {
       return Container(
@@ -64,12 +82,14 @@ class QrCodeView extends StatelessWidget {
             color: Theme.of(context).colorScheme.outlineVariant,
           ),
         ),
-        child: CustomPaint(
-          key: const Key('rendered-qr-custom-paint'),
-          size: Size.square(effectiveSize - 16),
-          painter: _QrMatrixPainter(
-            matrix: matrix,
-            quietZone: effectiveQuietZone,
+        child: RepaintBoundary(
+          child: CustomPaint(
+            key: const Key('rendered-qr-custom-paint'),
+            size: Size.square(effectiveSize - 16),
+            painter: _QrMatrixPainter(
+              matrix: matrix,
+              quietZone: effectiveQuietZone,
+            ),
           ),
         ),
       ),

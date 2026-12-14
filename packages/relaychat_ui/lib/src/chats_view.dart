@@ -226,7 +226,7 @@ class _ChatsViewState extends State<ChatsView> {
       if (tempCompressedPath != null) {
         try {
           final f = File(tempCompressedPath);
-          if (f.existsSync()) f.deleteSync();
+          if (await f.exists()) await f.delete();
         } catch (_) {}
       }
     }
@@ -245,7 +245,7 @@ class _ChatsViewState extends State<ChatsView> {
       } finally {
         try {
           final f = File(pastedPath);
-          if (f.existsSync()) f.deleteSync();
+          if (await f.exists()) await f.delete();
         } catch (_) {}
       }
     }
@@ -811,6 +811,17 @@ class _ChatsViewState extends State<ChatsView> {
     final needsPlay = _playingAttachmentId != att.attachmentId;
     final targetSpeed = _voicePlaybackSpeed;
     unawaited(() async {
+      final exists = await File(path).exists();
+      if (!exists) {
+        widget.store.assetCache.markFileMissing(path);
+        if (mounted) {
+          _stopVoicePlayback();
+          unawaited(
+            widget.store.controller.downloadAttachment(att.attachmentId),
+          );
+        }
+        return;
+      }
       if (needsPlay) {
         await widget.store.mediaBridge.playAudioFile(path);
       }
@@ -2667,61 +2678,87 @@ class _ChatsViewState extends State<ChatsView> {
           }
         },
       },
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final wide =
-              constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
-          final selected = ctrl.selectedConversation;
-          final showDrawer =
-              wide &&
-              selected != null &&
-              selected.isMarmotGroup &&
-              _showGroupDrawer;
-          if (selected == null) {
-            _syncTtlCountdownTimer(false);
-          }
-          if (wide) {
-            return Row(
-              children: [
-                Container(
-                  width: WeChatLayout.desktopMasterWidth,
-                  decoration: BoxDecoration(
-                    color: pal.surface,
-                    border: Border(
-                      right: BorderSide(color: pal.divider, width: 0.8),
+      child: ValueListenableBuilder<int>(
+        valueListenable: widget.store.conversationsListenable,
+        builder: (context, _, _) => LayoutBuilder(
+          builder: (context, constraints) {
+            final wide =
+                constraints.maxWidth >= WeChatLayout.desktopSplitBreakpoint;
+            final selected = ctrl.selectedConversation;
+            final showDrawer =
+                wide &&
+                selected != null &&
+                selected.isMarmotGroup &&
+                _showGroupDrawer;
+            if (selected == null) {
+              _syncTtlCountdownTimer(false);
+            }
+            if (wide) {
+              return Row(
+                children: [
+                  Container(
+                    width: WeChatLayout.desktopMasterWidth,
+                    decoration: BoxDecoration(
+                      color: pal.surface,
+                      border: Border(
+                        right: BorderSide(color: pal.divider, width: 0.8),
+                      ),
+                    ),
+                    child: _buildInboxList(context, wide: true),
+                  ),
+                  Expanded(
+                    child: ColoredBox(
+                      color: pal.canvasBg,
+                      child: selected == null
+                          ? _buildEmptyConversationState(context)
+                          : _buildConversationPane(
+                              context,
+                              selected,
+                              showBack: false,
+                            ),
                     ),
                   ),
-                  child: _buildInboxList(context, wide: true),
+                  if (showDrawer)
+                    ListenableBuilder(
+                      listenable: Listenable.merge([
+                        widget.store.timelineListenable,
+                        widget.store.statusListenable,
+                      ]),
+                      builder: (ctx, _) =>
+                          _buildDesktopGroupDrawer(ctx, selected),
+                    ),
+                ],
+              );
+            }
+            if (selected != null) {
+              return ColoredBox(
+                color: pal.canvasBg,
+                child: _buildConversationPane(
+                  context,
+                  selected,
+                  showBack: true,
                 ),
-                Expanded(
-                  child: ColoredBox(
-                    color: pal.canvasBg,
-                    child: selected == null
-                        ? _buildEmptyConversationState(context)
-                        : _buildConversationPane(
-                            context,
-                            selected,
-                            showBack: false,
-                          ),
-                  ),
-                ),
-                if (showDrawer) _buildDesktopGroupDrawer(context, selected),
-              ],
-            );
-          }
-          if (selected != null) {
-            return ColoredBox(
-              color: pal.canvasBg,
-              child: _buildConversationPane(context, selected, showBack: true),
-            );
-          }
-          return _buildInboxList(context, wide: false);
-        },
+              );
+            }
+            return _buildInboxList(context, wide: false);
+          },
+        ),
       ),
     );
   }
 
-  Widget _buildInboxList(BuildContext context, {required bool wide}) {
+  Widget _buildInboxList(BuildContext context, {required bool wide}) =>
+      ListenableBuilder(
+        listenable: Listenable.merge([
+          widget.store.conversationsListenable,
+          widget.store.timelineListenable,
+          widget.store.meshPeersListenable,
+          widget.store.statusListenable,
+        ]),
+        builder: (context, _) => _buildInboxListContent(context, wide: wide),
+      );
+
+  Widget _buildInboxListContent(BuildContext context, {required bool wide}) {
     final s = widget.store.strings;
     final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
@@ -3311,6 +3348,28 @@ class _ChatsViewState extends State<ChatsView> {
 
   Widget _buildConversationPane(
     BuildContext context,
+    ConversationSummary initialConv, {
+    required bool showBack,
+  }) => ListenableBuilder(
+    listenable: Listenable.merge([
+      widget.store.timelineListenable,
+      widget.store.conversationsListenable,
+      widget.store.meshPeersListenable,
+      widget.store.statusListenable,
+    ]),
+    builder: (context, _) {
+      final ctrl = widget.store.controller;
+      final conv =
+          ctrl.allConversations
+              .where((c) => c.conversationId == initialConv.conversationId)
+              .firstOrNull ??
+          initialConv;
+      return _buildConversationPaneContent(context, conv, showBack: showBack);
+    },
+  );
+
+  Widget _buildConversationPaneContent(
+    BuildContext context,
     ConversationSummary conv, {
     required bool showBack,
   }) {
@@ -3332,7 +3391,6 @@ class _ChatsViewState extends State<ChatsView> {
     final pinnedMsg = ctrl.pinnedMessageFor(conv.conversationId);
     final myId = ctrl.activeAccount?.primaryExternalId ?? '';
     final myName = ctrl.activeAccount?.title ?? s.t('我', 'Me');
-    final activeCall = ctrl.activeCall;
     final groupMembers = conv.kind == 'group'
         ? ctrl.membersFor(conv.conversationId)
         : const <ParticipantSummary>[];
@@ -3913,7 +3971,16 @@ class _ChatsViewState extends State<ChatsView> {
                 ],
               ),
             ),
-          if (activeCall != null) _buildActiveCallBar(context, activeCall),
+          ValueListenableBuilder<int>(
+            valueListenable: widget.store.callsListenable,
+            builder: (context, _, _) {
+              final activeCall = ctrl.activeCall;
+              if (activeCall == null) return const SizedBox.shrink();
+              return RepaintBoundary(
+                child: _buildActiveCallBar(context, activeCall),
+              );
+            },
+          ),
           Expanded(
             child: messages.isEmpty
                 ? Center(
@@ -4058,14 +4125,16 @@ class _ChatsViewState extends State<ChatsView> {
                                         ),
                                       ),
                                     ),
-                                  _buildMessageBubble(
-                                    context,
-                                    conv,
-                                    msg,
-                                    outgoing,
-                                    myId: myId,
-                                    myName: myName,
-                                    byRef: byRef,
+                                  RepaintBoundary(
+                                    child: _buildMessageBubble(
+                                      context,
+                                      conv,
+                                      msg,
+                                      outgoing,
+                                      myId: myId,
+                                      myName: myName,
+                                      byRef: byRef,
+                                    ),
                                   ),
                                 ],
                               ),
@@ -4313,16 +4382,19 @@ class _ChatsViewState extends State<ChatsView> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (ctrl.activeUploadPercent != null)
-                      LinearProgressIndicator(
-                        key: const Key('attachment-upload-progress'),
-                        value: (ctrl.activeUploadPercent! / 100.0).clamp(
-                          0.05,
-                          1.0,
-                        ),
-                        minHeight: 2.5,
-                        color: WeChatColors.brandGreen,
-                      ),
+                    ValueListenableBuilder<int>(
+                      valueListenable: widget.store.transfersListenable,
+                      builder: (context, _, _) {
+                        final pct = ctrl.activeUploadPercent;
+                        if (pct == null) return const SizedBox.shrink();
+                        return LinearProgressIndicator(
+                          key: const Key('attachment-upload-progress'),
+                          value: (pct / 100.0).clamp(0.05, 1.0),
+                          minHeight: 2.5,
+                          color: WeChatColors.brandGreen,
+                        );
+                      },
+                    ),
                     Center(
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(
@@ -5586,13 +5658,34 @@ class _ChatsViewState extends State<ChatsView> {
                   padding: const EdgeInsets.only(right: 4),
                   child: contextMenuButton,
                 ),
-              if (outgoing && needsRetry)
+              if (outgoing && msg.deliveryState == 'sending')
+                const Padding(
+                  padding: EdgeInsets.only(right: 6),
+                  child: SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.6,
+                      color: WeChatColors.brandGreen,
+                    ),
+                  ),
+                )
+              else if (outgoing && needsRetry)
                 Padding(
                   padding: const EdgeInsets.only(right: 6),
                   child: InkWell(
                     key: Key('retry-outbox-${msg.messageId}'),
                     borderRadius: BorderRadius.circular(12),
-                    onTap: ctrl.busy ? null : ctrl.flushPendingOutbox,
+                    onTap: ctrl.busy
+                        ? null
+                        : () {
+                            if (msg.messageId.startsWith('optimistic-') &&
+                                msg.deliveryState == 'failed') {
+                              unawaited(ctrl.retryOptimisticMessage(msg));
+                            } else {
+                              unawaited(ctrl.flushPendingOutbox());
+                            }
+                          },
                     child: const Tooltip(
                       message: '未发出，点击重发',
                       child: Icon(
@@ -5849,21 +5942,41 @@ class _ChatsViewState extends State<ChatsView> {
     AttachmentSummary att,
     bool outgoing,
   ) {
-    final ctrl = widget.store.controller;
-    final hasLocalFile =
-        att.isDownloaded &&
-        FileSystemEntity.typeSync(att.localCachePath!, followLinks: false) ==
-            FileSystemEntityType.file;
-
-    final downloadPct = ctrl.attachmentProgressFor(att.attachmentId);
-    Uint8List? thumbBytes;
-    if (att.isImage && !hasLocalFile && att.thumbnailB64 != null) {
-      try {
-        thumbBytes = base64Decode(att.thumbnailB64!);
-      } catch (_) {
-        thumbBytes = null;
-      }
+    final cache = widget.store.assetCache;
+    if (!att.isDownloaded) {
+      return _buildStandaloneFileCardBody(
+        context,
+        att,
+        outgoing,
+        hasLocalFile: false,
+      );
     }
+    return ValueListenableBuilder<int>(
+      valueListenable: cache.fileAvailabilityListenable,
+      builder: (context, _, _) => _buildStandaloneFileCardBody(
+        context,
+        att,
+        outgoing,
+        hasLocalFile: cache.isFilePresent(
+          att.localCachePath,
+          assumePresentUntilVerified: true,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStandaloneFileCardBody(
+    BuildContext context,
+    AttachmentSummary att,
+    bool outgoing, {
+    required bool hasLocalFile,
+  }) {
+    final ctrl = widget.store.controller;
+    final cache = widget.store.assetCache;
+    final thumbImage =
+        (att.isImage && !hasLocalFile && att.thumbnailB64 != null)
+        ? cache.thumbnailImage(att.attachmentId, att.thumbnailB64)
+        : null;
 
     return ConstrainedBox(
       constraints: const BoxConstraints(minWidth: 230, maxWidth: 280),
@@ -5884,14 +5997,16 @@ class _ChatsViewState extends State<ChatsView> {
                       File(att.localCachePath!),
                       key: Key('inline-image-${att.attachmentId}'),
                       fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) =>
-                          const Icon(Icons.broken_image_outlined),
+                      errorBuilder: (_, _, _) {
+                        cache.markFileMissing(att.localCachePath);
+                        return const Icon(Icons.broken_image_outlined);
+                      },
                     ),
                   ),
                 ),
               ),
             )
-          else if (thumbBytes != null)
+          else if (thumbImage != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: ClipRRect(
@@ -5899,8 +6014,8 @@ class _ChatsViewState extends State<ChatsView> {
                 child: Stack(
                   alignment: Alignment.center,
                   children: [
-                    Image.memory(
-                      thumbBytes,
+                    Image(
+                      image: thumbImage,
                       key: Key('inline-thumb-${att.attachmentId}'),
                       height: 110,
                       width: double.infinity,
@@ -5940,16 +6055,22 @@ class _ChatsViewState extends State<ChatsView> {
                 ),
               ),
             ),
-          if (downloadPct != null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: LinearProgressIndicator(
-                key: Key('att-progress-${att.attachmentId}'),
-                value: (downloadPct / 100.0).clamp(0.05, 1.0),
-                minHeight: 3,
-                color: WeChatColors.brandGreen,
-              ),
-            ),
+          ValueListenableBuilder<int>(
+            valueListenable: widget.store.transfersListenable,
+            builder: (context, _, _) {
+              final downloadPct = ctrl.attachmentProgressFor(att.attachmentId);
+              if (downloadPct == null) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: LinearProgressIndicator(
+                  key: Key('att-progress-${att.attachmentId}'),
+                  value: (downloadPct / 100.0).clamp(0.05, 1.0),
+                  minHeight: 3,
+                  color: WeChatColors.brandGreen,
+                ),
+              );
+            },
+          ),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -6067,11 +6188,36 @@ class _ChatsViewState extends State<ChatsView> {
     AttachmentSummary att,
     bool outgoing,
   ) {
+    final cache = widget.store.assetCache;
+    if (!att.isDownloaded) {
+      return _buildAttachmentCardBody(
+        context,
+        att,
+        outgoing,
+        hasLocalFile: false,
+      );
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: cache.fileAvailabilityListenable,
+      builder: (context, _, _) => _buildAttachmentCardBody(
+        context,
+        att,
+        outgoing,
+        hasLocalFile: cache.isFilePresent(
+          att.localCachePath,
+          assumePresentUntilVerified: true,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAttachmentCardBody(
+    BuildContext context,
+    AttachmentSummary att,
+    bool outgoing, {
+    required bool hasLocalFile,
+  }) {
     final ctrl = widget.store.controller;
-    final hasLocalFile =
-        att.isDownloaded &&
-        FileSystemEntity.typeSync(att.localCachePath!, followLinks: false) ==
-            FileSystemEntityType.file;
     final bars = att.waveform.isNotEmpty
         ? att.waveform
         : const [24, 52, 81, 64, 38, 90, 72, 45, 60, 33];
@@ -6085,178 +6231,182 @@ class _ChatsViewState extends State<ChatsView> {
       final isPlaying = _playingAttachmentId == att.attachmentId;
       final durSec = (att.durationMs ?? 1800) / 1000.0;
       final waveWidth = (64.0 + durSec * 14.0).clamp(76.0, 180.0);
-      return Row(
-        key: Key('voice-waveform-${att.attachmentId}'),
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 30,
-            height: 30,
-            decoration: BoxDecoration(
-              color: outgoing
-                  ? (pal.isDark
-                        ? Colors.white.withValues(alpha: 0.18)
-                        : const Color(0x22046E36))
-                  : pal.chipSelectedBg,
-              shape: BoxShape.circle,
-            ),
-            child: IconButton(
-              key: Key('play-voice-${att.attachmentId}'),
-              padding: EdgeInsets.zero,
-              tooltip: isPlaying ? '停止播放' : (hasLocalFile ? '播放语音' : '下载并播放语音'),
-              icon: Icon(
-                isPlaying
-                    ? Icons.pause_rounded
-                    : (hasLocalFile
-                          ? Icons.play_arrow_rounded
-                          : Icons.download_rounded),
-                size: 19,
-                color: outgoing ? voiceFg : WeChatColors.brandGreen,
+      return RepaintBoundary(
+        child: Row(
+          key: Key('voice-waveform-${att.attachmentId}'),
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                color: outgoing
+                    ? (pal.isDark
+                          ? Colors.white.withValues(alpha: 0.18)
+                          : const Color(0x22046E36))
+                    : pal.chipSelectedBg,
+                shape: BoxShape.circle,
               ),
-              onPressed: isPlaying
-                  ? _stopVoicePlayback
-                  : hasLocalFile
-                  ? () => _startVoicePlayback(att)
-                  : () => ctrl.downloadAttachment(att.attachmentId),
-            ),
-          ),
-          if (hasLocalFile)
-            SizedBox(
-              width: 24,
-              height: 24,
               child: IconButton(
-                key: Key('stop-voice-${att.attachmentId}'),
+                key: Key('play-voice-${att.attachmentId}'),
                 padding: EdgeInsets.zero,
-                tooltip: '停止播放',
-                icon: Icon(Icons.stop_rounded, size: 16, color: voiceFg),
-                onPressed: _stopVoicePlayback,
+                tooltip: isPlaying
+                    ? '停止播放'
+                    : (hasLocalFile ? '播放语音' : '下载并播放语音'),
+                icon: Icon(
+                  isPlaying
+                      ? Icons.pause_rounded
+                      : (hasLocalFile
+                            ? Icons.play_arrow_rounded
+                            : Icons.download_rounded),
+                  size: 19,
+                  color: outgoing ? voiceFg : WeChatColors.brandGreen,
+                ),
+                onPressed: isPlaying
+                    ? _stopVoicePlayback
+                    : hasLocalFile
+                    ? () => _startVoicePlayback(att)
+                    : () => ctrl.downloadAttachment(att.attachmentId),
               ),
             ),
-          const SizedBox(width: 6),
-          Flexible(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: waveWidth),
-              child: LayoutBuilder(
-                builder: (context, waveConstraints) {
-                  final actualW =
-                      waveConstraints.maxWidth.isFinite &&
-                          waveConstraints.maxWidth > 0
-                      ? waveConstraints.maxWidth
-                      : waveWidth;
-                  return GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: hasLocalFile
-                        ? (details) {
-                            final frac = (details.localPosition.dx / actualW)
-                                .clamp(0.0, 0.95);
-                            _startVoicePlayback(att, startFraction: frac);
-                          }
-                        : null,
-                    child: SizedBox(
-                      width: actualW,
-                      height: 22,
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          for (var i = 0; i < bars.length; i++)
-                            Expanded(
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(
-                                  horizontal: 1,
-                                ),
-                                height:
-                                    4 +
-                                    (((bars[i] / barScale) * 100).clamp(
-                                          5.0,
-                                          100.0,
-                                        ) *
-                                        0.14),
-                                decoration: BoxDecoration(
-                                  color:
-                                      isPlaying &&
-                                          ((i + 1) / bars.length) <=
-                                              _voicePlaybackProgress
-                                      ? (outgoing
-                                            ? voiceFg
-                                            : WeChatColors.brandGreen)
-                                      : voiceFg.withValues(alpha: 0.45),
-                                  borderRadius: BorderRadius.circular(2),
+            if (hasLocalFile)
+              SizedBox(
+                width: 24,
+                height: 24,
+                child: IconButton(
+                  key: Key('stop-voice-${att.attachmentId}'),
+                  padding: EdgeInsets.zero,
+                  tooltip: '停止播放',
+                  icon: Icon(Icons.stop_rounded, size: 16, color: voiceFg),
+                  onPressed: _stopVoicePlayback,
+                ),
+              ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: waveWidth),
+                child: LayoutBuilder(
+                  builder: (context, waveConstraints) {
+                    final actualW =
+                        waveConstraints.maxWidth.isFinite &&
+                            waveConstraints.maxWidth > 0
+                        ? waveConstraints.maxWidth
+                        : waveWidth;
+                    return GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapDown: hasLocalFile
+                          ? (details) {
+                              final frac = (details.localPosition.dx / actualW)
+                                  .clamp(0.0, 0.95);
+                              _startVoicePlayback(att, startFraction: frac);
+                            }
+                          : null,
+                      child: SizedBox(
+                        width: actualW,
+                        height: 22,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            for (var i = 0; i < bars.length; i++)
+                              Expanded(
+                                child: Container(
+                                  margin: const EdgeInsets.symmetric(
+                                    horizontal: 1,
+                                  ),
+                                  height:
+                                      4 +
+                                      (((bars[i] / barScale) * 100).clamp(
+                                            5.0,
+                                            100.0,
+                                          ) *
+                                          0.14),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        isPlaying &&
+                                            ((i + 1) / bars.length) <=
+                                                _voicePlaybackProgress
+                                        ? (outgoing
+                                              ? voiceFg
+                                              : WeChatColors.brandGreen)
+                                        : voiceFg.withValues(alpha: 0.45),
+                                    borderRadius: BorderRadius.circular(2),
+                                  ),
                                 ),
                               ),
-                            ),
-                        ],
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            if (isPlaying)
+              Padding(
+                padding: const EdgeInsets.only(right: 5),
+                child: InkWell(
+                  key: Key('voice-speed-btn-${att.attachmentId}'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: _cycleVoicePlaybackSpeed,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: voiceFg.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      _voicePlaybackSpeed == 1.0
+                          ? '1x'
+                          : _voicePlaybackSpeed == 1.5
+                          ? '1.5x'
+                          : '2x',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: voiceFg,
+                        fontFeatures: WeChatTypography.tabular,
                       ),
                     ),
-                  );
-                },
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          if (isPlaying)
-            Padding(
-              padding: const EdgeInsets.only(right: 5),
-              child: InkWell(
-                key: Key('voice-speed-btn-${att.attachmentId}'),
-                borderRadius: BorderRadius.circular(8),
-                onTap: _cycleVoicePlaybackSpeed,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 5,
-                    vertical: 1.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: voiceFg.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    _voicePlaybackSpeed == 1.0
-                        ? '1x'
-                        : _voicePlaybackSpeed == 1.5
-                        ? '1.5x'
-                        : '2x',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: voiceFg,
-                      fontFeatures: WeChatTypography.tabular,
-                    ),
                   ),
                 ),
               ),
-            ),
-          Text(
-            att.formattedDuration.isNotEmpty
-                ? att.formattedDuration
-                : WeChatFormatters.formatBytes(att.bytes),
-            key: Key('voice-duration-${att.attachmentId}'),
-            style: TextStyle(
-              fontSize: 13.5,
-              fontWeight: FontWeight.w500,
-              color: voiceFg,
-            ),
-          ),
-          if (outgoing) ...[
-            const SizedBox(width: 4),
-            SizedBox(
-              width: 24,
-              height: 24,
-              child: IconButton(
-                key: Key('delete-attachment-${att.attachmentId}'),
-                padding: EdgeInsets.zero,
-                tooltip: '删除语音文件',
-                icon: Icon(
-                  Icons.delete_outline,
-                  size: 15,
-                  color: voiceFg.withValues(alpha: 0.72),
-                ),
-                onPressed: ctrl.busy
-                    ? null
-                    : () => ctrl.deleteRemoteAttachment(att.attachmentId),
+            Text(
+              att.formattedDuration.isNotEmpty
+                  ? att.formattedDuration
+                  : WeChatFormatters.formatBytes(att.bytes),
+              key: Key('voice-duration-${att.attachmentId}'),
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+                color: voiceFg,
               ),
             ),
+            if (outgoing) ...[
+              const SizedBox(width: 4),
+              SizedBox(
+                width: 24,
+                height: 24,
+                child: IconButton(
+                  key: Key('delete-attachment-${att.attachmentId}'),
+                  padding: EdgeInsets.zero,
+                  tooltip: '删除语音文件',
+                  icon: Icon(
+                    Icons.delete_outline,
+                    size: 15,
+                    color: voiceFg.withValues(alpha: 0.72),
+                  ),
+                  onPressed: ctrl.busy
+                      ? null
+                      : () => ctrl.deleteRemoteAttachment(att.attachmentId),
+                ),
+              ),
+            ],
           ],
-        ],
+        ),
       );
     }
 

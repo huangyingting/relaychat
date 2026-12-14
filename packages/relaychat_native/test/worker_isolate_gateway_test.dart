@@ -407,13 +407,24 @@ void main() {
     expect(c1.errorMessage, isNull);
     expect(c1.timelineFor(relayMeshTarget.conversationId), isNotEmpty);
 
-    // 8. v7 FFI: Dual-isolate concurrency (realtime queries remain non-blocking alongside Argon2id backup)
-    //    + deterministic GATT sourceTag + PIN brute-force rate-limit cooldown
+    // 8. v7+ FFI: 4-lane concurrent execution (Media + Sync + Command + Realtime)
+    //    without head-of-line blocking + PIN brute-force rate-limit cooldown
     final concurrentFutures = await Future.wait<Object?>([
       gw1.exportBackup(
         accountId: c1.activeAccount!.accountId,
         sessionGeneration: c1.activeAccount!.sessionGeneration,
         passphrase: 'v7-heavy-argon2id-passphrase',
+      ),
+      gw1.runDiagnostics(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+      ),
+      gw1.sendTextMessage(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+        conversationId: relayMeshTarget.conversationId,
+        clientId: 'cid-4lane-concurrent-cmd',
+        text: 'Concurrent command lane message',
       ),
       gw1.loadSnapshot(
         accountId: c1.activeAccount!.accountId,
@@ -427,8 +438,10 @@ void main() {
       ),
     ]);
     expect(concurrentFutures[0], isA<BackupExportBundle>());
-    expect(concurrentFutures[1], isA<EngineStateSnapshot>());
-    expect(concurrentFutures[2], isA<TimelinePage>());
+    expect(concurrentFutures[1], isA<DiagnosticsReport>());
+    expect(concurrentFutures[2], isA<OperationReceipt>());
+    expect(concurrentFutures[3], isA<EngineStateSnapshot>());
+    expect(concurrentFutures[4], isA<TimelinePage>());
 
     // Lock c1 and trigger 5 wrong PIN attempts -> 6th attempt immediately hits exponential cooldown
     await c1.lockCurrentAccount();
@@ -489,6 +502,50 @@ void main() {
           MessagingFailure.sessionChanged,
         ),
       ),
+    );
+  });
+
+  test('WorkerIsolateEngineGateway routes commands across 4 non-blocking lanes',
+      () {
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('attachments_send'),
+      'media',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('accounts_backup'),
+      'media',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('outbox_flush'),
+      'sync',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('accounts_connect_nip46'),
+      'sync',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('diagnostics_run'),
+      'sync',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('state_snapshot'),
+      'realtime',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('calls_encrypt_frame'),
+      'realtime',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('settings_get'),
+      'realtime',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('messages_send_text'),
+      'command',
+    );
+    expect(
+      WorkerIsolateEngineGateway.laneForCommand('calls_start'),
+      'command',
     );
   });
 }

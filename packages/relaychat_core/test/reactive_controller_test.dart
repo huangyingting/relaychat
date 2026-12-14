@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:test/test.dart';
 
@@ -1271,6 +1273,266 @@ void main() {
       await gw.close();
     },
   );
+
+  test(
+    'non-blocking reactive architecture: delta-patch events avoid snapshot refetch, optimistic concurrent sends reconcile cleanly, and failed optimistic message retries',
+    () async {
+      final gw = _DeltaAndOptimisticGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+      final dm = await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Bob',
+        invitees: ['b' * 64],
+      );
+      expect(dm, isNotNull);
+      final convId = dm!.conversationId;
+      final acct = ctrl.activeAccount!;
+
+      // Reset RPC counters after initial setup.
+      gw.loadSnapshotCalls = 0;
+      gw.loadTimelineCalls = 0;
+
+      // 1. Delta-patching incoming message, delivery receipt, call, peer, and progress
+      //    MUST update in-memory state with ZERO loadSnapshot / loadTimeline refetches!
+      final incomingMsg = MessageItem(
+        messageId: 'delta-msg-1',
+        conversationId: convId,
+        plane: 'nostr',
+        senderExternalId: 'b' * 64,
+        kind: 'text',
+        createdAtMs: DateTime.now().millisecondsSinceEpoch,
+        contentState: 'decrypted',
+        deliveryState: 'delivered',
+        decryptedBody: 'Hello via delta patch',
+      );
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 2001,
+        type: 'timelineChanged',
+        payload: {'conversation_id': convId, 'message': incomingMsg.toJson()},
+      ));
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 2002,
+        type: 'deliveryUpdated',
+        payload: const {'message_id': 'delta-msg-1', 'state': 'read'},
+      ));
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 2003,
+        type: 'callStateChanged',
+        payload: {
+          'call': {
+            'call_id': 'delta-call-1',
+            'conversation_id': convId,
+            'state': 'connected',
+            'media_e2ee': true,
+            'muted': false,
+            'camera_enabled': false,
+            'revision': 1,
+            'key_epoch': 1,
+            'key_fingerprint': 'fp-delta',
+          },
+        },
+      ));
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 2004,
+        type: 'peerChanged',
+        payload: {
+          'peer': {
+            'peer_id': 'peer-delta-1',
+            'plane': 'relaymesh',
+            'external_id': 'e' * 64,
+            'trust': 'verified',
+            'name': 'DeltaPeer',
+          },
+        },
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(gw.loadSnapshotCalls, 0);
+      expect(gw.loadTimelineCalls, 0);
+      final patchedMsg = ctrl
+          .timelineFor(convId)
+          .firstWhere((m) => m.messageId == 'delta-msg-1');
+      expect(patchedMsg.decryptedBody, 'Hello via delta patch');
+      expect(patchedMsg.deliveryState, 'read');
+      expect(ctrl.activeCall?.callId, 'delta-call-1');
+      expect(ctrl.peers.any((p) => p.peerId == 'peer-delta-1'), isTrue);
+
+      // Verify fine-grained domain revision isolation on high-frequency events.
+      final snapTimelineRev = ctrl.timelineRev;
+      final snapConvRev = ctrl.conversationsRev;
+      final snapCallsRev = ctrl.callsRev;
+      final snapTransfersRev = ctrl.transfersRev;
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 2005,
+        type: 'attachmentProgress',
+        payload: const {
+          'direction': 'upload',
+          'state': 'uploading',
+          'percent': 45,
+        },
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(ctrl.transfersRev, snapTransfersRev + 1);
+      expect(ctrl.timelineRev, snapTimelineRev);
+      expect(ctrl.conversationsRev, snapConvRev);
+      expect(ctrl.callsRev, snapCallsRev);
+
+      gw.emitTestEvent(BridgeEvent(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        sequence: 2006,
+        type: 'callMediaFrame',
+        payload: const {'call_id': 'delta-call-1', 'frame_b64': 'AAAA'},
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(ctrl.callsRev, snapCallsRev + 1);
+      expect(ctrl.timelineRev, snapTimelineRev);
+      expect(ctrl.conversationsRev, snapConvRev);
+
+      // 2. Concurrent optimistic sends: both appear immediately as 'sending'
+      //    while ctrl.busy remains false (non-blocking!).
+      final gate1 = Completer<void>();
+      final gate2 = Completer<void>();
+      gw.sendGates.addAll([gate1, gate2]);
+
+      final f1 = ctrl.sendComposerText('Optimistic One');
+      final f2 = ctrl.sendComposerText('Optimistic Two');
+
+      expect(ctrl.busy, isFalse);
+      expect(ctrl.inFlightSends, 2);
+      final inFlight = ctrl.timelineFor(convId);
+      expect(
+        inFlight
+            .where((m) => m.deliveryState == 'sending')
+            .map((m) => m.decryptedBody),
+        containsAll(['Optimistic One', 'Optimistic Two']),
+      );
+
+      gate1.complete();
+      gate2.complete();
+      await Future.wait([f1, f2]);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(ctrl.inFlightSends, 0);
+      expect(gw.loadSnapshotCalls, 0);
+      expect(gw.loadTimelineCalls, 0);
+      final reconciled = ctrl.timelineFor(convId);
+      expect(
+        reconciled.where((m) => m.decryptedBody == 'Optimistic One').length,
+        1,
+      );
+      expect(
+        reconciled.where((m) => m.decryptedBody == 'Optimistic Two').length,
+        1,
+      );
+      expect(
+        reconciled.every((m) => m.deliveryState != 'sending'),
+        isTrue,
+      );
+
+      // 3. Transient failure leaves optimistic bubble as 'failed' and retry succeeds.
+      gw.failNextSend = true;
+      await ctrl.sendComposerText('Retry Me');
+      final failedMsg = ctrl
+          .timelineFor(convId)
+          .firstWhere((m) => m.decryptedBody == 'Retry Me');
+      expect(failedMsg.deliveryState, 'failed');
+      expect(failedMsg.messageId.startsWith('optimistic-'), isTrue);
+
+      await ctrl.retryOptimisticMessage(failedMsg);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final retried = ctrl
+          .timelineFor(convId)
+          .firstWhere((m) => m.decryptedBody == 'Retry Me');
+      expect(retried.deliveryState, 'accepted');
+      expect(retried.messageId.startsWith('optimistic-'), isFalse);
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
+}
+
+class _DeltaAndOptimisticGateway extends InMemoryMultiPlaneGateway {
+  int loadSnapshotCalls = 0;
+  int loadTimelineCalls = 0;
+  final List<Completer<void>> sendGates = <Completer<void>>[];
+  bool failNextSend = false;
+
+  @override
+  Future<EngineStateSnapshot> loadSnapshot({
+    required String accountId,
+    required int sessionGeneration,
+  }) {
+    loadSnapshotCalls++;
+    return super.loadSnapshot(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+    );
+  }
+
+  @override
+  Future<TimelinePage> loadTimeline({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    String? cursor,
+    int limit = 50,
+  }) {
+    loadTimelineCalls++;
+    return super.loadTimeline(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      conversationId: conversationId,
+      cursor: cursor,
+      limit: limit,
+    );
+  }
+
+  @override
+  Future<OperationReceipt> sendTextMessage({
+    required String accountId,
+    required int sessionGeneration,
+    required String conversationId,
+    required String clientId,
+    required String text,
+    String? replyTo,
+    int? expiresInMs,
+  }) async {
+    if (sendGates.isNotEmpty) {
+      await sendGates.removeAt(0).future;
+    }
+    if (failNextSend) {
+      failNextSend = false;
+      throw const MessagingException(
+        MessagingFailure.protocolFailure,
+        'transient relay disconnect',
+      );
+    }
+    return super.sendTextMessage(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      conversationId: conversationId,
+      clientId: clientId,
+      text: text,
+      replyTo: replyTo,
+      expiresInMs: expiresInMs,
+    );
+  }
 }
 
 class _MarkReadCountingGateway extends InMemoryMultiPlaneGateway {

@@ -469,6 +469,21 @@ class AttachmentSummary {
     final secs = (totalSec % 60).toString().padLeft(2, '0');
     return '$mins:$secs';
   }
+
+  Map<String, dynamic> toJson() => {
+        'attachment_id': attachmentId,
+        'message_id': messageId,
+        'file_name': fileName,
+        'mime_type': mimeType,
+        'url': url,
+        'ciphertext_sha256': ciphertextSha256,
+        'bytes': bytes,
+        'state': state,
+        if (localCachePath != null) 'local_cache_path': localCachePath,
+        if (durationMs != null) 'duration_ms': durationMs,
+        if (waveform.isNotEmpty) 'waveform': waveform,
+        if (thumbnailB64 != null) 'thumbnail_b64': thumbnailB64,
+      };
 }
 
 class MessageItem {
@@ -542,6 +557,59 @@ class MessageItem {
   final Map<String, List<String>> reactions;
   final bool edited;
   final List<AttachmentSummary> attachments;
+
+  MessageItem copyWith({
+    String? messageId,
+    String? providerEventId,
+    String? clientId,
+    int? createdAtMs,
+    int? expiresAtMs,
+    String? contentState,
+    String? deliveryState,
+    String? decryptedBody,
+    String? replyToId,
+    Map<String, List<String>>? reactions,
+    bool? edited,
+    List<AttachmentSummary>? attachments,
+  }) =>
+      MessageItem(
+        messageId: messageId ?? this.messageId,
+        conversationId: conversationId,
+        plane: plane,
+        providerEventId: providerEventId ?? this.providerEventId,
+        clientId: clientId ?? this.clientId,
+        senderExternalId: senderExternalId,
+        kind: kind,
+        createdAtMs: createdAtMs ?? this.createdAtMs,
+        expiresAtMs: expiresAtMs ?? this.expiresAtMs,
+        contentState: contentState ?? this.contentState,
+        deliveryState: deliveryState ?? this.deliveryState,
+        decryptedBody: decryptedBody ?? this.decryptedBody,
+        replyToId: replyToId ?? this.replyToId,
+        reactions: reactions ?? this.reactions,
+        edited: edited ?? this.edited,
+        attachments: attachments ?? this.attachments,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'message_id': messageId,
+        'conversation_id': conversationId,
+        'plane': plane,
+        if (providerEventId != null) 'provider_event_id': providerEventId,
+        if (clientId != null) 'client_id': clientId,
+        'sender_external_id': senderExternalId,
+        'kind': kind,
+        'created_at_ms': createdAtMs,
+        if (expiresAtMs != null) 'expires_at_ms': expiresAtMs,
+        'content_state': contentState,
+        'delivery_state': deliveryState,
+        if (decryptedBody != null) 'decrypted_body': decryptedBody,
+        if (replyToId != null) 'reply_to_id': replyToId,
+        'reactions': reactions,
+        'edited': edited,
+        'attachments':
+            attachments.map((a) => a.toJson()).toList(growable: false),
+      };
 
   bool get isRedacted => contentState == 'redacted';
 

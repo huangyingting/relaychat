@@ -21,6 +21,7 @@ export 'src/livekit_bridge.dart';
 export 'src/lock_screen.dart';
 export 'src/qr_code_view.dart';
 export 'src/store.dart';
+export 'src/ui_asset_cache.dart';
 export 'src/wechat_controls.dart';
 export 'src/wechat_theme.dart';
 
@@ -261,9 +262,9 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
     if (_store == null) {
       return buildApp(ThemeMode.light);
     }
-    return ListenableBuilder(
-      listenable: _store!,
-      builder: (context, _) => buildApp(_store!.themeMode),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _store!.themeModeListenable,
+      builder: (context, mode, _) => buildApp(mode),
     );
   }
 }
@@ -726,7 +727,9 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                 ),
               IconButton(
                 tooltip: s.t('刷新消息', 'Refresh Messages'),
-                onPressed: ctrl.busy ? null : ctrl.refreshAll,
+                onPressed: (ctrl.busy || ctrl.isSyncing)
+                    ? null
+                    : ctrl.refreshAll,
                 icon: const Icon(
                   Icons.sync,
                   size: 20,
@@ -894,9 +897,11 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.store,
-    builder: (context, _) {
+  Widget build(
+    BuildContext context,
+  ) => ValueListenableBuilder<RelayChatShellSlice>(
+    valueListenable: widget.store.shellListenable,
+    builder: (context, _, _) {
       final ctrl = widget.store.controller;
       final acct = ctrl.activeAccount;
       if (acct == null || _addingAccount) {
@@ -1137,7 +1142,9 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                             ),
                           IconButton(
                             tooltip: s.refresh,
-                            onPressed: ctrl.busy ? null : ctrl.refreshAll,
+                            onPressed: (ctrl.busy || ctrl.isSyncing)
+                                ? null
+                                : ctrl.refreshAll,
                             icon: const Icon(Icons.sync, size: 21),
                           ),
                         ],

@@ -135,7 +135,19 @@ class _SettingsViewState extends State<SettingsView> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([
+      widget.store.accountListenable,
+      widget.store.statusListenable,
+      widget.store.themeModeListenable,
+      widget.store.shellListenable,
+      widget.store.meshPeersListenable,
+      widget.store.conversationsListenable,
+    ]),
+    builder: (context, _) => _buildContent(context),
+  );
+
+  Widget _buildContent(BuildContext context) {
     _syncFieldsFromStore();
     final s = widget.store.strings;
     final pal = WeChatColors.of(context);

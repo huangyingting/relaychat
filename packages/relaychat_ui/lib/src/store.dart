@@ -11,6 +11,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'livekit_bridge.dart';
 
 import 'l10n.dart';
+import 'ui_asset_cache.dart';
 
 /// Bridges Android (`BluetoothLeScanner` + `BluetoothGattServer`) and iOS
 /// (`CoreBluetooth`) host plugins to the Rust `RelayMesh v1` GATT frame pipes.
@@ -617,10 +618,14 @@ class RelayChatMediaHostBridge {
     final p = _linuxRecordTempPath;
     _linuxRecordTempPath = null;
     if (p != null) {
-      try {
-        final f = File(p);
-        if (f.existsSync()) f.deleteSync();
-      } catch (_) {}
+      unawaited(
+        File(p)
+            .exists()
+            .then<void>((ok) async {
+              if (ok) await File(p).delete();
+            })
+            .catchError((Object _) {}),
+      );
     }
   }
 
@@ -722,7 +727,7 @@ class RelayChatMediaHostBridge {
         if (res.exitCode == 0) {
           final out = res.stdout.toString().trim();
           if (out.isNotEmpty &&
-              FileSystemEntity.typeSync(out, followLinks: false) ==
+              await FileSystemEntity.type(out, followLinks: false) ==
                   FileSystemEntityType.file) {
             return out;
           }
@@ -796,7 +801,7 @@ class RelayChatMediaHostBridge {
     if (!kIsWeb &&
         !Platform.environment.containsKey('FLUTTER_TEST') &&
         Platform.isLinux &&
-        FileSystemEntity.typeSync(trimmed, followLinks: false) ==
+        await FileSystemEntity.type(trimmed, followLinks: false) ==
             FileSystemEntityType.file) {
       _linuxAudioProcess?.kill();
       _linuxAudioProcess = null;
@@ -942,7 +947,7 @@ class RelayChatMediaHostBridge {
       if (tmpPath != null) {
         try {
           final f = File(tmpPath);
-          if (f.existsSync() && f.lengthSync() > 640) {
+          if (await f.exists() && await f.length() > 640) {
             final bytes = await f.readAsBytes();
             _cleanupLinuxRecordTemp();
             return (pcmBase64: base64Encode(bytes), durationMs: elapsedMs);
@@ -1117,15 +1122,116 @@ class RelayChatMediaHostBridge {
 }
 
 /// Flutter [ChangeNotifier] binding [RelayChatController] to declarative Material 3 widgets.
+/// Immutable value-equality slice representing only the state that affects the
+/// top-level adaptive shell (navigation rail/bar, lock/onboarding routing,
+/// unread/quarantine badges, incoming-call banner, and error bar).
+///
+/// Using structural equality guarantees that high-frequency events (active chat
+/// messages, upload/download progress ticks, LiveKit video state, SFrame audio
+/// frames) never rebuild `MaterialApp` or the surrounding shell chrome.
+@immutable
+class RelayChatShellSlice {
+  const RelayChatShellSlice({
+    required this.accountId,
+    required this.accountName,
+    required this.accountLocked,
+    required this.accountHasPin,
+    required this.totalUnreadCount,
+    required this.quarantinedCount,
+    required this.meshEnabled,
+    required this.relayConnected,
+    required this.incomingCallId,
+    required this.incomingCallVideo,
+    required this.incomingCallCaller,
+    required this.errorMessage,
+    required this.localePreference,
+    required this.avatarPath,
+    required this.hasSelectedConversation,
+    required this.isAccountBusy,
+    required this.isSyncing,
+  });
+
+  final String? accountId;
+  final String? accountName;
+  final bool accountLocked;
+  final bool accountHasPin;
+  final int totalUnreadCount;
+  final int quarantinedCount;
+  final bool meshEnabled;
+  final bool relayConnected;
+  final String? incomingCallId;
+  final bool incomingCallVideo;
+  final String? incomingCallCaller;
+  final String? errorMessage;
+  final String localePreference;
+  final String? avatarPath;
+  final bool hasSelectedConversation;
+  final bool isAccountBusy;
+  final bool isSyncing;
+
+  @override
+  bool operator ==(Object other) =>
+      other is RelayChatShellSlice &&
+      other.accountId == accountId &&
+      other.accountName == accountName &&
+      other.accountLocked == accountLocked &&
+      other.accountHasPin == accountHasPin &&
+      other.totalUnreadCount == totalUnreadCount &&
+      other.quarantinedCount == quarantinedCount &&
+      other.meshEnabled == meshEnabled &&
+      other.relayConnected == relayConnected &&
+      other.incomingCallId == incomingCallId &&
+      other.incomingCallVideo == incomingCallVideo &&
+      other.incomingCallCaller == incomingCallCaller &&
+      other.errorMessage == errorMessage &&
+      other.localePreference == localePreference &&
+      other.avatarPath == avatarPath &&
+      other.hasSelectedConversation == hasSelectedConversation &&
+      other.isAccountBusy == isAccountBusy &&
+      other.isSyncing == isSyncing;
+
+  @override
+  int get hashCode => Object.hash(
+    accountId,
+    accountName,
+    accountLocked,
+    accountHasPin,
+    totalUnreadCount,
+    quarantinedCount,
+    meshEnabled,
+    relayConnected,
+    incomingCallId,
+    incomingCallVideo,
+    incomingCallCaller,
+    errorMessage,
+    localePreference,
+    avatarPath,
+    hasSelectedConversation,
+    isAccountBusy,
+    isSyncing,
+  );
+}
+
 class RelayChatStore extends ChangeNotifier {
   RelayChatStore(
     this.controller, {
     RelayMeshBleHostBridge? bleBridge,
     RelayChatMediaHostBridge? mediaBridge,
     RelayChatLiveKitBridge? livekitBridge,
+    UiAssetCache? assetCache,
   }) : bleBridge = bleBridge ?? RelayMeshBleHostBridge(controller),
        mediaBridge = mediaBridge ?? RelayChatMediaHostBridge(),
-       livekitBridge = livekitBridge ?? RelayChatLiveKitBridge() {
+       livekitBridge = livekitBridge ?? RelayChatLiveKitBridge(),
+       assetCache = assetCache ?? UiAssetCache.shared {
+    _lastAccountRev = controller.accountRev;
+    _lastConversationsRev = controller.conversationsRev;
+    _lastTimelineRev = controller.timelineRev;
+    _lastCallsRev = controller.callsRev;
+    _lastMeshPeersRev = controller.meshPeersRev;
+    _lastTransfersRev = controller.transfersRev;
+    _lastStatusRev = controller.statusRev;
+    _shellNotifier = ValueNotifier<RelayChatShellSlice>(_computeShellSlice());
+
     this.mediaBridge.bindIncomingHostEvents();
     controller.addListener(_onControllerChanged);
     this.livekitBridge.addListener(_onLiveKitChanged);
@@ -1150,6 +1256,67 @@ class RelayChatStore extends ChangeNotifier {
   final RelayMeshBleHostBridge bleBridge;
   final RelayChatMediaHostBridge mediaBridge;
   final RelayChatLiveKitBridge livekitBridge;
+  final UiAssetCache assetCache;
+
+  final ValueNotifier<ThemeMode> _themeModeNotifier = ValueNotifier<ThemeMode>(
+    ThemeMode.light,
+  );
+  late final ValueNotifier<RelayChatShellSlice> _shellNotifier;
+  final ValueNotifier<int> _accountNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _conversationsNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _timelineNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _callsNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _meshPeersNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _transfersNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _statusNotifier = ValueNotifier<int>(0);
+
+  int _lastAccountRev = 0;
+  int _lastConversationsRev = 0;
+  int _lastTimelineRev = 0;
+  int _lastCallsRev = 0;
+  int _lastMeshPeersRev = 0;
+  int _lastTransfersRev = 0;
+  int _lastStatusRev = 0;
+
+  /// Fine-grained listenables for scoped widget rebuilds.
+  ValueListenable<ThemeMode> get themeModeListenable => _themeModeNotifier;
+  ValueListenable<RelayChatShellSlice> get shellListenable => _shellNotifier;
+  ValueListenable<int> get accountListenable => _accountNotifier;
+  ValueListenable<int> get conversationsListenable => _conversationsNotifier;
+  ValueListenable<int> get timelineListenable => _timelineNotifier;
+  ValueListenable<int> get callsListenable => _callsNotifier;
+  ValueListenable<int> get meshPeersListenable => _meshPeersNotifier;
+  ValueListenable<int> get transfersListenable => _transfersNotifier;
+  ValueListenable<int> get statusListenable => _statusNotifier;
+
+  RelayChatShellSlice _computeShellSlice() {
+    final acct = controller.activeAccount;
+    final incoming = controller.incomingCall;
+    return RelayChatShellSlice(
+      accountId: acct?.accountId,
+      accountName: acct?.displayName,
+      accountLocked: acct?.locked ?? false,
+      accountHasPin: acct?.hasPin ?? false,
+      totalUnreadCount: controller.totalUnreadCount,
+      quarantinedCount: controller.quarantinedPeers.length,
+      meshEnabled: controller.mesh.enabled,
+      relayConnected: controller.relayHealth.isConnected,
+      incomingCallId: incoming?.callId,
+      incomingCallVideo: incoming?.video ?? false,
+      incomingCallCaller: incoming?.callerPubkey,
+      errorMessage: controller.errorMessage,
+      localePreference: _localePreference,
+      avatarPath: avatarPath,
+      hasSelectedConversation: controller.selectedConversation != null,
+      isAccountBusy: controller.isAccountBusy,
+      isSyncing: controller.isSyncing,
+    );
+  }
+
+  void _syncShellSlice() {
+    _shellNotifier.value = _computeShellSlice();
+  }
+
   StreamSubscription<dynamic>? _callkitEventSub;
   StreamSubscription<({String callId, String frameB64})>? _callAudioSub;
   StreamSubscription<String>? _nsdSub;
@@ -1205,6 +1372,7 @@ class RelayChatStore extends ChangeNotifier {
       return;
     }
     _callSframeTxCount += 1;
+    _callsNotifier.value++;
     final conv = controller.allConversations
         .where((c) => c.conversationId == active.conversationId)
         .firstOrNull;
@@ -1238,6 +1406,7 @@ class RelayChatStore extends ChangeNotifier {
     if (_imageQuality == quality) return;
     _imageQuality = quality;
     unawaited(controller.saveLocalSetting('ui_image_quality', quality));
+    _statusNotifier.value++;
     notifyListeners();
   }
 
@@ -1317,6 +1486,8 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(
       controller.saveLocalSetting('ui_walkie_talkie', enabled ? '1' : '0'),
     );
+    _timelineNotifier.value++;
+    _statusNotifier.value++;
     notifyListeners();
   }
 
@@ -1335,6 +1506,7 @@ class RelayChatStore extends ChangeNotifier {
   void setThemeMode(ThemeMode mode) {
     if (_themeMode == mode) return;
     _themeMode = mode;
+    _themeModeNotifier.value = mode;
     _syncNativeDarkTheme(mode);
     final raw = switch (mode) {
       ThemeMode.dark => 'dark',
@@ -1342,6 +1514,7 @@ class RelayChatStore extends ChangeNotifier {
       ThemeMode.system => 'system',
     };
     unawaited(controller.saveLocalSetting('ui_theme_mode', raw));
+    _statusNotifier.value++;
     notifyListeners();
   }
 
@@ -1349,6 +1522,11 @@ class RelayChatStore extends ChangeNotifier {
     if (_localePreference == pref) return;
     _localePreference = pref;
     unawaited(controller.saveLocalSetting('ui_locale', pref));
+    _syncShellSlice();
+    _conversationsNotifier.value++;
+    _timelineNotifier.value++;
+    _meshPeersNotifier.value++;
+    _statusNotifier.value++;
     notifyListeners();
   }
 
@@ -1358,31 +1536,54 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(
       controller.saveLocalSetting('ui_screen_privacy', enabled ? '1' : '0'),
     );
+    _statusNotifier.value++;
     notifyListeners();
   }
 
   void setUserStatus(String? status) {
     _userStatus = status;
     unawaited(controller.saveLocalSetting('ui_user_status', status ?? ''));
+    _statusNotifier.value++;
     notifyListeners();
   }
 
   void setAvatarPath(String? path) {
+    final prev = _avatarPath;
     _avatarPath = (path != null && path.trim().isNotEmpty) ? path.trim() : null;
+    if (prev != null && prev != _avatarPath) {
+      assetCache.invalidateFile(prev);
+    }
+    if (_avatarPath != null) {
+      assetCache.invalidateFile(_avatarPath);
+    }
     unawaited(controller.saveLocalSetting('ui_avatar_path', _avatarPath ?? ''));
+    _syncShellSlice();
+    _statusNotifier.value++;
     notifyListeners();
   }
 
   Future<void> _loadPersistedPreferences(String accountId) async {
-    final themeRaw = await controller.loadLocalSetting('ui_theme_mode');
-    final localeRaw = await controller.loadLocalSetting('ui_locale');
-    final privacyRaw = await controller.loadLocalSetting('ui_screen_privacy');
-    final statusRaw = await controller.loadLocalSetting('ui_user_status');
-    final avatarRaw = await controller.loadLocalSetting('ui_avatar_path');
-    final qualityRaw = await controller.loadLocalSetting('ui_image_quality');
-    final wtRaw = await controller.loadLocalSetting('ui_walkie_talkie');
+    final results = await Future.wait<String?>([
+      controller.loadLocalSetting('ui_theme_mode'),
+      controller.loadLocalSetting('ui_locale'),
+      controller.loadLocalSetting('ui_screen_privacy'),
+      controller.loadLocalSetting('ui_user_status'),
+      controller.loadLocalSetting('ui_avatar_path'),
+      controller.loadLocalSetting('ui_image_quality'),
+      controller.loadLocalSetting('ui_walkie_talkie'),
+    ]);
+    final themeRaw = results[0];
+    final localeRaw = results[1];
+    final privacyRaw = results[2];
+    final statusRaw = results[3];
+    final avatarRaw = results[4];
+    final qualityRaw = results[5];
+    final wtRaw = results[6];
     if (controller.activeAccount?.accountId != accountId) return;
     var changed = false;
+    var localeChanged = false;
+    var avatarChanged = false;
+    var walkieChanged = false;
     if (qualityRaw == 'standard' || qualityRaw == 'original') {
       if (qualityRaw != _imageQuality) {
         _imageQuality = qualityRaw!;
@@ -1395,6 +1596,7 @@ class RelayChatStore extends ChangeNotifier {
       if (v != _walkieTalkieEnabled) {
         _walkieTalkieEnabled = v;
         changed = true;
+        walkieChanged = true;
       }
     } else {
       unawaited(mediaBridge.setWalkieTalkiePtt(_walkieTalkieEnabled));
@@ -1407,6 +1609,7 @@ class RelayChatStore extends ChangeNotifier {
       };
       if (parsed != _themeMode) {
         _themeMode = parsed;
+        _themeModeNotifier.value = parsed;
         _syncNativeDarkTheme(parsed);
         changed = true;
       }
@@ -1416,6 +1619,7 @@ class RelayChatStore extends ChangeNotifier {
         localeRaw != _localePreference) {
       _localePreference = localeRaw;
       changed = true;
+      localeChanged = true;
     }
     if (privacyRaw == '0' || privacyRaw == '1') {
       final val = privacyRaw == '1';
@@ -1437,9 +1641,23 @@ class RelayChatStore extends ChangeNotifier {
       if (nextAvatar != _avatarPath) {
         _avatarPath = nextAvatar;
         changed = true;
+        avatarChanged = true;
       }
     }
-    if (changed) notifyListeners();
+    if (changed) {
+      if (localeChanged || avatarChanged) {
+        _syncShellSlice();
+      }
+      if (localeChanged) {
+        _conversationsNotifier.value++;
+        _timelineNotifier.value++;
+        _meshPeersNotifier.value++;
+      } else if (walkieChanged) {
+        _timelineNotifier.value++;
+      }
+      _statusNotifier.value++;
+      notifyListeners();
+    }
   }
 
   void _onLiveKitChanged() {
@@ -1448,6 +1666,7 @@ class RelayChatStore extends ChangeNotifier {
         ? controller.activeCall
         : null;
     _syncCallAudioFallback(activeCall);
+    _callsNotifier.value++;
     notifyListeners();
   }
 
@@ -1569,6 +1788,38 @@ class RelayChatStore extends ChangeNotifier {
         unawaited(mediaBridge.startNsdDiscovery(port: boundPort));
       }
     }
+
+    // Propagate ONLY the fine-grained slices whose underlying domain revision
+    // actually advanced, so unaffected subtrees skip rebuild entirely.
+    if (controller.accountRev != _lastAccountRev) {
+      _lastAccountRev = controller.accountRev;
+      _accountNotifier.value++;
+    }
+    if (controller.conversationsRev != _lastConversationsRev) {
+      _lastConversationsRev = controller.conversationsRev;
+      _conversationsNotifier.value++;
+    }
+    if (controller.timelineRev != _lastTimelineRev) {
+      _lastTimelineRev = controller.timelineRev;
+      _timelineNotifier.value++;
+    }
+    if (controller.callsRev != _lastCallsRev) {
+      _lastCallsRev = controller.callsRev;
+      _callsNotifier.value++;
+    }
+    if (controller.meshPeersRev != _lastMeshPeersRev) {
+      _lastMeshPeersRev = controller.meshPeersRev;
+      _meshPeersNotifier.value++;
+    }
+    if (controller.transfersRev != _lastTransfersRev) {
+      _lastTransfersRev = controller.transfersRev;
+      _transfersNotifier.value++;
+    }
+    if (controller.statusRev != _lastStatusRev) {
+      _lastStatusRev = controller.statusRev;
+      _statusNotifier.value++;
+    }
+    _syncShellSlice();
     notifyListeners();
   }
 
@@ -1646,6 +1897,15 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(_wakeSub?.cancel() ?? Future<void>.value());
     unawaited(mediaBridge.stopNsdDiscovery());
     unawaited(bleBridge.stop());
+    _themeModeNotifier.dispose();
+    _shellNotifier.dispose();
+    _accountNotifier.dispose();
+    _conversationsNotifier.dispose();
+    _timelineNotifier.dispose();
+    _callsNotifier.dispose();
+    _meshPeersNotifier.dispose();
+    _transfersNotifier.dispose();
+    _statusNotifier.dispose();
     super.dispose();
   }
 }

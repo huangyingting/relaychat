@@ -563,7 +563,16 @@ class _ContactsViewState extends State<ContactsView> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([
+      widget.store.meshPeersListenable,
+      widget.store.conversationsListenable,
+      widget.store.statusListenable,
+    ]),
+    builder: (context, _) => _buildContent(context),
+  );
+
+  Widget _buildContent(BuildContext context) {
     final s = widget.store.strings;
     final ctrl = widget.store.controller;
     final activeAcctId = ctrl.activeAccount?.accountId;

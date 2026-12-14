@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'ui_asset_cache.dart';
+
 /// Platform-native interaction and icon helpers across Android, iOS, Linux,
 /// macOS, and Windows.
 abstract final class WeChatPlatform {
@@ -724,12 +726,22 @@ class WeChatAvatar extends StatelessWidget {
       baseColor: backgroundColor,
     );
     final radius = BorderRadius.circular(size * 0.24);
-    final hasPhoto =
-        imagePath != null &&
-        imagePath!.isNotEmpty &&
-        FileSystemEntity.typeSync(imagePath!, followLinks: false) ==
-            FileSystemEntityType.file;
-    final box = Container(
+    final rawPath = imagePath;
+    final hasPath = rawPath != null && rawPath.isNotEmpty;
+
+    Widget buildFallback() => icon != null
+        ? Icon(icon, color: Colors.white, size: size * 0.50)
+        : Text(
+            _initial(),
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: size * 0.42,
+              fontWeight: FontWeight.w600,
+              height: 1.0,
+            ),
+          );
+
+    Widget buildBox(bool hasPhoto) => Container(
       width: size,
       height: size,
       alignment: Alignment.center,
@@ -751,32 +763,29 @@ class WeChatAvatar extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: hasPhoto
           ? Image.file(
-              File(imagePath!),
+              File(rawPath!),
               width: size,
               height: size,
               fit: BoxFit.cover,
-              errorBuilder: (_, _, _) => Text(
-                _initial(),
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: size * 0.42,
-                  fontWeight: FontWeight.w600,
-                  height: 1.0,
-                ),
-              ),
+              errorBuilder: (_, _, _) {
+                UiAssetCache.shared.markFileMissing(rawPath);
+                return buildFallback();
+              },
             )
-          : icon != null
-          ? Icon(icon, color: Colors.white, size: size * 0.50)
-          : Text(
-              _initial(),
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: size * 0.42,
-                fontWeight: FontWeight.w600,
-                height: 1.0,
+          : buildFallback(),
+    );
+
+    final box = hasPath
+        ? ValueListenableBuilder<int>(
+            valueListenable: UiAssetCache.shared.fileAvailabilityListenable,
+            builder: (context, _, _) => buildBox(
+              UiAssetCache.shared.isFilePresent(
+                rawPath,
+                assumePresentUntilVerified: true,
               ),
             ),
-    );
+          )
+        : buildBox(false);
 
     if (unreadCount <= 0) return box;
 
