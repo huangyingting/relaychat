@@ -492,18 +492,22 @@ impl MarmotEngine {
         let join_cfg = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
             .build();
+        if let Some((_, ref existing_gid_hex, _)) = existing_group
+            && let Ok(old_gid_bytes) = hex::decode(existing_gid_hex)
+        {
+            let old_gid = GroupId::from_slice(&old_gid_bytes);
+            if let Ok(Some(mut old_grp)) = MlsGroup::load(provider.storage(), &old_gid) {
+                // Remove stale group from the in-memory provider before staging the replacement Welcome.
+                // Disk state in SQLite remains untouched unless persist_state() succeeds below.
+                let _ = old_grp.delete(provider.storage());
+            }
+        }
         let staged = StagedWelcome::new_from_welcome(&provider, &join_cfg, welcome, None)
             .map_err(|_| EngineError::CryptoFailure)?;
-        if let Some((ref existing_cid, ref existing_gid_hex, existing_epoch)) = existing_group {
+        if let Some((ref existing_cid, _, existing_epoch)) = existing_group {
             let incoming_epoch = staged.group_context().epoch().as_u64();
             if incoming_epoch <= existing_epoch {
                 return store.get_conversation(account_id, existing_cid);
-            }
-            if let Ok(old_gid_bytes) = hex::decode(existing_gid_hex) {
-                let old_gid = GroupId::from_slice(&old_gid_bytes);
-                if let Ok(Some(mut old_grp)) = MlsGroup::load(provider.storage(), &old_gid) {
-                    let _ = old_grp.delete(provider.storage());
-                }
             }
         }
         let mut group = staged
@@ -1039,6 +1043,12 @@ impl MarmotEngine {
             .try_into_protocol_message()
             .map_err(|_| EngineError::InvalidRequest)?;
 
+        let msg_epoch = protocol_msg.epoch().as_u64();
+        let local_epoch = group.epoch().as_u64();
+        if msg_epoch > local_epoch {
+            return Err(EngineError::CryptoFailure);
+        }
+
         let processed = match group.process_message(&provider, protocol_msg) {
             Ok(p) => p,
             Err(ProcessMessageError::InvalidCommit(_))
@@ -1127,6 +1137,10 @@ impl MarmotEngine {
                     }
                 }
                 let existing = store.list_participants(account_id, &conversation_id)?;
+                let existing_roles: std::collections::HashMap<String, String> = existing
+                    .iter()
+                    .map(|ex| (ex.external_id.to_ascii_lowercase(), ex.role.clone()))
+                    .collect();
                 for ex in existing {
                     if !members.iter().any(|m| m == &ex.external_id) {
                         let _ = store.upsert_participant(
@@ -1140,13 +1154,17 @@ impl MarmotEngine {
                     }
                 }
                 for m in &members {
+                    let preserved_role = existing_roles
+                        .get(&m.to_ascii_lowercase())
+                        .map(String::as_str)
+                        .unwrap_or("member");
                     let _ = store.upsert_participant(
                         account_id,
                         "marmot",
                         &conversation_id,
                         m,
                         "join",
-                        "member",
+                        preserved_role,
                     );
                 }
                 ProcessedMarmotOutcome::CommitMerged {
@@ -1192,6 +1210,10 @@ impl MarmotEngine {
                         &meta_role,
                     )?;
                     let existing = store.list_participants(account_id, &conversation_id)?;
+                    let existing_roles: std::collections::HashMap<String, String> = existing
+                        .iter()
+                        .map(|ex| (ex.external_id.to_ascii_lowercase(), ex.role.clone()))
+                        .collect();
                     for ex in existing {
                         if !members.iter().any(|m| m == &ex.external_id) {
                             let _ = store.upsert_participant(
@@ -1205,17 +1227,21 @@ impl MarmotEngine {
                         }
                     }
                     for m in &members {
+                        let preserved_role = if m.eq_ignore_ascii_case(nostr_pubkey_hex) {
+                            meta_role.as_str()
+                        } else {
+                            existing_roles
+                                .get(&m.to_ascii_lowercase())
+                                .map(String::as_str)
+                                .unwrap_or("member")
+                        };
                         let _ = store.upsert_participant(
                             account_id,
                             "marmot",
                             &conversation_id,
                             m,
                             "join",
-                            if m.eq_ignore_ascii_case(nostr_pubkey_hex) {
-                                &meta_role
-                            } else {
-                                "member"
-                            },
+                            preserved_role,
                         );
                     }
                     let commit_b64 = BASE64_STD.encode(

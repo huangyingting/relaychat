@@ -1,11 +1,17 @@
 # Turnkey automatic HTTPS reverse proxy for RelayChat self-hosting
-# Routes WebSocket Nostr traffic at /relay to the built-in private Nostr relay
-# and all Blossom, Calls, Provisioning, Invite, and NIP-05 APIs to relaychatd.
+# Routes:
+#   /relay* -> built-in private Nostr relay (nostr-rs-relay)
+#   /sfu*   -> self-hosted LiveKit WebRTC SFU (strips /sfu prefix so /sfu/rtc -> /rtc)
+#   /*      -> pure-Rust relaychatd (Blossom, Calls, Provisioning, Invite, NIP-05)
 {$RELAYCHAT_DOMAIN:localhost} {
 	encode zstd gzip
 
 	handle_path /relay* {
 		reverse_proxy nostr-relay:8080
+	}
+
+	handle_path /sfu* {
+		reverse_proxy livekit:7880
 	}
 
 	handle {

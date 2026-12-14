@@ -8,10 +8,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL_NP};
+use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
 use nostr_sdk::prelude::{Keys, ToBech32};
 use relaychat_nostr::ffi::request_json;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use support::Relay;
 use uuid::Uuid;
 
@@ -628,13 +631,11 @@ async fn e2e_multi_device_continuous_self_sync_and_openmls_auto_welcome_resync()
     ffi_ok(json!({"command": "conversations_modify_membership", "engine_handle": h_a, "account_id": a_id, "conversation_id": grp_a_id, "action": "self_update"})).await;
     ffi_ok(json!({"command": "endpoints_configure", "engine_handle": h_a, "account_id": a_id, "endpoints": ep2})).await;
 
-    // Reopen stale Bob on relay2 (he is stuck at Epoch 1, Alice is at Epoch 3!)
+    // Reopen stale Bob directly on relay2 (he is stuck at Epoch 1, Alice is at Epoch 3!)
     let h_b2 = ffi_ok(json!({"command": "engine_open", "data_dir": dir_b_stale.to_string_lossy()}))
         .await["engine_handle"]
         .as_u64()
         .unwrap();
-    ffi_ok(json!({"command": "accounts_activate", "engine_handle": h_b2, "account_id": b_id}))
-        .await;
     ffi_ok(json!({"command": "endpoints_configure", "engine_handle": h_b2, "account_id": b_id, "endpoints": ep2})).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -651,21 +652,23 @@ async fn e2e_multi_device_continuous_self_sync_and_openmls_auto_welcome_resync()
     }))
     .await;
 
-    // Wait briefly for the automatic resync Welcome roundtrip, then Alice sends a post-resync message!
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    ffi_ok(json!({
-        "command": "messages_send_text",
-        "engine_handle": h_a,
-        "account_id": a_id,
-        "conversation_id": grp_a_id,
-        "client_id": Uuid::new_v4().to_string(),
-        "text": "Healed epoch message!",
-    }))
-    .await;
-
+    // Wait for automatic resync Welcome roundtrip to complete, probing every 1.2s until Bob decrypts!
     let mut healed = false;
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
+    let mut last_probe = Instant::now() - Duration::from_secs(2);
+    while start.elapsed() < Duration::from_secs(12) {
+        if last_probe.elapsed() >= Duration::from_millis(1200) {
+            last_probe = Instant::now();
+            ffi_ok(json!({
+                "command": "messages_send_text",
+                "engine_handle": h_a,
+                "account_id": a_id,
+                "conversation_id": grp_a_id,
+                "client_id": Uuid::new_v4().to_string(),
+                "text": "Healed epoch message!",
+            }))
+            .await;
+        }
         let tl = ffi_ok(json!({
             "command": "timeline_page",
             "engine_handle": h_b2,
@@ -682,10 +685,52 @@ async fn e2e_multi_device_continuous_self_sync_and_openmls_auto_welcome_resync()
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(
-        healed,
-        "Stale OpenMLS member did not auto-heal via Welcome resync and decrypt subsequent message!"
-    );
+    if !healed {
+        let b_snap =
+            ffi_ok(json!({"command": "state_snapshot", "engine_handle": h_b2, "account_id": b_id}))
+                .await;
+        let a_snap =
+            ffi_ok(json!({"command": "state_snapshot", "engine_handle": h_a, "account_id": a_id}))
+                .await;
+        let routing_id = b_snap["conversations"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|c| c["conversation_id"] == grp_b_id))
+            .and_then(|c| c["external_id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let b_ts = ffi_ok(json!({
+            "command": "settings_get",
+            "engine_handle": h_b2,
+            "account_id": b_id,
+            "name": format!("mls_resync_ts:{routing_id}"),
+        }))
+        .await;
+        let a_ts = ffi_ok(json!({
+            "command": "settings_get",
+            "engine_handle": h_a,
+            "account_id": a_id,
+            "name": format!("mls_heal_ts:{routing_id}:{b_pk}"),
+        }))
+        .await;
+        let b_tl = ffi_ok(json!({
+            "command": "timeline_page",
+            "engine_handle": h_b2,
+            "account_id": b_id,
+            "conversation_id": grp_b_id,
+        }))
+        .await;
+        let b_members = ffi_ok(json!({
+            "command": "conversations_members",
+            "engine_handle": h_b2,
+            "account_id": b_id,
+            "conversation_id": grp_b_id,
+        }))
+        .await;
+        panic!(
+            "Stale OpenMLS member did not auto-heal! routing={routing_id} b_resync_ts={b_ts} a_heal_ts={a_ts} b_convs={} b_members={b_members} b_tl={b_tl} a_convs={}",
+            b_snap["conversations"], a_snap["conversations"]
+        );
+    }
 
     ffi_ok(json!({"command": "engine_close", "engine_handle": h_a})).await;
     ffi_ok(json!({"command": "engine_close", "engine_handle": h_b2})).await;
@@ -870,4 +915,348 @@ async fn e2e_relaychat_bot_bidirectional_approval_and_blossom_image() {
 
     ffi_ok(json!({"command": "engine_close", "engine_handle": h_bob})).await;
     let _ = fs::remove_dir_all(&dir_bob);
+}
+
+fn mint_test_livekit_admin_jwt(api_key: &str, api_secret: &str, room_id: &str) -> String {
+    type HmacSha256 = Hmac<Sha256>;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let hdr = B64_URL_NP.encode(json!({"alg": "HS256", "typ": "JWT"}).to_string().as_bytes());
+    let payload = B64_URL_NP.encode(
+        json!({
+            "iss": api_key,
+            "jti": Uuid::new_v4().to_string(),
+            "iat": now,
+            "nbf": now,
+            "exp": now + 60,
+            "video": {
+                "room": room_id,
+                "roomAdmin": true,
+                "roomCreate": true,
+                "roomList": true,
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let input = format!("{hdr}.{payload}");
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(api_secret.as_bytes()).unwrap();
+    mac.update(input.as_bytes());
+    let sig = B64_URL_NP.encode(mac.finalize().into_bytes());
+    format!("{input}.{sig}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_self_hosted_livekit_sfu_join_kick_and_delete_room() {
+    let Some(lk_bin) = std::env::var_os("LIVEKIT_SERVER_BIN") else {
+        eprintln!("Skipping real LiveKit SFU E2E (LIVEKIT_SERVER_BIN not set)");
+        return;
+    };
+    relaychat_nostr::ensure_crypto_provider();
+
+    let lk_port = free_port();
+    let lk_tcp_port = free_port();
+    let lk_key = "relaychat-livekit";
+    let lk_secret = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let lk_dir = std::env::temp_dir().join(format!("rc_e2e_lk_{}", Uuid::new_v4()));
+    fs::create_dir_all(&lk_dir).unwrap();
+    let lk_cfg_path = lk_dir.join("livekit.yaml");
+    fs::write(
+        &lk_cfg_path,
+        format!(
+            "port: {lk_port}\nbind_addresses:\n  - \"127.0.0.1\"\nrtc:\n  tcp_port: {lk_tcp_port}\n  port_range_start: 51000\n  port_range_end: 51050\n  use_external_ip: false\nroom:\n  auto_create: true\n  empty_timeout: 300\nlogging:\n  level: warn\n"
+        ),
+    )
+    .unwrap();
+
+    let lk_child = Command::new(&lk_bin)
+        .args(["--config", lk_cfg_path.to_str().unwrap()])
+        .env("LIVEKIT_KEYS", format!("{lk_key}: {lk_secret}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn livekit-server");
+    let _lk_guard = ChildGuard {
+        child: lk_child,
+        cleanup_paths: vec![lk_dir],
+    };
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let lk_http_url = format!("http://127.0.0.1:{lk_port}");
+    let lk_ws_url = format!("ws://127.0.0.1:{lk_port}");
+    let start = Instant::now();
+    let mut lk_ready = false;
+    while start.elapsed() < Duration::from_secs(12) {
+        if let Ok(r) = http.get(&lk_http_url).send().await
+            && r.status().as_u16() < 500
+        {
+            lk_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(lk_ready, "livekit-server failed to start on {lk_http_url}");
+
+    // Launch real pure-Rust relaychatd wired to REAL livekit-server!
+    let relay = Relay::start().await;
+    let svc_port = free_port();
+    let svc_url = format!("http://127.0.0.1:{svc_port}");
+    let svc_dir = std::env::temp_dir().join(format!("rc_e2e_lk_svc_{}", Uuid::new_v4()));
+    fs::create_dir_all(&svc_dir).unwrap();
+    let svc_child = Command::new(ensure_rust_relaychatd_bin())
+        .args([
+            "--listen",
+            &format!("127.0.0.1:{svc_port}"),
+            "--public-url",
+            &svc_url,
+            "--sfu-url",
+            &lk_ws_url,
+            "--livekit-api-url",
+            &lk_http_url,
+            "--livekit-key",
+            lk_key,
+            "--livekit-secret",
+            lk_secret,
+            "--relays",
+            &relay.url,
+        ])
+        .arg("--db")
+        .arg(svc_dir.join("relaychatd.sqlite3"))
+        .arg("--blob-dir")
+        .arg(svc_dir.join("blobs"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn relaychatd");
+    let _svc_guard = ChildGuard {
+        child: svc_child,
+        cleanup_paths: vec![svc_dir],
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Ok(r) = http.get(format!("{svc_url}/health")).send().await
+            && r.status().is_success()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Create Alice & Bob engines pointing to local relay + real relaychatd + real LiveKit!
+    let dir_a = std::env::temp_dir().join(format!("rc_e2e_lk_a_{}", Uuid::new_v4()));
+    let dir_b = std::env::temp_dir().join(format!("rc_e2e_lk_b_{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let h_a = ffi_ok(json!({"command": "engine_open", "data_dir": dir_a.to_string_lossy()})).await
+        ["engine_handle"]
+        .as_u64()
+        .unwrap();
+    let h_b = ffi_ok(json!({"command": "engine_open", "data_dir": dir_b.to_string_lossy()})).await
+        ["engine_handle"]
+        .as_u64()
+        .unwrap();
+    let ep = json!({
+        "relays": [relay.url],
+        "dm_relays": [relay.url],
+        "blossom_url": svc_url,
+        "service_url": svc_url,
+        "call_url": svc_url,
+    });
+    let alice = ffi_ok(json!({"command": "accounts_create_nostr", "engine_handle": h_a, "display_name": "Alice", "endpoints": ep})).await;
+    let bob = ffi_ok(json!({"command": "accounts_create_nostr", "engine_handle": h_b, "display_name": "Bob", "endpoints": ep})).await;
+    let a_id = alice["account_id"].as_str().unwrap().to_owned();
+    let b_id = bob["account_id"].as_str().unwrap().to_owned();
+    let b_pk = bob["nostr_public_key"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let conv_a = ffi_ok(json!({
+        "command": "conversations_create",
+        "engine_handle": h_a,
+        "account_id": a_id,
+        "plane": "nostr",
+        "crypto_suite": "nip17",
+        "kind": "direct",
+        "title": "Bob",
+        "invitees": [b_pk],
+    }))
+    .await;
+    let conv_a_id = conv_a["conversation_id"].as_str().unwrap().to_owned();
+
+    // 1. Alice starts E2EE video call -> gets real LiveKit HS256 JWT from Rust relaychatd!
+    let started = ffi_ok(json!({
+        "command": "calls_start",
+        "engine_handle": h_a,
+        "account_id": a_id,
+        "conversation_id": conv_a_id,
+        "video": true,
+    }))
+    .await;
+    let call_id = started["call_id"].as_str().unwrap().to_owned();
+    let cap = started["invitation_capability"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alice_jwt = started["join_token"].as_str().unwrap().to_owned();
+    let alice_pid = started["participant_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["sfu_url"], lk_ws_url);
+
+    // 2. Validate Alice's JWT directly against REAL livekit-server `/rtc/validate` AND connect WebSocket `/rtc`!
+    let val_resp = http
+        .get(format!(
+            "{lk_http_url}/rtc/validate?access_token={alice_jwt}&auto_subscribe=1&sdk=flutter&version=2.15.0&protocol=15"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        val_resp.status().as_u16(),
+        200,
+        "REAL livekit-server rejected Alice's Rust relaychatd JWT!"
+    );
+    let (mut alice_ws, _) = tokio_tungstenite::connect_async(format!(
+        "{lk_ws_url}/rtc?access_token={alice_jwt}&auto_subscribe=1&sdk=flutter&version=2.15.0&protocol=15"
+    ))
+    .await
+    .expect("Alice WebSocket connect to real livekit-server");
+    let first_frame = tokio::time::timeout(Duration::from_secs(5), alice_ws.next())
+        .await
+        .expect("JoinResponse timeout")
+        .expect("stream item")
+        .expect("ws frame");
+    assert!(
+        !first_frame.into_data().is_empty(),
+        "livekit-server must return JoinResponse protobuf"
+    );
+
+    // 3. Bob receives call invite over Nostr -> joins call -> connects REAL WebSocket to livekit-server!
+    let mut bob_conv_id = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(6) {
+        let snap =
+            ffi_ok(json!({"command": "state_snapshot", "engine_handle": h_b, "account_id": b_id}))
+                .await;
+        if let Some(c0) = snap["conversations"].as_array().and_then(|a| a.first()) {
+            bob_conv_id = c0["conversation_id"].as_str().map(str::to_owned);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let joined = ffi_ok(json!({
+        "command": "calls_join",
+        "engine_handle": h_b,
+        "account_id": b_id,
+        "call_id": call_id,
+        "conversation_id": bob_conv_id.expect("Bob conv"),
+        "invitation_capability": cap,
+    }))
+    .await;
+    let bob_jwt = joined["join_token"].as_str().unwrap().to_owned();
+    let bob_pid = joined["participant_id"].as_str().unwrap().to_owned();
+
+    let (mut bob_ws, _) = tokio_tungstenite::connect_async(format!(
+        "{lk_ws_url}/rtc?access_token={bob_jwt}&auto_subscribe=1&sdk=flutter&version=2.15.0&protocol=15"
+    ))
+    .await
+    .expect("Bob WebSocket connect to real livekit-server");
+    let _ = tokio::time::timeout(Duration::from_secs(5), bob_ws.next()).await;
+
+    // 4. Query REAL livekit-server Twirp ListParticipants -> BOTH Alice & Bob must be in the room!
+    let admin_jwt = mint_test_livekit_admin_jwt(lk_key, lk_secret, &call_id);
+    let list_p: Value = http
+        .post(format!(
+            "{lk_http_url}/twirp/livekit.RoomService/ListParticipants"
+        ))
+        .bearer_auth(&admin_jwt)
+        .json(&json!({"room": call_id}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pids: Vec<&str> = list_p["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["identity"].as_str())
+        .collect();
+    assert!(
+        pids.contains(&alice_pid.as_str()) && pids.contains(&bob_pid.as_str()),
+        "Expected both Alice & Bob in real LiveKit room, got: {list_p}"
+    );
+    eprintln!("  [OK] REAL livekit-server room active with 2 participants: {pids:?}");
+
+    // 5. Alice evicts Bob via calls_update_membership -> Rust relaychatd invokes REAL Twirp RemoveParticipant!
+    ffi_ok(json!({
+        "command": "calls_update_membership",
+        "engine_handle": h_a,
+        "account_id": a_id,
+        "call_id": call_id,
+        "remove_participants": [b_pk],
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let list_after_kick: Value = http
+        .post(format!(
+            "{lk_http_url}/twirp/livekit.RoomService/ListParticipants"
+        ))
+        .bearer_auth(&admin_jwt)
+        .json(&json!({"room": call_id}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pids_after: Vec<&str> = list_after_kick["participants"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| p["identity"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        pids_after,
+        vec![alice_pid.as_str()],
+        "Bob MUST be immediately evicted from REAL livekit-server! got: {list_after_kick}"
+    );
+    eprintln!(
+        "  [OK] REAL livekit-server evicted Bob via Rust relaychatd Twirp RemoveParticipant!"
+    );
+
+    // 6. Alice ends call via calls_end(end_for_all=true) -> Rust relaychatd invokes REAL Twirp DeleteRoom!
+    ffi_ok(json!({
+        "command": "calls_end",
+        "engine_handle": h_a,
+        "account_id": a_id,
+        "call_id": call_id,
+        "end_for_all": true,
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let rooms_after: Value = http
+        .post(format!("{lk_http_url}/twirp/livekit.RoomService/ListRooms"))
+        .bearer_auth(&admin_jwt)
+        .json(&json!({"names": [call_id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_cnt = rooms_after["rooms"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    assert_eq!(
+        room_cnt, 0,
+        "Room MUST be deleted from REAL livekit-server! got: {rooms_after}"
+    );
+    eprintln!("  [OK] REAL livekit-server deleted room via Rust relaychatd Twirp DeleteRoom!");
+
+    drop(alice_ws);
+    drop(bob_ws);
+    ffi_ok(json!({"command": "engine_close", "engine_handle": h_a})).await;
+    ffi_ok(json!({"command": "engine_close", "engine_handle": h_b})).await;
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
 }

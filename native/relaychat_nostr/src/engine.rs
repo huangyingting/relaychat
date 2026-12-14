@@ -709,11 +709,15 @@ impl RelayChatEngine {
             && let Ok(sync_secs) = raw_sync.trim().parse::<u64>()
             && sync_secs > 0
         {
+            // 48h NIP-59 randomized-timestamp window (172_800s) + 2h clock-skew buffer (180_000s).
             giftwrap_filter =
-                giftwrap_filter.since(Timestamp::from_secs(sync_secs.saturating_sub(172_800)));
+                giftwrap_filter.since(Timestamp::from_secs(sync_secs.saturating_sub(180_000)));
         }
-        let _ =
-            tokio::time::timeout(Duration::from_secs(2), client.subscribe(giftwrap_filter)).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.subscribe(giftwrap_filter.clone()),
+        )
+        .await;
         let _ = self.store.put_setting(
             account_id,
             "nostr_giftwrap_sync_secs",
@@ -818,15 +822,34 @@ impl RelayChatEngine {
         let engine_weak = Arc::downgrade(self);
         let aid = account_id.to_owned();
         let listener_signer = signer.clone();
+        let resub_client = client.clone();
+        let resub_giftwrap_filter = giftwrap_filter.clone();
         let listener_task = tokio::spawn(async move {
             const MAX_SEEN_EVENT_IDS: usize = 8192;
             let mut seen_ids = std::collections::HashSet::with_capacity(256);
             let mut seen_order = std::collections::VecDeque::with_capacity(256);
+            let mut auth_resub_attempts: u8 = 0;
             while let Some(notification) = notifications.next().await {
                 let maybe_ev = match notification {
                     ClientNotification::Event { event, .. } => Some(*event),
                     ClientNotification::Message { message, .. } => match *message {
                         RelayMessage::Event { event, .. } => Some(event.into_owned()),
+                        RelayMessage::Closed { ref message, .. }
+                            if auth_resub_attempts < 3
+                                && message.to_ascii_lowercase().contains("auth-required") =>
+                        {
+                            // NIP-42 race: REQ arrived before AUTH completed; re-subscribe after AUTH settles.
+                            auth_resub_attempts = auth_resub_attempts.saturating_add(1);
+                            let c = resub_client.clone();
+                            let f = resub_giftwrap_filter.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(2), c.subscribe(f))
+                                        .await;
+                            });
+                            None
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -6432,7 +6455,7 @@ impl RelayChatEngine {
         if role == "owner" {
             return;
         }
-        // Rate-limit resync requests to at most once every 60s per group.
+        // Rate-limit resync requests to at most once every 60s per group (recorded after relay send).
         let key = format!("mls_resync_ts:{routing_id}");
         let now = now_ms();
         if let Ok(Some(prev)) = self.store.get_setting(account_id, &key)
@@ -6441,7 +6464,6 @@ impl RelayChatEngine {
         {
             return;
         }
-        let _ = self.store.put_setting(account_id, &key, &now.to_string());
 
         let owner_pk_hex = match self
             .store
@@ -6486,11 +6508,20 @@ impl RelayChatEngine {
         .tag(Tag::public_key(owner_pk))
         .finalize_unsigned(my_pk);
         let endpoints = self.store.get_endpoints(account_id).unwrap_or_default();
-        let owner_relays = self
+        let mut owner_relays = self
             .discover_recipient_dm_relays(account_id, &client, owner_pk, &endpoints)
             .await;
-        if let Ok(wrap) = keys.wrap_nip59_gift(owner_pk, rumor).await {
-            let _ = send_event_to_relays_or_all(&client, &owner_relays, &wrap).await;
+        for r in endpoints.relays.iter().chain(endpoints.dm_relays.iter()) {
+            if !owner_relays.iter().any(|existing| existing == r) {
+                owner_relays.push(r.clone());
+            }
+        }
+        if let Ok(wrap) = keys.wrap_nip59_gift(owner_pk, rumor).await
+            && send_event_to_relays_or_all(&client, &owner_relays, &wrap)
+                .await
+                .is_ok()
+        {
+            let _ = self.store.put_setting(account_id, &key, &now.to_string());
         }
     }
 
@@ -6579,9 +6610,14 @@ impl RelayChatEngine {
                 .tag(Tag::public_key(peer_pk))
                 .finalize_unsigned(my_pk);
             let endpoints = self.store.get_endpoints(account_id).unwrap_or_default();
-            let peer_relays = self
+            let mut peer_relays = self
                 .discover_recipient_dm_relays(account_id, &client, peer_pk, &endpoints)
                 .await;
+            for r in endpoints.relays.iter().chain(endpoints.dm_relays.iter()) {
+                if !peer_relays.iter().any(|existing| existing == r) {
+                    peer_relays.push(r.clone());
+                }
+            }
             if let Ok(wrap) = keys.wrap_nip59_gift(peer_pk, rumor).await {
                 let _ = send_event_to_relays_or_all(&client, &peer_relays, &wrap).await;
             }

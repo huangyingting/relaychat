@@ -1,21 +1,4 @@
 services:
-  postgres:
-    image: postgres:17-alpine
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-relaychat}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-relaychat-change-me}
-      POSTGRES_DB: ${POSTGRES_DB:-relaychat}
-    volumes:
-      - relaychat_pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-relaychat} -d ${POSTGRES_DB:-relaychat}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   relaychatd:
     build:
       context: ..
@@ -29,21 +12,18 @@ services:
       - ALL
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
-    depends_on:
-      postgres:
-        condition: service_healthy
     ports:
       - "${RELAYCHATD_BIND_IP:-127.0.0.1}:${RELAYCHATD_PORT:-8787}:8787"
     environment:
       RELAYCHATD_LISTEN: "0.0.0.0:8787"
-      RELAYCHATD_POSTGRES_DSN: "postgres://${POSTGRES_USER:-relaychat}:${POSTGRES_PASSWORD:-relaychat-change-me}@postgres:5432/${POSTGRES_DB:-relaychat}?sslmode=disable"
+      RELAYCHATD_DB: "/var/lib/relaychatd/relaychatd.sqlite3"
       RELAYCHATD_BLOBS: "/var/lib/relaychatd/blobs"
       RELAYCHATD_PUBLIC_URL: "${RELAYCHATD_PUBLIC_URL:-http://localhost:8787}"
-      RELAYCHATD_SFU_URL: "${RELAYCHATD_SFU_URL:-wss://sfu.relaychat.example}"
-      RELAYCHATD_LIVEKIT_API_URL: "${RELAYCHATD_LIVEKIT_API_URL:-}"
+      RELAYCHATD_SFU_URL: "${RELAYCHATD_SFU_URL:-wss://localhost/sfu}"
+      RELAYCHATD_LIVEKIT_API_URL: "${RELAYCHATD_LIVEKIT_API_URL:-http://livekit:7880}"
       RELAYCHATD_LIVEKIT_KEY: "${RELAYCHATD_LIVEKIT_KEY:-relaychat-livekit}"
-      RELAYCHATD_LIVEKIT_SECRET: "${RELAYCHATD_LIVEKIT_SECRET:-change-me-livekit-secret}"
-      RELAYCHATD_MASTER_KEY: "${RELAYCHATD_MASTER_KEY:-change-me-at-rest-master-seed}"
+      RELAYCHATD_LIVEKIT_SECRET: "${RELAYCHATD_LIVEKIT_SECRET:-change-me-livekit-secret-min-32-chars}"
+      RELAYCHATD_MASTER_KEY_HEX: "${RELAYCHATD_MASTER_KEY_HEX:-}"
       RELAYCHATD_RELAYS: "${RELAYCHATD_RELAYS:-wss://relay.damus.io,wss://nos.lol}"
       RELAYCHATD_RATE_LIMIT_RPS: "${RELAYCHATD_RATE_LIMIT_RPS:-200}"
       RELAYCHATD_RATE_LIMIT_BURST: "${RELAYCHATD_RATE_LIMIT_BURST:-400}"
@@ -53,7 +33,7 @@ services:
       RELAYCHATD_ANDROID_CERT_SHA256: "${RELAYCHATD_ANDROID_CERT_SHA256:-}"
       RELAYCHATD_APPLE_APP_ID: "${RELAYCHATD_APPLE_APP_ID:-}"
     volumes:
-      - relaychat_blobs:/var/lib/relaychatd/blobs
+      - relaychat_data:/var/lib/relaychatd
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/v1/healthz"]
       interval: 15s
@@ -61,8 +41,26 @@ services:
       start_period: 5s
       retries: 3
 
+  # Self-hosted open-source LiveKit WebRTC SFU (forwards SFrame E2EE ciphertext only)
+  # Start full turnkey stack with: docker compose --profile selfhost up -d --build
+  livekit:
+    image: livekit/livekit-server:v1.14.0
+    profiles: ["selfhost"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command: ["--config", "/etc/livekit.yaml"]
+    environment:
+      LIVEKIT_KEYS: "${RELAYCHATD_LIVEKIT_KEY:-relaychat-livekit}: ${RELAYCHATD_LIVEKIT_SECRET:-change-me-livekit-secret-min-32-chars}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "${LIVEKIT_BIND_IP:-127.0.0.1}:${LIVEKIT_HTTP_PORT:-7880}:7880"
+      - "7881:7881/tcp"
+      - "3478:3478/udp"
+      - "50000-50100:50000-50100/udp"
+
   # Optional built-in private Nostr relay for turnkey 1-command self-hosting
-  # Start full stack with: docker compose --profile selfhost up -d
   nostr-relay:
     image: scsibug/nostr-rs-relay:latest
     profiles: ["selfhost"]
@@ -74,8 +72,8 @@ services:
     volumes:
       - relaychat_nostr_data:/usr/src/app/db
 
-  # Automatic HTTPS reverse proxy serving both relaychatd (/v1/*, /invite, /.well-known/*)
-  # and the private Nostr relay (/relay) under a single domain
+  # Automatic HTTPS reverse proxy serving relaychatd (/v1/*, /invite, /.well-known/*),
+  # private Nostr relay (/relay), and self-hosted LiveKit SFU (/sfu) under one domain
   caddy:
     image: caddy:2-alpine
     profiles: ["selfhost"]
@@ -83,6 +81,7 @@ services:
     depends_on:
       - relaychatd
       - nostr-relay
+      - livekit
     ports:
       - "80:80"
       - "443:443"
@@ -94,8 +93,7 @@ services:
       - relaychat_caddy_config:/config
 
 volumes:
-  relaychat_pgdata:
-  relaychat_blobs:
+  relaychat_data:
   relaychat_nostr_data:
   relaychat_caddy_data:
   relaychat_caddy_config:
