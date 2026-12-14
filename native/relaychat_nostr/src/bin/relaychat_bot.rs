@@ -609,6 +609,7 @@ async fn handle_conn(
                 "decision": decision,
                 "responder": peer_pk,
                 "operation": op_result,
+                "attachment": attachment_result,
             }),
         )
         .await;
@@ -630,6 +631,7 @@ async fn handle_conn(
 
 #[tokio::main]
 async fn main() {
+    relaychat_nostr::ensure_crypto_provider();
     let listen = std::env::var("RELAYCHAT_BOT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8790".into());
     let auth_token = std::env::var("RELAYCHAT_BOT_TOKEN").unwrap_or_default();
     if auth_token.len() < 16 {
