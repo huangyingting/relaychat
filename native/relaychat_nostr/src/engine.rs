@@ -225,6 +225,8 @@ pub struct RelayChatEngine {
     nostr_runtimes: RwLock<HashMap<String, ActiveNostrRuntime>>,
     mesh_udp_runtimes: RwLock<HashMap<String, ActiveMeshUdpRuntime>>,
     mesh_tx_lock: tokio::sync::Mutex<()>,
+    pub(crate) personal_sync_lock: Mutex<()>,
+    uploads: Mutex<HashMap<(String, u64, String), tokio::sync::oneshot::Sender<()>>>,
     pin_unlock_failures: std::sync::Mutex<HashMap<String, (u32, u64)>>,
     sos_last_sent_ms: std::sync::Mutex<HashMap<String, u64>>,
     pending_marmot_frames:
@@ -260,10 +262,22 @@ impl RelayChatEngine {
             nostr_runtimes: RwLock::new(HashMap::new()),
             mesh_udp_runtimes: RwLock::new(HashMap::new()),
             mesh_tx_lock: tokio::sync::Mutex::new(()),
+            personal_sync_lock: Mutex::new(()),
+            uploads: Mutex::new(HashMap::new()),
             pin_unlock_failures: std::sync::Mutex::new(HashMap::new()),
             sos_last_sent_ms: std::sync::Mutex::new(HashMap::new()),
             pending_marmot_frames: std::sync::Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn cancel_upload(&self, account: &str, generation: u64, client: &str) -> bool {
+        self.uploads
+            .lock()
+            .ok()
+            .and_then(|mut uploads| {
+                uploads.remove(&(account.to_owned(), generation, client.to_owned()))
+            })
+            .is_some_and(|cancel| cancel.send(()).is_ok())
     }
 
     pub async fn shutdown(&self) {
@@ -930,7 +944,7 @@ impl RelayChatEngine {
         Ok((client, signer))
     }
 
-    async fn handle_inbound_nostr_event(
+    pub(crate) async fn handle_inbound_nostr_event(
         self: &Arc<Self>,
         account_id: &str,
         signer: &crate::nostr_ext::AccountNostrSigner,
@@ -2304,13 +2318,11 @@ impl RelayChatEngine {
         let require_admin = || -> Result<(), EngineError> {
             let participants = self.store.list_participants(account_id, conversation_id)?;
             let is_privileged = |role: &str| matches!(role, "owner" | "moderator" | "admin");
-            let has_explicit_admin = participants.iter().any(|p| is_privileged(&p.role));
-            if !has_explicit_admin {
-                return Ok(());
-            }
-            let my_is_admin = participants
-                .iter()
-                .any(|p| p.external_id.eq_ignore_ascii_case(my_pk) && is_privileged(&p.role));
+            let my_is_admin = participants.iter().any(|p| {
+                p.membership == "join"
+                    && p.external_id.eq_ignore_ascii_case(my_pk)
+                    && is_privileged(&p.role)
+            });
             if my_is_admin {
                 Ok(())
             } else {
@@ -2326,7 +2338,7 @@ impl RelayChatEngine {
                     .iter()
                     .find(|p| p.external_id.eq_ignore_ascii_case(&target_pk))
                     .ok_or(EngineError::InvalidRecipient)?;
-                if action == "demote" && target.role == "owner" {
+                if target.role == "owner" || target.membership != "join" {
                     return Err(EngineError::PermissionRequired);
                 }
                 let next_role = if action == "promote" {
@@ -2355,6 +2367,7 @@ impl RelayChatEngine {
                 );
             }
             "add" => {
+                require_admin()?;
                 let kp_b64 =
                     if peer_or_keypackage.len() == 64 || peer_or_keypackage.starts_with("npub1") {
                         self.fetch_peer_key_package(account_id, peer_or_keypackage)
@@ -2415,6 +2428,14 @@ impl RelayChatEngine {
             "remove" => {
                 require_admin()?;
                 let target_pk = parse_peer(peer_or_keypackage)?.to_hex();
+                if self
+                    .store
+                    .list_participants(account_id, conversation_id)?
+                    .iter()
+                    .any(|p| p.external_id.eq_ignore_ascii_case(&target_pk) && p.role == "owner")
+                {
+                    return Err(EngineError::PermissionRequired);
+                }
                 let (new_epoch, commit_b64) = self.mls.remove_member_from_group(
                     &self.store,
                     account_id,
@@ -3797,16 +3818,41 @@ impl RelayChatEngine {
             }),
         );
 
-        let mut prepared = match encrypt_and_upload_attachment(
-            &self.store,
-            account_id,
-            signer.as_ref(),
-            &endpoints.blossom_url,
-            Path::new(file_path),
-            mime_type,
-        )
-        .await
+        let key = (
+            account_id.to_owned(),
+            acct.session_generation,
+            client_id.to_owned(),
+        );
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
         {
+            let mut uploads = self
+                .uploads
+                .lock()
+                .map_err(|_| EngineError::SessionClosed)?;
+            uploads.retain(|_, sender| !sender.is_closed());
+            if uploads.contains_key(&key) {
+                return Err(EngineError::IdempotencyConflict);
+            }
+            uploads.insert(key.clone(), stop);
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = cancelled => Err(EngineError::UploadCancelled),
+            result = encrypt_and_upload_attachment(
+                &self.store, account_id, signer.as_ref(), &endpoints.blossom_url, Path::new(file_path), mime_type,
+            ) => result,
+        };
+        let registered = self
+            .uploads
+            .lock()
+            .map_err(|_| EngineError::SessionClosed)?
+            .remove(&key);
+        // Cancellation is only accepted before the message is committed.
+        let mut prepared = match if registered.is_none() {
+            Err(EngineError::UploadCancelled)
+        } else {
+            outcome
+        } {
             Ok(p) => p,
             Err(err) => {
                 self.events.emit(
@@ -3824,6 +3870,7 @@ impl RelayChatEngine {
                 return Err(err);
             }
         };
+        self.verify_generation(account_id, Some(acct.session_generation))?;
         if prepared.descriptor.thumbnail_b64.is_none()
             && let Some(raw_thumb) = thumbnail_b64.map(str::trim)
             && !raw_thumb.is_empty()
@@ -4332,6 +4379,9 @@ impl RelayChatEngine {
         let acct = self.store.get_account(account_id)?;
         let conv = self.store.get_conversation(account_id, conversation_id)?;
         let msg = self.store.get_message(account_id, message_id)?;
+        if msg.conversation_id != conversation_id {
+            return Err(EngineError::InvalidRequest);
+        }
         let proof = match conv.plane.as_str() {
             "nostr" => "nip59_seal",
             "marmot" => "mls",
@@ -4429,19 +4479,12 @@ impl RelayChatEngine {
             }
             _ => {}
         }
-        if matches!(conv.plane.as_str(), "nostr" | "marmot") && !endpoints.relays.is_empty() {
-            let eng = Arc::clone(self);
-            let aid = account_id.to_owned();
-            let payload = json!({
-                "kind": "read_watermark",
-                "plane": conv.plane,
-                "external_id": conv.external_id,
-                "read_at_ms": msg.created_at_ms,
-            });
-            tokio::spawn(async move {
-                eng.publish_self_sync(&aid, payload).await;
-            });
-        }
+        self.sync_read_position(
+            account_id,
+            acct.session_generation,
+            &conv,
+            msg.created_at_ms,
+        );
         Ok(())
     }
 
@@ -4913,6 +4956,15 @@ impl RelayChatEngine {
                     && let Ok(plain) = self.calls.decrypt_media_frame(&call_id, &cipher_b64)
                 {
                     let plain_z = zeroize::Zeroizing::new(plain);
+                    let decoded = if self.calls.mesh_adpcm(&call_id) && plain_z.starts_with(b"RA1")
+                    {
+                        let Some(pcm) = crate::media::unpack_voice_frame(&plain_z) else {
+                            return Ok(());
+                        };
+                        zeroize::Zeroizing::new(pcm)
+                    } else {
+                        plain_z
+                    };
                     self.events.emit(
                         account_id,
                         acct.session_generation,
@@ -4920,7 +4972,7 @@ impl RelayChatEngine {
                         json!({
                             "call_id": call_id,
                             "sender_fingerprint": sender_fingerprint,
-                            "frame_b64": BASE64_STD.encode(plain_z.as_slice()),
+                            "frame_b64": BASE64_STD.encode(decoded.as_slice()),
                         }),
                     );
                 }
@@ -5036,7 +5088,11 @@ impl RelayChatEngine {
         let Ok(conv) = self.store.get_conversation(account_id, conversation_id) else {
             return;
         };
-        let Ok(sig_json) = serde_json::to_string(signal) else {
+        let mut signal = signal.clone();
+        if conv.plane == "relaymesh" {
+            signal.sender_pubkey.clone_from(&acct.mesh_fingerprint);
+        }
+        let Ok(sig_json) = serde_json::to_string(&signal) else {
             return;
         };
         let encoded = format!("__relaychat_call_signal_v1__:{sig_json}");
@@ -5259,6 +5315,7 @@ impl RelayChatEngine {
                 "ringing"
             };
             let reply = CallSignalPayload {
+                mesh_adpcm: true,
                 relaychat_call_signal: 1,
                 action: auto_action.into(),
                 call_id: signal.call_id.clone(),
@@ -6532,11 +6589,21 @@ impl RelayChatEngine {
 
     /// Publishes an encrypted self-addressed NIP-17 multi-device sync envelope (`__relaychat_sync_v1__`)
     /// so paired sibling devices stay synchronized on pinned messages, group announcements,
-    /// anti-spam settings, and read watermarks (#9).
+    /// anti-spam settings, and per-device sealed personal state.
     pub async fn publish_self_sync(
         self: &Arc<Self>,
         account_id: &str,
         sync_payload: serde_json::Value,
+    ) {
+        self.publish_sync_checked(account_id, sync_payload, None)
+            .await;
+    }
+
+    pub(crate) async fn publish_sync_checked(
+        self: &Arc<Self>,
+        account_id: &str,
+        sync_payload: Value,
+        personal_generation: Option<u64>,
     ) {
         let Ok(acct) = self.store.get_account(account_id) else {
             return;
@@ -6559,6 +6626,11 @@ impl RelayChatEngine {
             .tag(Tag::public_key(my_pk))
             .finalize_unsigned(my_pk);
         if let Ok(wrap) = keys.wrap_nip59_gift(my_pk, rumor).await {
+            if let Some(generation) = personal_generation
+                && !self.can_publish_personal(account_id, generation, &sync_payload)
+            {
+                return;
+            }
             let _ = send_event_to_relays_or_all(&client, &endpoints.dm_relays, &wrap).await;
         }
     }
@@ -6618,32 +6690,8 @@ impl RelayChatEngine {
                     }
                 }
             }
-            Some("read_watermark") => {
-                let Some(plane) = val.get("plane").and_then(|v| v.as_str()) else {
-                    return;
-                };
-                let Some(ext_id) = val.get("external_id").and_then(|v| v.as_str()) else {
-                    return;
-                };
-                let Some(read_at_ms) = val.get("read_at_ms").and_then(|v| v.as_u64()) else {
-                    return;
-                };
-                if let Ok(convs) = self.store.list_conversations(account_id, true)
-                    && let Some(conv) = convs
-                        .into_iter()
-                        .find(|c| c.plane == plane && c.external_id.eq_ignore_ascii_case(ext_id))
-                    && self
-                        .store
-                        .mark_conversation_read_up_to(account_id, &conv.conversation_id, read_at_ms)
-                        .is_ok()
-                {
-                    self.events.emit(
-                        account_id,
-                        session_generation,
-                        "syncApplied",
-                        json!({"kind": "read_watermark", "conversation_id": conv.conversation_id}),
-                    );
-                }
+            Some("personal_v1") => {
+                let _ = self.apply_personal(account_id, session_generation, &val);
             }
             _ => {}
         }

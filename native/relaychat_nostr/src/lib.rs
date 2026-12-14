@@ -8,6 +8,7 @@ pub mod media;
 pub mod mesh;
 pub mod mls;
 pub mod nostr_ext;
+mod personal_sync;
 pub mod session;
 pub mod store;
 

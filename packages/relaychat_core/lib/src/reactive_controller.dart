@@ -101,7 +101,172 @@ class RelayChatController {
   final Map<String, String> _pinnedMessages = {};
   final _reminders = <String, ({String conversation, int due, int? expiry})>{};
   Timer? _reminderTimer;
+  Timer? _safetyTimer;
+  final _expeditions = <String, int>{};
+  Timer? _expeditionTimer;
+  int? expeditionDeadline(String id) => _expeditions[id];
+
+  Future<GroupInviteToken?> startExpedition(
+      String name, Duration lifetime) async {
+    final acct = _activeAccount;
+    if (acct == null ||
+        acct.locked ||
+        !acct.isNostr ||
+        name.trim().isEmpty ||
+        lifetime.inMilliseconds <= 0 ||
+        lifetime > const Duration(days: 7)) {
+      return null;
+    }
+    final chat = await createConversation(
+        plane: 'marmot',
+        cryptoSuite: 'marmot',
+        kind: 'group',
+        title: name.trim());
+    if (chat == null || !_isCurrentSession(acct)) return null;
+    final ticket =
+        await createGroupInviteToken(chat.conversationId, ttl: lifetime);
+    if (ticket == null || !_isCurrentSession(acct)) return null;
+    _expeditions[chat.conversationId] = ticket.expiresAtMs;
+    await saveLocalSetting('ui.expeditions', jsonEncode(_expeditions));
+    if (!_isCurrentSession(acct)) return null;
+    _armExpeditions();
+    _notify(ControllerChangeTopics.conversations);
+    return ticket;
+  }
+
+  void _armExpeditions() {
+    _expeditionTimer?.cancel();
+    final acct = _activeAccount;
+    if (acct == null || acct.locked || _disposed || _expeditions.isEmpty) {
+      return;
+    }
+    final next = _expeditions.values.reduce((a, b) => min(a, b));
+    _expeditionTimer = Timer(
+        DateTime.fromMillisecondsSinceEpoch(next).difference(DateTime.now()),
+        () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      for (final id in _expeditions.keys.toList()) {
+        if (!_isCurrentSession(acct) || isAccountLocked) return;
+        if ((_expeditions[id] ?? 0) > now) continue;
+        _expeditions.remove(id);
+        if (_conversations.any(
+            (c) => c.isMarmotGroup && c.conversationId == id && !c.archived)) {
+          await archiveConversation(id, archived: true);
+        }
+      }
+      if (!_isCurrentSession(acct) || isAccountLocked) return;
+      await saveLocalSetting('ui.expeditions', jsonEncode(_expeditions));
+      _armExpeditions();
+    });
+  }
+
+  ({String cid, String peer, String clientId, int due, String alert})? _safety;
+  int? safetyDeadline(String id) => _safety?.cid == id ? _safety?.due : null;
+  String? get safetyConversationId => _safety?.cid;
+
+  bool canScheduleCheckIn(ConversationSummary chat) =>
+      chat.kind == 'direct' &&
+      chat.encryptionEnabled &&
+      !chat.archived &&
+      _activeAccount?.ownsExternalId(chat.externalId) == false &&
+      isTrustedSender(chat.externalId) &&
+      !_peers.any((p) =>
+          p.externalId == chat.externalId &&
+          (p.trust == 'blocked' || p.isQuarantined));
+
+  Future<void> scheduleCheckIn(
+      ConversationSummary chat, Duration delay, String alert) async {
+    final acct = _activeAccount;
+    if (acct == null ||
+        acct.locked ||
+        !canScheduleCheckIn(chat) ||
+        _safety != null ||
+        delay.inMilliseconds <= 0 ||
+        delay > const Duration(days: 1) ||
+        alert.trim().isEmpty ||
+        alert.length > 500) {
+      return;
+    }
+    final plan = (
+      cid: chat.conversationId,
+      peer: chat.externalId,
+      clientId: _generateClientId(),
+      due: DateTime.now().add(delay).millisecondsSinceEpoch,
+      alert: alert
+    );
+    _safety = plan;
+    await _runScoped('schedule-check-in', () async {
+      await gateway.putSetting(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          name: 'ui.safety',
+          value: jsonEncode(
+              [plan.cid, plan.peer, plan.clientId, plan.due, plan.alert]));
+      if (_isCurrentSession(acct) && _safety == plan) _armCheckIn();
+    }, onError: () {
+      if (_safety == plan) _safety = null;
+    });
+  }
+
+  Future<void> cancelCheckIn() async {
+    _safetyTimer?.cancel();
+    _safety = null;
+    await saveLocalSetting('ui.safety', '');
+    _notify(ControllerChangeTopics.status);
+  }
+
+  void _armCheckIn() {
+    _safetyTimer?.cancel();
+    final plan = _safety;
+    final acct = _activeAccount;
+    if (plan == null || acct == null || acct.locked) return;
+    _safetyTimer = Timer(
+        DateTime.fromMillisecondsSinceEpoch(plan.due)
+            .difference(DateTime.now()), () async {
+      if (_disposed ||
+          !_isCurrentSession(acct) ||
+          _safety != plan ||
+          isAccountLocked) {
+        return;
+      }
+      final chat = _conversations
+          .where(
+              (c) => c.conversationId == plan.cid && c.externalId == plan.peer)
+          .firstOrNull;
+      if (chat == null ||
+          !canScheduleCheckIn(chat) ||
+          DateTime.now().millisecondsSinceEpoch - plan.due >
+              const Duration(minutes: 15).inMilliseconds) {
+        _errorMessage = '签到提醒过期或联系人状态已改变，未发送消息';
+        await cancelCheckIn();
+        return;
+      }
+      _safety = null;
+      await _runScoped('send-check-in', () async {
+        final receipt = await gateway.sendTextMessage(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            conversationId: plan.cid,
+            clientId: plan.clientId,
+            text: plan.alert);
+        if (_isCurrentSession(acct)) {
+          _statusMessage = '签到提醒：${receipt.state}（请核实对方是否收到）';
+        }
+      });
+      if (_isCurrentSession(acct) && _safety == null) {
+        await saveLocalSetting('ui.safety', '');
+      }
+    });
+  }
+
   final _reminderEvents = StreamController<String>.broadcast();
+  final _due = <String, String>{};
+  Map<String, String> get dueReminders => Map.unmodifiable(_due);
+  void dismissReminder(String id) {
+    _due.remove(id);
+    _notify(ControllerChangeTopics.status);
+  }
+
   Stream<String> get reminderEvents => _reminderEvents.stream;
   bool hasReminder(String id) => _reminders.containsKey(id);
 
@@ -148,16 +313,25 @@ class RelayChatController {
         if (now < r.due) return false;
         if ((r.expiry == null || now < r.expiry!) &&
             _conversations.any((c) => c.conversationId == r.conversation)) {
+          _due[id] = r.conversation;
           _reminderEvents.add(id);
         }
         return true;
       });
       unawaited(_saveReminders());
+      _notify(ControllerChangeTopics.status);
       _armReminders();
     });
   }
 
   bool _unifiedDualPlaneEnabled = true;
+  bool? _mergeOverride;
+  bool get showMergedChat => _mergeOverride ?? _unifiedDualPlaneEnabled;
+  void setChatMerge(bool enabled) {
+    _mergeOverride = enabled;
+    _notify(ControllerChangeTopics.timeline);
+  }
+
   final Map<String, Set<String>> _starredByConversation = {};
   final Map<String, String> _contactAliases = {};
   final Map<String, List<String>> _contactTags = {};
@@ -172,6 +346,25 @@ class RelayChatController {
   final Map<String, String> _safetyNumbers = {};
   final Map<String, int> _attachmentProgressPercent = {};
   int? _activeUploadPercent;
+  final _uploadIds = <String, String>{};
+  bool get canCancelUpload => _uploadIds.containsValue(selectedConversationId);
+
+  Future<bool> cancelCurrentUpload() async {
+    final acct = _activeAccount;
+    final id = _uploadIds.entries
+        .where((e) => e.value == selectedConversationId)
+        .firstOrNull
+        ?.key;
+    if (acct == null || acct.locked || id == null) return false;
+    try {
+      return await gateway.cancelUpload(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          clientId: id);
+    } on Exception {
+      return false;
+    }
+  }
 
   String _searchQuery = '';
   List<MessageItem> _searchResults = const [];
@@ -412,6 +605,7 @@ class RelayChatController {
   void setUnifiedDualPlaneEnabled(bool enabled) {
     if (_unifiedDualPlaneEnabled == enabled) return;
     _unifiedDualPlaneEnabled = enabled;
+    _mergeOverride = null;
     unawaited(saveLocalSetting('ui.unified_dual_plane', enabled ? '1' : '0'));
     _notify(
       ControllerChangeTopics.conversations | ControllerChangeTopics.timeline,
@@ -524,7 +718,7 @@ class RelayChatController {
       _voiceTranscripts[attachmentId];
 
   final _mergedPages = Expando<Expando<List<MessageItem>>>();
-  final _votes = Expando<Map<String, List<(String, List<int>)>>>();
+  final _votes = Expando<Map<String, List<(String, List<int>, int)>>>();
 
   List<MessageItem> unifiedTimelineFor(String conversationId) {
     final base = _timelines[conversationId] ?? const <MessageItem>[];
@@ -548,7 +742,65 @@ class RelayChatController {
     }
     merged.addAll(base.skip(i));
     merged.addAll(extra.skip(j));
-    return cache[extra] = List<MessageItem>.unmodifiable(merged);
+    return cache[extra] =
+        List<MessageItem>.unmodifiable(_collapseCopies(merged));
+  }
+
+  // A client id is scoped to a sender, not a globally trusted message id.
+  // Collapse only equal text across a verified pair; never merge by text alone.
+  List<MessageItem> _collapseCopies(List<MessageItem> items) {
+    final positions = <(bool, String, String), int>{};
+    final unique = <MessageItem>[];
+    for (final m in items) {
+      final id = m.clientId;
+      if (id != null &&
+          id.isNotEmpty &&
+          !m.isRedacted &&
+          m.attachments.isEmpty &&
+          m.kind == 'text' &&
+          m.replyToId == null) {
+        final key = (
+          _activeAccount?.ownsExternalId(m.senderExternalId) ?? false,
+          id,
+          m.displayText
+        );
+        final pos = positions.putIfAbsent(key, () => unique.length);
+        if (pos < unique.length && unique[pos].plane != m.plane) {
+          const order = [
+            'failed',
+            'uncertain',
+            'queued',
+            'sending',
+            'accepted',
+            'delivered',
+            'read'
+          ];
+          if (order.indexOf(m.deliveryState) >
+              order.indexOf(unique[pos].deliveryState)) {
+            unique[pos] = m;
+          }
+          continue;
+        }
+      }
+      unique.add(m);
+    }
+    if (unique.length != items.length) unique.sort(_compareMessages);
+    return unique;
+  }
+
+  bool hasOlderInChat(ConversationSummary conv, {required bool merged}) {
+    if (hasMoreTimelineFor(conv.conversationId)) return true;
+    final linked = merged ? linkedCounterpartConversation(conv) : null;
+    return linked != null && hasMoreTimelineFor(linked.conversationId);
+  }
+
+  Future<void> loadEarlierInChat(ConversationSummary conv,
+      {required bool merged}) async {
+    final linked = merged ? linkedCounterpartConversation(conv) : null;
+    await Future.wait([
+      loadOlderMessages(conv.conversationId),
+      if (linked != null) loadOlderMessages(linked.conversationId),
+    ]);
   }
 
   CallSessionView? get activeCall =>
@@ -809,12 +1061,18 @@ class RelayChatController {
     _pinnedMessages.clear();
     _reminderTimer?.cancel();
     _reminders.clear();
+    _due.clear();
+    _safetyTimer?.cancel();
+    _safety = null;
+    _expeditions.clear();
+    _expeditionTimer?.cancel();
     _starredByConversation.clear();
     _contactAliases.clear();
     _contactTags.clear();
     _revokedGroupInviteNonces.clear();
     _voiceTranscripts.clear();
     _unifiedDualPlaneEnabled = true;
+    _mergeOverride = null;
     _proxyUrl = '';
     _dmPolicy = 'requests';
     _nip13MinPow = 0;
@@ -824,6 +1082,7 @@ class RelayChatController {
     _safetyNumbers.clear();
     _attachmentProgressPercent.clear();
     _activeUploadPercent = null;
+    _uploadIds.clear();
     _relayHealth = const RelayHealth();
     _selectedConversationId = null;
     _searchQuery = '';
@@ -989,6 +1248,7 @@ class RelayChatController {
   }
 
   Future<void> selectConversation(String? conversationId) async {
+    if (conversationId != _selectedConversationId) _mergeOverride = null;
     _selectedConversationId = conversationId;
     _replyingTo = null;
     _editingMessage = null;
@@ -1896,7 +2156,8 @@ class RelayChatController {
         }
       } while (true);
     }
-    return messages.values.toList();
+    final result = messages.values.toList();
+    return linked == null ? result : _collapseCopies(result);
   }
 
   Future<String> exportFullHistory(
@@ -2057,6 +2318,7 @@ class RelayChatController {
     required List<String> options,
     bool multiSelect = false,
     String purpose = 'poll',
+    Duration? lifetime,
   }) async {
     if (selectedConversation?.encryptionEnabled != true ||
         _editingMessage != null) {
@@ -2072,6 +2334,9 @@ class RelayChatController {
       options: cleanOpts,
       multiSelect: multiSelect,
       purpose: purpose,
+      deadlineMs: lifetime == null
+          ? null
+          : DateTime.now().add(lifetime).millisecondsSinceEpoch,
     );
     await sendComposerText(poll.encode());
   }
@@ -2087,6 +2352,16 @@ class RelayChatController {
         _editingMessage != null) {
       return;
     }
+    final poll = effectiveTimelineFor(_selectedConversationId!)
+        .map((m) => EncryptedPollCard.tryParse(m.displayText))
+        .whereType<EncryptedPollCard>()
+        .where((p) => p.pollId == pollId)
+        .firstOrNull;
+    if (poll == null ||
+        poll.closed ||
+        selectedOptions.any((i) => i < 0 || i >= poll.options.length)) {
+      return;
+    }
     final vote = PollVotePayload(
       pollId: pollId.trim(),
       selectedOptions: selectedOptions,
@@ -2094,9 +2369,60 @@ class RelayChatController {
     await sendComposerText(vote.encode());
   }
 
+  Future<bool> sendTeamStatus(MessageItem invitation, String text) async {
+    final acct = _activeAccount;
+    final chat = selectedConversation;
+    if (acct == null ||
+        acct.locked ||
+        chat == null ||
+        !chat.isMarmotGroup ||
+        !chat.encryptionEnabled ||
+        invitation.conversationId != chat.conversationId ||
+        text.trim().isEmpty) {
+      return false;
+    }
+    final original = timelineFor(chat.conversationId)
+        .where((m) => m.messageId == invitation.messageId && !m.isRedacted)
+        .firstOrNull;
+    if (original == null) return false;
+    final card = EncryptedPollCard.tryParse(original.displayText);
+    if (card == null || card.purpose != 'checkin' || card.deadlineMs == null) {
+      return false;
+    }
+    final remaining =
+        min(card.deadlineMs!, original.expiresAtMs ?? card.deadlineMs!) -
+            DateTime.now().millisecondsSinceEpoch;
+    if (remaining < 1000) return false;
+    var sent = false;
+    await _runScoped('team-status:${original.messageId}', () async {
+      final receipt = await gateway.sendTextMessage(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          conversationId: chat.conversationId,
+          clientId: _generateClientId(),
+          text: text,
+          replyTo: original.messageId,
+          expiresInMs:
+              min(remaining, const Duration(minutes: 15).inMilliseconds));
+      sent = _isCurrentSession(acct) && receipt.state != 'failed';
+    });
+    return sent;
+  }
+
   /// Issue #16: Aggregates deduplicated per-sender votes for [poll] (latest vote per sender wins).
   PollTally tallyPollVotes(String conversationId, EncryptedPollCard poll) {
-    final timeline = effectiveTimelineFor(conversationId);
+    return _tally(effectiveTimelineFor(conversationId), poll);
+  }
+
+  Future<PollTally> allResponses(
+      String conversationId, EncryptedPollCard poll) async {
+    final items = await readHistory(conversationId,
+        cancelled: () => selectedConversationId != conversationId);
+    items.sort(_compareMessages);
+    return _tally(items, poll);
+  }
+
+  PollTally _tally(List<MessageItem> timeline, EncryptedPollCard poll) {
     final latestBySender = <String, List<int>>{};
     var index = _votes[timeline];
     if (index == null) {
@@ -2105,14 +2431,18 @@ class RelayChatController {
         if (m.isRedacted) continue;
         final vote = PollVotePayload.tryParse(m.displayText);
         if (vote != null) {
-          (index[vote.pollId] ??= [])
-              .add((m.senderExternalId.toLowerCase(), vote.selectedOptions));
+          (index[vote.pollId] ??= []).add((
+            m.senderExternalId.toLowerCase(),
+            vote.selectedOptions,
+            m.createdAtMs
+          ));
         }
       }
       _votes[timeline] = index;
     }
-    for (final (sender, options)
-        in index[poll.pollId] ?? const <(String, List<int>)>[]) {
+    for (final (sender, options, at)
+        in index[poll.pollId] ?? const <(String, List<int>, int)>[]) {
+      if (poll.deadlineMs != null && at >= poll.deadlineMs!) continue;
       final valid = options
           .toSet()
           .where((i) => i >= 0 && i < poll.options.length)
@@ -2163,13 +2493,16 @@ class RelayChatController {
       return null;
     }
     final now = DateTime.now().millisecondsSinceEpoch;
+    final expires = min(now + ttl.inMilliseconds,
+        _expeditions[conversationId] ?? now + ttl.inMilliseconds);
+    if (expires <= now) return null;
     final token = GroupInviteToken(
       conversationId: conv.conversationId,
       groupTitle: conv.displayTitle,
       inviterPubkey: acct.primaryExternalId,
       nonce: _generateClientId(),
       createdAtMs: now,
-      expiresAtMs: now + ttl.inMilliseconds,
+      expiresAtMs: expires,
       maxUses: maxUses,
     );
     await _runScoped('invite_issue', () async {
@@ -2797,6 +3130,8 @@ class RelayChatController {
     final convId = _selectedConversationId;
     if (acct == null || acct.locked || convId == null) return;
     final ttl = _disappearingTtlMs;
+    final uploadId = _generateClientId();
+    _uploadIds[uploadId] = convId;
     _activeUploadPercent = 10;
     _notify(ControllerChangeTopics.transfers);
     try {
@@ -2807,7 +3142,7 @@ class RelayChatController {
             accountId: acct.accountId,
             sessionGeneration: acct.sessionGeneration,
             conversationId: convId,
-            clientId: _generateClientId(),
+            clientId: uploadId,
             filePath: filePath,
             mimeType: mimeType,
             expiresInMs: ttl,
@@ -2830,7 +3165,8 @@ class RelayChatController {
             ControllerChangeTopics.status,
       );
     } finally {
-      _activeUploadPercent = null;
+      _uploadIds.remove(uploadId);
+      if (_uploadIds.isEmpty) _activeUploadPercent = null;
       _notify(ControllerChangeTopics.transfers);
     }
   }
@@ -3506,6 +3842,30 @@ class RelayChatController {
     return purged;
   }
 
+  Future<bool> evictLocalAttachment(AttachmentSummary att) async {
+    final acct = _activeAccount;
+    if (acct == null ||
+        acct.locked ||
+        !att.isDownloaded ||
+        att.isRelayMeshInline) {
+      return false;
+    }
+    var evicted = false;
+    await _runScoped('evict:${att.attachmentId}', () async {
+      final ok = await gateway.evictAttachmentCache(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          attachmentId: att.attachmentId);
+      if (ok && _isCurrentSession(acct)) {
+        _patchAttachmentInTimelines(AttachmentSummary.fromJson(att.toJson()
+          ..remove('local_cache_path')
+          ..['state'] = 'pending'));
+        evicted = true;
+      }
+    }, topics: ControllerChangeTopics.timeline | ControllerChangeTopics.status);
+    return evicted;
+  }
+
   Future<void> deleteRemoteAttachment(String attachmentId) async {
     final acct = _activeAccount;
     final convId = _selectedConversationId;
@@ -3774,7 +4134,9 @@ class RelayChatController {
 
   Future<void> dispose() async {
     _disposed = true;
+    _expeditionTimer?.cancel();
     _reminderTimer?.cancel();
+    _safetyTimer?.cancel();
     await _reminderEvents.close();
     await _eventSub?.cancel();
     _listeners.clear();
@@ -3790,8 +4152,52 @@ class RelayChatController {
     _activeAccount = acct;
     await _refreshSnapshotFor(acct);
     if (!_isCurrentSession(acct) || acct.locked) return;
-    final saved = await loadLocalSetting('ui.reminders');
+    final settings = await Future.wait([
+      loadLocalSetting('ui.reminders'),
+      loadLocalSetting('ui.expeditions'),
+      loadLocalSetting('ui.safety')
+    ]);
+    final saved = settings.first;
     if (!_isCurrentSession(acct) || isAccountLocked) return;
+    if (settings[1]?.isNotEmpty == true) {
+      try {
+        final teams = jsonDecode(settings[1]!);
+        if (teams is Map<String, dynamic>) {
+          for (final entry in teams.entries) {
+            if (entry.value case int due
+                when due > 0 && due <= 8640000000000000) {
+              _expeditions[entry.key] = due;
+            }
+          }
+          _armExpeditions();
+        }
+      } on FormatException {
+        // Do not schedule archival from an incomplete record.
+      }
+    }
+    if (settings.last?.isNotEmpty == true) {
+      try {
+        if (jsonDecode(settings.last!)
+            case [
+              String cid,
+              String peer,
+              String clientId,
+              int due,
+              String alert
+            ]) {
+          _safety = (
+            cid: cid,
+            peer: peer,
+            clientId: clientId,
+            due: due,
+            alert: alert
+          );
+          _armCheckIn();
+        }
+      } on FormatException {
+        // Do not dispatch incomplete plans.
+      }
+    }
     if (saved != null) {
       try {
         final decoded = jsonDecode(saved);
@@ -4084,6 +4490,8 @@ class RelayChatController {
     if (!_isCurrentSession(acct)) return;
     if (savedDraft != null && savedDraft.isNotEmpty) {
       _drafts[conversationId] = savedDraft;
+    } else if (savedDraft == '') {
+      _drafts.remove(conversationId);
     }
     if (savedNotice != null && savedNotice.trim().isNotEmpty) {
       _groupAnnouncements[conversationId] = savedNotice.trim();
@@ -4097,6 +4505,8 @@ class RelayChatController {
         linked.conversationId,
         List.unmodifiable(linkedSorted),
       );
+      _timelineCursors[linked.conversationId] = linkedPage.nextCursor;
+      _timelineHasMore[linked.conversationId] = linkedPage.hasMore;
     }
 
     // Preserve any local optimistic ('sending'/'failed') placeholders whose
@@ -4200,9 +4610,12 @@ class RelayChatController {
     final list = List<MessageItem>.of(existing);
     var idx = list.indexWhere((m) => m.messageId == msg.messageId);
     if (idx == -1 && msg.clientId != null && msg.clientId!.isNotEmpty) {
-      idx = list.indexWhere((m) => m.clientId == msg.clientId);
+      idx = list.indexWhere((m) =>
+          m.clientId == msg.clientId &&
+          m.senderExternalId == msg.senderExternalId);
     }
     final isNew = idx == -1;
+    final previous = isNew ? null : list[idx];
     if (!isNew) list.removeAt(idx);
     var lo = 0, hi = list.length;
     while (lo < hi) {
@@ -4214,7 +4627,30 @@ class RelayChatController {
       }
     }
     list.insert(lo, msg);
-    _touchTimelineCache(conversationId, List.unmodifiable(list));
+    final updated = List<MessageItem>.unmodifiable(list);
+    final index = _votes[existing];
+    if (index != null &&
+        (previous == null ||
+            PollVotePayload.tryParse(previous.displayText) == null)) {
+      final vote =
+          msg.isRedacted ? null : PollVotePayload.tryParse(msg.displayText);
+      if (vote == null) {
+        _votes[updated] = index;
+      } else if (lo == list.length - 1) {
+        _votes[updated] = {
+          ...index,
+          vote.pollId: [
+            ...?index[vote.pollId],
+            (
+              msg.senderExternalId.toLowerCase(),
+              vote.selectedOptions,
+              msg.createdAtMs
+            ),
+          ]
+        };
+      }
+    }
+    _touchTimelineCache(conversationId, updated);
     return isNew;
   }
 
@@ -4423,7 +4859,11 @@ class RelayChatController {
         ? msg.createdAtMs
         : conv.lastActivityMs;
     final isSelf = acct.ownsExternalId(msg.senderExternalId);
-    final isSelected = _selectedConversationId == convId;
+    final isSelected = _selectedConversationId == convId ||
+        (showMergedChat &&
+            _selectedConversationId != null &&
+            linkedCounterpartConversation(conv)?.conversationId ==
+                _selectedConversationId);
     var nextUnread = conv.unreadCount;
     if (isSelected) {
       nextUnread = 0;
@@ -4791,6 +5231,10 @@ class RelayChatController {
       await action();
     } on MessagingException catch (error) {
       onError?.call();
+      if (error.failure == MessagingFailure.uploadCancelled) {
+        _statusMessage = '上传已停止，重新选择同一文件可续传';
+        return;
+      }
       if (error.failure == MessagingFailure.accountLocked &&
           _activeAccount != null) {
         _markAccountLockedInMemory(_activeAccount!);
@@ -6515,6 +6959,25 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   }
 
   @override
+  Future<bool> cancelUpload({
+    required String accountId,
+    required int sessionGeneration,
+    required String clientId,
+  }) async =>
+      false;
+
+  @override
+  Future<bool> evictAttachmentCache({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    // In-memory attachments refer to the original file, never a disposable copy.
+    return false;
+  }
+
+  @override
   Future<Map<String, dynamic>> deleteAttachment({
     required String accountId,
     required int sessionGeneration,
@@ -6888,6 +7351,7 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
 
   @override
   Future<int> sendMeshCallFrame({
+    bool pcm16 = false,
     required String accountId,
     required int sessionGeneration,
     required String callId,

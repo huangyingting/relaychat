@@ -12,6 +12,7 @@ enum MessagingFailure {
   emptyMessage,
   relayRejected,
   deliveryUnknown,
+  uploadCancelled,
   recipientNotReady,
   payloadTooLarge,
   invalidRelay,
@@ -35,6 +36,8 @@ class MessagingException implements Exception {
   String toString() =>
       detail ??
       switch (failure) {
+        MessagingFailure.uploadCancelled =>
+          'Upload stopped. Select the same file to resume.',
         MessagingFailure.sessionRequired =>
           'Create or import an identity first.',
         MessagingFailure.sessionChanged =>

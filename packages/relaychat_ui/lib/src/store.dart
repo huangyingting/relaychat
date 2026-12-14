@@ -414,7 +414,17 @@ class RelayChatMediaHostBridge {
     }
   }
 
-  Future<({double lat, double lon, double? accuracyM})?>
+  Future<int?> batteryPercent() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      final value = await _media.invokeMethod<int>('batteryPercent');
+      return value != null && value >= 0 && value <= 100 ? value : null;
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<({double lat, double lon, double? accuracyM, int? ageSeconds})?>
   getOfflineLocation() async {
     if (!_hasMobileHostPlugin) return null;
     try {
@@ -433,7 +443,12 @@ class RelayChatMediaHostBridge {
             lat <= 90 &&
             lon >= -180 &&
             lon <= 180) {
-          return (lat: lat, lon: lon, accuracyM: acc);
+          return (
+            lat: lat,
+            lon: lon,
+            accuracyM: acc,
+            ageSeconds: (res['age_s'] as num?)?.toInt(),
+          );
         }
       }
       return null;
@@ -1482,6 +1497,10 @@ class RelayChatStore extends ChangeNotifier {
   String? _lastSyncedCallId;
   String? _lastActiveCallId;
   int _lastPlayedRxCount = 0;
+  Timer? _speakerTimeout;
+  String? _speaker;
+  String? get currentSpeaker => _speaker;
+  int _outstandingAudio = 0;
   int _callSframeTxCount = 0;
   String _lastSyncedBleMode = 'off';
   String? _prefsLoadedForAccountId;
@@ -1632,16 +1651,21 @@ class RelayChatStore extends ChangeNotifier {
         .where((c) => c.conversationId == active.conversationId)
         .firstOrNull;
     if (conv != null && conv.plane == 'relaymesh') {
+      // Do not allow stale audio to queue behind a saturated transport.
+      if (_outstandingAudio >= 3) return;
+      _outstandingAudio++;
       unawaited(
         controller.gateway
             .sendMeshCallFrame(
+              pcm16: true,
               accountId: acct.accountId,
               sessionGeneration: acct.sessionGeneration,
               callId: active.callId,
               frameBase64: frame.frameB64,
             )
             .then((_) => bleBridge.wakeOutbound())
-            .catchError((Object _) {}),
+            .catchError((Object _) {})
+            .whenComplete(() => _outstandingAudio--),
       );
     } else {
       unawaited(
@@ -2036,6 +2060,10 @@ class RelayChatStore extends ChangeNotifier {
       _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
     }
     final desiredPcmCallId = usingLiveKitSfu ? null : activeCallId;
+    if (_lastActiveCallId != desiredPcmCallId) {
+      _speakerTimeout?.cancel();
+      _speaker = null;
+    }
     if (_lastActiveCallId != null && desiredPcmCallId == null) {
       unawaited(mediaBridge.stopCallAudioStream());
       if (activeCallId == null) {
@@ -2054,8 +2082,15 @@ class RelayChatStore extends ChangeNotifier {
         controller.receivedMeshCallFramesCount > _lastPlayedRxCount) {
       _lastPlayedRxCount = controller.receivedMeshCallFramesCount;
       final rxFrame = controller.lastMeshCallFrame;
+      if (rxFrame?['call_id'] != desiredPcmCallId) return;
       final b64 = rxFrame?['frame_b64']?.toString() ?? '';
       if (b64.isNotEmpty) {
+        _speaker = rxFrame?['sender_fingerprint']?.toString();
+        _speakerTimeout?.cancel();
+        _speakerTimeout = Timer(const Duration(milliseconds: 650), () {
+          _speaker = null;
+          _callsNotifier.value++;
+        });
         unawaited(mediaBridge.playCallAudioFrame(b64));
       }
     }
@@ -2260,6 +2295,7 @@ class RelayChatStore extends ChangeNotifier {
   @override
   void dispose() {
     controller.removeListener(_onControllerChanged);
+    _speakerTimeout?.cancel();
     _hostSession = null;
     _autoTranscribe = false;
     unawaited(_reminderSub.cancel());

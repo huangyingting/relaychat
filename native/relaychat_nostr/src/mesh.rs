@@ -833,6 +833,12 @@ impl MeshSubsystem {
         })
     }
 
+    pub fn voice_congested(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|s| s.outbound_gatt_queue.len() >= 8)
+    }
+
     pub fn drain_outbound_gatt_frames(&self) -> Vec<Vec<u8>> {
         let Ok(mut guard) = self.state.lock() else {
             return Vec::new();

@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
+import 'lora_serial_panel.dart';
+import 'offline_map.dart';
 import 'qr_code_view.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
@@ -36,6 +39,11 @@ class _NearbyViewState extends State<NearbyView> {
   bool _showQrPanel = false;
   bool _showAdvancedMesh = false;
   String? _loadedAccountId;
+  Map<String, dynamic>? _radio;
+  Future<void> _radioStatus() async {
+    final status = await widget.store.bleBridge.getBleRadioStatus();
+    if (mounted) setState(() => _radio = status);
+  }
 
   @override
   void dispose() {
@@ -243,6 +251,9 @@ class _NearbyViewState extends State<NearbyView> {
       _loadedAccountId = acctId;
       _verifyQrInputCtrl.clear();
       _peerUdpCtrl.clear();
+      _loraEncodeCtrl.clear();
+      _loraIngestCtrl.clear();
+      _lastLoraFrame = null;
       _showQrPanel = false;
       _showAdvancedMesh = false;
     }
@@ -404,6 +415,17 @@ class _NearbyViewState extends State<NearbyView> {
             'Broadcast signed multi-hop SOS alert + optional offline coordinates',
           ),
           onTap: ctrl.busy ? null : () => _openSosBroadcastDialog(context),
+        ),
+        WeChatCell(
+          key: const Key('discover-offline-map'),
+          icon: Icons.map_outlined,
+          iconColor: pal.accent,
+          title: s.t('离线地图与轨迹', 'Offline map and tracks'),
+          subtitle: s.t(
+            '本地 GeoJSON / GPX，不上传位置',
+            'Local GeoJSON / GPX, no location upload',
+          ),
+          onTap: () => showOfflineMap(context, widget.store),
         ),
       ],
     );
@@ -889,7 +911,12 @@ class _NearbyViewState extends State<NearbyView> {
           title: '更多无网连接选项',
           valueText: _showAdvancedMesh ? '已展开' : '',
           selected: _showAdvancedMesh,
-          onTap: () => setState(() => _showAdvancedMesh = !_showAdvancedMesh),
+          onTap: () {
+            setState(() => _showAdvancedMesh = !_showAdvancedMesh);
+            if (_showAdvancedMesh && Platform.isAndroid) {
+              unawaited(_radioStatus());
+            }
+          },
         ),
       ],
     );
@@ -954,10 +981,38 @@ class _NearbyViewState extends State<NearbyView> {
             onChanged:
                 ctrl.busy ||
                     !mesh.enabled ||
+                    !Platform.isAndroid ||
                     !widget.store.bleBridge.isSupportedMobilePlatform
                 ? null
-                : (v) => unawaited(widget.store.setWifiDirectEnabled(v)),
+                : (v) async {
+                    await widget.store.setWifiDirectEnabled(v);
+                    if (!mounted) return;
+                    await _radioStatus();
+                    if (v &&
+                        mounted &&
+                        context.mounted &&
+                        !widget.store.wifiDirectEnabled) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            s.t(
+                              '无法启动设备发现，请检查 Wi-Fi 和权限',
+                              'Discovery failed. Check Wi-Fi and permissions.',
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                  },
           ),
+          if (Platform.isAndroid)
+            TextButton.icon(
+              icon: const Icon(Icons.refresh, size: 15),
+              onPressed: _radioStatus,
+              label: Text(
+                '${s.t("刷新已连接设备", "Refresh connections")} · Wi-Fi ${_radio?["wifi_direct_connected_peers"] ?? "–"} · Coded PHY ${_radio?["coded_phy_connected_peers"] ?? "–"}',
+              ),
+            ),
           const Divider(
             height: 12,
             thickness: 0.6,
@@ -1021,6 +1076,7 @@ class _NearbyViewState extends State<NearbyView> {
             ],
           ),
           const SizedBox(height: 14),
+          if (Platform.isLinux) LoraSerialPanel(store: widget.store),
           Container(
             key: const Key('mesh-lora-bridge-panel'),
             padding: const EdgeInsets.all(12),

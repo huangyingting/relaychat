@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:relaychat_core/relaychat_core.dart';
+import 'package:relaychat_core/personal_sync.dart';
 
 import 'cohere_transcribe_nano.dart';
 import 'qr_code_view.dart';
@@ -52,6 +53,8 @@ class _SettingsViewState extends State<SettingsView> {
   String _desktopSection = 'overview';
   String? _exportedProvisionUri;
   String? _loadedForAccountId;
+  bool? _personalSync;
+  bool _savingSync = false;
   CohereNanoRuntimeStatus? _cohereStatus;
   bool _cohereDownloading = false;
   double _cohereDownloadProgress = 0.0;
@@ -137,6 +140,19 @@ class _SettingsViewState extends State<SettingsView> {
     final acctId = acct?.accountId;
     if (_loadedForAccountId == acctId) return;
     _loadedForAccountId = acctId;
+    _personalSync = null;
+    _savingSync = false;
+    if (acct != null && acct.isNostr && !acct.locked) {
+      unawaited(
+        ctrl.personalSyncEnabled().then((value) {
+          if (mounted &&
+              _loadedForAccountId == acctId &&
+              !ctrl.isAccountLocked) {
+            setState(() => _personalSync = value);
+          }
+        }),
+      );
+    }
     _exportedProvisionUri = null;
     _desktopSection = 'overview';
     _showProfileEdit = false;
@@ -971,6 +987,47 @@ class _SettingsViewState extends State<SettingsView> {
             ],
           ),
           const SizedBox(height: 8),
+          if (acct.isNostr)
+            WeChatSwitchRow(
+              key: const Key('personal-sync-toggle'),
+              title: s.t(
+                '加密同步草稿、收藏与已读位置',
+                'Sync drafts, stars and read positions',
+              ),
+              subtitle: s.t(
+                '请先在两端互扫配对码并分别开启。仅同步联网后的新变动。',
+                'Exchange pairing codes and enable on both devices. New online changes only.',
+              ),
+              value: _personalSync ?? false,
+              onChanged: _personalSync == null || _savingSync
+                  ? null
+                  : (value) async {
+                      setState(() => _savingSync = true);
+                      try {
+                        await ctrl.setPersonalSyncEnabled(value);
+                        if (mounted && _loadedForAccountId == acct.accountId) {
+                          setState(() => _personalSync = value);
+                        }
+                      } on Exception {
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                s.t(
+                                  '同步设置保存失败',
+                                  'Could not save sync preference',
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                      } finally {
+                        if (mounted && _loadedForAccountId == acct.accountId) {
+                          setState(() => _savingSync = false);
+                        }
+                      }
+                    },
+            ),
           FilledButton.icon(
             key: const Key('settings-export-device-pair-btn'),
             onPressed: ctrl.busy ? null : () => ctrl.exportMlsDevicePairing(),

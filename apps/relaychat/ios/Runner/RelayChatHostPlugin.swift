@@ -299,6 +299,14 @@ final class RelayChatHostPlugin: NSObject,
         case "getOfflineLocation":
             result(readIosOfflineLocation())
 
+        case "batteryPercent":
+            let device = UIDevice.current
+            let monitoring = device.isBatteryMonitoringEnabled
+            device.isBatteryMonitoringEnabled = true
+            let level = device.batteryLevel
+            device.isBatteryMonitoringEnabled = monitoring
+            if level >= 0 { result(Int((level * 100).rounded())) } else { result(nil) }
+
         case "startCallAudioStream":
             let callId = (args?["call_id"] as? String) ?? ""
             result(startIosCallAudioEngine(callId: callId))

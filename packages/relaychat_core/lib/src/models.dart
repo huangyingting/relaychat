@@ -1784,6 +1784,7 @@ class EncryptedPollCard {
     required this.options,
     this.multiSelect = false,
     this.purpose = 'poll',
+    this.deadlineMs,
   });
 
   final String pollId;
@@ -1791,6 +1792,10 @@ class EncryptedPollCard {
   final List<String> options;
   final bool multiSelect;
   final String purpose;
+  final int? deadlineMs;
+  bool get closed =>
+      deadlineMs != null &&
+      DateTime.now().millisecondsSinceEpoch >= deadlineMs!;
 
   String encode() => '[RELAYCHAT_POLL:${jsonEncode({
             'poll_id': pollId,
@@ -1802,6 +1807,7 @@ class EncryptedPollCard {
                 .toList(growable: false),
             'multi_select': multiSelect,
             if (purpose != 'poll') 'purpose': purpose,
+            if (deadlineMs != null) 'deadline': deadlineMs,
           })}]';
 
   static EncryptedPollCard? tryParse(String raw) {
@@ -1824,7 +1830,12 @@ class EncryptedPollCard {
           .take(8)
           .toList(growable: false);
       if (options.length < 2) return null;
+      final deadline = decoded['deadline'] as int?;
+      if (deadline != null && (deadline <= 0 || deadline > 8640000000000000)) {
+        return null;
+      }
       return EncryptedPollCard(
+        deadlineMs: deadline,
         pollId: pollId,
         question: question,
         options: List.unmodifiable(options),

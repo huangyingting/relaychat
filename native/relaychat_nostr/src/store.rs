@@ -3358,6 +3358,58 @@ impl ClientStore {
         Ok((message_id, desc, state, cache_path))
     }
 
+    pub fn evict_attachment_cache(
+        &self,
+        account_id: &str,
+        attachment_id: &str,
+    ) -> Result<bool, EngineError> {
+        let (_, desc, state, cached) = self.get_attachment_descriptor(account_id, attachment_id)?;
+        let Some(path) = cached else {
+            return Ok(false);
+        };
+        let hash = &desc.ciphertext_sha256;
+        let dir = self.data_dir.join("attachments").join(account_id);
+        let path = Path::new(&path);
+        if state != "available"
+            || !matches!(
+                url::Url::parse(&desc.url).ok().as_ref().map(|u| u.scheme()),
+                Some("http" | "https")
+            )
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || path.parent() != Some(dir.as_path())
+            || !path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(&format!("{}_", &hash[..16])))
+            || !dir.canonicalize().is_ok_and(|parent| {
+                self.data_dir
+                    .canonicalize()
+                    .is_ok_and(|root| parent == root.join("attachments").join(account_id))
+            })
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        // The same cached object can belong to multiple messages. Never break a second reference.
+        let shared: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachments WHERE account_id=?1 AND attachment_id<>?2 AND ciphertext_sha256=?3 AND cache_path_cipher IS NOT NULL)",
+            params![account_id,attachment_id,hash], |row| row.get(0)).map_err(|_| EngineError::CryptoFailure)?;
+        if shared {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => {
+                fs::remove_file(path).map_err(|_| EngineError::CryptoFailure)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(EngineError::InvalidRequest),
+        }
+        conn.execute("UPDATE attachments SET cache_path_cipher=NULL, state='pending' WHERE account_id=?1 AND attachment_id=?2 AND state='available'",
+            params![account_id,attachment_id]).map_err(|_| EngineError::CryptoFailure)?;
+        Ok(true)
+    }
+
     pub fn update_attachment_downloaded(
         &self,
         account_id: &str,
@@ -3448,6 +3500,24 @@ impl ClientStore {
         message_id: &str,
     ) -> Result<MessageViewDto, EngineError> {
         self.get_message_internal(account_id, message_id, true)
+    }
+
+    pub(crate) fn personal_star_target(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        event_id: &str,
+    ) -> Result<Option<String>, EngineError> {
+        self.ensure_unlocked(account_id)?;
+        self.conn.lock().map_err(|_| EngineError::SessionClosed)?
+            .query_row(
+                "SELECT message_id FROM messages WHERE account_id = ?1 AND conversation_id = ?2
+                 AND provider_event_id = ?3 AND content_state = 'available' AND expires_at_ms IS NULL",
+                params![account_id, conversation_id, event_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)
     }
 
     pub fn find_message_by_client_id(
@@ -3786,10 +3856,18 @@ impl ClientStore {
         if trimmed.len() > 512 {
             return Err(EngineError::PayloadTooLarge);
         }
-        let tokens: Vec<String> = trimmed
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .collect();
+        let mut tokens = Vec::new();
+        let mut sender = None;
+        let mut day = None;
+        for token in trimmed.split_whitespace() {
+            if let Some(id) = token.strip_prefix("from:").filter(|id| !id.is_empty()) {
+                sender = Some(id.to_lowercase());
+            } else if let Some(date) = token.strip_prefix("on:").filter(|date| date.len() == 10) {
+                day = Some(date);
+            } else {
+                tokens.push(token.to_lowercase());
+            }
+        }
         let cap = limit.clamp(1, 100);
         let pk = self.load_account_secrets(account_id)?.projection_key()?;
         self.sweep_expired(account_id)?;
@@ -3806,7 +3884,8 @@ impl ClientStore {
                         "SELECT m.created_at_ms, m.message_id, m.body_cipher,
                             EXISTS(SELECT 1 FROM attachments a
                                    WHERE a.account_id = m.account_id AND a.message_id = m.message_id
-                                     AND a.state <> 'deleted')
+                                     AND a.state <> 'deleted'), m.sender_external_id,
+                            COALESCE(date(m.created_at_ms / 1000, 'unixepoch'), '')
                      FROM messages m
                      WHERE m.account_id = ?1 AND m.content_state = 'available'
                        AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?2)
@@ -3816,8 +3895,9 @@ impl ClientStore {
                     .map_err(|_| EngineError::CryptoFailure)?;
                 let mut attachments = conn
                     .prepare_cached(
-                        "SELECT attachment_id, descriptor_cipher FROM attachments
-                     WHERE account_id = ?1 AND message_id = ?2 AND state <> 'deleted'",
+                        "SELECT a.attachment_id, a.descriptor_cipher, s.value_cipher FROM attachments a
+                     LEFT JOIN settings s ON s.account_id=a.account_id AND s.name='voice_transcript:' || a.attachment_id
+                     WHERE a.account_id = ?1 AND a.message_id = ?2 AND a.state <> 'deleted'",
                     )
                     .map_err(|_| EngineError::CryptoFailure)?;
                 stmt.query_map(
@@ -3833,13 +3913,24 @@ impl ClientStore {
                         let files = if r.get::<_, bool>(3)? {
                             attachments
                                 .query_map(params![account_id, mid], |a| {
-                                    Ok((a.get::<_, String>(0)?, a.get::<_, Vec<u8>>(1)?))
+                                    Ok((
+                                        a.get::<_, String>(0)?,
+                                        a.get::<_, Vec<u8>>(1)?,
+                                        a.get::<_, Option<Vec<u8>>>(2)?,
+                                    ))
                                 })?
                                 .collect::<rusqlite::Result<Vec<_>>>()?
                         } else {
                             Vec::new()
                         };
-                        Ok((r.get::<_, i64>(0)?, mid, r.get::<_, Vec<u8>>(2)?, files))
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            mid,
+                            r.get::<_, Option<Vec<u8>>>(2)?,
+                            files,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
                     },
                 )
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
@@ -3849,22 +3940,45 @@ impl ClientStore {
             if let Some((created, mid, ..)) = page.last() {
                 cursor = (*created, Some(mid.clone()));
             }
-            for (_, mid, cipher, files) in page {
+            for (_, mid, cipher, files, peer, date) in page {
+                if day.is_some_and(|d| d != date)
+                    || sender
+                        .as_ref()
+                        .is_some_and(|s| !peer.to_lowercase().starts_with(s))
+                {
+                    continue;
+                }
+                let Some(cipher) = cipher else { continue };
                 let Some(body) = decrypt_field(&pk, account_id, "messages", &mid, &cipher)
                     .ok()
                     .and_then(|raw| serde_json::from_slice::<MessageBodyEnvelope>(&raw).ok())
                 else {
                     continue;
                 };
-                let names = files.into_iter().filter_map(|(aid, descriptor)| {
-                    #[derive(Deserialize)]
-                    struct Filename {
-                        file_name: String,
-                    }
-                    let raw =
-                        decrypt_field(&pk, account_id, "attachments", &aid, &descriptor).ok()?;
-                    Some(serde_json::from_slice::<Filename>(&raw).ok()?.file_name)
-                });
+                let names = files
+                    .into_iter()
+                    .filter_map(|(aid, descriptor, transcript)| {
+                        #[derive(Deserialize)]
+                        struct Filename {
+                            file_name: String,
+                        }
+                        let raw = decrypt_field(&pk, account_id, "attachments", &aid, &descriptor)
+                            .ok()?;
+                        let mut name = serde_json::from_slice::<Filename>(&raw).ok()?.file_name;
+                        if let Some(blob) = transcript
+                            && let Ok(value) = decrypt_field(
+                                &pk,
+                                account_id,
+                                "settings",
+                                &format!("voice_transcript:{aid}"),
+                                &blob,
+                            )
+                        {
+                            name.push(' ');
+                            name.push_str(&String::from_utf8_lossy(&value));
+                        }
+                        Some(name)
+                    });
                 if matches_search(&body.text, names, &tokens) {
                     ids.push(mid);
                     if ids.len() == cap {
@@ -3890,7 +4004,17 @@ impl ClientStore {
                     dto.attachments
                         .iter()
                         .filter(|a| a.state != "deleted")
-                        .map(|a| a.file_name.clone()),
+                        .map(|a| {
+                            let transcript = self
+                                .get_setting(
+                                    account_id,
+                                    &format!("voice_transcript:{}", a.attachment_id),
+                                )
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default();
+                            format!("{} {transcript}", a.file_name)
+                        }),
                     &tokens,
                 )
             {

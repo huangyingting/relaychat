@@ -408,6 +408,18 @@ abstract interface class RelayChatEngineGateway {
     required String pairingToken,
   });
 
+  Future<bool> cancelUpload({
+    required String accountId,
+    required int sessionGeneration,
+    required String clientId,
+  });
+
+  Future<bool> evictAttachmentCache({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  });
+
   Future<void> deleteAttachment({
     required String accountId,
     required int sessionGeneration,
@@ -455,6 +467,7 @@ abstract interface class RelayChatEngineGateway {
   });
 
   Future<int> sendMeshCallFrame({
+    bool pcm16 = false,
     required String accountId,
     required int sessionGeneration,
     required String callId,

@@ -63,9 +63,35 @@ fn searches_older_than_2000_and_pages_through_tied_timestamps() {
         waveform: vec![],
         thumbnail_b64: None,
     };
-    store
+    let attachment = store
         .insert_attachment(aid, &old, &file, None, "available")
         .unwrap();
+    store
+        .put_setting(
+            aid,
+            &format!("voice_transcript:{}", attachment.attachment_id),
+            "集合地点 海边",
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .search_messages(aid, "from:abab on:1970-01-01 海边", 5)
+            .unwrap()[0]
+            .message_id,
+        old
+    );
+    assert!(
+        store
+            .search_messages(aid, "from:ffff 海边", 5)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_messages(aid, "on:1970-01-02 海边", 5)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         store
             .search_messages(aid, "private-link", 1)

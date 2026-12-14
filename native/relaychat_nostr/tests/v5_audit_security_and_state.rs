@@ -581,6 +581,7 @@ async fn v5_call_signal_isolation_rekey_replay_and_mls_removal_auto_kick() {
 
     // 1. Cross-conversation hangup spoofing MUST fail!
     let spoof_hangup = CallSignalPayload {
+        mesh_adpcm: false,
         relaychat_call_signal: 1,
         action: "hangup".into(),
         call_id: alice_call.call_id.clone(),

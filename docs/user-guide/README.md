@@ -181,6 +181,15 @@ Every signature palette includes a matching **Native Dark Mode** calibrated for 
 
 ---
 
+### Field use, delivery and storage
+
+- In **New Chat**, choose **户外临时小队** to create an encrypted group with a 24-hour admission QR. The organizer approves requests. Expiry archives the organizer's local chat; it does not delete everyone's history. Use **+ → Poll → Check-in** for a timed roll call. Position and battery are separate, one-time opt-ins. A recipient can copy a status before it expires.
+- **Safety check-in** is available in a verified private chat. Cancelling before the deadline prevents the scheduled message. The app must be running and unlocked to send; alerts more than 15 minutes late are skipped. A queued message is not delivery. Never rely on this as an emergency service.
+- In **Discover → Offline map**, open a local WGS84 GeoJSON `FeatureCollection` with `license` and `attribution` (8 MiB maximum), then optionally overlay GPX (4 MiB maximum). GPS readings can be cached. Bearings are straight lines, not routes.
+- Android Wi-Fi discovery does not guarantee a connection. Linux supports transparent serial modems at 115200 8N1: choose opposite A/B roles, share a unique random 32-byte Base64 key out of band, and rotate it if replay state is lost. The encrypted limit is 105 UTF-8 bytes. Manual Base64 frames are **not encrypted**.
+- Stop an upload and select the unchanged file again to resume on a compatible server. **Media & Files** removes downloaded cache copies, not remote files. A removed copy may be irrecoverable if the server has expired it. History exports are plaintext.
+- Search local history by filename, transcript, `from:` sender ID prefix or `on:YYYY-MM-DD` (UTC). Results are limited to 100. See [paired device sync](../security/personal-sync.md) for device trust, opt-in and revocation.
+
 ## 11. Frequently Asked Questions (FAQ)
 
 ### Q1: What if a message shows "Pending" or "Retry"?

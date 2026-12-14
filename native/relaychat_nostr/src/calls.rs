@@ -276,6 +276,8 @@ pub struct CallSessionViewDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallSignalPayload {
+    #[serde(default)]
+    pub mesh_adpcm: bool,
     pub relaychat_call_signal: u8,
     pub action: String,
     pub call_id: String,
@@ -304,6 +306,7 @@ impl Drop for CallSignalPayload {
 }
 
 struct ActiveCallState {
+    mesh_adpcm: bool,
     account_id: Option<String>,
     owner_pubkey: Option<String>,
     created_at_ms: u64,
@@ -564,6 +567,7 @@ impl CallSubsystem {
         guard.insert(
             call_id,
             ActiveCallState {
+                mesh_adpcm: false,
                 account_id: Some(account_id.to_owned()),
                 owner_pubkey: local_owner_pk,
                 created_at_ms: now_ms(),
@@ -718,6 +722,7 @@ impl CallSubsystem {
         guard.insert(
             call_id.to_owned(),
             ActiveCallState {
+                mesh_adpcm: false,
                 account_id: Some(account_id.to_owned()),
                 owner_pubkey: None,
                 created_at_ms: now_ms(),
@@ -773,6 +778,12 @@ impl CallSubsystem {
         st.view.key_epoch += 1;
         st.view.key_fingerprint = sha256_hex(&st.media_secret);
         Ok(st.view.clone())
+    }
+
+    pub fn mesh_adpcm(&self, call_id: &str) -> bool {
+        self.calls
+            .lock()
+            .is_ok_and(|calls| calls.get(call_id).is_some_and(|call| call.mesh_adpcm))
     }
 
     /// Encrypts an encoded audio/video frame with the current E2EE media key and monotonic
@@ -1032,6 +1043,7 @@ impl CallSubsystem {
         let st = guard.get(call_id).ok_or(EngineError::InvalidRequest)?;
         let include_secret = matches!(action, "invite" | "rekey");
         Ok(CallSignalPayload {
+            mesh_adpcm: true,
             relaychat_call_signal: 1,
             action: action.to_owned(),
             call_id: st.view.call_id.clone(),
@@ -1167,6 +1179,7 @@ impl CallSubsystem {
                     guard.insert(
                         signal.call_id.clone(),
                         ActiveCallState {
+                            mesh_adpcm: signal.mesh_adpcm,
                             account_id: account_id.map(str::to_owned),
                             owner_pubkey,
                             created_at_ms: now,
@@ -1212,6 +1225,7 @@ impl CallSubsystem {
                 if st.view.conversation_id != conv_id {
                     return Err(EngineError::InvalidRequest);
                 }
+                st.mesh_adpcm = signal.mesh_adpcm;
                 st.view.state = "connected".into();
                 st.view.revision = st.view.revision.max(signal.revision);
                 Ok(st.view.clone())

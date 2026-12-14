@@ -75,6 +75,7 @@ fn v9_audit_100_passes_core_crypto_wire_ssrf_and_ffi_hardening() {
     let alice_pk = "1".repeat(64);
     let mallory_pk = "9".repeat(64);
     let invite_sig = CallSignalPayload {
+        mesh_adpcm: false,
         relaychat_call_signal: 1,
         action: "invite".to_owned(),
         call_id: "call_v9_epoch_guard".to_owned(),

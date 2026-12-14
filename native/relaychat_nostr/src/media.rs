@@ -10,7 +10,10 @@ use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::crypto::{decrypt_attachment_aes256gcm, encrypt_attachment_aes256gcm, sha256_hex};
+use crate::crypto::{
+    EncryptedBlobMaterial, decrypt_attachment_aes256gcm, derive_subkey,
+    encrypt_attachment_aes256gcm, hmac_sha256, random_bytes, sha256_hex,
+};
 use crate::nostr_ext::AccountNostrSigner;
 use crate::session::EngineError;
 use crate::store::{AttachmentDescriptor, AttachmentView, ClientStore, now_ms};
@@ -583,6 +586,183 @@ fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     if stripped_any { Some(out) } else { None }
 }
 
+const UPLOAD_CHUNK: usize = 512 * 1024;
+
+// The only persistent client state is a random salt. The account key, source
+// digest and salt must all match to reproduce the same ciphertext on retry.
+fn resumable_ciphertext(
+    dir: &Path,
+    projection: &[u8; 32],
+    source: &Path,
+    servers: &str,
+    plaintext: &[u8],
+) -> Result<(EncryptedBlobMaterial, PathBuf), EngineError> {
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
+    let plaintext_sha256 = sha256_hex(plaintext);
+    let scope = serde_json::to_vec(&(source, servers, &plaintext_sha256))
+        .map_err(|_| EngineError::InvalidRequest)?;
+    let root = derive_subkey(projection, b"relaychat:upload:v1")?;
+    let id = hex::encode(hmac_sha256(root.as_ref(), &scope)?);
+    let checkpoint = dir.join(&id);
+    let mut saved = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if !meta.is_file()
+                || meta.len() != 32
+                || modified
+                    .elapsed()
+                    .is_ok_and(|d| d > Duration::from_secs(86400))
+            {
+                let _ = fs::remove_file(entry.path());
+            } else if entry.path() != checkpoint {
+                saved.push((modified, entry.path()));
+            }
+        }
+    }
+    saved.sort_unstable();
+    for (_, path) in saved.iter().rev().skip(15) {
+        let _ = fs::remove_file(path);
+    }
+    let salt = fs::symlink_metadata(&checkpoint)
+        .ok()
+        .filter(|m| m.is_file() && m.len() == 32)
+        .and_then(|_| fs::read(&checkpoint).ok())
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .unwrap_or_else(random_bytes);
+    write_private_file(&checkpoint, &salt)?;
+    let key = derive_subkey(&root, &[id.as_bytes(), &salt].concat())?;
+    let nonce = &salt[..12];
+    let ciphertext = Aes256Gcm::new_from_slice(key.as_ref())
+        .map_err(|_| EngineError::CryptoFailure)?
+        .encrypt(Nonce::from_slice(nonce), plaintext)
+        .map_err(|_| EngineError::CryptoFailure)?;
+    Ok((
+        EncryptedBlobMaterial {
+            ciphertext_sha256: sha256_hex(&ciphertext),
+            ciphertext,
+            key_hex: hex::encode(key.as_ref()),
+            nonce_hex: hex::encode(nonce),
+            plaintext_sha256,
+        },
+        checkpoint,
+    ))
+}
+
+fn upload_offset(response: &reqwest::Response) -> Result<usize, EngineError> {
+    response
+        .headers()
+        .get("upload-offset")
+        .and_then(|h| h.to_str().ok()?.parse().ok())
+        .ok_or(EngineError::RelayRejected)
+}
+
+// Negotiate via BUD-06; never send partial bodies to legacy Blossom servers.
+// Re-probe after ambiguous failures: the peer may have committed a chunk even
+// when its acknowledgement was lost.
+async fn upload_chunks(
+    http: &reqwest::Client,
+    url: &str,
+    signer: &AccountNostrSigner,
+    origin: &str,
+    encrypted: &EncryptedBlobMaterial,
+    auth: &mut String,
+) -> Result<bool, EngineError> {
+    let total = encrypted.ciphertext.len();
+    let sha = &encrypted.ciphertext_sha256;
+    let mut signed = std::time::Instant::now();
+    let mut negotiated = false;
+    'probe: for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+        }
+        let head = match http
+            .head(url)
+            .header("Authorization", &*auth)
+            .header("X-SHA-256", sha)
+            .header("X-Content-Type", "application/octet-stream")
+            .header("X-Content-Length", total)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !negotiated
+            && (matches!(head.status().as_u16(), 404 | 405)
+                || (head.status().is_success()
+                    && !head.headers().contains_key("x-relaychat-chunk-size")))
+        {
+            return Ok(false);
+        }
+        if !head.status().is_success()
+            || head
+                .headers()
+                .get("x-relaychat-chunk-size")
+                .and_then(|s| s.to_str().ok()?.parse().ok())
+                != Some(UPLOAD_CHUNK)
+        {
+            return Err(EngineError::RelayRejected);
+        }
+        negotiated = true;
+        let mut offset = upload_offset(&head)?;
+        if offset == total
+            && head
+                .headers()
+                .get("x-sha-256")
+                .is_some_and(|v| v == sha.as_str())
+        {
+            return Ok(true);
+        }
+        if offset >= total || !offset.is_multiple_of(UPLOAD_CHUNK) {
+            return Err(EngineError::RelayRejected);
+        }
+        while offset < total {
+            if signed.elapsed() >= Duration::from_secs(90) {
+                *auth = build_bud11_authorization_for_signer(signer, origin, "upload", sha, 120)
+                    .await?;
+                signed = std::time::Instant::now();
+            }
+            let end = total.min(offset + UPLOAD_CHUNK);
+            let chunk = &encrypted.ciphertext[offset..end];
+            let response = match http
+                .put(url)
+                .header("Authorization", &*auth)
+                .header("Content-Type", "application/octet-stream")
+                .header("X-SHA-256", sha)
+                .header("X-Content-Length", total)
+                .header("Upload-Offset", offset)
+                .header("X-Chunk-SHA256", sha256_hex(chunk))
+                .body(chunk.to_vec())
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => continue 'probe,
+            };
+            match response.status().as_u16() {
+                204 if end < total && upload_offset(&response)? == end => offset = end,
+                200 if end == total => {
+                    let result = match crate::calls::read_bounded_json(response, 64 * 1024).await {
+                        Err(EngineError::RelayRejected) => continue 'probe,
+                        other => other?,
+                    };
+                    if result["sha256"] != *sha || result["size"] != total {
+                        return Err(EngineError::CryptoFailure);
+                    }
+                    return Ok(true);
+                }
+                409 | 502..=504 => continue 'probe,
+                422 => return Err(EngineError::CryptoFailure),
+                _ => return Err(EngineError::RelayRejected),
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    Err(EngineError::RelayRejected)
+}
+
 /// Encrypts a local file with AES-256-GCM, uploads ciphertext to Blossom via BUD-06 + BUD-02 + BUD-11
 /// with automatic comma-separated BUD-03 mirror failover (or stages ciphertext locally when
 /// `blossom_url` is empty for offline/local media), and caches verified plaintext in the account
@@ -602,25 +782,59 @@ pub async fn encrypt_and_upload_attachment(
     if metadata.len() > MAX_ATTACHMENT_BYTES {
         return Err(EngineError::PayloadTooLarge);
     }
-    let raw_bytes = Zeroizing::new(fs::read(source_path).map_err(|_| EngineError::InvalidRequest)?);
+    static UPLOAD_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _slot = UPLOAD_SLOT.lock().await;
     let mime_type = infer_mime_type(source_path, explicit_mime);
-    let plaintext = match strip_image_metadata(&mime_type, &raw_bytes) {
-        Some(cleaned) => Zeroizing::new(cleaned),
-        None => raw_bytes,
-    };
     let file_name = source_path
         .file_name()
         .and_then(|n| n.to_str())
         .map(sanitize_display_filename)
         .unwrap_or_else(|| "attachment.bin".into());
-    let encrypted = encrypt_attachment_aes256gcm(&plaintext)?;
-
     let mirrors: Vec<&str> = blossom_url
         .split(',')
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty())
         .take(8)
         .collect();
+
+    let projection = if !mirrors.is_empty() && metadata.len() + 16 > UPLOAD_CHUNK as u64 {
+        Some(store.load_account_secrets(account_id)?.projection_key()?)
+    } else {
+        None
+    };
+    let dir = store
+        .data_dir()
+        .join("attachments")
+        .join(account_id)
+        .join(".uploads");
+    let path = source_path.to_owned();
+    let servers = blossom_url.to_owned();
+    let mime = mime_type.clone();
+    let (plaintext, encrypted, checkpoint) = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut raw = Zeroizing::new(Vec::new());
+        fs::File::open(&path)
+            .and_then(|f| f.take(MAX_ATTACHMENT_BYTES + 1).read_to_end(&mut raw))
+            .map_err(|_| EngineError::InvalidRequest)?;
+        if raw.len() as u64 > MAX_ATTACHMENT_BYTES {
+            return Err(EngineError::PayloadTooLarge);
+        }
+        let plaintext = strip_image_metadata(&mime, &raw)
+            .map(Zeroizing::new)
+            .unwrap_or(raw);
+        if let Some(key) = projection
+            && plaintext.len() + 16 > UPLOAD_CHUNK
+        {
+            let (encrypted, checkpoint) =
+                resumable_ciphertext(&dir, &key, &path, &servers, &plaintext)?;
+            Ok((plaintext, encrypted, Some(checkpoint)))
+        } else {
+            let encrypted = encrypt_attachment_aes256gcm(&plaintext)?;
+            Ok((plaintext, encrypted, None))
+        }
+    })
+    .await
+    .map_err(|_| EngineError::CryptoFailure)??;
 
     let blob_url = if mirrors.is_empty() {
         let local_blob_dir = store.data_dir().join("blossom_staging");
@@ -669,7 +883,7 @@ pub async fn encrypt_and_upload_attachment(
                 .ok()
                 .and_then(|u| u.host_str().map(crate::calls::is_loopback_http_host))
                 .unwrap_or(false);
-            let auth = match build_bud11_authorization_for_signer(
+            let mut auth = match build_bud11_authorization_for_signer(
                 signer,
                 &origin,
                 "upload",
@@ -684,26 +898,19 @@ pub async fn encrypt_and_upload_attachment(
                     continue;
                 }
             };
-            // BUD-06 preflight HEAD /upload
-            if let Ok(head_resp) = http
-                .head(&upload_url)
-                .header("Authorization", &auth)
-                .header("X-SHA-256", &encrypted.ciphertext_sha256)
-                .header("X-Content-Type", "application/octet-stream")
-                .header("X-Content-Length", encrypted.ciphertext.len().to_string())
-                .send()
-                .await
-                && ((head_resp.status().is_client_error()
-                    && head_resp.status().as_u16() != 404
-                    && head_resp.status().as_u16() != 405)
-                    || head_resp.status().is_server_error())
-            {
-                last_err = EngineError::RelayRejected;
-                continue;
-            }
-
-            // BUD-02 primary PUT /<sha256> with automatic PUT /upload fallback
             let direct_url = format!("{base}/{}", encrypted.ciphertext_sha256);
+            match upload_chunks(&http, &upload_url, signer, &origin, &encrypted, &mut auth).await {
+                Ok(true) => {
+                    uploaded_url = Some(direct_url);
+                    break;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            }
+            // BUD-02 primary PUT /<sha256> with automatic PUT /upload fallback
             let mut put_resp = match http
                 .put(&direct_url)
                 .header("Authorization", &auth)
@@ -768,6 +975,9 @@ pub async fn encrypt_and_upload_attachment(
         sanitize_filename(&file_name)
     ));
     write_private_file(&cached_plain_path, &plaintext)?;
+    if let Some(path) = checkpoint {
+        let _ = fs::remove_file(path);
+    }
 
     let (duration_ms, waveform) = if mime_type.starts_with("audio/") {
         extract_wav_metadata(&plaintext)
@@ -798,6 +1008,103 @@ pub async fn encrypt_and_upload_attachment(
         },
         local_cache_path: cached_plain_path,
     })
+}
+
+#[tokio::test]
+async fn cancelled_upload_reuses_ciphertext_and_sends_only_the_suffix() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = PathBuf::from("target").join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("attachment.bin");
+    let plaintext = vec![42; UPLOAD_CHUNK + 7];
+    fs::write(&path, &plaintext).unwrap();
+    let store = ClientStore::open_in_dir(&dir).unwrap();
+    let id = store
+        .create_nostr_account(None, Default::default())
+        .unwrap()
+        .account_id;
+    let signer = store.account_nostr_signer(&id).unwrap().unwrap();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let receiver = tokio::spawn(async move {
+        let mut cancel = Some(cancel);
+        let mut bytes = Vec::new();
+        let mut sha = String::new();
+        for step in 0..4 {
+            let (stream, _) = server.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut headers).await.unwrap() > 0);
+            }
+            let headers = headers.to_ascii_lowercase();
+            let field = |name: &str| headers.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+            if step == 0 {
+                sha = field("x-sha-256: ").to_owned();
+            }
+            assert_eq!(field("x-sha-256: "), sha);
+            let response = if step % 2 == 0 {
+                assert!(headers.starts_with("head /upload "));
+                format!(
+                    "X-RelayChat-Chunk-Size: {UPLOAD_CHUNK}\r\nUpload-Offset: {}\r\nContent-Length: 0\r\n\r\n",
+                    bytes.len()
+                )
+            } else {
+                assert!(headers.starts_with("put /upload "));
+                assert_eq!(field("upload-offset: "), bytes.len().to_string());
+                let mut body = vec![0; field("content-length: ").parse().unwrap()];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(field("x-chunk-sha256: "), sha256_hex(&body));
+                bytes.extend(body);
+                if step == 1 {
+                    assert_eq!(bytes.len(), UPLOAD_CHUNK);
+                    cancel.take().unwrap().send(()).unwrap();
+                    continue;
+                }
+                assert_eq!(sha256_hex(&bytes), sha);
+                let json = serde_json::json!({"sha256":sha,"size":bytes.len()}).to_string();
+                format!("Content-Length: {}\r\n\r\n{json}", json.len())
+            };
+            stream
+                .get_mut()
+                .write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{response}").as_bytes())
+                .await
+                .unwrap();
+        }
+        bytes
+    });
+    tokio::select! {
+        _ = cancelled => {}
+        _ = encrypt_and_upload_attachment(&store, &id, Some(&signer), &base, &path, None) => panic!("upload completed before cancellation"),
+    }
+    drop(store);
+    let store = ClientStore::open_in_dir(&dir).unwrap();
+    let descriptor = encrypt_and_upload_attachment(&store, &id, Some(&signer), &base, &path, None)
+        .await
+        .unwrap()
+        .descriptor;
+    let bytes = receiver.await.unwrap();
+    assert_eq!(
+        decrypt_attachment_aes256gcm(
+            &bytes,
+            &descriptor.key_hex,
+            &descriptor.nonce_hex,
+            &descriptor.ciphertext_sha256,
+            Some(&descriptor.plaintext_sha256),
+        )
+        .unwrap(),
+        plaintext
+    );
+    assert_eq!(
+        fs::read_dir(dir.join("attachments").join(id).join(".uploads"))
+            .unwrap()
+            .count(),
+        0
+    );
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 // Only ciphertext is checkpointed. The descriptor hash binds the complete
@@ -1487,6 +1794,71 @@ pub fn decode_ima_adpcm_to_pcm16(
         out.truncate(limit);
     }
     out
+}
+
+// Independent blocks avoid predictor drift after packet loss. The first six
+// bytes identify the format, decimation factor and original PCM sample count.
+pub(crate) fn pack_voice_frame(pcm: &[u8], congested: bool) -> Result<Vec<u8>, EngineError> {
+    if pcm.len() < 32 || pcm.len() > 32768 || !pcm.len().is_multiple_of(2) {
+        return Err(EngineError::InvalidRequest);
+    }
+    let count = pcm.len() / 2;
+    let stride = if congested { 2 } else { 1 };
+    // The existing WAV encoder decimates 16 kHz input by two. For full
+    // bandwidth retain all samples; no WAV metadata goes on the wire.
+    let wav = Zeroizing::new(encode_compact_adpcm_wav(pcm, 8000 * stride)?);
+    let samples = count.div_ceil(stride as usize);
+    let size = (samples - 1) / 505 * 256 + 4 + ((samples - 1) % 505).div_ceil(2);
+    let mut frame = Vec::with_capacity(size + 6);
+    frame.extend_from_slice(b"RA1");
+    frame.push(stride as u8);
+    frame.extend_from_slice(&(count as u16).to_le_bytes());
+    frame.extend_from_slice(&wav[60..60 + size]);
+    Ok(frame)
+}
+
+pub(crate) fn unpack_voice_frame(frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.len() < 10 || !frame.starts_with(b"RA1") || !matches!(frame[3], 1 | 2) {
+        return None;
+    }
+    let count = u16::from_le_bytes([frame[4], frame[5]]) as usize;
+    if !(16..=16384).contains(&count) {
+        return None;
+    }
+    let stride = usize::from(frame[3]);
+    let samples = count.div_ceil(stride);
+    let size = (samples - 1) / 505 * 256 + 4 + ((samples - 1) % 505).div_ceil(2);
+    if frame.len() != size + 6 {
+        return None;
+    }
+    let mut data = Zeroizing::new(frame[6..].to_vec());
+    data.resize(samples.div_ceil(505) * 256, 0);
+    let decoded = Zeroizing::new(decode_ima_adpcm_to_pcm16(&data, 256, 505, Some(samples)));
+    Some(
+        (0..count)
+            .flat_map(|i| decoded[i / stride].to_le_bytes())
+            .collect(),
+    )
+}
+
+#[test]
+fn voice_frames_adapt_and_recover_after_loss() {
+    for n in [16, 320, 505, 506, 640, 1024, 16384] {
+        let pcm: Vec<u8> = (0..n)
+            .flat_map(|i| ((i * 31) as i16).to_le_bytes())
+            .collect();
+        let full = pack_voice_frame(&pcm, false).unwrap();
+        let low = pack_voice_frame(&pcm, true).unwrap();
+        assert!(low.len() < full.len() && full.len() < pcm.len());
+        assert!(unpack_voice_frame(&full[0..full.len() - 1]).is_none());
+        for frame in [full, low] {
+            let out = unpack_voice_frame(&frame).unwrap();
+            assert_eq!(out.len(), pcm.len());
+            let first = if frame[3] == 2 { 15_i16 } else { 0 };
+            assert_eq!(&out[..2], &first.to_le_bytes());
+            assert!(out.iter().any(|v| *v != 0));
+        }
+    }
 }
 
 /// Extracts `(format_tag, channels, sample_rate, bits_per_sample, data_slice)` from a RIFF/WAVE

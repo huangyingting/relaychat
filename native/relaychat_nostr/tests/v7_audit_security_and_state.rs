@@ -506,6 +506,7 @@ async fn v7_pass03_04_filename_bidi_sanitization_and_call_tombstone_single_activ
         .await
         .unwrap();
     let replayed_invite = CallSignalPayload {
+        mesh_adpcm: false,
         relaychat_call_signal: 1,
         call_id: c1.call_id.clone(),
         conversation_id: conv1.conversation_id.clone(),

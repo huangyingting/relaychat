@@ -402,6 +402,7 @@ void main() {
       await tester.ensureVisible(
         find.byKey(const Key('settings-export-device-pair-btn')),
       );
+      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const Key('settings-export-device-pair-btn')),
       );
@@ -567,6 +568,15 @@ void main() {
       await tester.tap(find.text('我'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('me-devices-cell')));
+      await tester.pumpAndSettle();
+      final sync = find.byKey(const Key('personal-sync-toggle'));
+      await tester.scrollUntilVisible(
+        sync,
+        160,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await Scrollable.ensureVisible(tester.element(sync), alignment: 0.25);
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byKey(const Key('settings-export-device-pair-btn')),
@@ -3151,6 +3161,17 @@ void main() {
 
       expect(find.textContaining('Offline trail update'), findsWidgets);
       expect(find.text('Mesh'), findsOneWidget);
+      final badge = find.text('Mesh');
+      final oldBadge = tester.widget(badge);
+      await tester.enterText(find.byKey(const Key('composer-input')), 'typing');
+      await tester.pump();
+      expect(
+        tester.widget(badge),
+        same(oldBadge),
+        reason: 'Typing must not rebuild timeline bubbles',
+      );
+      await tester.enterText(find.byKey(const Key('composer-input')), '');
+      await tester.pump();
 
       // #13: Star a message, open Starred dialog, and open Markdown/JSON Export dialog
       final firstMsg = ctrl.effectiveTimelineFor(nostrDm.conversationId).first;

@@ -497,6 +497,7 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
 
     // 3. Call E2EE: anti-replay window + duplicate invite idempotency + post-eviction PCS!
     let missing_secret_invite = CallSignalPayload {
+        mesh_adpcm: false,
         relaychat_call_signal: 1,
         call_id: "call-bad".into(),
         conversation_id: conv.conversation_id.clone(),
@@ -519,6 +520,7 @@ async fn v6_media_cache_integrity_wav_chunks_and_call_e2ee_replay_and_eviction_p
 
     let secret_b64 = BASE64_STD.encode([0x5au8; 32]);
     let valid_invite = CallSignalPayload {
+        mesh_adpcm: false,
         relaychat_call_signal: 1,
         call_id: "call-live-1".into(),
         conversation_id: conv.conversation_id.clone(),

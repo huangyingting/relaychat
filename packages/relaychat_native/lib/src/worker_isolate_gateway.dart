@@ -306,6 +306,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     'mesh_ingest_gatt_frame',
   };
   static const Set<String> _realtimeCommands = {
+    'attachments_cancel_upload',
     'state_snapshot',
     'timeline_page',
     'conversations_list',
@@ -331,6 +332,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     'attachments_send',
     'attachments_download',
     'attachments_delete',
+    'attachments_evict_cache',
     'attachments_send_voice_note',
     'accounts_backup',
     'accounts_restore',
@@ -712,6 +714,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         'invalid_relay' => MessagingFailure.invalidRelay,
         'relay_rejected' => MessagingFailure.relayRejected,
         'delivery_unknown' => MessagingFailure.deliveryUnknown,
+        'upload_cancelled' => MessagingFailure.uploadCancelled,
         'idempotency_conflict' ||
         'conflict' =>
           MessagingFailure.idempotencyConflict,
@@ -1744,6 +1747,34 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   @override
+  Future<bool> cancelUpload({
+    required String accountId,
+    required int sessionGeneration,
+    required String clientId,
+  }) async {
+    final result = await _invoke('attachments_cancel_upload', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'client_id': clientId,
+    });
+    return result is Map && result['cancelled'] == true;
+  }
+
+  @override
+  Future<bool> evictAttachmentCache({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    final result = await _invoke('attachments_evict_cache', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'attachment_id': attachmentId,
+    });
+    return result is Map && result['evicted'] == true;
+  }
+
+  @override
   Future<void> deleteAttachment({
     required String accountId,
     required int sessionGeneration,
@@ -1851,12 +1882,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
 
   @override
   Future<int> sendMeshCallFrame({
+    bool pcm16 = false,
     required String accountId,
     required int sessionGeneration,
     required String callId,
     required String frameBase64,
   }) async {
     final map = await _invoke('calls_send_mesh_frame', {
+      if (pcm16) 'pcm16': true,
       'account_id': accountId,
       'session_generation': sessionGeneration,
       'call_id': callId,

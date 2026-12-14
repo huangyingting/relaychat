@@ -298,6 +298,22 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
     .await;
     let bob_cached = dl["local_cache_path"].as_str().unwrap();
     assert_eq!(fs::read(bob_cached).unwrap(), raw_image);
+    let evicted = ffi_ok(json!({
+        "command": "attachments_evict_cache", "engine_handle": h_bob,
+        "account_id": bob_id, "attachment_id": bob_att_id,
+    }))
+    .await;
+    assert_eq!(evicted["evicted"], true);
+    assert!(!std::path::Path::new(bob_cached).exists());
+    let again = ffi_ok(json!({
+        "command": "attachments_download", "engine_handle": h_bob,
+        "account_id": bob_id, "attachment_id": bob_att_id,
+    }))
+    .await;
+    assert_eq!(
+        fs::read(again["local_cache_path"].as_str().unwrap()).unwrap(),
+        raw_image
+    );
 
     // 5. E2EE Call Admission: Alice creates call -> Bob joins with invitation_capability -> media ratchet -> end
     let started = ffi_ok(json!({

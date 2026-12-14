@@ -513,6 +513,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
             "getOfflineLocation" -> {
                 result.success(readOfflineLastKnownLocation())
             }
+            "batteryPercent" -> {
+                val battery = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+                result.success(battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 })
+            }
             "setWalkieTalkiePtt" -> {
                 walkieTalkiePttEnabled = call.argument<Boolean>("enabled") ?: false
                 result.success(true)

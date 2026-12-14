@@ -1344,6 +1344,8 @@ fn extract_credential_identity(cred: &Credential) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedHistoryItem {
+    #[serde(default)]
+    pub provider_event_id: Option<String>,
     pub plane: String,
     pub crypto_suite: String,
     pub kind: String,
@@ -1464,6 +1466,7 @@ impl MarmotEngine {
                         }
                         total_bytes += trimmed.len() + conv.title.len() + 64;
                         recent_history.push(PairedHistoryItem {
+                            provider_event_id: msg.provider_event_id,
                             plane: conv.plane.clone(),
                             crypto_suite: conv.crypto_suite.clone(),
                             kind: conv.kind.clone(),
@@ -1768,7 +1771,9 @@ impl MarmotEngine {
                         &target_account_id,
                         &item.plane,
                         &conv.conversation_id,
-                        None,
+                        item.provider_event_id.as_deref().filter(|id| {
+                            !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+                        }),
                         Some(&dedup_id),
                         &item.sender_external_id,
                         "text",

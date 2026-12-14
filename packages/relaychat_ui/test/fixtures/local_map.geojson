@@ -1,0 +1,10 @@
+{
+  "type": "FeatureCollection",
+  "attribution": "Synthetic test data",
+  "license": "CC0",
+  "features": [
+    {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[1,1],[3,1],[3,3],[1,3],[1,1]]]}},
+    {"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[1,1],[3,3]]}},
+    {"type":"Feature","properties":{"name":"Camp"},"geometry":{"type":"Point","coordinates":[2,2]}}
+  ]
+}

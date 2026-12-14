@@ -37,6 +37,8 @@ use crate::db::Store;
 pub const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_DIAGNOSTICS_BYTES: usize = 16 * 1024;
 pub const MAX_BLOSSOM_BLOB_BYTES: usize = 64 * 1024 * 1024;
+const UPLOAD_CHUNK: usize = 512 * 1024;
+const PARTIAL_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const ACCESS_TOKEN_TTL_SECS: i64 = 900;
 pub const REFRESH_TOKEN_TTL_SECS: i64 = 7 * 24 * 3600;
 pub const CHALLENGE_TTL_SECS: i64 = 5 * 60;
@@ -117,6 +119,7 @@ pub struct Server {
     http_client: reqwest::Client,
     rl_buckets: Mutex<HashMap<String, IpBucket>>,
     blob_mu: Mutex<()>,
+    partial_mu: Mutex<()>,
 }
 
 fn validate_outbound_url(raw: &str, allow_ws: bool) -> Result<(), String> {
@@ -403,6 +406,7 @@ impl Server {
             http_client,
             rl_buckets: Mutex::new(HashMap::new()),
             blob_mu: Mutex::new(()),
+            partial_mu: Mutex::new(()),
         }))
     }
 
@@ -650,6 +654,9 @@ impl Server {
                     let _ = std::fs::remove_file(ent.path());
                 }
             }
+        }
+        if let Ok(_guard) = self.partial_mu.try_lock() {
+            let _ = self.prune_partials("");
         }
         Ok(total)
     }
@@ -1237,6 +1244,37 @@ impl Server {
         }
         Ok(full)
     }
+
+    // Called under partial_mu. Reserve at most 16 blob slots (1 GiB), four per signer.
+    fn prune_partials(&self, owner: &str) -> std::io::Result<bool> {
+        let dir = self.cfg.blob_dir.join(".partials");
+        std::fs::create_dir_all(&dir)?;
+        let (mut count, mut owned) = (0, 0);
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age > PARTIAL_TTL)
+            {
+                std::fs::remove_file(entry.path())?;
+                continue;
+            }
+            count += 1;
+            if entry.file_name().to_string_lossy().starts_with(owner) {
+                owned += 1;
+            }
+        }
+        Ok(count < 16 && owned < 4)
+    }
+
+    fn partial_path(&self, owner: &str, sha: &str, total: usize) -> PathBuf {
+        self.cfg
+            .blob_dir
+            .join(".partials")
+            .join(format!("{owner}-{sha}-{total}"))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1438,12 +1476,14 @@ async fn security_and_rate_limit_middleware(
     h.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "Authorization, Content-Type, X-SHA-256, X-Content-Length, X-Content-Type, Idempotency-Key, If-Match",
+            "Authorization, Content-Type, X-SHA-256, X-Content-Length, X-Content-Type, Upload-Offset, X-Chunk-SHA256, Idempotency-Key, If-Match",
         ),
     );
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("ETag, X-Reason, X-Request-Id, Retry-After"),
+        HeaderValue::from_static(
+            "ETag, X-Reason, X-Request-Id, Retry-After, Upload-Offset, X-RelayChat-Chunk-Size",
+        ),
     );
     h.insert(
         header::ACCESS_CONTROL_MAX_AGE,
@@ -4772,6 +4812,11 @@ async fn handle_leave_call(
 
 // === Blossom Ciphertext Media Endpoints (BUD-01 / BUD-02 / BUD-06 / BUD-11) ===
 
+// RelayChat's optional BUD-06 extension: HEAD /upload with the full ciphertext
+// X-SHA-256 and X-Content-Length advertises X-RelayChat-Chunk-Size and the next
+// Upload-Offset. PUT /upload repeats both full-object headers and includes
+// Upload-Offset + X-Chunk-SHA256. A 204 acknowledges the next offset; only 200
+// with a blob descriptor commits a completed upload. Ordinary PUT is unchanged.
 async fn handle_blossom_preflight(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Response {
     let x_sha = header_str(&headers, "x-sha-256")
         .trim()
@@ -4820,6 +4865,40 @@ async fn handle_blossom_preflight(State(srv): State<Arc<Server>>, headers: Heade
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
             .header("x-reason", "Account is disabled")
+            .body(Body::empty())
+            .unwrap();
+    }
+    if let Ok(total) = cl_str.parse::<usize>()
+        && total > UPLOAD_CHUNK
+    {
+        // A dropped final response must not require a second complete PUT.
+        // Do not reveal a matching blob belonging only to another uploader.
+        let committed = tokio::fs::symlink_metadata(srv.cfg.blob_dir.join(&x_sha))
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() == total as u64)
+            && srv.store.lock().is_ok_and(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM blossom_blob_owners WHERE sha256 = ?1 AND uploader_pubkey = ?2",
+                    params![&x_sha, &ev.pubkey],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            });
+        let offset = if committed {
+            total
+        } else {
+            let path = srv.partial_path(&ev.pubkey, &x_sha, total);
+            tokio::fs::symlink_metadata(path)
+                .await
+                .ok()
+                .filter(|m| m.is_file() && m.len() < total as u64)
+                .map_or(0, |m| m.len() as usize / UPLOAD_CHUNK * UPLOAD_CHUNK)
+        };
+        return Response::builder()
+            .header("x-relaychat-chunk-size", UPLOAD_CHUNK)
+            .header("upload-offset", offset)
+            .header("x-sha-256", x_sha)
+            .header(header::CACHE_CONTROL, "private, no-store")
             .body(Body::empty())
             .unwrap();
     }
@@ -4925,6 +5004,37 @@ async fn blossom_upload_inner(
             false,
         );
     }
+    if headers.contains_key("upload-offset") || headers.contains_key("x-chunk-sha256") {
+        let (Some(total), Ok(offset)) = (
+            expected_cl,
+            header_str(&headers, "upload-offset").parse::<usize>(),
+        ) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if !is_hex64(expected_sha)
+            || total <= UPLOAD_CHUNK
+            || offset >= total
+            || !offset.is_multiple_of(UPLOAD_CHUNK)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let length = UPLOAD_CHUNK.min(total - offset);
+        let chunk = match read_bounded_body(body, length).await {
+            Ok(bytes) if bytes.len() == length => bytes,
+            Ok(_) => return StatusCode::BAD_REQUEST.into_response(),
+            Err(r) => return r,
+        };
+        if sha256_hex(&chunk) != header_str(&headers, "x-chunk-sha256") {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+        let sha = expected_sha.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            append_chunk(&srv, &ev.pubkey, &sha, total, offset, &chunk, &headers)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        })
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     let raw = match read_bounded_body(body, MAX_BLOSSOM_BLOB_BYTES).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -4974,14 +5084,6 @@ async fn blossom_upload_inner(
             false,
         );
     }
-    let Ok(dest) = srv.blob_file_path(&actual_sha) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "invalid blob sha256",
-            false,
-        );
-    };
     let tmp_path = srv.cfg.blob_dir.join(format!(".upload-{}", Uuid::new_v4()));
     let write_res: std::io::Result<()> = async {
         let mut opts = tokio::fs::OpenOptions::new();
@@ -5002,7 +5104,93 @@ async fn blossom_upload_inner(
             true,
         );
     }
-    let raw_mime = header_str(&headers, "content-type").trim();
+    commit_blob(&srv, &ev.pubkey, &actual_sha, raw.len(), tmp_path, &headers)
+}
+
+fn append_chunk(
+    srv: &Server,
+    owner: &str,
+    sha: &str,
+    total: usize,
+    offset: usize,
+    chunk: &[u8],
+    headers: &HeaderMap,
+) -> std::io::Result<Response> {
+    use sha2::Digest;
+    use std::io::{Seek, Write};
+
+    let _guard = srv
+        .partial_mu
+        .lock()
+        .map_err(|_| std::io::Error::other("partial lock"))?;
+    let path = srv.partial_path(owner, sha, total);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    if offset == 0 {
+        if !srv.prune_partials(owner)? && !path.try_exists()? {
+            return Ok(StatusCode::INSUFFICIENT_STORAGE.into_response());
+        }
+        opts.create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+    }
+    let mut f = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StatusCode::CONFLICT.into_response());
+        }
+        Err(e) => return Err(e),
+    };
+    // A crash may leave a torn chunk or a full but uncommitted blob.
+    let len = f.metadata()?.len() as usize;
+    let confirmed = if len >= total {
+        0
+    } else {
+        len / UPLOAD_CHUNK * UPLOAD_CHUNK
+    };
+    if offset != confirmed {
+        return Ok(StatusCode::CONFLICT.into_response());
+    }
+    f.set_len(offset as u64)?;
+    f.seek(std::io::SeekFrom::End(0))?;
+    f.write_all(chunk)?;
+    f.sync_data()?;
+    let next = offset + chunk.len();
+    if next < total {
+        return Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("upload-offset", next)
+            .body(Body::empty())
+            .unwrap());
+    }
+    f.rewind()?;
+    let mut hash = Sha256::new();
+    let size = std::io::copy(&mut f, &mut hash)?;
+    drop(f);
+    if size != total as u64 || hex::encode(hash.finalize()) != sha {
+        std::fs::remove_file(path)?;
+        return Ok(StatusCode::UNPROCESSABLE_ENTITY.into_response());
+    }
+    Ok(commit_blob(srv, owner, sha, total, path, headers))
+}
+
+fn commit_blob(
+    srv: &Server,
+    owner: &str,
+    actual_sha: &str,
+    size: usize,
+    tmp_path: PathBuf,
+    headers: &HeaderMap,
+) -> Response {
+    let Ok(dest) = srv.blob_file_path(actual_sha) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let now = srv.now();
+    let origin = srv.server_origin(headers);
+    let raw_mime = header_str(headers, "content-type").trim();
     let mime = if raw_mime.is_empty() || raw_mime.len() > 128 || has_control_chars(raw_mime) {
         "application/octet-stream"
     } else {
@@ -5035,14 +5223,14 @@ async fn blossom_upload_inner(
             tx.execute(
                 "INSERT INTO blossom_blobs(sha256, uploader_pubkey, size_bytes, mime_type, uploaded_unix)
                  VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(sha256) DO NOTHING",
-                params![&actual_sha, &ev.pubkey, raw.len() as i64, mime, now],
+                params![actual_sha, owner, size as i64, mime, now],
             )
             .map_err(|_| ())?;
             tx.execute(
                 "INSERT INTO blossom_blob_owners(sha256, uploader_pubkey, uploaded_unix)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(sha256, uploader_pubkey) DO UPDATE SET uploaded_unix = excluded.uploaded_unix",
-                params![&actual_sha, &ev.pubkey, now],
+                params![actual_sha, owner, now],
             )
             .map_err(|_| ())?;
             tx.commit().map_err(|_| ())
@@ -5065,7 +5253,7 @@ async fn blossom_upload_inner(
         json!({
             "url": format!("{origin}/{actual_sha}"),
             "sha256": actual_sha,
-            "size": raw.len(),
+            "size": size,
             "type": "application/octet-stream",
             "uploaded": now,
         }),

@@ -5,6 +5,25 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+      'Expedition invitation expires and archives locally without erasing history',
+      () async {
+    final gw = InMemoryMultiPlaneGateway();
+    final ctrl = RelayChatController(gw);
+    addTearDown(gw.close);
+    addTearDown(ctrl.dispose);
+    await ctrl.createNostrAccount(displayName: 'Team lead');
+    final ticket = (await ctrl.startExpedition(
+        'Team', const Duration(milliseconds: 200)))!;
+    final extra = (await ctrl.createGroupInviteToken(ticket.conversationId))!;
+    expect(extra.expiresAtMs, ticket.expiresAtMs);
+    await ctrl.sendComposerText('Rally point');
+    await Future<void>.delayed(const Duration(milliseconds: 280));
+    expect(ctrl.validateGroupInviteToken(ticket.encode()), isNull);
+    expect(ctrl.filteredConversations, isEmpty);
+    expect(ctrl.timelineFor(ticket.conversationId).single.displayText,
+        'Rally point');
+  });
   test('Offline bearing crosses the date line and handles arrival', () {
     const point = OfflineLocationCard(latitude: 0, longitude: -179.9);
     final east = point.from(0, 179.9);
@@ -1569,6 +1588,42 @@ void main() {
       gw.simulateOfflineQueue = false;
       await ctrl.refreshAll();
 
+      final meshChat = ctrl.linkedCounterpartConversation(nostrDm)!;
+      final original = unified.firstWhere((m) => m.plane == 'nostr');
+      for (final id in [original.clientId!, 'a-separate-send']) {
+        await gw.sendTextMessage(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            conversationId: meshChat.conversationId,
+            clientId: id,
+            text: original.displayText);
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(
+          ctrl
+              .effectiveTimelineFor(nostrDm.conversationId)
+              .where((m) => m.displayText == original.displayText),
+          hasLength(2));
+      expect(ctrl.canScheduleCheckIn(meshChat), isTrue);
+      await ctrl.scheduleCheckIn(
+          meshChat, const Duration(minutes: 30), 'cancelled');
+      await ctrl.cancelCheckIn();
+      expect(ctrl.safetyDeadline(meshChat.conversationId), isNull);
+      await ctrl.scheduleCheckIn(
+          meshChat, const Duration(milliseconds: 20), 'Check on me');
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(ctrl.safetyConversationId, isNull);
+      expect(
+          ctrl
+              .timelineFor(meshChat.conversationId)
+              .where((m) => m.displayText == 'Check on me'),
+          hasLength(1));
+      expect(
+          ctrl
+              .timelineFor(meshChat.conversationId)
+              .any((m) => m.displayText == 'cancelled'),
+          isFalse);
+
       // #13: Starred/bookmarked messages + sanitized Markdown & JSON export
       final targetMsg = ctrl.effectiveTimelineFor(nostrDm.conversationId).first;
       await ctrl.toggleStarMessage(
@@ -1632,10 +1687,19 @@ void main() {
       await ctrl.sendEncryptedPoll(
           question: 'Camp 2, 17:00',
           purpose: 'checkin',
+          lifetime: const Duration(hours: 2),
           options: ['Arrived', 'On my way']);
       final checkin = ctrl.timelineFor(grp.conversationId).firstWhere((m) =>
           EncryptedPollCard.tryParse(m.displayText)?.purpose == 'checkin');
       final due = DateTime.now().add(const Duration(hours: 1));
+      expect(await ctrl.sendTeamStatus(checkin, 'Battery: 77%'), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      final status = ctrl
+          .timelineFor(grp.conversationId)
+          .firstWhere((m) => m.displayText == 'Battery: 77%');
+      expect(
+          status.expiresAtMs! - status.createdAtMs, lessThanOrEqualTo(900000));
+      expect(status.replyToId, checkin.messageId);
       await ctrl.setReminder(checkin, due);
       expect(ctrl.hasReminder(checkin.messageId), isTrue);
       await ctrl.setReminder(checkin, null);
@@ -1646,6 +1710,9 @@ void main() {
       expect(await reminder.timeout(const Duration(seconds: 2)),
           checkin.messageId);
       expect(ctrl.hasReminder(checkin.messageId), isFalse);
+      expect(ctrl.dueReminders[checkin.messageId], grp.conversationId);
+      ctrl.dismissReminder(checkin.messageId);
+      expect(ctrl.dueReminders, isEmpty);
 
       final invToken = (await ctrl.createGroupInviteToken(grp.conversationId))!;
       expect(ctrl.validateGroupInviteToken(invToken.encode()), isNotNull);

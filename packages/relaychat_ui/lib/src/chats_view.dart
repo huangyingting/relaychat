@@ -10,6 +10,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 
 import 'cohere_transcribe_nano.dart';
 import 'offline_gpx.dart';
+import 'offline_map.dart';
 import 'qr_code_view.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
@@ -41,6 +42,18 @@ class _ChatsViewState extends State<ChatsView> {
   StreamSubscription<String>? _droppedFilesSub;
   StreamSubscription<bool>? _pttSub;
   Timer? _draftSaveTimer;
+  String _appliedDraft = '';
+  void _restoreDraft(String text) {
+    _draftSaveTimer?.cancel();
+    _appliedDraft = text;
+    _composerCtrl.removeListener(_onComposerChanged);
+    _composerCtrl.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _composerCtrl.addListener(_onComposerChanged);
+  }
+
   Timer? _searchTimer;
   Timer? _holdRecordTimer;
   Timer? _voicePlaybackTimer;
@@ -66,7 +79,6 @@ class _ChatsViewState extends State<ChatsView> {
   bool _showPlusPanel = false;
   bool _showGroupDrawer = false;
   bool _showGroupAdvancedSecurity = false;
-  bool? _showUnifiedTimeline;
   bool _showInChatSearch = false;
   bool _multiSelectMode = false;
   final Set<String> _selectedMessageIds = <String>{};
@@ -126,6 +138,11 @@ class _ChatsViewState extends State<ChatsView> {
         widget.store.controller.selectedConversationId;
     _composerCtrl.addListener(_onComposerChanged);
     _timelineScrollCtrl.addListener(_onTimelineScroll);
+    if (_lastSelectedConversationId != null) {
+      _restoreDraft(
+        widget.store.controller.draftFor(_lastSelectedConversationId!),
+      );
+    }
     widget.store.addListener(_onStoreChanged);
     _droppedFilesSub = widget.store.mediaBridge.droppedFiles.listen(
       _handleDroppedFile,
@@ -147,8 +164,12 @@ class _ChatsViewState extends State<ChatsView> {
 
   Future<void> _jumpToMessage(String messageId) async {
     final ctrl = widget.store.controller;
-    final id = ctrl.selectedConversationId;
-    if (id == null) return;
+    final chat = ctrl.selectedConversation;
+    if (chat == null) return;
+    final id = chat.conversationId;
+    final merged = ctrl.showMergedChat;
+    List<MessageItem> rows() =>
+        merged ? ctrl.unifiedTimelineFor(id) : ctrl.timelineFor(id);
     final ticket = ++_navigation;
     bool current() =>
         mounted &&
@@ -156,13 +177,23 @@ class _ChatsViewState extends State<ChatsView> {
         ctrl.selectedConversationId == id &&
         !ctrl.isAccountLocked;
     while (current() &&
-        !ctrl.effectiveTimelineFor(id).any((m) => m.messageId == messageId) &&
-        ctrl.hasMoreTimelineFor(id)) {
-      final before = ctrl.timelineFor(id);
-      await ctrl.loadOlderMessages(id);
-      if (identical(before, ctrl.timelineFor(id))) break;
+        !rows().any((m) => m.messageId == messageId) &&
+        ctrl.hasOlderInChat(chat, merged: merged)) {
+      final before = rows().length;
+      await ctrl.loadEarlierInChat(chat, merged: merged);
+      if (before == rows().length) break;
     }
-    if (!current()) return;
+    if (!mounted || !current()) return;
+    if (!rows().any((m) => m.messageId == messageId)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            widget.store.strings.t('消息已不可用', 'Message unavailable'),
+          ),
+        ),
+      );
+      return;
+    }
     _highlightTimer?.cancel();
     setState(() {
       _anchorId = messageId;
@@ -177,6 +208,46 @@ class _ChatsViewState extends State<ChatsView> {
         setState(() => _highlightedMessageId = null);
       }
     });
+  }
+
+  Future<void> _scheduleCheckIn(ConversationSummary conv) async {
+    final ctrl = widget.store.controller;
+    final s = widget.store.strings;
+    final acct = ctrl.activeAccount;
+    final alert = s.t(
+      '我没有按时签到，请尝试联系我。这是自动提醒，并不表示我遇到了危险。',
+      'I missed my check-in. Please try to reach me. This automatic message does not necessarily mean I am in danger.',
+    );
+    final delay = await showDialog<int>(
+      context: context,
+      builder: (ctx) => WeChatDialog(
+        title: s.t('设置安全签到', 'Schedule check-in'),
+        icon: Icons.alarm,
+        content: Text(
+          s.t(
+            '若没有按时取消，将向 ${ctrl.displayTitleForConversation(conv)} 自动发送：\n\n$alert\n\n仅在应用运行且已解锁时尝试发送，逾期超过 15 分钟不再发送。排队不代表送达，不能替代紧急求助。',
+            'Unless cancelled, send this to ${ctrl.displayTitleForConversation(conv)}:\n\n$alert\n\nRequires a running, unlocked app. Skipped if over 15 minutes late. Queuing is not delivery. Not an emergency service.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(s.t('取消', 'Cancel')),
+          ),
+          for (final minutes in [30, 60, 180])
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, minutes),
+              child: Text(s.t('$minutes 分钟后', 'In $minutes min')),
+            ),
+        ],
+      ),
+    );
+    if (mounted &&
+        delay != null &&
+        ctrl.activeAccount?.accountId == acct?.accountId &&
+        ctrl.selectedConversationId == conv.conversationId) {
+      await ctrl.scheduleCheckIn(conv, Duration(minutes: delay), alert);
+    }
   }
 
   Future<void> _remind(MessageItem msg) async {
@@ -251,12 +322,115 @@ class _ChatsViewState extends State<ChatsView> {
     }
   }
 
+  Future<void> _shareTeamStatus(
+    MessageItem message,
+    EncryptedPollCard poll,
+  ) async {
+    final s = widget.store.strings;
+    final ctrl = widget.store.controller;
+    final acct = ctrl.activeAccount;
+    final chat = ctrl.selectedConversation;
+    if (chat == null || poll.deadlineMs == null || poll.closed) return;
+    bool current() =>
+        mounted &&
+        !ctrl.isAccountLocked &&
+        acct?.accountId == ctrl.activeAccount?.accountId &&
+        acct?.sessionGeneration == ctrl.activeAccount?.sessionGeneration &&
+        ctrl.selectedConversationId == chat.conversationId &&
+        chat.mlsEpoch == ctrl.selectedConversation?.mlsEpoch &&
+        !poll.closed;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => WeChatDialog(
+        title: s.t(
+          '分享到 ${chat.displayTitle}',
+          'Share with ${chat.displayTitle}',
+        ),
+        icon: Icons.share_location,
+        content: Text(
+          s.t(
+            '仅发送一次，最多保留 15 分钟。群成员仍可复制内容。',
+            'One update only, expires within 15 minutes. Members can still copy it.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(s.t('取消', 'Cancel')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'battery'),
+            child: Text(s.t('电量', 'Battery')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'gps'),
+            child: Text(s.t('位置', 'Position')),
+          ),
+        ],
+      ),
+    );
+    if (choice == null || !current()) return;
+    String? text;
+    String? preview;
+    if (choice == 'battery') {
+      final battery = await widget.store.mediaBridge.batteryPercent();
+      if (battery != null) {
+        text = preview = '${s.t("电量", "Battery")}: $battery%';
+      }
+    } else {
+      final fix = await widget.store.mediaBridge.getOfflineLocation();
+      if (fix != null && fix.ageSeconds != null && fix.ageSeconds! <= 600) {
+        final stamp = DateTime.now()
+            .subtract(Duration(seconds: fix.ageSeconds!))
+            .toUtc()
+            .toIso8601String();
+        final point = OfflineLocationCard(
+          latitude: fix.lat,
+          longitude: fix.lon,
+          label: 'GPS $stamp',
+        );
+        text = point.encode();
+        preview = '${point.formattedCoords} · ${point.label}';
+      }
+    }
+    if (!mounted || !current()) return;
+    if (text == null || preview == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.t('数据不可用，未发送', 'Unavailable. Nothing sent.'))),
+      );
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => WeChatDialog(
+        title: s.t(
+          '发送至 ${chat.displayTitle}？',
+          'Send to ${chat.displayTitle}?',
+        ),
+        icon: Icons.groups_outlined,
+        content: Text(preview!),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(s.t('取消', 'Cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(s.t('确认发送', 'Send once')),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && current()) await ctrl.sendTeamStatus(message, text);
+  }
+
   Future<void> _openCreatePollDialog() async {
     final s = widget.store.strings;
     final ctrl = widget.store.controller;
     final target = ctrl.selectedConversation;
     final account = ctrl.activeAccount;
     var purpose = 'poll';
+    var hours = 2;
     final result = await showDialog<(String, List<String>, bool)?>(
       context: context,
       builder: (ctx) =>
@@ -311,6 +485,15 @@ class _ChatsViewState extends State<ChatsView> {
                             ),
                           ],
                           onChanged: (v) => setModalState(() => purpose = v),
+                        ),
+                      if (purpose == 'checkin')
+                        WeChatSegmentedControl<int>(
+                          options: [
+                            for (final h in [1, 2, 6, 24])
+                              WeChatSegmentOption(value: h, label: '$h h'),
+                          ],
+                          selected: hours,
+                          onChanged: (v) => setModalState(() => hours = v),
                         ),
                       TextField(
                         key: const Key('poll-question-input'),
@@ -420,6 +603,7 @@ class _ChatsViewState extends State<ChatsView> {
         ctrl.activeAccount?.accountId == account?.accountId) {
       await ctrl.sendEncryptedPoll(
         purpose: purpose,
+        lifetime: purpose == 'checkin' ? Duration(hours: hours) : null,
         question: result.$1,
         options: result.$2,
         multiSelect: result.$3,
@@ -535,11 +719,22 @@ class _ChatsViewState extends State<ChatsView> {
                     maxLines: 4,
                     decoration: InputDecoration(
                       labelText: s.t(
-                        '粘贴限时群邀请码 JSON（自动校验过期与撤销状态）',
+                        '粘贴限时邀请码，由管理员核准',
                         'Paste Group Invite Token JSON',
                       ),
                       isDense: true,
                     ),
+                  ),
+                  TextButton.icon(
+                    icon: const Icon(Icons.qr_code_scanner),
+                    label: Text(s.t('扫描入群码', 'Scan invite')),
+                    onPressed: () async {
+                      final scanned = await widget.store.mediaBridge
+                          .scanQrCode();
+                      if (ctx.mounted && scanned != null) {
+                        tokenCtrl.text = scanned;
+                      }
+                    },
                   ),
                   if (validationError != null) ...[
                     const SizedBox(height: 6),
@@ -907,7 +1102,6 @@ class _ChatsViewState extends State<ChatsView> {
       _showPlusPanel = false;
       _showGroupDrawer = false;
       _showGroupAdvancedSecurity = false;
-      _showUnifiedTimeline = null;
       _multiSelectMode = false;
       _selectedMessageIds.clear();
       _playingAttachmentId = null;
@@ -933,7 +1127,9 @@ class _ChatsViewState extends State<ChatsView> {
       final shouldClearEdit =
           _composerEditingMessageBody != null &&
           _composerCtrl.text == _composerEditingMessageBody;
-      if (prevId != null && !shouldClearEdit) {
+      if (prevId != null &&
+          !shouldClearEdit &&
+          _composerCtrl.text != _appliedDraft) {
         unawaited(
           widget.store.controller.saveDraft(prevId, _composerCtrl.text),
         );
@@ -947,7 +1143,6 @@ class _ChatsViewState extends State<ChatsView> {
       _showPlusPanel = false;
       _showGroupDrawer = false;
       _showGroupAdvancedSecurity = false;
-      _showUnifiedTimeline = null;
       _showInChatSearch = false;
       _inChatSearchCtrl.clear();
       _multiSelectMode = false;
@@ -959,13 +1154,18 @@ class _ChatsViewState extends State<ChatsView> {
       final restoredDraft = selectedId == null
           ? ''
           : widget.store.controller.draftFor(selectedId);
-      if (shouldClearEdit || restoredDraft != _composerCtrl.text) {
-        _composerCtrl.text = restoredDraft;
-      }
+      _restoreDraft(restoredDraft);
       _scheduleScrollToBottom(jump: true);
       return;
     }
     if (selectedId != null) {
+      final draft = widget.store.controller.draftFor(selectedId);
+      if (draft != _appliedDraft &&
+          _composerCtrl.text == _appliedDraft &&
+          widget.store.controller.editingMessage == null &&
+          !(_draftSaveTimer?.isActive ?? false)) {
+        _restoreDraft(draft);
+      }
       final timeline = widget.store.controller.effectiveTimelineFor(selectedId);
       final count = timeline.length;
       if (count > _lastTimelineCount) {
@@ -1038,6 +1238,7 @@ class _ChatsViewState extends State<ChatsView> {
       _draftSaveTimer = Timer(const Duration(milliseconds: 350), () {
         if (mounted &&
             widget.store.controller.selectedConversationId == convId) {
+          _appliedDraft = text;
           unawaited(widget.store.controller.saveDraft(convId, text));
         }
       });
@@ -1136,6 +1337,13 @@ class _ChatsViewState extends State<ChatsView> {
                               subtitle: '公开可见的主题讨论广场',
                               icon: Icons.tag_rounded,
                               iconColor: WeChatColors.indigoAccent,
+                            ),
+                            WeChatSelectOption(
+                              value: 'expedition',
+                              label: '户外临时小队',
+                              subtitle: '24 小时入群码，到期后本机归档，不解散群聊',
+                              icon: Icons.hiking,
+                              iconColor: WeChatColors.orangeAccent,
                             ),
                           ],
                           const WeChatSelectOption(
@@ -1265,6 +1473,44 @@ class _ChatsViewState extends State<ChatsView> {
       return;
     }
     final (title, invitees, selectedPreset) = submitted;
+    if (selectedPreset == 'expedition') {
+      final ticket = await ctrl.startExpedition(
+        title.isEmpty ? '户外小队' : title,
+        const Duration(hours: 24),
+      );
+      if (ticket == null ||
+          !mounted ||
+          ctrl.activeAccount?.accountId != targetAccountId) {
+        return;
+      }
+      setState(() => _activeGroupInviteToken = ticket);
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => WeChatDialog(
+          title: ticket.groupTitle,
+          icon: Icons.hiking,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              QrCodeView(data: ticket.encode(), size: 222),
+              const Text('扫码申请入队 · 24 小时有效。点击聊天中的「+ → 加密投票 → 签到」设置集合点与签到截止时间。'),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => widget.store.mediaBridge
+                  .copySensitiveToClipboard(ticket.encode()),
+              child: const Text('复制邀请码'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('完成'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
     final (plane, suite, kind) = switch (selectedPreset) {
       'nip17_dm' => ('nostr', 'nip17', 'direct'),
       'marmot_group' => ('marmot', 'marmot', 'group'),
@@ -1726,6 +1972,78 @@ class _ChatsViewState extends State<ChatsView> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 if (att.isDownloaded &&
+                                    (att.url.startsWith('https://') ||
+                                        att.url.startsWith('http://')))
+                                  IconButton(
+                                    key: Key('evict-${att.attachmentId}'),
+                                    tooltip: s.t(
+                                      '仅清理本地缓存',
+                                      'Remove local cache only',
+                                    ),
+                                    icon: const Icon(
+                                      Icons.cleaning_services_outlined,
+                                      size: 17,
+                                    ),
+                                    onPressed: () async {
+                                      final confirmed = await showDialog<bool>(
+                                        context: ctx,
+                                        builder: (dialog) => WeChatDialog(
+                                          title: s.t(
+                                            '清理本地副本？',
+                                            'Remove cached copy?',
+                                          ),
+                                          icon:
+                                              Icons.cleaning_services_outlined,
+                                          content: Text(
+                                            s.t(
+                                              '不删除聊天记录或服务器文件。若服务器文件已经失效，可能无法再次下载。',
+                                              'Keeps messages and remote files. If the server copy has expired, downloading again may fail.',
+                                            ),
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(dialog),
+                                              child: Text(s.t('取消', 'Cancel')),
+                                            ),
+                                            FilledButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(dialog, true),
+                                              child: Text(
+                                                s.t('清理缓存', 'Remove cache'),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      );
+                                      if (!ctx.mounted ||
+                                          confirmed != true ||
+                                          cancelled()) {
+                                        return;
+                                      }
+                                      final removed = await ctrl
+                                          .evictLocalAttachment(att);
+                                      if (!ctx.mounted || cancelled()) return;
+                                      if (removed) {
+                                        widget.store.assetCache.markFileMissing(
+                                          att.localCachePath,
+                                        );
+                                        Navigator.pop(ctx);
+                                      } else {
+                                        ScaffoldMessenger.of(ctx).showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              s.t(
+                                                '文件仍在使用或无法清理',
+                                                'File in use or unavailable',
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    },
+                                  ),
+                                if (att.isDownloaded &&
                                     att.localCachePath != null)
                                   IconButton(
                                     key: Key('export-att-${att.attachmentId}'),
@@ -1993,6 +2311,18 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                     const SizedBox(height: 6),
                     TextButton.icon(
+                      key: const Key('location-offline-map'),
+                      onPressed: () async {
+                        final point = await showOfflineMap(ctx, widget.store);
+                        if (!ctx.mounted || point == null) return;
+                        latCtrl.text = point.latitude.toString();
+                        lonCtrl.text = point.longitude.toString();
+                        labelCtrl.text = point.label;
+                      },
+                      icon: const Icon(Icons.map_outlined, size: 16),
+                      label: Text(s.t('在离线地图选择', 'Choose on offline map')),
+                    ),
+                    TextButton.icon(
                       key: const Key('location-gpx-import'),
                       onPressed: () async {
                         final point = await _pickGpx();
@@ -2205,20 +2535,22 @@ class _ChatsViewState extends State<ChatsView> {
                   child: InkWell(
                     key: Key('poll-opt-${poll.pollId}-$i'),
                     borderRadius: BorderRadius.circular(6),
-                    onTap: () {
-                      final next = poll.multiSelect
-                          ? (myVotes.contains(i)
-                                ? myVotes.where((v) => v != i).toList()
-                                : [...myVotes, i])
-                          : <int>[i];
-                      if (next.isEmpty) return;
-                      unawaited(
-                        ctrl.voteOnEncryptedPoll(
-                          pollId: poll.pollId,
-                          selectedOptions: next,
-                        ),
-                      );
-                    },
+                    onTap: poll.closed
+                        ? null
+                        : () {
+                            final next = poll.multiSelect
+                                ? (myVotes.contains(i)
+                                      ? myVotes.where((v) => v != i).toList()
+                                      : [...myVotes, i])
+                                : <int>[i];
+                            if (next.isEmpty) return;
+                            unawaited(
+                              ctrl.voteOnEncryptedPoll(
+                                pollId: poll.pollId,
+                                selectedOptions: next,
+                              ),
+                            );
+                          },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 9,
@@ -2272,12 +2604,77 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                   ),
                 ),
+              if (poll.deadlineMs != null)
+                Text(
+                  poll.closed
+                      ? s.t('签到已结束', 'Check-in closed')
+                      : '${s.t("截止", "Until")} ${DateTime.fromMillisecondsSinceEpoch(poll.deadlineMs!).toString().substring(0, 16)}',
+                ),
+              if (poll.purpose == 'checkin' &&
+                  !poll.closed &&
+                  ctrl.selectedConversation?.isMarmotGroup == true)
+                TextButton.icon(
+                  key: Key('team-status-${poll.pollId}'),
+                  icon: const Icon(Icons.share_location, size: 16),
+                  label: Text(s.t('分享位置或电量', 'Share position or battery')),
+                  onPressed: () => _shareTeamStatus(msg, poll),
+                ),
               if (poll.purpose != 'poll')
                 for (final entry in tally.respondents.entries)
                   Text(
                     '${ctrl.displayNameForPeer(entry.key)} · ${poll.options[entry.value]}',
                     style: TextStyle(fontSize: 12, color: pal.textSecondary),
                   ),
+              if (poll.purpose != 'poll')
+                TextButton(
+                  child: Text(s.t('查看完整回应名单', 'Review all responses')),
+                  onPressed: () async {
+                    final cid = msg.conversationId;
+                    final all = await ctrl.allResponses(cid, poll);
+                    if (!context.mounted ||
+                        ctrl.selectedConversationId != cid ||
+                        ctrl.isAccountLocked) {
+                      return;
+                    }
+                    final members = ctrl
+                        .membersFor(cid)
+                        .where(
+                          (m) =>
+                              const {'join', 'active'}.contains(m.membership),
+                        );
+                    final names = [
+                      for (final m in members)
+                        '${ctrl.displayNameForPeer(m.externalId)} · ${switch (all.respondents[m.externalId.toLowerCase()]) {
+                          final int index => poll.options[index],
+                          null => s.t("未回应", "No response"),
+                        }}',
+                    ];
+                    await showDialog<void>(
+                      context: context,
+                      builder: (ctx) => WeChatDialog(
+                        title: poll.question,
+                        icon: Icons.checklist,
+                        content: SizedBox(
+                          width: 380,
+                          height: 260,
+                          child: ListView.builder(
+                            itemCount: names.length,
+                            itemBuilder: (_, i) => Padding(
+                              padding: const EdgeInsets.all(6),
+                              child: Text(names[i]),
+                            ),
+                          ),
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx),
+                            child: Text(s.t('关闭', 'Close')),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
               Text(
                 poll.purpose != 'poll'
                     ? s.t(
@@ -2436,6 +2833,12 @@ class _ChatsViewState extends State<ChatsView> {
                     child: Text(s.t('复制 GPX', 'Copy GPX')),
                   ),
                 ],
+              ),
+              TextButton.icon(
+                onPressed: () =>
+                    showOfflineMap(context, widget.store, initial: loc),
+                icon: const Icon(Icons.map_outlined, size: 16),
+                label: Text(s.t('查看离线地图', 'View offline map')),
               ),
               TextButton.icon(
                 key: Key('bearing-${msg.messageId}'),
@@ -3346,7 +3749,7 @@ class _ChatsViewState extends State<ChatsView> {
                   InkWell(
                     key: const Key('group-grid-invite-tile'),
                     borderRadius: BorderRadius.circular(12),
-                    onTap: addPeerFocus.requestFocus,
+                    onTap: canManageMembers ? addPeerFocus.requestFocus : null,
                     child: Container(
                       width: 44,
                       height: 44,
@@ -3378,6 +3781,7 @@ class _ChatsViewState extends State<ChatsView> {
             Expanded(
               child: TextField(
                 key: const Key('group-add-member-input'),
+                enabled: canManageMembers,
                 controller: addPeerCtrl,
                 focusNode: addPeerFocus,
                 decoration: const InputDecoration(
@@ -3393,7 +3797,7 @@ class _ChatsViewState extends State<ChatsView> {
                 padding: const EdgeInsets.symmetric(horizontal: 14),
                 minimumSize: const Size(52, 40),
               ),
-              onPressed: ctrl.busy
+              onPressed: ctrl.busy || !canManageMembers
                   ? null
                   : () async {
                       final v = addPeerCtrl.text.trim();
@@ -3968,6 +4372,8 @@ class _ChatsViewState extends State<ChatsView> {
     final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     final convs = ctrl.filteredConversations;
+    final due = ctrl.dueReminders.entries.firstOrNull;
+    final safetyId = ctrl.safetyConversationId;
     final filters = [
       ('all', s.t('全部', 'All')),
       ('nostr', s.t('好友', 'Friends')),
@@ -3979,6 +4385,38 @@ class _ChatsViewState extends State<ChatsView> {
       color: pal.surface,
       child: Column(
         children: [
+          if (safetyId != null)
+            TextButton.icon(
+              icon: const Icon(Icons.alarm),
+              label: Text(s.t('安全签到 · 查看或取消', 'Safety check-in · Review')),
+              onPressed: () => ctrl.selectConversation(safetyId),
+            ),
+          if (due != null)
+            Row(
+              children: [
+                Expanded(
+                  child: TextButton.icon(
+                    key: const Key('open-due-reminder'),
+                    icon: const Icon(Icons.alarm),
+                    label: Text(
+                      s.t(
+                        '查看到期提醒 (${ctrl.dueReminders.length})',
+                        'Review reminders (${ctrl.dueReminders.length})',
+                      ),
+                    ),
+                    onPressed: () async {
+                      ctrl.dismissReminder(due.key);
+                      await ctrl.selectConversation(due.value);
+                      if (mounted) await _jumpToMessage(due.key);
+                    },
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => ctrl.dismissReminder(due.key),
+                ),
+              ],
+            ),
           Container(
             color: pal.surface,
             padding: const EdgeInsets.fromLTRB(12, 12, 10, 8),
@@ -4604,9 +5042,7 @@ class _ChatsViewState extends State<ChatsView> {
     final s = widget.store.strings;
     final ctrl = widget.store.controller;
     final dualBinding = ctrl.bindingForConversation(conv);
-    final merged =
-        dualBinding != null &&
-        (_showUnifiedTimeline ?? ctrl.unifiedDualPlaneEnabled);
+    final merged = dualBinding != null && ctrl.showMergedChat;
     final rawAllMessages = merged
         ? ctrl.unifiedTimelineFor(conv.conversationId)
         : ctrl.timelineFor(conv.conversationId);
@@ -4781,7 +5217,7 @@ class _ChatsViewState extends State<ChatsView> {
                       minWidth: 186,
                       onSelected: (action) {
                         if (action == 'toggle_merge') {
-                          setState(() => _showUnifiedTimeline = !merged);
+                          ctrl.setChatMerge(!merged);
                         } else if (action == 'switch_plane') {
                           unawaited(
                             ctrl.switchOrCreateLinkedPlaneConversation(conv),
@@ -4915,6 +5351,8 @@ class _ChatsViewState extends State<ChatsView> {
                         await _openStarredMessagesDialog(conv);
                       case 'export_history':
                         await _openExportHistoryDialog(conv);
+                      case 'safety':
+                        await _scheduleCheckIn(conv);
                       case 'media_gallery':
                         await _openMediaGalleryDialog(conv);
                       case 'video_call':
@@ -4978,6 +5416,14 @@ class _ChatsViewState extends State<ChatsView> {
                       label: s.t('媒体与文件', 'Media & Files'),
                       icon: Icons.photo_library_outlined,
                     ),
+                    if (ctrl.safetyConversationId == null &&
+                        ctrl.canScheduleCheckIn(conv))
+                      WeChatMenuAction(
+                        key: const Key('schedule-safety'),
+                        value: 'safety',
+                        label: s.t('定时安全签到', 'Safety check-in'),
+                        icon: Icons.alarm,
+                      ),
                     if (conv.supportsCalls && showBack)
                       WeChatMenuAction(
                         value: 'video_call',
@@ -5081,6 +5527,18 @@ class _ChatsViewState extends State<ChatsView> {
                     child: Text(s.t('接受', 'Accept')),
                   ),
                 ],
+              ),
+            ),
+          if (ctrl.safetyDeadline(conv.conversationId) case final int due)
+            TextButton.icon(
+              key: const Key('cancel-safety'),
+              icon: const Icon(Icons.check_circle_outline),
+              onPressed: ctrl.cancelCheckIn,
+              label: Text(
+                s.t(
+                  '我已安全，取消 ${DateTime.fromMillisecondsSinceEpoch(due).toString().substring(0, 16)} 的自动提醒',
+                  'I am safe. Cancel alert at ${DateTime.fromMillisecondsSinceEpoch(due).toString().substring(0, 16)}',
+                ),
               ),
             ),
           if (_showInChatSearch)
@@ -5336,7 +5794,7 @@ class _ChatsViewState extends State<ChatsView> {
                           byRef[m.providerEventId!] = m;
                         }
                       }
-                      final older = ctrl.hasMoreTimelineFor(conv.conversationId)
+                      final older = ctrl.hasOlderInChat(conv, merged: merged)
                           ? 1
                           : 0;
                       final anchor = _anchorId == null
@@ -5347,9 +5805,7 @@ class _ChatsViewState extends State<ChatsView> {
                       final pivot = anchor < 0 ? 0 : anchor + older;
                       const center = ValueKey('timeline-center');
                       Widget row(BuildContext ctx, int idx) {
-                        final hasOlder = ctrl.hasMoreTimelineFor(
-                          conv.conversationId,
-                        );
+                        final hasOlder = older != 0;
                         if (hasOlder && idx == 0) {
                           return Center(
                             child: Padding(
@@ -5363,8 +5819,9 @@ class _ChatsViewState extends State<ChatsView> {
                                 ),
                                 onPressed: ctrl.busy
                                     ? null
-                                    : () => ctrl.loadOlderMessages(
-                                        conv.conversationId,
+                                    : () => ctrl.loadEarlierInChat(
+                                        conv,
+                                        merged: merged,
                                       ),
                                 icon: const Icon(Icons.history, size: 16),
                                 label: const Text('查看更多历史消息'),
@@ -5795,11 +6252,40 @@ class _ChatsViewState extends State<ChatsView> {
                     builder: (context, _, _) {
                       final pct = ctrl.activeUploadPercent;
                       if (pct == null) return const SizedBox.shrink();
-                      return LinearProgressIndicator(
+                      final progress = LinearProgressIndicator(
                         key: const Key('attachment-upload-progress'),
                         value: (pct / 100.0).clamp(0.05, 1.0),
                         minHeight: 2.5,
                         color: pal.accent,
+                      );
+                      if (!ctrl.canCancelUpload) return progress;
+                      return Row(
+                        children: [
+                          Expanded(child: progress),
+                          TextButton(
+                            key: const Key('pause-upload'),
+                            onPressed: () async {
+                              final paused = await ctrl.cancelCurrentUpload();
+                              if (!context.mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    paused
+                                        ? s.t(
+                                            '上传已停止。重新选择同一文件可续传。',
+                                            'Upload stopped. Select the same file to resume.',
+                                          )
+                                        : s.t(
+                                            '当前无法停止，请检查发送状态',
+                                            'Cannot stop now. Check delivery status.',
+                                          ),
+                                  ),
+                                ),
+                              );
+                            },
+                            child: Text(s.t('停止上传', 'Stop upload')),
+                          ),
+                        ],
                       );
                     },
                   ),
@@ -6452,6 +6938,11 @@ class _ChatsViewState extends State<ChatsView> {
                 ],
               ),
               const SizedBox(height: 10),
+              if (widget.store.currentSpeaker case final String speaker)
+                Text(
+                  '${ctrl.displayNameForPeer(speaker)} · ${widget.store.strings.t("正在发言", "Speaking")}',
+                  style: const TextStyle(color: Colors.white),
+                ),
               if (_callStageExpanded || call.cameraEnabled)
                 Container(
                   key: const Key('call-video-stage'),

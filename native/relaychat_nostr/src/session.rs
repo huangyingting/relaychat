@@ -36,6 +36,8 @@ pub enum EngineError {
     RelayRejected,
     #[error("delivery_unknown")]
     DeliveryUnknown,
+    #[error("upload_cancelled")]
+    UploadCancelled,
     #[error("crypto_failure")]
     CryptoFailure,
     #[error("session_closed")]

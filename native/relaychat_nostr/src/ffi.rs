@@ -273,6 +273,19 @@ enum Request {
         #[serde(default)]
         thumbnail_b64: Option<String>,
     },
+    AttachmentsCancelUpload {
+        engine_handle: u64,
+        account_id: String,
+        session_generation: u64,
+        client_id: String,
+    },
+    AttachmentsEvictCache {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        attachment_id: String,
+    },
     AttachmentsDownload {
         engine_handle: u64,
         account_id: String,
@@ -618,6 +631,8 @@ enum Request {
         ciphertext_b64: String,
     },
     CallsSendMeshFrame {
+        #[serde(default)]
+        pcm16: bool,
         engine_handle: u64,
         account_id: String,
         #[serde(default)]
@@ -1346,6 +1361,26 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 .await?;
             Ok(json!({"operation": op, "attachment": att}))
         }
+        Request::AttachmentsCancelUpload {
+            engine_handle,
+            account_id,
+            session_generation,
+            client_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, Some(session_generation))?;
+            Ok(json!({"cancelled":inst.cancel_upload(&account_id,session_generation,&client_id)}))
+        }
+        Request::AttachmentsEvictCache {
+            engine_handle,
+            account_id,
+            session_generation,
+            attachment_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            Ok(json!({"evicted": inst.store.evict_attachment_cache(&account_id, &attachment_id)?}))
+        }
         Request::AttachmentsDownload {
             engine_handle,
             account_id,
@@ -1716,7 +1751,13 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             } else {
                 None
             };
-            let rev = inst.store.put_setting(&account_id, &name, &value)?;
+            let rev = if name.starts_with("draft:")
+                || matches!(name.as_str(), "starred_messages" | "privacy.personal_sync")
+            {
+                inst.put_personal_setting(&account_id, session_generation, &name, &value)?
+            } else {
+                inst.store.put_setting(&account_id, &name, &value)?
+            };
             if name == "endpoint_proxy_url" {
                 crate::set_active_socks5_proxy(Some(&account_id), parsed_proxy);
                 let endpoints = inst.store.get_endpoints(&account_id)?;
@@ -1889,6 +1930,10 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         } => {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
+            let _guard = inst
+                .personal_sync_lock
+                .lock()
+                .map_err(|_| EngineError::SessionClosed)?;
             Ok(json!(
                 inst.store.revoke_local_device(&account_id, &device_id)?
             ))
@@ -2044,6 +2089,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             Ok(json!({"frame_b64": BASE64_STD.encode(&*plain)}))
         }
         Request::CallsSendMeshFrame {
+            pcm16,
             engine_handle,
             account_id,
             session_generation,
@@ -2064,6 +2110,14 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             if raw.is_empty() || raw.len() > 262_144 {
                 return Err(EngineError::PayloadTooLarge);
             }
+            let raw = if pcm16 && inst.calls.mesh_adpcm(&call_id) {
+                Zeroizing::new(crate::media::pack_voice_frame(
+                    &raw,
+                    inst.mesh.voice_congested(),
+                )?)
+            } else {
+                raw
+            };
             let sent_frames = inst
                 .send_call_mesh_frame(&account_id, &call_id, &raw)
                 .await?;

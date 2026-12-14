@@ -101,6 +101,115 @@ async fn spawn_test_server(mut cfg: Config) -> (String, Arc<Server>, std::path::
 }
 
 #[tokio::test]
+async fn blossom_upload_checkpoints_are_private_and_integrity_checked() {
+    let (base, _srv, dir) = spawn_test_server(Config::default()).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let owner = Keys::generate();
+    let other = Keys::generate();
+    let chunk = 512 * 1024;
+    let bytes = vec![7u8; chunk + 5];
+    let sha = sha256_hex(&bytes);
+    let request = |method, signer: &Keys| {
+        http.request(method, format!("{base}/upload"))
+            .header(
+                "Authorization",
+                make_bud11(signer, "upload", &base, Some(&sha)),
+            )
+            .header("X-SHA-256", &sha)
+            .header("X-Content-Length", bytes.len())
+    };
+    let put = |offset: usize, body: &[u8], digest: String| {
+        request(reqwest::Method::PUT, &owner)
+            .header("Upload-Offset", offset)
+            .header("X-Chunk-SHA256", digest)
+            .body(body.to_vec())
+            .send()
+    };
+    let prefix = &bytes[..chunk];
+    let suffix = &bytes[chunk..];
+    assert_eq!(
+        put(0, prefix, sha256_hex(prefix)).await.unwrap().status(),
+        204
+    );
+    assert!(!dir.join("blobs").join(&sha).exists());
+    for (signer, offset) in [(&owner, chunk), (&other, 0)] {
+        let head = request(reqwest::Method::HEAD, signer).send().await.unwrap();
+        assert_eq!(head.headers()["upload-offset"], offset.to_string());
+        assert_eq!(head.headers()["x-relaychat-chunk-size"], chunk.to_string());
+    }
+    assert_eq!(
+        put(0, prefix, sha256_hex(prefix)).await.unwrap().status(),
+        409
+    );
+    assert_eq!(
+        put(chunk, suffix, sha256_hex(b"wrong"))
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    assert_eq!(
+        put(chunk, b"wrong", sha256_hex(b"wrong"))
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    assert!(!dir.join("blobs").join(&sha).exists());
+    assert_eq!(
+        put(0, prefix, sha256_hex(prefix)).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        put(chunk, suffix, sha256_hex(suffix))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(std::fs::read(dir.join("blobs").join(&sha)).unwrap(), bytes);
+    for (signer, offset) in [(&owner, bytes.len()), (&other, 0)] {
+        let head = request(reqwest::Method::HEAD, signer).send().await.unwrap();
+        assert_eq!(head.headers()["upload-offset"], offset.to_string());
+        assert_eq!(head.headers()["x-sha-256"], sha);
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.join("blobs/.partials"))
+            .unwrap()
+            .count(),
+        0
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn blossom_partial_slots_are_bounded_per_signer() {
+    let (base, _srv, dir) = spawn_test_server(Config::default()).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let owner = Keys::generate();
+    let prefix = vec![42u8; 512 * 1024];
+    for n in 1..=5 {
+        let sha = sha256_hex(&[n]);
+        let resp = http
+            .put(format!("{base}/upload"))
+            .header(
+                "Authorization",
+                make_bud11(&owner, "upload", &base, Some(&sha)),
+            )
+            .header("X-SHA-256", &sha)
+            .header("X-Content-Length", prefix.len() + 1)
+            .header("Upload-Offset", 0)
+            .header("X-Chunk-SHA256", sha256_hex(&prefix))
+            .body(prefix.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), if n < 5 { 204 } else { 507 });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn auxiliary_sessions_devices_prefs_unifiedpush_and_replay_revocation() {
     let up_hits = Arc::new(AtomicUsize::new(0));
     let up_hits_clone = Arc::clone(&up_hits);
