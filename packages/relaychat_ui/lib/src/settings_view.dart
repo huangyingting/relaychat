@@ -7,6 +7,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'package:relaychat_core/personal_sync.dart';
 
 import 'cohere_transcribe_nano.dart';
+import 'crash_diagnostics.dart';
 import 'qr_code_view.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
@@ -47,6 +48,7 @@ class _SettingsViewState extends State<SettingsView> {
   final _pairAcceptCtrl = TextEditingController();
   final _pushTokenCtrl = TextEditingController();
   final _favoritesSearchCtrl = TextEditingController();
+  final _glitchtipDsnCtrl = TextEditingController();
 
   bool _showProfileEdit = false;
   bool _showAppearanceSection = false;
@@ -120,6 +122,7 @@ class _SettingsViewState extends State<SettingsView> {
     _pairAcceptCtrl.dispose();
     _pushTokenCtrl.dispose();
     _favoritesSearchCtrl.dispose();
+    _glitchtipDsnCtrl.dispose();
     super.dispose();
   }
 
@@ -644,7 +647,7 @@ class _SettingsViewState extends State<SettingsView> {
                   }
                 },
                 icon: const Icon(Icons.photo_camera_outlined, size: 16),
-                label: const Text('更换头像'),
+                label: Text(widget.store.strings.t('更换头像', 'Change Avatar')),
               ),
             ],
           ),
@@ -695,7 +698,7 @@ class _SettingsViewState extends State<SettingsView> {
                         about: _profileAboutCtrl.text.trim(),
                       ),
                     ),
-              child: const Text('保存个人资料'),
+              child: Text(widget.store.strings.t('保存个人资料', 'Save Profile')),
             ),
           ),
         ],
@@ -859,13 +862,13 @@ class _SettingsViewState extends State<SettingsView> {
                             );
                           }
                         },
-                  child: const Text('关闭密码'),
+                  child: Text(widget.store.strings.t('关闭密码', 'Disable PIN')),
                 ),
                 OutlinedButton.icon(
                   key: const Key('settings-lock-now-btn'),
                   onPressed: ctrl.busy ? null : ctrl.lockCurrentAccount,
                   icon: const Icon(Icons.lock_outline, size: 16),
-                  label: const Text('立即锁屏'),
+                  label: Text(widget.store.strings.t('立即锁屏', 'Lock Now')),
                 ),
               ],
             ],
@@ -1086,7 +1089,7 @@ class _SettingsViewState extends State<SettingsView> {
               ),
               TextButton(
                 onPressed: ctrl.busy ? null : ctrl.refreshPairedDevices,
-                child: const Text('刷新'),
+                child: Text(widget.store.strings.t('刷新', 'Refresh')),
               ),
             ],
           ),
@@ -1136,7 +1139,12 @@ class _SettingsViewState extends State<SettingsView> {
             key: const Key('settings-export-device-pair-btn'),
             onPressed: ctrl.busy ? null : () => ctrl.exportMlsDevicePairing(),
             icon: const Icon(Icons.qr_code_2, size: 18),
-            label: const Text('生成新设备登录二维码'),
+            label: Text(
+              widget.store.strings.t(
+                '生成新设备登录二维码',
+                'Generate Device Pairing QR',
+              ),
+            ),
           ),
           if (ctrl.lastDevicePairingToken != null) ...[
             const SizedBox(height: 14),
@@ -1154,7 +1162,9 @@ class _SettingsViewState extends State<SettingsView> {
                     onPressed: () => widget.store.mediaBridge
                         .copySensitiveToClipboard(ctrl.lastDevicePairingToken!),
                     icon: const Icon(Icons.copy, size: 16),
-                    label: const Text('复制登录同步码'),
+                    label: Text(
+                      widget.store.strings.t('复制登录同步码', 'Copy Pairing Code'),
+                    ),
                   ),
                 ],
               ),
@@ -1209,7 +1219,7 @@ class _SettingsViewState extends State<SettingsView> {
                         _pairAcceptCtrl.clear();
                         await ctrl.acceptMlsDevicePairing(v);
                       },
-                child: const Text('确认同步'),
+                child: Text(widget.store.strings.t('确认同步', 'Confirm Sync')),
               ),
             ],
           ),
@@ -1238,7 +1248,9 @@ class _SettingsViewState extends State<SettingsView> {
                         onPressed: ctrl.busy
                             ? null
                             : () => ctrl.revokeLocalPairedDevice(dev.deviceId),
-                        child: const Text('退出该设备'),
+                        child: Text(
+                          widget.store.strings.t('退出该设备', 'Revoke Device'),
+                        ),
                       ),
               ),
             for (final dev in ctrl.serviceDevices)
@@ -1254,12 +1266,14 @@ class _SettingsViewState extends State<SettingsView> {
                         style: TextStyle(color: WeChatColors.brandGreen),
                       )
                     : dev.revoked
-                    ? const Text('已退出')
+                    ? Text(widget.store.strings.t('已退出', 'Signed Out'))
                     : TextButton(
                         onPressed: ctrl.busy
                             ? null
                             : () => ctrl.revokeAuxiliaryDevice(dev.deviceId),
-                        child: const Text('退出该设备'),
+                        child: Text(
+                          widget.store.strings.t('退出该设备', 'Revoke Device'),
+                        ),
                       ),
               ),
           ],
@@ -1310,13 +1324,15 @@ class _SettingsViewState extends State<SettingsView> {
                         ctrl.exportBackup(pass);
                       },
                 icon: const Icon(Icons.save_alt, size: 18),
-                label: const Text('生成备份'),
+                label: Text(widget.store.strings.t('生成备份', 'Export Backup')),
               ),
               OutlinedButton.icon(
                 key: const Key('settings-sweep-expired-btn'),
                 onPressed: ctrl.busy ? null : ctrl.sweepExpiredMessages,
                 icon: const Icon(Icons.cleaning_services_outlined, size: 17),
-                label: const Text('清理已到期消息'),
+                label: Text(
+                  widget.store.strings.t('清理已到期消息', 'Sweep Expired Messages'),
+                ),
               ),
             ],
           ),
@@ -1351,7 +1367,12 @@ class _SettingsViewState extends State<SettingsView> {
                               ctrl.lastBackup!.encryptedBundle,
                             ),
                         icon: const Icon(Icons.copy, size: 16),
-                        label: const Text('复制完整账号备份'),
+                        label: Text(
+                          widget.store.strings.t(
+                            '复制完整账号备份',
+                            'Copy Full Backup',
+                          ),
+                        ),
                       ),
                       if (ctrl.lastBackup!.ncryptsec != null)
                         OutlinedButton.icon(
@@ -1361,7 +1382,12 @@ class _SettingsViewState extends State<SettingsView> {
                                 ctrl.lastBackup!.ncryptsec!,
                               ),
                           icon: const Icon(Icons.key_outlined, size: 16),
-                          label: const Text('复制加密账号密钥'),
+                          label: Text(
+                            widget.store.strings.t(
+                              '复制加密账号密钥',
+                              'Copy Encrypted Key',
+                            ),
+                          ),
                         ),
                     ],
                   ),
@@ -2428,13 +2454,20 @@ class _SettingsViewState extends State<SettingsView> {
               FilledButton(
                 key: const Key('settings-save-endpoints-btn'),
                 onPressed: ctrl.busy ? null : _saveEndpoints,
-                child: const Text('保存服务器设置'),
+                child: Text(
+                  widget.store.strings.t('保存服务器设置', 'Save Endpoints'),
+                ),
               ),
               if (ctrl.pendingOutboxCount > 0)
                 OutlinedButton(
                   key: const Key('settings-flush-outbox-btn'),
                   onPressed: ctrl.busy ? null : ctrl.flushPendingOutbox,
-                  child: Text('重发待发消息 (${ctrl.pendingOutboxCount})'),
+                  child: Text(
+                    s.t(
+                      '重发待发消息 (${ctrl.pendingOutboxCount})',
+                      'Retry Pending (${ctrl.pendingOutboxCount})',
+                    ),
+                  ),
                 ),
               OutlinedButton(
                 onPressed: ctrl.busy
@@ -2451,7 +2484,9 @@ class _SettingsViewState extends State<SettingsView> {
                           _dmRelaysCtrl.text = found.join(', ');
                         }
                       },
-                child: const Text('获取推荐节点'),
+                child: Text(
+                  widget.store.strings.t('获取推荐节点', 'Discover Relays'),
+                ),
               ),
               OutlinedButton.icon(
                 key: const Key('settings-scan-provision-btn'),
@@ -2515,7 +2550,9 @@ class _SettingsViewState extends State<SettingsView> {
                               RelayPolicyEntry(url: u, read: true, write: true),
                           ]);
                         },
-                  child: const Text('同步服务器设置到云端'),
+                  child: Text(
+                    widget.store.strings.t('同步服务器设置到云端', 'Publish Relay List'),
+                  ),
                 ),
               ],
               if (acct.isNostr && _serviceCtrl.text.trim().isNotEmpty) ...[
@@ -2528,19 +2565,54 @@ class _SettingsViewState extends State<SettingsView> {
                           'locale': widget.store.localePreference,
                           'courier_opt_in': ctrl.mesh.courierEnabled,
                         }),
-                  child: const Text('同步使用偏好'),
+                  child: Text(
+                    widget.store.strings.t('同步使用偏好', 'Sync Preferences'),
+                  ),
                 ),
                 OutlinedButton(
                   key: const Key('settings-submit-diag-btn'),
                   onPressed: ctrl.busy
                       ? null
-                      : () => ctrl.submitDiagnosticBundle(
-                          summary: 'RelayChat v2 client health ok',
-                          entries: ['mesh=${ctrl.mesh.mode}'],
-                        ),
-                  child: const Text('发送问题反馈日志'),
+                      : () async {
+                          final recent = RelayChatDiagnosticsLog.shared
+                              .recentEntries(limit: 20);
+                          final summary = 'RelayChat v1.8 client health ok';
+                          final entries = [
+                            'mesh=${ctrl.mesh.mode}',
+                            'asr=${widget.store.offlineAsrModel}',
+                            ...recent,
+                          ];
+                          await ctrl.submitDiagnosticBundle(
+                            summary: summary,
+                            entries: entries,
+                          );
+                          final dsn = _glitchtipDsnCtrl.text.trim();
+                          if (dsn.isNotEmpty) {
+                            unawaited(
+                              RelayChatDiagnosticsLog.sendSentryEvent(
+                                dsn: dsn,
+                                summary: summary,
+                                entries: entries,
+                              ),
+                            );
+                          }
+                        },
+                  child: Text(s.t('发送脱敏诊断日志', 'Submit Scrubbed Diagnostics')),
                 ),
               ],
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('settings-sentry-dsn-input'),
+                controller: _glitchtipDsnCtrl,
+                decoration: InputDecoration(
+                  labelText: s.t(
+                    '自建 GlitchTip / Sentry DSN（可选，默认关闭）',
+                    'Self-hosted GlitchTip / Sentry DSN (optional, off by default)',
+                  ),
+                  hintText: 'https://<key>@glitchtip.example.org/1',
+                  isDense: true,
+                ),
+              ),
             ],
           ),
           if (_exportedProvisionUri != null) ...[
@@ -2615,7 +2687,7 @@ class _SettingsViewState extends State<SettingsView> {
                             token: tok,
                           );
                         },
-                  child: const Text('开启推送'),
+                  child: Text(widget.store.strings.t('开启推送', 'Enable Push')),
                 ),
               ],
             ),
@@ -2773,6 +2845,55 @@ class _SettingsViewState extends State<SettingsView> {
               ),
             ],
           ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Divider(height: 0.6, thickness: 0.6, color: pal.divider),
+          ),
+          Row(
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: WeChatColors.orangeAccent,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: const Icon(
+                  Icons.text_fields_rounded,
+                  color: Colors.white,
+                  size: 16.5,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  s.t('字体大小', 'Font Size'),
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: pal.textPrimary,
+                  ),
+                ),
+              ),
+              Flexible(
+                flex: 0,
+                child: WeChatSegmentedControl<double>(
+                  key: const Key('me-font-scale-segmented'),
+                  options: [
+                    WeChatSegmentOption(value: 1.0, label: s.t('标准', 'Normal')),
+                    WeChatSegmentOption(value: 1.15, label: s.t('大号', 'Large')),
+                    WeChatSegmentOption(value: 1.3, label: s.t('特大', 'XL')),
+                  ],
+                  selected: widget.store.fontScale >= 1.25
+                      ? 1.3
+                      : widget.store.fontScale >= 1.1
+                      ? 1.15
+                      : 1.0,
+                  onChanged: widget.store.setFontScale,
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -2847,7 +2968,7 @@ class _SettingsViewState extends State<SettingsView> {
                         TextButton(
                           key: const Key('cancel-wipe-account-btn'),
                           onPressed: () => Navigator.pop(ctx, false),
-                          child: const Text('取消'),
+                          child: Text(widget.store.strings.t('取消', 'Cancel')),
                         ),
                         FilledButton(
                           key: const Key('confirm-wipe-account-btn'),
@@ -2856,7 +2977,9 @@ class _SettingsViewState extends State<SettingsView> {
                             foregroundColor: Colors.white,
                           ),
                           onPressed: () => Navigator.pop(ctx, true),
-                          child: const Text('确认清空'),
+                          child: Text(
+                            widget.store.strings.t('确认清空', 'Confirm Wipe'),
+                          ),
                         ),
                       ],
                     ),

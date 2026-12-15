@@ -483,7 +483,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                         }
                                       },
                                       icon: const Icon(Icons.qr_code_scanner),
-                                      label: const Text('扫一扫'),
+                                      label: Text(
+                                        widget.store.strings.t(
+                                          '扫一扫',
+                                          'Scan QR',
+                                        ),
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -588,7 +593,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                     const SizedBox(width: 8),
                                     OutlinedButton(
                                       onPressed: ctrl.busy ? null : _bootstrap,
-                                      child: const Text('自动获取'),
+                                      child: Text(
+                                        widget.store.strings.t(
+                                          '自动获取',
+                                          'Auto-Discover',
+                                        ),
+                                      ),
                                     ),
                                   ],
                                 ),

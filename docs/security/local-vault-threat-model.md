@@ -1,0 +1,31 @@
+# RelayChat Local Vault Threat Model (`v1.8`)
+
+This document defines the cryptographic storage guarantees and explicit threat boundaries of the RelayChat local SQLite vault (`native/relaychat_nostr/src/store.rs`).
+
+## 1. Key Hierarchy & OS Keychain Wrapping
+- **Master Vault Key (`vault.key`)**: 256-bit random key generated per data directory with `0o700` directory and `0o600` file permissions.
+- **Hardware / OS Keychain KEK (`KEK1` envelope)**:
+  - **Android**: AES-GCM / hardware-backed Android Keystore KEK (`RelayChatHostPlugin.kt` `getOrCreateVaultKek`).
+  - **iOS**: iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+  - **Linux Desktop**: Secret Service (`secret-tool` backed by GNOME Keyring / KWallet in `my_application.cc`).
+  - When a KEK is supplied, `vault.key` is encrypted on disk as `KEK1 || ChaCha20-Poly1305(master_key)` and legacy unwrapped `vault.key` files are transparently migrated in-place.
+- **Domain-Separated HKDF Subkeys**:
+  - `vault-account-secrets-v1`: account Nostr/Noise/MLS secret key bundles.
+  - `vault-metadata-v1`: private self-hosted endpoint configurations (`engine_endpoints`: Relays, DM Relays, Blossom, Service, Call SFU).
+  - Per-account `projection_key`: AEAD encryption of all user-facing columns with AAD bound to `(account_id, table, row_id)`.
+
+## 2. Encrypted Columns at Rest
+All sensitive content and user-identifiable labels in SQLite are AEAD-encrypted (`ChaCha20-Poly1305`) before hitting disk:
+- **Account secrets & MLS ratchet state**: `engine_account_secrets.secret_bundle_cipher`, `engine_mls_storage.storage_cipher`.
+- **Messages & Outbox**: `messages.body_cipher`, `outbox.payload_cipher`.
+- **User-visible names & titles**: `accounts.display_name_cipher`, `peers.name_cipher`, `conversations.title_cipher`.
+- **Attachments & Voice Transcripts**: `attachments.descriptor_cipher` (original filename, MIME, remote URL, decryption key), `attachments.cache_path_cipher`, `local_settings.value_cipher` (voice transcripts, starred message IDs, aliases, reminders, drafts, Tor proxy).
+- **Private Infrastructure Endpoints**: `engine_endpoints` (`ENC1:`-prefixed AEAD ciphertext for relays, DM relays, Blossom, service, and SFU URLs).
+- **Deletion Hygiene**: `PRAGMA secure_delete = ON`, `PRAGMA temp_store = MEMORY`, `PRAGMA trusted_schema = OFF`. Deleted, redacted, and expired rows are zero-overwritten by SQLite immediately.
+
+## 3. Explicit Remaining Boundaries (Structural Metadata)
+Because RelayChat uses standard bundled SQLite with per-field AEAD (to avoid cross-platform OpenSSL/SQLCipher ABI fragmentation across Android NDK/iOS/Linux/macOS/Windows), an attacker who acquires raw disk access to the SQLite file **without** the OS Keychain KEK can still observe structural metadata:
+- Row counts, message timestamps (`created_at_ms`, `received_at_ms`), byte lengths (`attachments.bytes`), and delivery states.
+- Public routing identifiers (`nostr_public_key`, `peers.external_id`, `conversations.external_id`).
+
+Users who require full structural concealment against forensic disk capture should enable OS full-disk encryption (Android FBE, iOS Data Protection, Linux LUKS, macOS FileVault, Windows BitLocker) alongside RelayChat's Vault PIN and Duress PIN (`wipe` or `decoy` action).

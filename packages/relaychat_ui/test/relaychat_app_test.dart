@@ -3938,6 +3938,194 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  test('Issue #42: RelayChatDiagnosticsLog sanitizes PII, persists crash markers, and posts opt-in self-hosted Sentry envelopes', () async {
+    final prevOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevOverrides);
+
+    final scrubbed = RelayChatDiagnosticsLog.sanitize(
+      'Leak nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq '
+      'Bearer secret_token_xyz_12345 '
+      '${"a" * 64} alice@example.com /home/alice/vault.sqlite3',
+    );
+    expect(scrubbed, isNot(contains('nsec1')));
+    expect(scrubbed, isNot(contains('secret_token_xyz_12345')));
+    expect(scrubbed, isNot(contains('a' * 64)));
+    expect(scrubbed, isNot(contains('alice@example.com')));
+    expect(scrubbed, isNot(contains('/home/alice')));
+    expect(scrubbed, contains('[REDACTED_NOSTR_KEY]'));
+    expect(scrubbed, contains('Bearer [REDACTED]'));
+    expect(scrubbed, contains('[REDACTED_HEX64]'));
+    expect(scrubbed, contains('[REDACTED_EMAIL]'));
+    expect(scrubbed, contains('/[REDACTED_HOME]'));
+
+    final tmp = Directory.systemTemp.createTempSync('rc_diag42_');
+    addTearDown(() {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    final log = RelayChatDiagnosticsLog();
+    log.attachStorageDir(tmp.path);
+    log.recordCrash('unit_test', StateError('boom alice@example.com'));
+    final pending = await log.takePendingCrashReport();
+    expect(pending, isNotNull);
+    expect(pending!['source'], 'unit_test');
+    expect(pending['error'], isNot(contains('alice@example.com')));
+    // Consumed once
+    expect(await log.takePendingCrashReport(), isNull);
+
+    // DSN parsing: reject insecure non-loopback HTTP, accept HTTPS & loopback
+    expect(
+      RelayChatDiagnosticsLog.parseSelfHostedDsn(
+        'http://key@evil.example.com/1',
+      ),
+      isNull,
+    );
+    expect(
+      RelayChatDiagnosticsLog.parseSelfHostedDsn(
+        'https://pub123@glitchtip.example.org/42',
+      )?.endpoint.toString(),
+      'https://glitchtip.example.org/api/42/store/',
+    );
+
+    // Loopback GlitchTip/Sentry envelope delivery
+    String? authHeader;
+    String? body;
+    final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => srv.close(force: true));
+    srv.listen((req) async {
+      authHeader = req.headers.value('x-sentry-auth');
+      body = await utf8.decoder.bind(req).join();
+      req.response.statusCode = 200;
+      await req.response.close();
+    });
+    final sent = await RelayChatDiagnosticsLog.sendSentryEvent(
+      dsn: 'http://mykey@127.0.0.1:${srv.port}/7',
+      summary: 'Crash for alice@example.com',
+      entries: ['Bearer tok_secret_99999'],
+    );
+    expect(sent, isTrue);
+    expect(authHeader, contains('sentry_key=mykey'));
+    expect(body, isNot(contains('alice@example.com')));
+    expect(body, isNot(contains('tok_secret_99999')));
+  });
+
+  testWidgets(
+    'Issues #40 & #43-#44 UI: privacy curtain, font scaling, empty-state guide, swipe pin & archive-undo, and notification deep-routing',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final gw = InMemoryMultiPlaneGateway();
+      addTearDown(gw.close);
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gw));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        '林小薇',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      // #44: Empty inbox displays quick-start guide with Copy Invite + Saved Messages
+      expect(find.byKey(const Key('inbox-welcome-guide-card')), findsOneWidget);
+      expect(find.byKey(const Key('inbox-copy-invite-btn')), findsOneWidget);
+
+      final chatsView = tester.widget<ChatsView>(find.byType(ChatsView));
+      final store = chatsView.store;
+      final ctrl = store.controller;
+
+      // #40: Background lifecycle activates Privacy Curtain overlay and resume clears it
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(find.byKey(const Key('app-privacy-curtain')), findsOneWidget);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(find.byKey(const Key('app-privacy-curtain')), findsNothing);
+
+      // #43: Appearance -> Font Size (Large 1.15x) persists cleanly
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-appearance-cell')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('me-font-scale-segmented')), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('me-font-scale-segmented')),
+          matching: find.text('大号'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(store.fontScale, closeTo(1.15, 0.001));
+
+      // Create a conversation, verify swipe-to-pin, swipe-to-archive + Undo, and notification deep-routing
+      final bob = 'b' * 64;
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: bob,
+        name: 'Bob',
+      );
+      final dm = (await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Bob',
+        invitees: [bob],
+      ))!;
+      await ctrl.selectConversation(null);
+      await tester.tap(find.byKey(const Key('nav-tab-0')));
+      await tester.pumpAndSettle();
+
+      // Swipe right -> Pin
+      await tester.drag(
+        find.byKey(Key('conv-swipe-${dm.conversationId}')),
+        const Offset(320, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        ctrl.allConversations
+            .firstWhere((c) => c.conversationId == dm.conversationId)
+            .pinned,
+        isTrue,
+      );
+
+      // Swipe left -> Archive + Undo restores it
+      await tester.drag(
+        find.byKey(Key('conv-swipe-${dm.conversationId}')),
+        const Offset(-320, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        ctrl.allConversations
+            .firstWhere((c) => c.conversationId == dm.conversationId)
+            .archived,
+        isTrue,
+      );
+      expect(find.byKey(const Key('toast-undo-action')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('toast-undo-action')));
+      await tester.pumpAndSettle();
+      expect(
+        ctrl.allConversations
+            .firstWhere((c) => c.conversationId == dm.conversationId)
+            .archived,
+        isFalse,
+      );
+
+      // #44: Notification tap deep-routing (`relaychat://open?conversation=...`)
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      store.mediaBridge.emitDeepLink(
+        'relaychat://open?conversation=${dm.conversationId}',
+      );
+      await tester.pumpAndSettle();
+      expect(ctrl.selectedConversationId, dm.conversationId);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _GatedAsrService extends CohereTranscribeNanoService {

@@ -551,6 +551,15 @@ void main() {
     final cancelRes = await cancelFut.timeout(const Duration(seconds: 5));
     expect(cancelRes.ok, isFalse);
     expect(cancelRes.reason, 'download_cancelled');
+
+    // #40: Release-mode library pinning refuses untrusted external customLibraryPaths
+    final pinned = CohereTranscribeNanoService(
+      allowExternalLibraries: false,
+      customSherpaLibraryPaths: ['${dir.path}/nonexistent_untrusted.so'],
+      customLibraryPaths: ['${dir.path}/nonexistent_untrusted_crisp.so'],
+    );
+    expect(pinned.probeSherpaFfiAvailable(), isFalse);
+    expect(pinned.probeCrispAsrFfiAvailable(), isFalse);
   });
 }
 

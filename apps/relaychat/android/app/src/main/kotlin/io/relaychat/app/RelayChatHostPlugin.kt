@@ -268,7 +268,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     .filter { !it.isISOControl() }.take(80)
                 val body = (call.argument<String>("body") ?: "你收到了一条新的加密消息")
                     .filter { !it.isISOControl() }.take(160)
-                showLocalMessageNotification(title, body)
+                val convId = call.argument<String>("conversation_id")?.trim()
+                    ?.filter { !it.isISOControl() }?.take(128)
+                showLocalMessageNotification(title, body, convId)
                 result.success(true)
             }
             "cancelMessageNotifications" -> {
@@ -854,7 +856,11 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
-    private fun showLocalMessageNotification(title: String, body: String) {
+    private fun showLocalMessageNotification(
+        title: String,
+        body: String,
+        conversationId: String? = null
+    ) {
         val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
@@ -867,6 +873,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
             nm.createNotificationChannel(ch)
             val launchIntent = Intent(activity, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (!conversationId.isNullOrEmpty()) {
+                    action = Intent.ACTION_VIEW
+                    data = Uri.parse("relaychat://open?conversation=${Uri.encode(conversationId)}")
+                }
             }
             val pending = PendingIntent.getActivity(
                 activity,

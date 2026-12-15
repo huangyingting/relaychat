@@ -69,6 +69,7 @@ async fn main() {
     let mut nip05_raw = env_or("RELAYCHATD_NIP05_DIRECTORY", "");
     let mut android_cert = env_or("RELAYCHATD_ANDROID_CERT_SHA256", "");
     let mut apple_app_id = env_or("RELAYCHATD_APPLE_APP_ID", "");
+    let mut metrics_token = env_or("RELAYCHATD_METRICS_TOKEN", "");
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1usize;
@@ -142,6 +143,9 @@ async fn main() {
             "--apple-app-id" | "-apple-app-id" => {
                 apple_app_id = inline.unwrap_or_else(|| next_val(&mut i))
             }
+            "--metrics-token" | "-metrics-token" => {
+                metrics_token = inline.unwrap_or_else(|| next_val(&mut i))
+            }
             _ => {}
         }
         i += 1;
@@ -193,6 +197,7 @@ async fn main() {
             nip05_directory: parse_nip05_directory(&nip05_raw),
             android_package_cert_sha256: android_cert,
             apple_app_id,
+            metrics_bearer_token: metrics_token,
             now_fn: None,
             allow_insecure_unifiedpush_for_tests: false,
         },

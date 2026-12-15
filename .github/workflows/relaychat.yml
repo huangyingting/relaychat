@@ -14,9 +14,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Secret scanning (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Rust supply-chain advisory audit (cargo-audit)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Run cargo audit against relaychatd and relaychat_nostr lockfiles
+        run: |
+          cargo audit -f services/relaychatd/Cargo.lock
+          cargo audit -f native/relaychat_nostr/Cargo.lock
+        continue-on-error: true
       - name: Rust Auxiliary, Blossom & Call Admission service checks (relaychatd)
         run: |
           cargo fmt --manifest-path services/relaychatd/Cargo.toml --check

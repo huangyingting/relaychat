@@ -775,6 +775,48 @@ impl ClientStore {
         derive_subkey(&self.vault_master_key, b"vault-account-secrets-v1")
     }
 
+    fn metadata_subkey(&self) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+        derive_subkey(&self.vault_master_key, b"vault-metadata-v1")
+    }
+
+    fn encrypt_endpoint_text(
+        &self,
+        account_id: &str,
+        field_name: &str,
+        plain: &str,
+    ) -> Result<String, EngineError> {
+        let key = self.metadata_subkey()?;
+        let blob = encrypt_field(
+            &key,
+            account_id,
+            "engine_endpoints",
+            field_name,
+            plain.as_bytes(),
+        )?;
+        Ok(format!(
+            "ENC1:{}",
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        ))
+    }
+
+    fn decrypt_endpoint_text(
+        &self,
+        account_id: &str,
+        field_name: &str,
+        stored: &str,
+    ) -> Result<String, EngineError> {
+        let Some(b64) = stored.strip_prefix("ENC1:") else {
+            // Backward-compatible read for pre-v1.8 plaintext endpoint rows.
+            return Ok(stored.to_string());
+        };
+        let key = self.metadata_subkey()?;
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| EngineError::CryptoFailure)?;
+        let plain = decrypt_field(&key, account_id, "engine_endpoints", field_name, &blob)?;
+        String::from_utf8(plain).map_err(|_| EngineError::CryptoFailure)
+    }
+
     pub fn mesh_fingerprint_for(noise_secret: &[u8; 32]) -> String {
         let secret = x25519_dalek::StaticSecret::from(*noise_secret);
         let public = x25519_dalek::PublicKey::from(&secret);
@@ -943,16 +985,32 @@ impl ClientStore {
             ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
+        let relays_enc = self.encrypt_endpoint_text(
+            &account_id,
+            "relays_json",
+            &serde_json::to_string(&clean_endpoints.relays).unwrap_or_else(|_| "[]".into()),
+        )?;
+        let dm_relays_enc = self.encrypt_endpoint_text(
+            &account_id,
+            "dm_relays_json",
+            &serde_json::to_string(&clean_endpoints.dm_relays).unwrap_or_else(|_| "[]".into()),
+        )?;
+        let blossom_enc =
+            self.encrypt_endpoint_text(&account_id, "blossom_url", &clean_endpoints.blossom_url)?;
+        let service_enc =
+            self.encrypt_endpoint_text(&account_id, "service_url", &clean_endpoints.service_url)?;
+        let call_enc =
+            self.encrypt_endpoint_text(&account_id, "call_url", &clean_endpoints.call_url)?;
         tx.execute(
             "INSERT INTO engine_endpoints(account_id, relays_json, dm_relays_json, blossom_url, service_url, call_url)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 account_id,
-                serde_json::to_string(&clean_endpoints.relays).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&clean_endpoints.dm_relays).unwrap_or_else(|_| "[]".into()),
-                clean_endpoints.blossom_url,
-                clean_endpoints.service_url,
-                clean_endpoints.call_url,
+                relays_enc,
+                dm_relays_enc,
+                blossom_enc,
+                service_enc,
+                call_enc,
             ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
@@ -1849,9 +1907,14 @@ impl ClientStore {
             )
             .optional()
             .map_err(|_| EngineError::CryptoFailure)?;
-        let Some((relays_s, dm_s, blossom_url, service_url, call_url)) = row else {
+        let Some((relays_raw, dm_raw, blossom_raw, service_raw, call_raw)) = row else {
             return Ok(EndpointConfig::default());
         };
+        let relays_s = self.decrypt_endpoint_text(account_id, "relays_json", &relays_raw)?;
+        let dm_s = self.decrypt_endpoint_text(account_id, "dm_relays_json", &dm_raw)?;
+        let blossom_url = self.decrypt_endpoint_text(account_id, "blossom_url", &blossom_raw)?;
+        let service_url = self.decrypt_endpoint_text(account_id, "service_url", &service_raw)?;
+        let call_url = self.decrypt_endpoint_text(account_id, "call_url", &call_raw)?;
         Ok(EndpointConfig {
             relays: serde_json::from_str(&relays_s).unwrap_or_default(),
             dm_relays: serde_json::from_str(&dm_s).unwrap_or_default(),
@@ -1868,6 +1931,21 @@ impl ClientStore {
     ) -> Result<(), EngineError> {
         self.ensure_unlocked(account_id)?;
         let clean = sanitize_endpoint_config(config)?;
+        let relays_enc = self.encrypt_endpoint_text(
+            account_id,
+            "relays_json",
+            &serde_json::to_string(&clean.relays).unwrap_or_else(|_| "[]".into()),
+        )?;
+        let dm_relays_enc = self.encrypt_endpoint_text(
+            account_id,
+            "dm_relays_json",
+            &serde_json::to_string(&clean.dm_relays).unwrap_or_else(|_| "[]".into()),
+        )?;
+        let blossom_enc =
+            self.encrypt_endpoint_text(account_id, "blossom_url", &clean.blossom_url)?;
+        let service_enc =
+            self.encrypt_endpoint_text(account_id, "service_url", &clean.service_url)?;
+        let call_enc = self.encrypt_endpoint_text(account_id, "call_url", &clean.call_url)?;
         let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
         conn.execute(
             "INSERT INTO engine_endpoints(account_id, relays_json, dm_relays_json, blossom_url, service_url, call_url)
@@ -1880,11 +1958,11 @@ impl ClientStore {
                call_url = excluded.call_url",
             params![
                 account_id,
-                serde_json::to_string(&clean.relays).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&clean.dm_relays).unwrap_or_else(|_| "[]".into()),
-                clean.blossom_url,
-                clean.service_url,
-                clean.call_url,
+                relays_enc,
+                dm_relays_enc,
+                blossom_enc,
+                service_enc,
+                call_enc,
             ],
         )
         .map_err(|_| EngineError::CryptoFailure)?;

@@ -32,8 +32,9 @@ services:
       RELAYCHATD_RELAYS: "${RELAYCHATD_RELAYS:-wss://relay.damus.io,wss://nos.lol}"
       RELAYCHATD_RATE_LIMIT_RPS: "${RELAYCHATD_RATE_LIMIT_RPS:-200}"
       RELAYCHATD_RATE_LIMIT_BURST: "${RELAYCHATD_RATE_LIMIT_BURST:-400}"
-      RELAYCHATD_TRUST_PROXY: "${RELAYCHATD_TRUST_PROXY:-false}"
-      RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH: "${RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH:-false}"
+      RELAYCHATD_TRUST_PROXY: "${RELAYCHATD_TRUST_PROXY:-true}"
+      RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH: "${RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH:-true}"
+      RELAYCHATD_METRICS_TOKEN: "${RELAYCHATD_METRICS_TOKEN:-}"
       RELAYCHATD_NIP05_DIRECTORY: "${RELAYCHATD_NIP05_DIRECTORY:-}"
       RELAYCHATD_ANDROID_CERT_SHA256: "${RELAYCHATD_ANDROID_CERT_SHA256:-}"
       RELAYCHATD_APPLE_APP_ID: "${RELAYCHATD_APPLE_APP_ID:-}"
@@ -68,7 +69,7 @@ services:
 
   # Optional built-in private Nostr relay for turnkey 1-command self-hosting
   nostr-relay:
-    image: scsibug/nostr-rs-relay:latest
+    image: scsibug/nostr-rs-relay:0.9.0
     profiles: ["selfhost"]
     restart: unless-stopped
     security_opt:

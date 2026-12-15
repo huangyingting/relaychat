@@ -37,11 +37,44 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
             return fresh
         }
 
+        fun isSafeUnifiedPushEndpoint(raw: String?): Boolean {
+            val trimmed = raw?.trim() ?: return false
+            if (trimmed.isEmpty() || trimmed.length > 2048 || !trimmed.startsWith("https://")) {
+                return false
+            }
+            val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            if (!uri.userInfo.isNullOrEmpty()) return false
+            if (uri.port != -1 && uri.port != 443) return false
+            val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+            if (host.isEmpty() || host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+                return false
+            }
+            // Reject literal loopback, RFC1918, link-local, or unique-local IP literals (anti-SSRF #40).
+            val bare = host.removePrefix("[").removeSuffix("]")
+            if (bare == "::1" || bare == "::" || bare.startsWith("fe80:") ||
+                bare.startsWith("fc") || bare.startsWith("fd") ||
+                bare.startsWith("127.") || bare.startsWith("10.") ||
+                bare.startsWith("192.168.") || bare.startsWith("169.254.") ||
+                bare == "0.0.0.0"
+            ) {
+                return false
+            }
+            val octets = bare.split('.')
+            if (octets.size == 4 && octets.all { it.toIntOrNull() in 0..255 }) {
+                val a = octets[0].toInt()
+                val b = octets[1].toInt()
+                if (a == 172 && b in 16..31) return false
+                if (a == 100 && b in 64..127) return false // CGNAT
+            }
+            return true
+        }
+
         fun savedEndpoint(context: Context): String? =
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_ENDPOINT, null)
                 ?.trim()
-                ?.takeIf { it.startsWith("https://") && it.length <= 2048 }
+                ?.takeIf { isSafeUnifiedPushEndpoint(it) }
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -49,13 +82,18 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val expectedToken = prefs.getString(KEY_TOKEN, null)?.trim()
         val incomingToken = intent.getStringExtra("token")?.trim()
-        if (expectedToken.isNullOrEmpty() || incomingToken != expectedToken) {
+        if (expectedToken.isNullOrEmpty() || incomingToken.isNullOrEmpty()) {
+            return
+        }
+        val expectedBytes = expectedToken.toByteArray(Charsets.UTF_8)
+        val incomingBytes = incomingToken.toByteArray(Charsets.UTF_8)
+        if (!java.security.MessageDigest.isEqual(expectedBytes, incomingBytes)) {
             return
         }
         when (action) {
             "org.unifiedpush.android.connector.NEW_ENDPOINT" -> {
                 val endpoint = intent.getStringExtra("endpoint")?.trim()
-                if (!endpoint.isNullOrEmpty() && endpoint.startsWith("https://") && endpoint.length <= 2048) {
+                if (isSafeUnifiedPushEndpoint(endpoint)) {
                     prefs.edit().putString(KEY_ENDPOINT, endpoint).apply()
                     onEndpointChanged?.invoke(endpoint)
                 }

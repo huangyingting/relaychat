@@ -272,6 +272,7 @@ class CohereTranscribeNanoService {
     this.customSenseVoiceModelDirs = const [],
     this.customSherpaLibraryPaths = const [],
     this.loopbackServerUrl,
+    this.allowExternalLibraries = !kReleaseMode,
     String? modelsRootDir,
     String? activeModelId,
     this.idleTimeout = const Duration(minutes: 2),
@@ -288,6 +289,11 @@ class CohereTranscribeNanoService {
   final List<String> customSenseVoiceModelDirs;
   final List<String> customSherpaLibraryPaths;
   final String? loopbackServerUrl;
+
+  /// Issue #40: In release builds (`kReleaseMode`), dynamic library loading is
+  /// pinned to app-bundled `$ORIGIN/lib/` (rejecting symlinks and arbitrary
+  /// environment / home-directory sideload paths) unless explicitly opted in.
+  final bool allowExternalLibraries;
   final Duration idleTimeout;
   final Duration inferenceTimeout;
   String? _modelsRootDir;
@@ -1072,9 +1078,23 @@ class CohereTranscribeNanoService {
     return (capabilities() & sherpaCapability) != 0;
   }
 
+  static bool _isPinnedTrustedFile(String candidate) {
+    if (!candidate.contains(Platform.pathSeparator) &&
+        !candidate.contains('/')) {
+      return Platform.isAndroid;
+    }
+    try {
+      return FileSystemEntity.typeSync(candidate, followLinks: false) ==
+          FileSystemEntityType.file;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static ffi.DynamicLibrary? _openCrispAsrLibrary(
-    List<String> customLibraryPaths,
-  ) {
+    List<String> customLibraryPaths, {
+    bool allowExternalLibraries = !kReleaseMode,
+  }) {
     if (kIsWeb) return null;
     final libNames = Platform.isLinux || Platform.isAndroid
         ? const [
@@ -1096,39 +1116,50 @@ class CohereTranscribeNanoService {
           ]
         : const <String>[];
     final sep = Platform.pathSeparator;
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final bundledCandidates = <String>[
+      if (Platform.isLinux)
+        for (final name in libNames) '$exeDir/lib/$name',
+      if (Platform.isLinux) '$exeDir/lib/crispasr/libcrispasr.so',
+      if (Platform.isAndroid) ...libNames,
+    ];
     final envDirCandidates = <String>[];
-    for (final envKey in const [
-      'RELAYCHAT_CRISPASR_LIB_DIR',
-      'RELAYCHAT_ASR_LIB_DIR',
-      'VOXBAR_NATIVE_LIB_DIR',
-    ]) {
-      final dir = Platform.environment[envKey]?.trim();
-      if (dir != null && dir.isNotEmpty) {
-        for (final name in libNames) {
-          envDirCandidates.add('$dir$sep$name');
-        }
-        if (Platform.isLinux) {
-          envDirCandidates.add('$dir/crispasr/libcrispasr.so');
+    if (allowExternalLibraries) {
+      for (final envKey in const [
+        'RELAYCHAT_CRISPASR_LIB_DIR',
+        'RELAYCHAT_ASR_LIB_DIR',
+        'VOXBAR_NATIVE_LIB_DIR',
+      ]) {
+        final dir = Platform.environment[envKey]?.trim();
+        if (dir != null && dir.isNotEmpty) {
+          for (final name in libNames) {
+            envDirCandidates.add('$dir$sep$name');
+          }
+          if (Platform.isLinux) {
+            envDirCandidates.add('$dir/crispasr/libcrispasr.so');
+          }
         }
       }
     }
     final home = Platform.environment['HOME']?.trim() ?? '';
     final candidates = <String>[
-      ...customLibraryPaths,
-      if (Platform.environment['RELAYCHAT_CRISPASR_LIB']?.trim().isNotEmpty ==
-          true)
+      if (allowExternalLibraries) ...customLibraryPaths,
+      if (allowExternalLibraries &&
+          Platform.environment['RELAYCHAT_CRISPASR_LIB']?.trim().isNotEmpty ==
+              true)
         Platform.environment['RELAYCHAT_CRISPASR_LIB']!.trim(),
       ...envDirCandidates,
-      if (Platform.isLinux)
-        for (final name in libNames)
-          '${File(Platform.resolvedExecutable).parent.path}/lib/$name',
-      if (Platform.isLinux && home.isNotEmpty)
+      ...bundledCandidates,
+      if (allowExternalLibraries && Platform.isLinux && home.isNotEmpty)
         for (final name in libNames) '$home/.local/share/voxbar/lib/$name',
-      if (Platform.isLinux)
+      if (allowExternalLibraries && Platform.isLinux)
         for (final name in libNames) '/opt/voxbar/lib/$name',
-      ...libNames,
+      if (allowExternalLibraries) ...libNames,
     ];
     for (final candidate in candidates) {
+      if (!allowExternalLibraries && !_isPinnedTrustedFile(candidate)) {
+        continue;
+      }
       try {
         final lib = ffi.DynamicLibrary.open(candidate);
         if (_hasRelayChatCrispShim(lib) || _hasLegacyVoxbarCrispShim(lib)) {
@@ -1151,8 +1182,9 @@ class CohereTranscribeNanoService {
   }
 
   static ffi.DynamicLibrary? _openSherpaLibrary(
-    List<String> customSherpaPaths,
-  ) {
+    List<String> customSherpaPaths, {
+    bool allowExternalLibraries = !kReleaseMode,
+  }) {
     if (kIsWeb) return null;
     final libNames = Platform.isLinux || Platform.isAndroid
         ? const ['librelaychat_sherpa.so', 'libvoxbar_sherpa.so']
@@ -1162,36 +1194,46 @@ class CohereTranscribeNanoService {
         ? const ['relaychat_sherpa.dll', 'voxbar_sherpa.dll']
         : const <String>[];
     final sep = Platform.pathSeparator;
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final bundledCandidates = <String>[
+      if (Platform.isLinux)
+        for (final name in libNames) '$exeDir/lib/$name',
+      if (Platform.isAndroid) ...libNames,
+    ];
     final envDirCandidates = <String>[];
-    for (final envKey in const [
-      'RELAYCHAT_SHERPA_LIB_DIR',
-      'RELAYCHAT_ASR_LIB_DIR',
-      'VOXBAR_NATIVE_LIB_DIR',
-    ]) {
-      final dir = Platform.environment[envKey]?.trim();
-      if (dir != null && dir.isNotEmpty) {
-        for (final name in libNames) {
-          envDirCandidates.add('$dir$sep$name');
+    if (allowExternalLibraries) {
+      for (final envKey in const [
+        'RELAYCHAT_SHERPA_LIB_DIR',
+        'RELAYCHAT_ASR_LIB_DIR',
+        'VOXBAR_NATIVE_LIB_DIR',
+      ]) {
+        final dir = Platform.environment[envKey]?.trim();
+        if (dir != null && dir.isNotEmpty) {
+          for (final name in libNames) {
+            envDirCandidates.add('$dir$sep$name');
+          }
         }
       }
     }
     final home = Platform.environment['HOME']?.trim() ?? '';
     final candidates = <String>[
-      ...customSherpaPaths,
-      if (Platform.environment['RELAYCHAT_SHERPA_LIB']?.trim().isNotEmpty ==
-          true)
+      if (allowExternalLibraries) ...customSherpaPaths,
+      if (allowExternalLibraries &&
+          Platform.environment['RELAYCHAT_SHERPA_LIB']?.trim().isNotEmpty ==
+              true)
         Platform.environment['RELAYCHAT_SHERPA_LIB']!.trim(),
       ...envDirCandidates,
-      if (Platform.isLinux)
-        for (final name in libNames)
-          '${File(Platform.resolvedExecutable).parent.path}/lib/$name',
-      if (Platform.isLinux && home.isNotEmpty)
+      ...bundledCandidates,
+      if (allowExternalLibraries && Platform.isLinux && home.isNotEmpty)
         for (final name in libNames) '$home/.local/share/voxbar/lib/$name',
-      if (Platform.isLinux)
+      if (allowExternalLibraries && Platform.isLinux)
         for (final name in libNames) '/opt/voxbar/lib/$name',
-      ...libNames,
+      if (allowExternalLibraries) ...libNames,
     ];
     for (final candidate in candidates) {
+      if (!allowExternalLibraries && !_isPinnedTrustedFile(candidate)) {
+        continue;
+      }
       try {
         final lib = ffi.DynamicLibrary.open(candidate);
         if (_hasRelayChatSherpaShim(lib) || _hasLegacyVoxbarSherpaShim(lib)) {
@@ -1205,27 +1247,38 @@ class CohereTranscribeNanoService {
 
   /// Probes whether an in-process `librelaychat_crispasr` / `libcrispasr`
   /// native library is loadable with CrispASR session symbols.
-  bool probeCrispAsrFfiAvailable() => _probe(customLibraryPaths);
+  bool probeCrispAsrFfiAvailable() =>
+      _probe(customLibraryPaths, allowExternalLibraries);
 
   /// Probes whether an in-process `librelaychat_sherpa` native library is
   /// loadable with SenseVoice / sherpa-onnx capabilities (`1 << 1`).
-  bool probeSherpaFfiAvailable() => _probeSherpa(customSherpaLibraryPaths);
+  bool probeSherpaFfiAvailable() =>
+      _probeSherpa(customSherpaLibraryPaths, allowExternalLibraries);
 
-  static bool _probe(List<String> paths) {
-    final lib = _openCrispAsrLibrary(paths);
+  static bool _probe(List<String> paths, bool allowExternal) {
+    final lib = _openCrispAsrLibrary(
+      paths,
+      allowExternalLibraries: allowExternal,
+    );
     lib?.close();
     return lib != null;
   }
 
-  static bool _probeSherpa(List<String> paths) {
-    final lib = _openSherpaLibrary(paths);
+  static bool _probeSherpa(List<String> paths, bool allowExternal) {
+    final lib = _openSherpaLibrary(
+      paths,
+      allowExternalLibraries: allowExternal,
+    );
     lib?.close();
     return lib != null;
   }
 
-  static (bool, bool) _probeBoth((List<String>, List<String>) args) {
-    final (crispPaths, sherpaPaths) = args;
-    return (_probe(crispPaths), _probeSherpa(sherpaPaths));
+  static (bool, bool) _probeBoth((List<String>, List<String>, bool) args) {
+    final (crispPaths, sherpaPaths, allowExternal) = args;
+    return (
+      _probe(crispPaths, allowExternal),
+      _probeSherpa(sherpaPaths, allowExternal),
+    );
   }
 
   // These handles never cross the worker isolate boundary.
@@ -1275,7 +1328,10 @@ class CohereTranscribeNanoService {
     String wavPath,
     String language,
   ) async {
-    final lib = _sherpaLibrary ??= _openSherpaLibrary(customSherpaLibraryPaths);
+    final lib = _sherpaLibrary ??= _openSherpaLibrary(
+      customSherpaLibraryPaths,
+      allowExternalLibraries: allowExternalLibraries,
+    );
     if (lib == null) return null;
     final wavBytes = await File(wavPath).readAsBytes();
     if (_stopping) return null;
@@ -1336,7 +1392,10 @@ class CohereTranscribeNanoService {
     String wavPath,
     String language,
   ) async {
-    final lib = _library ??= _openCrispAsrLibrary(customLibraryPaths);
+    final lib = _library ??= _openCrispAsrLibrary(
+      customLibraryPaths,
+      allowExternalLibraries: allowExternalLibraries,
+    );
     if (lib == null) return null;
     final wavBytes = await File(wavPath).readAsBytes();
     if (_stopping) return null;
@@ -1493,6 +1552,7 @@ class CohereTranscribeNanoService {
     final (crispReady, sherpaReady) = await compute(_probeBoth, (
       customLibraryPaths,
       customSherpaLibraryPaths,
+      allowExternalLibraries,
     ));
     return CohereNanoRuntimeStatus(
       modelPath: modelPath,
@@ -1813,6 +1873,7 @@ typedef _WorkerInit = (
   List<String>,
   List<String>,
   String?,
+  bool,
 );
 typedef _Job = (String, String?, String);
 
@@ -1828,6 +1889,7 @@ class _NanoWorker {
         owner.candidateSenseVoiceModelDirs(),
         owner.customSherpaLibraryPaths,
         owner.loopbackServerUrl,
+        owner.allowExternalLibraries,
       ),
       onExit: replies.sendPort,
       debugName: 'offline-asr',
@@ -1889,14 +1951,22 @@ class _NanoWorker {
   }
 
   static void _run(_WorkerInit init) {
-    final (reply, models, libraries, senseVoiceDirs, sherpaLibraries, url) =
-        init;
+    final (
+      reply,
+      models,
+      libraries,
+      senseVoiceDirs,
+      sherpaLibraries,
+      url,
+      allowExternal,
+    ) = init;
     final service = CohereTranscribeNanoService(
       customModelPaths: models,
       customLibraryPaths: libraries,
       customSenseVoiceModelDirs: senseVoiceDirs,
       customSherpaLibraryPaths: sherpaLibraries,
       loopbackServerUrl: url,
+      allowExternalLibraries: allowExternal,
     );
     final commands = ReceivePort();
     reply.send(commands.sendPort);

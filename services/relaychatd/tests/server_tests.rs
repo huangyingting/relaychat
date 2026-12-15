@@ -814,3 +814,77 @@ async fn hardening_rfc3339_dates_short_secret_blossom_length_and_call_idempotenc
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn v18_metrics_auth_request_id_and_trusted_proxy_rate_limit() {
+    let (base, _srv, dir) = spawn_test_server(Config {
+        trust_forwarded_headers: true,
+        metrics_bearer_token: "secret-scrape-token-123".to_owned(),
+        rate_limit_rps: 1.0,
+        rate_limit_burst: 2,
+        ..Config::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // 1. x-request-id is emitted on responses
+    let cap = client
+        .get(format!("{base}/v1/capabilities"))
+        .header("X-Forwarded-For", "198.51.100.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap.status().as_u16(), 200);
+    assert!(cap.headers().get("x-request-id").is_some());
+
+    // 2. Trusted loopback proxy isolates per-client rate limits via X-Forwarded-For
+    let r2 = client
+        .get(format!("{base}/v1/capabilities"))
+        .header("X-Forwarded-For", "198.51.100.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 200);
+    let r3 = client
+        .get(format!("{base}/v1/capabilities"))
+        .header("X-Forwarded-For", "198.51.100.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status().as_u16(), 429);
+    // Different client IP behind same proxy is NOT rate-limited!
+    let other_client = client
+        .get(format!("{base}/v1/capabilities"))
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_client.status().as_u16(), 200);
+
+    // 3. /metrics allows direct loopback without XFF, denies proxied XFF without token,
+    //    and allows proxied scrape with valid Bearer token.
+    let direct_metrics = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(direct_metrics.status().as_u16(), 200);
+    let text = direct_metrics.text().await.unwrap();
+    assert!(text.contains("relaychatd_http_requests_total"));
+    assert!(text.contains("relaychatd_rate_limited_total 1"));
+
+    let proxied_unauth = client
+        .get(format!("{base}/metrics"))
+        .header("X-Forwarded-For", "203.0.113.99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied_unauth.status().as_u16(), 403);
+
+    let proxied_auth = client
+        .get(format!("{base}/metrics"))
+        .header("X-Forwarded-For", "203.0.113.99")
+        .header("Authorization", "Bearer secret-scrape-token-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied_auth.status().as_u16(), 200);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

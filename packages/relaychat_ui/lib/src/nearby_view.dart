@@ -320,7 +320,7 @@ class _NearbyViewState extends State<NearbyView> {
                                   peerId: qp.peerId,
                                   reverifyAndTrust: false,
                                 ),
-                          child: const Text('拉黑'),
+                          child: Text(widget.store.strings.t('拉黑', 'Block')),
                         ),
                         const SizedBox(width: 6),
                         FilledButton(
@@ -331,7 +331,9 @@ class _NearbyViewState extends State<NearbyView> {
                                   peerId: qp.peerId,
                                   reverifyAndTrust: true,
                                 ),
-                          child: const Text('确认是本人'),
+                          child: Text(
+                            widget.store.strings.t('确认是本人', 'Verify Identity'),
+                          ),
                         ),
                       ],
                     ),
@@ -575,7 +577,9 @@ class _NearbyViewState extends State<NearbyView> {
                         onPressed: () => widget.store.mediaBridge
                             .copySensitiveToClipboard(ctrl.lastMeshQr!),
                         icon: const Icon(Icons.copy, size: 15),
-                        label: const Text('复制名片口令'),
+                        label: Text(
+                          widget.store.strings.t('复制名片口令', 'Copy Card Code'),
+                        ),
                       ),
                     ],
                   ),
@@ -652,7 +656,7 @@ class _NearbyViewState extends State<NearbyView> {
                               _verifyQrInputCtrl.clear();
                             }
                           },
-                    child: const Text('确认添加'),
+                    child: Text(widget.store.strings.t('确认添加', 'Confirm Add')),
                   ),
                 ],
               ),
@@ -682,13 +686,20 @@ class _NearbyViewState extends State<NearbyView> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
-                    subtitle: const Text('已完成当面扫码互认，有网无网自动互通'),
+                    subtitle: Text(
+                      widget.store.strings.t(
+                        '已完成当面扫码互认，有网无网自动互通',
+                        'Verified in person — auto-bridges online & offline',
+                      ),
+                    ),
                     trailing: OutlinedButton(
                       key: Key('revoke-binding-${b.bindingId}'),
                       onPressed: ctrl.busy
                           ? null
                           : () => ctrl.revokeIdentityBinding(b.bindingId),
-                      child: const Text('解除互认'),
+                      child: Text(
+                        widget.store.strings.t('解除互认', 'Unlink Identity'),
+                      ),
                     ),
                   ),
               ],
@@ -894,7 +905,7 @@ class _NearbyViewState extends State<NearbyView> {
                               widget.onJumpToChats();
                             }
                           },
-                    child: const Text('发消息'),
+                    child: Text(widget.store.strings.t('发消息', 'Message')),
                   ),
                 ],
               ),
@@ -1063,12 +1074,22 @@ class _NearbyViewState extends State<NearbyView> {
                   }
                 },
                 icon: const Icon(Icons.bluetooth_audio, size: 17),
-                label: const Text('打开极简蓝牙兼容频道'),
+                label: Text(
+                  widget.store.strings.t(
+                    '打开极简蓝牙兼容频道',
+                    'Open Lightweight BLE Compat Channel',
+                  ),
+                ),
               ),
               if (mesh.localUdpAddr != null)
                 ActionChip(
                   avatar: const Icon(Icons.copy, size: 15),
-                  label: Text('本机局域网端口：${mesh.localUdpAddr}'),
+                  label: Text(
+                    s.t(
+                      '本机局域网端口：${mesh.localUdpAddr}',
+                      'Local LAN Port: ${mesh.localUdpAddr}',
+                    ),
+                  ),
                   onPressed: () => Clipboard.setData(
                     ClipboardData(text: mesh.localUdpAddr!),
                   ),
@@ -1153,7 +1174,9 @@ class _NearbyViewState extends State<NearbyView> {
                               }
                             },
                       icon: const Icon(Icons.upload_rounded, size: 15),
-                      label: const Text('编码并复制'),
+                      label: Text(
+                        widget.store.strings.t('编码并复制', 'Encode & Copy'),
+                      ),
                     ),
                   ],
                 ),
@@ -1207,7 +1230,9 @@ class _NearbyViewState extends State<NearbyView> {
                         }
                       },
                       icon: const Icon(Icons.download_rounded, size: 15),
-                      label: const Text('注入时间线'),
+                      label: Text(
+                        widget.store.strings.t('注入时间线', 'Inject to Timeline'),
+                      ),
                     ),
                   ],
                 ),

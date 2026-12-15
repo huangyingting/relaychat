@@ -53,10 +53,31 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
-            isMinifyEnabled = false
-            isShrinkResources = false
+            val releaseSign = signingConfigs.findByName("release")
+            val allowDebugFallback =
+                project.hasProperty("allowDebugReleaseSigning") ||
+                System.getenv("RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING") == "1"
+            if (releaseSign != null) {
+                signingConfig = releaseSign
+            } else if (allowDebugFallback) {
+                signingConfig = signingConfigs.getByName("debug")
+            } else {
+                // Issue #40: Fail fast when assembling a release artifact without a real keystore.
+                val requestedRelease = gradle.startParameter.taskNames.any {
+                    it.contains("Release", ignoreCase = true)
+                }
+                if (requestedRelease) {
+                    throw GradleException(
+                        "Release signing keystore not configured. Set RELAYCHAT_KEYSTORE_PATH (and password/alias env vars) or pass -PallowDebugReleaseSigning for local testing."
+                    )
+                }
+            }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 }

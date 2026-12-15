@@ -21,13 +21,29 @@ const MAX_ENGINES: usize = 16;
 
 static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<RelayChatEngine>>>> = OnceLock::new();
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+fn install_sanitized_panic_hook() {
+    PANIC_HOOK_INSTALLED.get_or_init(|| {
+        std::panic::set_hook(Box::new(|info| {
+            // Issue #42: Emit strictly location-only panic metadata (never
+            // payload strings that might contain keys or decrypted text).
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_owned());
+            eprintln!("{{\"event\":\"rust_panic\",\"location\":\"{loc}\"}}");
+        }));
+    });
+}
 
 fn engines() -> &'static Mutex<HashMap<u64, Arc<RelayChatEngine>>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn runtime() -> &'static Runtime {
+    install_sanitized_panic_hook();
     crate::ensure_crypto_provider();
     RUNTIME.get_or_init(|| {
         Builder::new_multi_thread()

@@ -9,6 +9,7 @@ import 'package:relaychat_native/relaychat_native.dart';
 import 'src/chats_view.dart';
 import 'src/cohere_transcribe_nano.dart';
 import 'src/contacts_view.dart';
+import 'src/crash_diagnostics.dart';
 import 'src/lock_screen.dart';
 import 'src/nearby_view.dart';
 import 'src/onboarding_screen.dart';
@@ -18,6 +19,7 @@ import 'src/wechat_controls.dart';
 import 'src/wechat_theme.dart';
 
 export 'src/cohere_transcribe_nano.dart';
+export 'src/crash_diagnostics.dart';
 export 'src/l10n.dart';
 export 'src/livekit_bridge.dart';
 export 'src/lock_screen.dart';
@@ -98,8 +100,18 @@ Future<void> runRelayChatApp({
   RelayChatEngineGateway? gatewayOverride,
   String? dataDir,
 }) async {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(RelayChatRootApp(gatewayOverride: gatewayOverride, dataDir: dataDir));
+  await runZonedGuarded(
+    () async {
+      WidgetsFlutterBinding.ensureInitialized();
+      RelayChatDiagnosticsLog.installGlobalHandlers();
+      runApp(
+        RelayChatRootApp(gatewayOverride: gatewayOverride, dataDir: dataDir),
+      );
+    },
+    (Object error, StackTrace stack) {
+      RelayChatDiagnosticsLog.shared.recordCrash('run_zoned', error, stack);
+    },
+  );
 }
 
 class RelayChatRootApp extends StatefulWidget {
@@ -148,11 +160,18 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
       final vaultKek = widget.gatewayOverride == null
           ? await mediaBridge.getOrCreateVaultKek()
           : null;
+      final vaultDir =
+          widget.dataDir ??
+          (widget.gatewayOverride == null
+              ? await _resolveVaultDirectory(mediaBridge)
+              : null);
+      if (vaultDir != null) {
+        RelayChatDiagnosticsLog.shared.attachStorageDir(vaultDir);
+      }
       gw =
           widget.gatewayOverride ??
           await WorkerIsolateEngineGateway.open(
-            dataDir:
-                widget.dataDir ?? await _resolveVaultDirectory(mediaBridge),
+            dataDir: vaultDir!,
             vaultKekBase64: vaultKek,
           );
       ownsGateway = widget.gatewayOverride == null;
@@ -203,7 +222,11 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
 
   @override
   Widget build(BuildContext context) {
-    Widget buildApp(ThemeMode mode, RelayChatVisualStyle style) => MaterialApp(
+    Widget buildApp(
+      ThemeMode mode,
+      RelayChatVisualStyle style,
+      double fontScale,
+    ) => MaterialApp(
       title: '微联 RelayChat',
       debugShowCheckedModeBanner: false,
       theme: buildWeChatTheme(brightness: Brightness.light, visualStyle: style),
@@ -213,6 +236,17 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
       ),
       themeMode: mode,
       scrollBehavior: const _RelayChatScrollBehavior(),
+      builder: (context, child) {
+        final mq = MediaQuery.of(context);
+        final effective = (mq.textScaler.scale(1.0) * fontScale).clamp(
+          0.9,
+          1.45,
+        );
+        return MediaQuery(
+          data: mq.copyWith(textScaler: TextScaler.linear(effective)),
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
       home: _bootError != null
           ? Scaffold(
               appBar: AppBar(title: const Text('启动遇到问题')),
@@ -272,14 +306,16 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
     );
 
     if (_store == null) {
-      return buildApp(ThemeMode.light, RelayChatVisualStyle.pineTeal);
+      return buildApp(ThemeMode.light, RelayChatVisualStyle.pineTeal, 1.0);
     }
     return ListenableBuilder(
       listenable: Listenable.merge([
         _store!.themeModeListenable,
         _store!.visualStyleListenable,
+        _store!.fontScaleListenable,
       ]),
-      builder: (context, _) => buildApp(_store!.themeMode, _store!.visualStyle),
+      builder: (context, _) =>
+          buildApp(_store!.themeMode, _store!.visualStyle, _store!.fontScale),
     );
   }
 }
@@ -319,6 +355,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     with WidgetsBindingObserver {
   int _tabIndex = 0;
   bool _addingAccount = false;
+  bool _privacyCurtainActive = false;
   StreamSubscription<String>? _deepLinkSub;
   String? _pendingDeepLink;
   bool _deepLinkDialogOpen = false;
@@ -330,6 +367,87 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     widget.store.addListener(_drainPendingDeepLink);
     _deepLinkSub = widget.store.mediaBridge.deepLinks.listen(_handleDeepLink);
     unawaited(_checkInitialDeepLink());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkPendingCrashReport();
+    });
+  }
+
+  void _checkPendingCrashReport() {
+    unawaited(() async {
+      final crash = await RelayChatDiagnosticsLog.shared
+          .takePendingCrashReport();
+      if (crash == null || !mounted) return;
+      final s = widget.store.strings;
+      final errText = (crash['error'] ?? '').toString();
+      final src = (crash['source'] ?? 'app').toString();
+      final submit = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => WeChatDialog(
+          key: const Key('crash-recovery-dialog'),
+          title: s.t('检测到上次异常退出', 'Previous Crash Detected'),
+          icon: Icons.bug_report_outlined,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.t(
+                  '微联默认绝不自动上传日志。你可以选择将脱敏后的错误摘要提交到你的服务器以帮助排查问题：',
+                  'RelayChat never uploads logs automatically. You may optionally submit a scrubbed error summary to your server:',
+                ),
+                style: TextStyle(
+                  fontSize: 13,
+                  color: WeChatColors.of(ctx).textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: WeChatColors.of(ctx).surfaceSubtle,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  '[$src] $errText',
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: WeChatTypography.mono(
+                    fontSize: 11.5,
+                    color: WeChatColors.of(ctx).textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.t('忽略', 'Ignore')),
+            ),
+            FilledButton(
+              key: const Key('crash-recovery-submit-btn'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(s.t('提交脱敏摘要', 'Submit Scrubbed Summary')),
+            ),
+          ],
+        ),
+      );
+      if (submit == true && mounted) {
+        final stack = (crash['stack'] is List)
+            ? (crash['stack'] as List).map((e) => e.toString()).toList()
+            : const <String>[];
+        unawaited(
+          widget.store.controller.submitDiagnosticBundle(
+            summary: 'Crash [$src]: $errText',
+            entries: [
+              ...stack,
+              ...RelayChatDiagnosticsLog.shared.recentEntries(limit: 12),
+            ],
+          ),
+        );
+      }
+    }());
   }
 
   void _drainPendingDeepLink() {
@@ -353,6 +471,25 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   }
 
   Future<void> _handleDeepLink(String rawUri) async {
+    // Issue #44: Notification tap deep-routing (`relaychat://open?conversation=<id>`).
+    final openUri = Uri.tryParse(rawUri.trim());
+    if (openUri != null &&
+        openUri.scheme.toLowerCase() == 'relaychat' &&
+        openUri.host.toLowerCase() == 'open') {
+      final convId = openUri.queryParameters['conversation']?.trim() ?? '';
+      if (convId.isEmpty || !mounted) return;
+      final ctrl = widget.store.controller;
+      final acct = ctrl.activeAccount;
+      if (acct == null || acct.locked) {
+        _pendingDeepLink = rawUri;
+        return;
+      }
+      if (ctrl.allConversations.any((c) => c.conversationId == convId)) {
+        setState(() => _tabIndex = 0);
+        await ctrl.selectConversation(convId);
+      }
+      return;
+    }
     final parsed = RelayChatDeepLink.tryParse(rawUri);
     if (parsed == null || !mounted) return;
     final ctrl = widget.store.controller;
@@ -497,6 +634,11 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) widget.store.holdMeshPtt(false);
+    final shouldShield =
+        widget.store.screenPrivacyEnabled && state != AppLifecycleState.resumed;
+    if (shouldShield != _privacyCurtainActive && mounted) {
+      setState(() => _privacyCurtainActive = shouldShield);
+    }
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
@@ -1091,72 +1233,122 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               ],
             );
 
+            Widget wrapWithPrivacyCurtain(Widget child) {
+              if (!_privacyCurtainActive) return child;
+              return Stack(
+                children: [
+                  child,
+                  Positioned.fill(
+                    child: AbsorbPointer(
+                      child: ColoredBox(
+                        key: const Key('app-privacy-curtain'),
+                        color: pal.canvasBg,
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.shield_outlined,
+                                size: 42,
+                                color: pal.accent,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                s.appTitle,
+                                style: TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w700,
+                                  color: pal.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                s.t('隐私保护已开启', 'Privacy Shield Active'),
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: pal.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            }
+
             if (useRail) {
-              return Scaffold(
-                backgroundColor: pal.canvasBg,
-                body: Row(
-                  children: [
-                    _buildDesktopSidebar(context, ctrl, acct),
-                    Expanded(child: contentStack),
-                  ],
+              return wrapWithPrivacyCurtain(
+                Scaffold(
+                  backgroundColor: pal.canvasBg,
+                  body: Row(
+                    children: [
+                      _buildDesktopSidebar(context, ctrl, acct),
+                      Expanded(child: contentStack),
+                    ],
+                  ),
                 ),
               );
             }
 
             final canSystemPop = !inMobileChatRoom && _tabIndex == 0;
-            return PopScope(
-              canPop: canSystemPop,
-              onPopInvokedWithResult: (didPop, _) {
-                if (didPop) return;
-                if (inMobileChatRoom) {
-                  WeChatPlatform.selectionHaptic();
-                  unawaited(ctrl.selectConversation(null));
-                } else if (_tabIndex != 0) {
-                  WeChatPlatform.selectionHaptic();
-                  setState(() => _tabIndex = 0);
-                }
-              },
-              child: Scaffold(
-                backgroundColor: pal.canvasBg,
-                appBar: (inMobileChatRoom || _tabIndex == 3)
-                    ? null
-                    : AppBar(
-                        title: Text(mobileTitle),
-                        bottom: PreferredSize(
-                          preferredSize: const Size.fromHeight(0.6),
-                          child: Divider(
-                            height: 0.6,
-                            thickness: 0.6,
-                            color: pal.divider,
-                          ),
-                        ),
-                        actions: [
-                          if (acct.hasPin)
-                            IconButton(
-                              key: const Key('appbar-lock-vault-btn'),
-                              tooltip: s.lockScreen,
-                              onPressed: ctrl.busy
-                                  ? null
-                                  : ctrl.lockCurrentAccount,
-                              icon: const Icon(Icons.lock_outline, size: 21),
+            return wrapWithPrivacyCurtain(
+              PopScope(
+                canPop: canSystemPop,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (didPop) return;
+                  if (inMobileChatRoom) {
+                    WeChatPlatform.selectionHaptic();
+                    unawaited(ctrl.selectConversation(null));
+                  } else if (_tabIndex != 0) {
+                    WeChatPlatform.selectionHaptic();
+                    setState(() => _tabIndex = 0);
+                  }
+                },
+                child: Scaffold(
+                  backgroundColor: pal.canvasBg,
+                  appBar: (inMobileChatRoom || _tabIndex == 3)
+                      ? null
+                      : AppBar(
+                          title: Text(mobileTitle),
+                          bottom: PreferredSize(
+                            preferredSize: const Size.fromHeight(0.6),
+                            child: Divider(
+                              height: 0.6,
+                              thickness: 0.6,
+                              color: pal.divider,
                             ),
-                          IconButton(
-                            tooltip: s.refresh,
-                            onPressed: (ctrl.busy || ctrl.isSyncing)
-                                ? null
-                                : ctrl.refreshAll,
-                            icon: const Icon(Icons.sync, size: 21),
                           ),
-                        ],
-                      ),
-                body: SafeArea(
-                  top: inMobileChatRoom || _tabIndex == 3,
-                  bottom: false,
-                  child: contentStack,
+                          actions: [
+                            if (acct.hasPin)
+                              IconButton(
+                                key: const Key('appbar-lock-vault-btn'),
+                                tooltip: s.lockScreen,
+                                onPressed: ctrl.busy
+                                    ? null
+                                    : ctrl.lockCurrentAccount,
+                                icon: const Icon(Icons.lock_outline, size: 21),
+                              ),
+                            IconButton(
+                              tooltip: s.refresh,
+                              onPressed: (ctrl.busy || ctrl.isSyncing)
+                                  ? null
+                                  : ctrl.refreshAll,
+                              icon: const Icon(Icons.sync, size: 21),
+                            ),
+                          ],
+                        ),
+                  body: SafeArea(
+                    top: inMobileChatRoom || _tabIndex == 3,
+                    bottom: false,
+                    child: contentStack,
+                  ),
+                  bottomNavigationBar: inMobileChatRoom
+                      ? null
+                      : _buildWeChatBottomBar(context, ctrl),
                 ),
-                bottomNavigationBar: inMobileChatRoom
-                    ? null
-                    : _buildWeChatBottomBar(context, ctrl),
               ),
             );
           },

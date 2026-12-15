@@ -1063,12 +1063,15 @@ class RelayChatMediaHostBridge {
   Future<void> showMessageNotification({
     required String title,
     required String body,
+    String? conversationId,
   }) async {
     if (!_hasNativeMediaChannel) return;
     try {
       await _media.invokeMethod<bool>('showMessageNotification', {
         'title': title,
         'body': body,
+        if (conversationId != null && conversationId.isNotEmpty)
+          'conversation_id': conversationId,
       });
     } catch (_) {}
   }
@@ -1412,7 +1415,7 @@ class RelayChatStore extends ChangeNotifier {
 
     this.mediaBridge.bindIncomingHostEvents();
     controller.addListener(_onControllerChanged);
-    _reminderSub = controller.reminderEvents.listen((_) {
+    _reminderSub = controller.reminderEvents.listen((event) {
       if (controller.activeAccount == null || controller.isAccountLocked) {
         return;
       }
@@ -1423,6 +1426,7 @@ class RelayChatStore extends ChangeNotifier {
             '请打开微联查看提醒的消息',
             'Open RelayChat to review your message.',
           ),
+          conversationId: event,
         ),
       );
     });
@@ -1456,6 +1460,7 @@ class RelayChatStore extends ChangeNotifier {
   );
   final ValueNotifier<RelayChatVisualStyle> _visualStyleNotifier =
       ValueNotifier<RelayChatVisualStyle>(RelayChatVisualStyle.pineTeal);
+  final ValueNotifier<double> _fontScaleNotifier = ValueNotifier<double>(1.0);
   late final ValueNotifier<RelayChatShellSlice> _shellNotifier;
   final ValueNotifier<int> _accountNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _conversationsNotifier = ValueNotifier<int>(0);
@@ -1477,6 +1482,8 @@ class RelayChatStore extends ChangeNotifier {
   ValueListenable<ThemeMode> get themeModeListenable => _themeModeNotifier;
   ValueListenable<RelayChatVisualStyle> get visualStyleListenable =>
       _visualStyleNotifier;
+  ValueListenable<double> get fontScaleListenable => _fontScaleNotifier;
+  double get fontScale => _fontScaleNotifier.value;
   ValueListenable<RelayChatShellSlice> get shellListenable => _shellNotifier;
   ValueListenable<int> get accountListenable => _accountNotifier;
   ValueListenable<int> get conversationsListenable => _conversationsNotifier;
@@ -2224,6 +2231,19 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Issue #43: Persists user-chosen font scaling (`1.0` Standard, `1.15` Large,
+  /// `1.3` Extra Large) without breaking layout geometry.
+  void setFontScale(double scale) {
+    final clamped = scale.clamp(0.9, 1.35);
+    if ((_fontScaleNotifier.value - clamped).abs() < 0.001) return;
+    _fontScaleNotifier.value = clamped;
+    unawaited(
+      controller.saveLocalSetting('ui_font_scale', clamped.toStringAsFixed(2)),
+    );
+    _statusNotifier.value++;
+    notifyListeners();
+  }
+
   void setLocalePreference(String pref) {
     if (_localePreference == pref) return;
     _localePreference = pref;
@@ -2281,6 +2301,7 @@ class RelayChatStore extends ChangeNotifier {
       controller.loadLocalSetting('ui_minimize_to_tray'),
       controller.loadLocalSetting('ui_auto_transcribe'),
       controller.loadLocalSetting('ui_offline_asr_model'),
+      controller.loadLocalSetting('ui_font_scale'),
     ]);
     final themeRaw = results[0];
     final localeRaw = results[1];
@@ -2292,12 +2313,23 @@ class RelayChatStore extends ChangeNotifier {
     final styleRaw = results[7];
     final trayRaw = results[8];
     final asrModelRaw = results[10];
+    final fontScaleRaw = results[11];
     if (controller.activeAccount?.accountId != accountId ||
         controller.isAccountLocked) {
       return;
     }
     var changed = _autoTranscribe != (results[9] == '1');
     _autoTranscribe = results[9] == '1';
+    if (fontScaleRaw != null && fontScaleRaw.isNotEmpty) {
+      final parsedScale = double.tryParse(fontScaleRaw.trim());
+      if (parsedScale != null) {
+        final clamped = parsedScale.clamp(0.9, 1.35);
+        if ((_fontScaleNotifier.value - clamped).abs() >= 0.001) {
+          _fontScaleNotifier.value = clamped;
+          changed = true;
+        }
+      }
+    }
     if (asrModelRaw != null && asrModelRaw.isNotEmpty) {
       final normModel = CohereTranscribeNanoService.normalizeModelId(
         asrModelRaw,
@@ -2511,6 +2543,15 @@ class RelayChatStore extends ChangeNotifier {
         unawaited(mediaBridge.setUnreadBadge(unread));
         unawaited(mediaBridge.updateTrayStatus(unread: unread, locked: false));
         if (increased) {
+          final latestUnread = controller.allConversations
+              .where((c) => c.unreadCount > 0 && !c.muted && !c.archived)
+              .fold<ConversationSummary?>(
+                null,
+                (best, cur) =>
+                    best == null || cur.lastActivityMs > best.lastActivityMs
+                    ? cur
+                    : best,
+              );
           unawaited(
             mediaBridge.showMessageNotification(
               title: strings.t('微联新消息', 'New RelayChat Message'),
@@ -2518,6 +2559,7 @@ class RelayChatStore extends ChangeNotifier {
                 '你有 $unread 条未读加密消息',
                 'You have $unread unread encrypted message(s)',
               ),
+              conversationId: latestUnread?.conversationId,
             ),
           );
         }
@@ -2683,6 +2725,7 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(bleBridge.stop());
     _themeModeNotifier.dispose();
     _visualStyleNotifier.dispose();
+    _fontScaleNotifier.dispose();
     _shellNotifier.dispose();
     _accountNotifier.dispose();
     _conversationsNotifier.dispose();

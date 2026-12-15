@@ -6,6 +6,15 @@
 {$RELAYCHAT_DOMAIN:localhost} {
 	encode zstd gzip
 
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+		-Server
+	}
+
 	handle_path /relay* {
 		reverse_proxy nostr-relay:8080
 	}

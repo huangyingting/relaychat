@@ -91,7 +91,7 @@ class _ContactsViewState extends State<ContactsView> {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.pop(ctx),
-                    child: const Text('取消'),
+                    child: Text(widget.store.strings.t('取消', 'Cancel')),
                   ),
                   FilledButton(
                     key: const Key('contact-alias-tags-save-btn'),
@@ -103,7 +103,7 @@ class _ContactsViewState extends State<ContactsView> {
                           .toList(growable: false);
                       Navigator.pop(ctx, (aliasCtrl.text, tags));
                     },
-                    child: const Text('保存'),
+                    child: Text(widget.store.strings.t('保存', 'Save')),
                   ),
                 ],
               );
@@ -224,7 +224,7 @@ class _ContactsViewState extends State<ContactsView> {
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.pop(ctx),
-                      child: const Text('取消'),
+                      child: Text(widget.store.strings.t('取消', 'Cancel')),
                     ),
                     FilledButton(
                       key: const Key('contact-save-btn'),
@@ -233,7 +233,9 @@ class _ContactsViewState extends State<ContactsView> {
                         nameCtrl.text.trim(),
                         plane,
                       )),
-                      child: const Text('添加到通讯录'),
+                      child: Text(
+                        widget.store.strings.t('添加到通讯录', 'Add to Contacts'),
+                      ),
                     ),
                   ],
                 ),
@@ -574,7 +576,9 @@ class _ContactsViewState extends State<ContactsView> {
                         OutlinedButton(
                           onPressed: () =>
                               ctrl.updatePeerTrust(peer.peerId, 'unknown'),
-                          child: const Text('移出黑名单'),
+                          child: Text(
+                            widget.store.strings.t('移出黑名单', 'Unblock'),
+                          ),
                         )
                       else
                         Row(
@@ -592,7 +596,9 @@ class _ContactsViewState extends State<ContactsView> {
                                   Icons.chat_bubble_outline_rounded,
                                   size: 18,
                                 ),
-                                label: const Text('发消息'),
+                                label: Text(
+                                  widget.store.strings.t('发消息', 'Message'),
+                                ),
                               ),
                             ),
                             const SizedBox(width: 12),
@@ -606,7 +612,9 @@ class _ContactsViewState extends State<ContactsView> {
                                 ),
                                 onPressed: () => _startAudioCallWithPeer(peer),
                                 icon: const Icon(Icons.call_outlined, size: 18),
-                                label: const Text('语音通话'),
+                                label: Text(
+                                  widget.store.strings.t('语音通话', 'Voice Call'),
+                                ),
                               ),
                             ),
                           ],
@@ -660,7 +668,12 @@ class _ContactsViewState extends State<ContactsView> {
                                     Icons.label_outline_rounded,
                                     size: 16,
                                   ),
-                                  label: const Text('编辑本地备注与标签'),
+                                  label: Text(
+                                    widget.store.strings.t(
+                                      '编辑本地备注与标签',
+                                      'Edit Local Alias & Tags',
+                                    ),
+                                  ),
                                 ),
                               ),
                             ],
@@ -878,7 +891,9 @@ class _ContactsViewState extends State<ContactsView> {
                                     peerId: qp.peerId,
                                     reverifyAndTrust: false,
                                   ),
-                                  child: const Text('拉黑'),
+                                  child: Text(
+                                    widget.store.strings.t('拉黑', 'Block'),
+                                  ),
                                 ),
                                 const SizedBox(width: 6),
                                 FilledButton(
@@ -886,7 +901,12 @@ class _ContactsViewState extends State<ContactsView> {
                                     peerId: qp.peerId,
                                     reverifyAndTrust: true,
                                   ),
-                                  child: const Text('确认是本人'),
+                                  child: Text(
+                                    widget.store.strings.t(
+                                      '确认是本人',
+                                      'Verify Identity',
+                                    ),
+                                  ),
                                 ),
                               ],
                             ),
@@ -1011,7 +1031,9 @@ class _ContactsViewState extends State<ContactsView> {
                                   : () => ctrl.verifyNip05Identifier(
                                       _nip05Ctrl.text,
                                     ),
-                              child: const Text('查找'),
+                              child: Text(
+                                widget.store.strings.t('查找', 'Lookup'),
+                              ),
                             ),
                           ],
                         ),
@@ -1056,7 +1078,12 @@ class _ContactsViewState extends State<ContactsView> {
                                       name: nip05Res.identifier,
                                     );
                                   },
-                                  child: const Text('加为好友'),
+                                  child: Text(
+                                    widget.store.strings.t(
+                                      '加为好友',
+                                      'Add Contact',
+                                    ),
+                                  ),
                                 ),
                               ],
                             ),
@@ -1283,7 +1310,12 @@ class _ContactsViewState extends State<ContactsView> {
                                           p.peerId,
                                           'unknown',
                                         ),
-                                        child: const Text('移出黑名单'),
+                                        child: Text(
+                                          widget.store.strings.t(
+                                            '移出黑名单',
+                                            'Unblock',
+                                          ),
+                                        ),
                                       )
                                     else ...[
                                       if (!wide)

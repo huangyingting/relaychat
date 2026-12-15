@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -70,6 +71,9 @@ pub struct Config {
     pub nip05_directory: HashMap<String, String>,
     pub android_package_cert_sha256: String,
     pub apple_app_id: String,
+    /// Optional Bearer token granting access to `GET /metrics` from non-loopback
+    /// Prometheus scrapers (loopback peers are always allowed).
+    pub metrics_bearer_token: String,
     pub now_fn: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     /// Test-only escape hatch allowing `http://127.0.0.1` UnifiedPush mock targets.
     /// Production deployments MUST keep this `false`.
@@ -102,6 +106,7 @@ impl Default for Config {
             nip05_directory: HashMap::new(),
             android_package_cert_sha256: String::new(),
             apple_app_id: String::new(),
+            metrics_bearer_token: String::new(),
             now_fn: None,
             allow_insecure_unifiedpush_for_tests: false,
         }
@@ -113,6 +118,15 @@ struct IpBucket {
     last_seen_secs: f64,
 }
 
+#[derive(Default)]
+struct MetricsCounters {
+    http_requests_total: AtomicU64,
+    http_2xx_total: AtomicU64,
+    http_4xx_total: AtomicU64,
+    http_5xx_total: AtomicU64,
+    rate_limited_total: AtomicU64,
+}
+
 pub struct Server {
     store: Store,
     cfg: Config,
@@ -120,6 +134,20 @@ pub struct Server {
     rl_buckets: Mutex<HashMap<String, IpBucket>>,
     blob_mu: Mutex<()>,
     partial_mu: Mutex<()>,
+    started_at: Instant,
+    metrics: MetricsCounters,
+}
+
+/// Issue #41: Only honor `X-Forwarded-For` / `X-Forwarded-Proto` when the
+/// underlying TCP peer is a loopback or private/link-local reverse proxy.
+fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback() || (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 fn validate_outbound_url(raw: &str, allow_ws: bool) -> Result<(), String> {
@@ -407,6 +435,8 @@ impl Server {
             rl_buckets: Mutex::new(HashMap::new()),
             blob_mu: Mutex::new(()),
             partial_mu: Mutex::new(()),
+            started_at: Instant::now(),
+            metrics: MetricsCounters::default(),
         }))
     }
 
@@ -444,6 +474,7 @@ impl Server {
             // Public & Bootstrap
             .route("/health", get(handle_health))
             .route("/v1/healthz", get(handle_health))
+            .route("/metrics", get(handle_metrics))
             .route("/v1/capabilities", get(handle_capabilities))
             .route("/v1/relays/bootstrap", get(handle_bootstrap_relays))
             .route("/v1/provision", get(handle_provision))
@@ -1398,17 +1429,115 @@ fn parse_if_match_revision(headers: &HeaderMap) -> Result<i64, Response> {
     ))
 }
 
+async fn handle_metrics(State(srv): State<Arc<Server>>, req: Request<Body>) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let expected_token = srv.cfg.metrics_bearer_token.trim();
+    let bearer_ok = !expected_token.is_empty()
+        && req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .is_some_and(|tok| constant_time_eq(tok.trim().as_bytes(), expected_token.as_bytes()));
+    let trusted_local = peer_ip.is_loopback()
+        && (!srv.cfg.trust_forwarded_headers
+            || header_str(req.headers(), "x-forwarded-for").is_empty());
+    if !trusted_local && !bearer_ok {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "metrics restricted to loopback or metrics bearer token",
+            false,
+        );
+    }
+
+    let (active_calls, blob_count, blob_bytes, diag_count) = match srv.store.lock() {
+        Ok(conn) => {
+            let calls: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM call_rooms WHERE ended_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let blobs: (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM blossom_blobs",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+            let diags: i64 = conn
+                .query_row("SELECT COUNT(*) FROM service_diagnostics", [], |r| r.get(0))
+                .unwrap_or(0);
+            (calls, blobs.0, blobs.1, diags)
+        }
+        Err(_) => (0, 0, 0, 0),
+    };
+
+    let uptime = srv.started_at.elapsed().as_secs();
+    let total = srv.metrics.http_requests_total.load(Ordering::Relaxed);
+    let r2xx = srv.metrics.http_2xx_total.load(Ordering::Relaxed);
+    let r4xx = srv.metrics.http_4xx_total.load(Ordering::Relaxed);
+    let r5xx = srv.metrics.http_5xx_total.load(Ordering::Relaxed);
+    let rl = srv.metrics.rate_limited_total.load(Ordering::Relaxed);
+
+    let body = format!(
+        "# TYPE relaychatd_uptime_seconds gauge\n\
+         relaychatd_uptime_seconds {uptime}\n\
+         # TYPE relaychatd_http_requests_total counter\n\
+         relaychatd_http_requests_total {total}\n\
+         # TYPE relaychatd_http_requests_2xx_total counter\n\
+         relaychatd_http_requests_2xx_total {r2xx}\n\
+         # TYPE relaychatd_http_requests_4xx_total counter\n\
+         relaychatd_http_requests_4xx_total {r4xx}\n\
+         # TYPE relaychatd_http_requests_5xx_total counter\n\
+         relaychatd_http_requests_5xx_total {r5xx}\n\
+         # TYPE relaychatd_rate_limited_total counter\n\
+         relaychatd_rate_limited_total {rl}\n\
+         # TYPE relaychatd_active_calls gauge\n\
+         relaychatd_active_calls {active_calls}\n\
+         # TYPE relaychatd_blossom_blobs_total gauge\n\
+         relaychatd_blossom_blobs_total {blob_count}\n\
+         # TYPE relaychatd_blossom_bytes_total gauge\n\
+         relaychatd_blossom_bytes_total {blob_bytes}\n\
+         # TYPE relaychatd_diagnostics_stored_total gauge\n\
+         relaychatd_diagnostics_stored_total {diag_count}\n"
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
 async fn security_and_rate_limit_middleware(
     State(srv): State<Arc<Server>>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let started = Instant::now();
+    let req_id = Uuid::new_v4().simple().to_string();
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let is_https = srv.cfg.trust_forwarded_headers
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let trust_proxy_here = srv.cfg.trust_forwarded_headers && is_trusted_proxy_peer(peer_ip);
+    let is_https = trust_proxy_here
         && header_str(req.headers(), "x-forwarded-proto").eq_ignore_ascii_case("https");
     let client_ip = {
-        let xff_ip = if srv.cfg.trust_forwarded_headers {
+        let xff_ip = if trust_proxy_here {
             header_str(req.headers(), "x-forwarded-for")
                 .split(',')
                 .rev()
@@ -1418,20 +1547,18 @@ async fn security_and_rate_limit_middleware(
         } else {
             None
         };
-        xff_ip.unwrap_or_else(|| {
-            req.extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ci| ci.0.ip().to_string())
-                .unwrap_or_else(|| "127.0.0.1".to_owned())
-        })
+        xff_ip.unwrap_or_else(|| peer_ip.to_string())
     };
 
     let mut resp = if method == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
         let is_health = (method == Method::GET || method == Method::HEAD)
-            && (path == "/health" || path == "/v1/healthz");
+            && (path == "/health" || path == "/v1/healthz" || path == "/metrics");
         if !is_health && !srv.allow_request(&client_ip) {
+            srv.metrics
+                .rate_limited_total
+                .fetch_add(1, Ordering::Relaxed);
             let mut r = api_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -1446,7 +1573,56 @@ async fn security_and_rate_limit_middleware(
         }
     };
 
+    let status_code = resp.status().as_u16();
+    srv.metrics
+        .http_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    match status_code {
+        200..=299 => {
+            srv.metrics.http_2xx_total.fetch_add(1, Ordering::Relaxed);
+        }
+        400..=499 => {
+            srv.metrics.http_4xx_total.fetch_add(1, Ordering::Relaxed);
+        }
+        500..=599 => {
+            srv.metrics.http_5xx_total.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+
+    // Issue #42: Emit zero-PII structured JSON request log for non-health calls
+    // (never logs IP, auth headers, pubkeys, or request bodies).
+    if path != "/health" && path != "/v1/healthz" && path != "/metrics" {
+        let route_bucket = if path.len() == 65 && path.starts_with('/') {
+            "/{sha256}"
+        } else if path.starts_with("/list/") {
+            "/list/{pubkey}"
+        } else if path.starts_with("/v1/calls/") {
+            "/v1/calls/{id}"
+        } else if path.starts_with("/v1/devices/") {
+            "/v1/devices/{id}"
+        } else {
+            path.as_str()
+        };
+        let dur_ms = started.elapsed().as_millis();
+        eprintln!(
+            "{}",
+            json!({
+                "ts": srv.now(),
+                "level": if status_code >= 500 { "error" } else if status_code >= 400 { "warn" } else { "info" },
+                "req_id": req_id,
+                "method": method.as_str(),
+                "route": route_bucket,
+                "status": status_code,
+                "duration_ms": dur_ms,
+            })
+        );
+    }
+
     let h = resp.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(&req_id) {
+        h.insert(HeaderName::from_static("x-request-id"), val);
+    }
     h.entry(header::X_CONTENT_TYPE_OPTIONS)
         .or_insert(HeaderValue::from_static("nosniff"));
     h.entry(header::X_FRAME_OPTIONS)

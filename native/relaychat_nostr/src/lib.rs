@@ -859,4 +859,112 @@ mod tls_tests {
         eng.shutdown().await;
         rx_eng.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn v18_vault_encrypts_endpoints_names_titles_and_bodies_at_rest() {
+        use crate::store::{EndpointConfig, MessageBodyEnvelope};
+
+        let dir = std::env::temp_dir().join(format!("rc_v18_enc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kek = [0x5Au8; 32];
+        let eng = RelayChatEngine::open_with_kek(Some(&dir), Some(kek)).expect("open");
+        let private_ep = EndpointConfig {
+            relays: vec!["wss://secret-corp-relay.internal.example/ws".into()],
+            dm_relays: vec!["wss://secret-dm-relay.internal.example/ws".into()],
+            blossom_url: "https://secret-blossom.internal.example".into(),
+            service_url: "https://secret-aux.internal.example".into(),
+            call_url: "wss://secret-sfu.internal.example/rtc".into(),
+        };
+        let acct = eng
+            .store
+            .create_nostr_account(Some("SecretDisplayName_Alice"), private_ep.clone())
+            .unwrap();
+        let read_back = eng.store.get_endpoints(&acct.account_id).unwrap();
+        assert_eq!(read_back.relays, private_ep.relays);
+        assert_eq!(read_back.blossom_url, private_ep.blossom_url);
+        assert_eq!(read_back.call_url, private_ep.call_url);
+
+        let peer_pk = "a".repeat(64);
+        eng.store
+            .upsert_peer(
+                &acct.account_id,
+                "nostr",
+                &peer_pk,
+                Some("fp-secret"),
+                Some("SecretContact_Bob"),
+                Some("verified"),
+            )
+            .unwrap();
+        let conv = eng
+            .store
+            .upsert_conversation(
+                &acct.account_id,
+                "nostr",
+                &peer_pk,
+                "nip17",
+                "direct",
+                "private",
+                "SecretRoomTitle_Summit",
+            )
+            .unwrap();
+        let env = MessageBodyEnvelope {
+            text: "UltraSensitiveSecretPayload_9981".into(),
+            reply_to: None,
+            reactions: Default::default(),
+            edited: false,
+        };
+        eng.store
+            .insert_or_get_message(
+                &acct.account_id,
+                "nostr",
+                &conv.conversation_id,
+                Some("evt-v18-1"),
+                Some("cid-v18-1"),
+                &acct.nostr_public_key.clone().unwrap(),
+                "text",
+                Some(&env),
+                "available",
+                None,
+                1_700_000_000_000,
+                None,
+                "accepted",
+            )
+            .unwrap();
+        eng.store
+            .put_setting(
+                &acct.account_id,
+                "transcript:att-1",
+                "SecretVoiceTranscript_4421",
+            )
+            .unwrap();
+        eng.shutdown().await;
+
+        // Scan every SQLite file on disk (vault.sqlite3 + any WAL/SHM) and verify
+        // zero sensitive plaintext strings appear anywhere in raw bytes.
+        let mut raw_bytes = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.path().is_file() {
+                raw_bytes.extend(std::fs::read(entry.path()).unwrap_or_default());
+            }
+        }
+        let lossy = String::from_utf8_lossy(&raw_bytes);
+        for secret in [
+            "SecretDisplayName_Alice",
+            "SecretContact_Bob",
+            "SecretRoomTitle_Summit",
+            "UltraSensitiveSecretPayload_9981",
+            "SecretVoiceTranscript_4421",
+            "secret-corp-relay.internal.example",
+            "secret-dm-relay.internal.example",
+            "secret-blossom.internal.example",
+            "secret-aux.internal.example",
+            "secret-sfu.internal.example",
+        ] {
+            assert!(
+                !lossy.contains(secret),
+                "plaintext leaked in raw vault files: {secret}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

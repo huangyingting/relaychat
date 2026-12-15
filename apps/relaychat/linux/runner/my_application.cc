@@ -140,6 +140,79 @@ static gboolean keyring_clear_pin(const gchar* account_id) {
   return g_subprocess_wait_check(proc, nullptr, nullptr);
 }
 
+// Issue #40: Store/retrieve a 32-byte hardware/OS-keyring Vault KEK via Linux
+// Secret Service (`secret-tool` backed by GNOME Keyring / KWallet) so desktop
+// vaults wrap `vault.key` in `KEK1` ciphertext instead of raw bytes on disk.
+static gchar* keyring_get_or_create_vault_kek() {
+  g_autofree gchar* tool = g_find_program_in_path("secret-tool");
+  if (tool == nullptr) return nullptr;
+  const gchar* lookup_argv[] = {
+      tool,      "lookup",
+      "service", "io.relaychat.app",
+      "kind",    "vault_kek",
+      nullptr,
+  };
+  {
+    g_autoptr(GSubprocess) proc = g_subprocess_newv(
+        lookup_argv,
+        static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                      G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+        nullptr);
+    gchar* existing = nullptr;
+    if (proc != nullptr &&
+        g_subprocess_communicate_utf8(proc, nullptr, nullptr, &existing,
+                                      nullptr, nullptr) &&
+        g_subprocess_get_successful(proc) && existing != nullptr) {
+      g_strchomp(existing);
+      if (strlen(existing) >= 40) {
+        return existing;
+      }
+    }
+    g_free(existing);
+  }
+
+  // Generate 32 CSPRNG bytes from /dev/urandom and persist into Secret Service.
+  unsigned char raw[32];
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return nullptr;
+  size_t filled = 0;
+  while (filled < sizeof(raw)) {
+    ssize_t n = read(fd, raw + filled, sizeof(raw) - filled);
+    if (n <= 0) {
+      close(fd);
+      memset(raw, 0, sizeof(raw));
+      return nullptr;
+    }
+    filled += static_cast<size_t>(n);
+  }
+  close(fd);
+  gchar* b64 = g_base64_encode(raw, sizeof(raw));
+  memset(raw, 0, sizeof(raw));
+  if (b64 == nullptr) return nullptr;
+
+  const gchar* store_argv[] = {
+      tool,      "store",
+      "--label=RelayChat Vault Master KEK",
+      "service", "io.relaychat.app",
+      "kind",    "vault_kek",
+      nullptr,
+  };
+  g_autoptr(GSubprocess) proc = g_subprocess_newv(
+      store_argv,
+      static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                    G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                    G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+      nullptr);
+  if (proc == nullptr ||
+      !g_subprocess_communicate_utf8(proc, b64, nullptr, nullptr, nullptr,
+                                     nullptr) ||
+      !g_subprocess_get_successful(proc)) {
+    g_free(b64);
+    return nullptr;
+  }
+  return b64;
+}
+
 // Dispatches a native desktop notification via `org.freedesktop.Notifications`
 // over GIO GDBus (works on GNOME, KDE, XFCE, Sway without extra link deps).
 static void send_dbus_notification(const gchar* title, const gchar* body) {
@@ -302,6 +375,11 @@ static void media_host_method_call_cb(FlMethodChannel* channel,
       response = FL_METHOD_RESPONSE(fl_method_error_response_new(
           "io_error", "XDG user data directory unavailable", nullptr));
     }
+  } else if (g_strcmp0(method, "getOrCreateVaultKek") == 0) {
+    g_autofree gchar* kek = keyring_get_or_create_vault_kek();
+    g_autoptr(FlValue) val =
+        kek != nullptr ? fl_value_new_string(kek) : fl_value_new_null();
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(val));
   } else if (g_strcmp0(method, "pickFile") == 0) {
     if (g_pick_in_progress) {
       g_autoptr(FlValue) val = fl_value_new_null();
