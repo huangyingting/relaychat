@@ -10,4 +10,12 @@ ignore = [
   # AVX-512 SIMD backend (`--cfg curve25519_dalek_backend="simd"`), which
   # RelayChat never enables. Remove once `ed25519-dalek` upgrades to >= 5.1.0.
   "RUSTSEC-2026-0620",
+  # Transitive `crypto-bigint 0.5.5` pinned by `openmls_rust_crypto 0.6.0` ->
+  # `p256/p384 0.13.x` -> `elliptic-curve 0.13.8`. RelayChat uses X25519/Ed25519
+  # MLS ciphersuite (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`), not P-256/P-384.
+  "RUSTSEC-2026-0387",
+  # Transitive `libcrux-kem 0.0.9` in lockfile only (not compiled in active
+  # target graph; RelayChat does not enable hybrid PQ KEM ciphersuites).
+  "RUSTSEC-2026-0330",
+  "RUSTSEC-2026-0331",
 ]

@@ -45,9 +45,16 @@ jobs:
           tool: cargo-audit
       - name: Blocking Rust supply-chain audit (relaychatd & relaychat_nostr)
         run: |
-          # See .cargo/audit.toml for audited rationale on RUSTSEC-2026-0620 (AVX-512 SIMD backend disabled).
-          cargo audit --ignore RUSTSEC-2026-0620 -f services/relaychatd/Cargo.lock
-          cargo audit --ignore RUSTSEC-2026-0620 -f native/relaychat_nostr/Cargo.lock
+          # Audited non-applicable upstream ignores documented in .cargo/audit.toml.
+          cargo audit \
+            --ignore RUSTSEC-2026-0620 \
+            -f services/relaychatd/Cargo.lock
+          cargo audit \
+            --ignore RUSTSEC-2026-0620 \
+            --ignore RUSTSEC-2026-0387 \
+            --ignore RUSTSEC-2026-0330 \
+            --ignore RUSTSEC-2026-0331 \
+            -f native/relaychat_nostr/Cargo.lock
       - name: Enforce app & native engine version parity
         run: |
           APP_VER="$(awk '/^version:/ {print $2}' apps/relaychat/pubspec.yaml | cut -d+ -f1)"
