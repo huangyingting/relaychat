@@ -122,6 +122,7 @@ jobs:
         working-directory: apps/relaychat
         run: |
           flutter pub get
+          flutter build apk --config-only
           (cd android && ./gradlew testDebugUnitTest --no-daemon)
       - name: Configure Android release signing (strict on tag/publish, opt-in debug only for dry-run #50)
         env:

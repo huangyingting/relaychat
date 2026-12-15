@@ -45,8 +45,9 @@ jobs:
           tool: cargo-audit
       - name: Blocking Rust supply-chain audit (relaychatd & relaychat_nostr)
         run: |
-          cargo audit --config .cargo/audit.toml -f services/relaychatd/Cargo.lock
-          cargo audit --config .cargo/audit.toml -f native/relaychat_nostr/Cargo.lock
+          # See .cargo/audit.toml for audited rationale on RUSTSEC-2026-0620 (AVX-512 SIMD backend disabled).
+          cargo audit --ignore RUSTSEC-2026-0620 -f services/relaychatd/Cargo.lock
+          cargo audit --ignore RUSTSEC-2026-0620 -f native/relaychat_nostr/Cargo.lock
       - name: Enforce app & native engine version parity
         run: |
           APP_VER="$(awk '/^version:/ {print $2}' apps/relaychat/pubspec.yaml | cut -d+ -f1)"
@@ -263,18 +264,17 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: Run Android Kotlin unit & security guard tests (#51)
-        working-directory: apps/relaychat
-        run: |
-          flutter pub get
-          (cd android && ./gradlew testDebugUnitTest --no-daemon)
       - name: Compile-verify Android Kotlin, R8 ProGuard, Sentry & Network Security Config
         working-directory: apps/relaychat
         env:
           RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING: "1"
         run: |
+          flutter pub get
           flutter build apk --release --target-platform android-arm64
           test -f build/app/outputs/flutter-apk/app-release.apk
+      - name: Run Android Kotlin unit & security guard tests (#51)
+        working-directory: apps/relaychat/android
+        run: ./gradlew testDebugUnitTest --no-daemon
 
   macos-ci:
     name: macOS Keychain Swift Compile & RunnerTests
