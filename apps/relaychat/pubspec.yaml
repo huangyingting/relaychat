@@ -22,10 +22,12 @@ dev_dependencies:
   relaychat_native:
     path: ../../packages/relaychat_native
 
-# connectivity_plus >=7.1.0 requires Xcode 26.1.1+ SDK (`NWPath.isUltraConstrained`),
-# breaking macOS 15 / Xcode 16 builds; pin 7.0.0 for universal Xcode 16/26 compatibility.
+# connectivity_plus >=7.1.0 (`NWPath.isUltraConstrained`) and device_info_plus
+# >=12.4.0 (`NSProcessInfo.isiOSAppOnVision`) require Xcode 26 SDKs, breaking
+# macOS 15 / Xcode 16 builds; pin compatible versions for Xcode 16/26 parity.
 dependency_overrides:
   connectivity_plus: 7.0.0
+  device_info_plus: 12.3.0
 
 flutter:
   uses-material-design: true

@@ -18,9 +18,9 @@ function(relaychat_configure_asr_target TARGET_NAME OUTPUT_NAME)
     OUTPUT_NAME "${OUTPUT_NAME}"
   )
   if(UNIX AND NOT APPLE)
-    target_link_libraries(${TARGET_NAME} PRIVATE m pthread)
+    target_link_libraries(${TARGET_NAME} PRIVATE m)
     if(NOT ANDROID)
-      target_link_libraries(${TARGET_NAME} PRIVATE dl)
+      target_link_libraries(${TARGET_NAME} PRIVATE pthread dl)
     endif()
     set_target_properties(${TARGET_NAME} PROPERTIES
       BUILD_RPATH "$ORIGIN"
