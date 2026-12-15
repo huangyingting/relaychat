@@ -272,10 +272,16 @@ class CohereTranscribeNanoService {
     this.customSenseVoiceModelDirs = const [],
     this.customSherpaLibraryPaths = const [],
     this.loopbackServerUrl,
-    String activeModelId = CohereTranscribeNanoSpec.modelId,
+    String? modelsRootDir,
+    String? activeModelId,
     this.idleTimeout = const Duration(minutes: 2),
     this.inferenceTimeout = const Duration(minutes: 2),
-  }) : _activeModelId = normalizeModelId(activeModelId);
+  }) : _modelsRootDir = modelsRootDir?.trim().isNotEmpty == true
+           ? modelsRootDir!.trim()
+           : null,
+       _activeModelId = normalizeModelId(
+         activeModelId ?? recommendedDefaultModelId,
+       );
 
   final List<String> customModelPaths;
   final List<String> customLibraryPaths;
@@ -284,9 +290,33 @@ class CohereTranscribeNanoService {
   final String? loopbackServerUrl;
   final Duration idleTimeout;
   final Duration inferenceTimeout;
+  String? _modelsRootDir;
   String _activeModelId;
   String? _downloadedPath;
   String? _downloadedSenseVoiceDir;
+  _DownloadHandle? _activeDownload;
+
+  /// Platform-aware default model: SenseVoice Small (228 MB, fast INT8 ONNX)
+  /// on mobile devices (Android/iOS) and Cohere Transcribe 2.0 Nano (339 MB,
+  /// 14 languages) on desktop.
+  static String get recommendedDefaultModelId =>
+      (Platform.isAndroid || Platform.isIOS)
+      ? SenseVoiceSmallSpec.modelId
+      : CohereTranscribeNanoSpec.modelId;
+
+  /// Configures a persistent platform-appropriate root directory for owned
+  /// model downloads (e.g. Android `noBackupFilesDir/models`).
+  void setModelsRootDir(String? dirPath) {
+    final trimmed = dirPath?.trim();
+    _modelsRootDir = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+
+  String? get modelsRootDir => _modelsRootDir;
+
+  /// Cancels any currently running background model download.
+  void cancelActiveDownload() {
+    _activeDownload?.cancel();
+  }
 
   /// Normalizes a requested offline ASR model ID to a known supported model.
   static String normalizeModelId(String? raw) {
@@ -408,12 +438,16 @@ class CohereTranscribeNanoService {
 
   /// Default local installation path for `cohere-transcribe-2-nano-q5_k.gguf`.
   String defaultInstallPath() {
+    final sep = Platform.pathSeparator;
+    const fn = CohereTranscribeNanoSpec.fileName;
+    final root = _modelsRootDir;
+    if (root != null && root.isNotEmpty) {
+      return '$root$sep$fn';
+    }
     final home =
         Platform.environment['HOME']?.trim() ??
         Platform.environment['USERPROFILE']?.trim() ??
         Directory.systemTemp.path;
-    final sep = Platform.pathSeparator;
-    const fn = CohereTranscribeNanoSpec.fileName;
     if (Platform.isMacOS) {
       return '$home${sep}Library${sep}Application Support${sep}RelayChat${sep}models$sep$fn';
     }
@@ -426,13 +460,36 @@ class CohereTranscribeNanoService {
     return '$home$sep.local${sep}share${sep}relaychat${sep}models$sep$fn';
   }
 
-  /// Downloads `cohere-transcribe-2-nano-q5_k.gguf` with streaming progress
+  /// Queries available free disk space (in bytes) on the filesystem hosting
+  /// [directoryPath], or returns `null` if unavailable on this platform.
+  static Future<int?> checkAvailableDiskSpaceBytes(String directoryPath) async {
+    try {
+      if (Platform.isLinux || Platform.isMacOS || Platform.isAndroid) {
+        final res = await Process.run('df', ['-Pk', directoryPath]);
+        if (res.exitCode == 0) {
+          final lines = res.stdout.toString().trim().split('\n');
+          if (lines.length >= 2) {
+            final cols = lines.last.trim().split(RegExp(r'\s+'));
+            if (cols.length >= 4) {
+              final kb = int.tryParse(cols[3]);
+              if (kb != null && kb >= 0) return kb * 1024;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Downloads `cohere-transcribe-2-nano-q5_k.gguf` in a background isolate
+  /// with throttled streaming progress, free-space verification, cancellation,
   /// and strict SHA-256 verification before atomically moving into place.
   Future<CohereModelDownloadResult> downloadModel({
     void Function(double progress)? onProgress,
     Uri? downloadUriOverride,
     String? expectedSha256Override,
     String? destinationPathOverride,
+    int? requiredFreeBytesOverride,
   }) async {
     final uri =
         downloadUriOverride ?? Uri.parse(CohereTranscribeNanoSpec.downloadUrl);
@@ -449,11 +506,6 @@ class CohereTranscribeNanoService {
             .toLowerCase();
     final destPath = destinationPathOverride ?? defaultInstallPath();
     final destFile = File(destPath);
-    Directory? staging;
-
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 20);
-    IOSink? sink;
     try {
       await destFile.parent.create(recursive: true);
       if (await destFile.parent.resolveSymbolicLinks() !=
@@ -464,70 +516,52 @@ class CohereTranscribeNanoService {
           reason: 'shared_model_path',
         );
       }
-      final req = await client.getUrl(uri);
-      final resp = await req.close().timeout(const Duration(minutes: 15));
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        return CohereModelDownloadResult(
-          ok: false,
-          reason: 'http_${resp.statusCode}',
+      final requiredBytes =
+          requiredFreeBytesOverride ??
+          (isLoopback
+              ? 0
+              : CohereTranscribeNanoSpec.sizeBytes + 64 * 1024 * 1024);
+      if (requiredBytes > 0) {
+        final freeBytes = await checkAvailableDiskSpaceBytes(
+          destFile.parent.path,
         );
-      }
-      final totalBytes = resp.contentLength > 0
-          ? resp.contentLength
-          : CohereTranscribeNanoSpec.sizeBytes;
-      staging = await destFile.parent.createTemp('.nano-');
-      final partFile = File(
-        '${staging.path}${Platform.pathSeparator}model.part',
-      );
-      sink = partFile.openWrite();
-      final digestSink = _SingleDigestSink();
-      final hasher = crypto.sha256.startChunkedConversion(digestSink);
-      var received = 0;
-      await for (final chunk in resp) {
-        sink.add(chunk);
-        hasher.add(chunk);
-        received += chunk.length;
-        if (onProgress != null && totalBytes > 0) {
-          onProgress((received / totalBytes).clamp(0.0, 0.99));
+        if (freeBytes != null && freeBytes < requiredBytes) {
+          return const CohereModelDownloadResult(
+            ok: false,
+            reason: 'insufficient_disk_space',
+          );
         }
       }
-      await sink.flush();
-      await sink.close();
-      sink = null;
-      hasher.close();
-
-      final actualHash = digestSink.digest.toString().toLowerCase();
-      if (actualHash != expectedHash) {
-        return CohereModelDownloadResult(
-          ok: false,
-          sha256: actualHash,
-          bytesDownloaded: received,
-          reason: 'sha256_mismatch',
-        );
-      }
-      await partFile.rename(destFile.path);
-      cancelPending();
-      _downloadedPath = destFile.path;
-      onProgress?.call(1.0);
-      return CohereModelDownloadResult(
-        ok: true,
-        path: destFile.path,
-        sha256: actualHash,
-        bytesDownloaded: received,
-      );
     } catch (e) {
-      if (sink != null) {
-        try {
-          await sink.close();
-        } catch (_) {}
-      }
       return CohereModelDownloadResult(ok: false, reason: 'download_failed:$e');
+    }
+
+    final handle = _DownloadHandle();
+    _activeDownload = handle;
+    try {
+      final result = await _runBackgroundDownload(
+        handle: handle,
+        onProgress: onProgress,
+        isMultiFile: false,
+        destinationPath: destPath,
+        artifacts: [
+          (
+            CohereTranscribeNanoSpec.fileName,
+            uri.toString(),
+            CohereTranscribeNanoSpec.sizeBytes,
+            expectedHash,
+          ),
+        ],
+      );
+      if (result.ok) {
+        cancelPending();
+        _downloadedPath = destPath;
+        onProgress?.call(1.0);
+      }
+      return result;
     } finally {
-      client.close(force: true);
-      try {
-        await staging?.delete(recursive: true);
-      } on FileSystemException {
-        // A cleanup error must not turn a verified install into a failure.
+      if (identical(_activeDownload, handle)) {
+        _activeDownload = null;
       }
     }
   }
@@ -586,12 +620,16 @@ class CohereTranscribeNanoService {
 
   /// Default owned local installation directory for SenseVoice Small INT8 ONNX.
   String defaultSenseVoiceInstallDir() {
+    final sep = Platform.pathSeparator;
+    const dn = SenseVoiceSmallSpec.directoryName;
+    final root = _modelsRootDir;
+    if (root != null && root.isNotEmpty) {
+      return '$root$sep$dn';
+    }
     final home =
         Platform.environment['HOME']?.trim() ??
         Platform.environment['USERPROFILE']?.trim() ??
         Directory.systemTemp.path;
-    final sep = Platform.pathSeparator;
-    const dn = SenseVoiceSmallSpec.directoryName;
     if (Platform.isMacOS) {
       return '$home${sep}Library${sep}Application Support${sep}RelayChat${sep}models$sep$dn';
     }
@@ -677,27 +715,101 @@ class CohereTranscribeNanoService {
     return null;
   }
 
+  /// Non-blocking async version of [inspectSenseVoiceDir] so the UI isolate
+  /// never performs synchronous filesystem directory traversal.
+  static Future<({String dir, String modelPath, String tokensPath})?>
+  inspectSenseVoiceDirAsync(String inputDir) async {
+    var cur = Directory(inputDir);
+    for (var depth = 0; depth < 2; depth++) {
+      if (await FileSystemEntity.type(cur.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        return null;
+      }
+      String? modelPath;
+      var modelIsInt8 = false;
+      String? tokensPath;
+      var tokensRank = 0;
+      final subdirs = <Directory>[];
+      try {
+        await for (final ent in cur.list(followLinks: false)) {
+          if (ent is Directory) {
+            final base = ent.path.split(Platform.pathSeparator).last;
+            if (!base.startsWith('.')) subdirs.add(ent);
+            continue;
+          }
+          if (ent is! File) continue;
+          final name = ent.path.split(Platform.pathSeparator).last;
+          final lower = name.toLowerCase();
+          if (name.startsWith('.')) continue;
+          if (lower.endsWith('.txt')) {
+            final rank = lower == 'tokens.txt'
+                ? 2
+                : lower.contains('tokens')
+                ? 1
+                : 0;
+            if (rank > tokensRank) {
+              tokensRank = rank;
+              tokensPath = ent.path;
+            }
+            continue;
+          }
+          if (!lower.endsWith('.onnx')) continue;
+          if (lower.contains('silero_vad') ||
+              lower.contains('ten-vad') ||
+              lower.contains('ten_vad')) {
+            continue;
+          }
+          if (lower.startsWith('encoder') ||
+              lower.startsWith('decoder') ||
+              lower.startsWith('joiner') ||
+              lower.contains('nemo128') ||
+              lower.contains('-model.')) {
+            return null;
+          }
+          final isInt8 =
+              lower.contains('.int8.onnx') ||
+              lower.contains('-int8.onnx') ||
+              lower.contains('_int8.onnx');
+          if (modelPath == null || (isInt8 && !modelIsInt8)) {
+            modelPath = ent.path;
+            modelIsInt8 = isInt8;
+          }
+        }
+      } catch (_) {
+        return null;
+      }
+      if (modelPath != null && tokensPath != null) {
+        return (dir: cur.path, modelPath: modelPath, tokensPath: tokensPath);
+      }
+      if (modelPath == null && subdirs.length == 1) {
+        cur = subdirs.single;
+      } else {
+        break;
+      }
+    }
+    return null;
+  }
+
   /// Resolves the first existing valid SenseVoice Small directory on disk.
   Future<String?> resolveInstalledSenseVoiceDir() async {
     for (final d in candidateSenseVoiceModelDirs()) {
       try {
-        if (await FileSystemEntity.type(d, followLinks: false) ==
-            FileSystemEntityType.directory) {
-          final inspected = inspectSenseVoiceDir(d);
-          if (inspected != null) return inspected.dir;
-        }
+        final inspected = await inspectSenseVoiceDirAsync(d);
+        if (inspected != null) return inspected.dir;
       } catch (_) {}
     }
     return null;
   }
 
   /// Downloads SenseVoice Small (`sensevoice-small.int8.onnx` + `tokens.txt`)
-  /// with combined streaming progress and strict SHA-256 verification on every
-  /// file before atomically publishing the directory.
+  /// in a background isolate with throttled streaming progress, free-space
+  /// verification, cancellation, and strict SHA-256 verification before
+  /// atomically publishing the directory.
   Future<CohereModelDownloadResult> downloadSenseVoiceModel({
     void Function(double progress)? onProgress,
     List<OfflineAsrFileArtifact>? artifactsOverride,
     String? destinationDirOverride,
+    int? requiredFreeBytesOverride,
   }) async {
     final artifacts = artifactsOverride ?? SenseVoiceSmallSpec.files;
     if (artifacts.isEmpty) {
@@ -706,9 +818,11 @@ class CohereTranscribeNanoService {
         reason: 'no_artifacts_specified',
       );
     }
+    var allLoopback = true;
     for (final a in artifacts) {
       final uri = Uri.tryParse(a.downloadUrl);
       final isLoopback = parseStrictLoopbackUrl(a.downloadUrl) != null;
+      if (!isLoopback) allLoopback = false;
       if (uri == null || (uri.scheme != 'https' && !isLoopback)) {
         return const CohereModelDownloadResult(
           ok: false,
@@ -718,10 +832,6 @@ class CohereTranscribeNanoService {
     }
     final destDirPath = destinationDirOverride ?? defaultSenseVoiceInstallDir();
     final destDir = Directory(destDirPath);
-    Directory? staging;
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 20);
-    IOSink? sink;
     try {
       await destDir.parent.create(recursive: true);
       if (await destDir.parent.resolveSymbolicLinks() !=
@@ -732,92 +842,51 @@ class CohereTranscribeNanoService {
           reason: 'shared_model_path',
         );
       }
-      staging = await destDir.parent.createTemp('.sensevoice-');
-      final totalExpected = artifacts.fold<int>(
-        0,
-        (sum, a) => sum + (a.sizeBytes > 0 ? a.sizeBytes : 1),
-      );
-      var totalReceived = 0;
-      String? primaryHash;
-
-      for (final artifact in artifacts) {
-        final uri = Uri.parse(artifact.downloadUrl);
-        final req = await client.getUrl(uri);
-        final resp = await req.close().timeout(const Duration(minutes: 15));
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
-          return CohereModelDownloadResult(
-            ok: false,
-            reason: 'http_${resp.statusCode}',
-          );
-        }
-        final outFile = File(
-          '${staging.path}${Platform.pathSeparator}${artifact.fileName}',
+      final requiredBytes =
+          requiredFreeBytesOverride ??
+          (allLoopback ? 0 : SenseVoiceSmallSpec.sizeBytes + 64 * 1024 * 1024);
+      if (requiredBytes > 0) {
+        final freeBytes = await checkAvailableDiskSpaceBytes(
+          destDir.parent.path,
         );
-        sink = outFile.openWrite();
-        final digestSink = _SingleDigestSink();
-        final hasher = crypto.sha256.startChunkedConversion(digestSink);
-        await for (final chunk in resp) {
-          sink.add(chunk);
-          hasher.add(chunk);
-          totalReceived += chunk.length;
-          if (onProgress != null && totalExpected > 0) {
-            onProgress((totalReceived / totalExpected).clamp(0.0, 0.99));
-          }
-        }
-        await sink.flush();
-        await sink.close();
-        sink = null;
-        hasher.close();
-
-        final actualHash = digestSink.digest.toString().toLowerCase();
-        final expectedHash = artifact.sha256.trim().toLowerCase();
-        if (actualHash != expectedHash) {
-          return CohereModelDownloadResult(
-            ok: false,
-            sha256: actualHash,
-            bytesDownloaded: totalReceived,
-            reason: 'sha256_mismatch',
-          );
-        }
-        primaryHash ??= actualHash;
-      }
-
-      cancelPending();
-      if (await FileSystemEntity.type(destDirPath, followLinks: false) ==
-          FileSystemEntityType.directory) {
-        if (await destDir.resolveSymbolicLinks() != destDir.absolute.path) {
+        if (freeBytes != null && freeBytes < requiredBytes) {
           return const CohereModelDownloadResult(
             ok: false,
-            reason: 'shared_model_path',
+            reason: 'insufficient_disk_space',
           );
         }
-        await destDir.delete(recursive: true);
       }
-      await staging.rename(destDirPath);
-      staging = null;
-      _downloadedSenseVoiceDir = destDirPath;
-      onProgress?.call(1.0);
-      return CohereModelDownloadResult(
-        ok: true,
-        path: destDirPath,
-        sha256: primaryHash,
-        bytesDownloaded: totalReceived,
-      );
     } catch (e) {
-      if (sink != null) {
-        try {
-          await sink.close();
-        } catch (_) {}
-      }
       return CohereModelDownloadResult(ok: false, reason: 'download_failed:$e');
+    }
+
+    final handle = _DownloadHandle();
+    _activeDownload = handle;
+    try {
+      final result = await _runBackgroundDownload(
+        handle: handle,
+        onProgress: onProgress,
+        isMultiFile: true,
+        destinationPath: destDirPath,
+        artifacts: [
+          for (final a in artifacts)
+            (
+              a.fileName,
+              a.downloadUrl,
+              a.sizeBytes,
+              a.sha256.trim().toLowerCase(),
+            ),
+        ],
+      );
+      if (result.ok) {
+        cancelPending();
+        _downloadedSenseVoiceDir = destDirPath;
+        onProgress?.call(1.0);
+      }
+      return result;
     } finally {
-      client.close(force: true);
-      try {
-        if (staging != null && await staging.exists()) {
-          await staging.delete(recursive: true);
-        }
-      } on FileSystemException {
-        // Cleanup errors never turn a verified install into a failure.
+      if (identical(_activeDownload, handle)) {
+        _activeDownload = null;
       }
     }
   }
@@ -898,27 +967,37 @@ class CohereTranscribeNanoService {
     return null;
   }
 
-  /// Human-friendly failure explanation for UI feedback (`#18` + SenseVoice).
+  /// Human-friendly failure explanation for UI feedback (`#18` + `#37`-`#39`).
   static String describeFailureReason(
     String? reason, {
     required bool isEnglish,
   }) => switch (reason) {
     'cohere_nano_model_missing' =>
       isEnglish
-          ? 'Cohere Transcribe 2.0 Nano model not downloaded yet. Open Me → Network & Relays to download (339 MB).'
-          : '尚未下载 Cohere Transcribe 2.0 Nano 离线模型，请前往「我 → 网络与服务器」一键下载（339 MB）。',
+          ? 'Offline voice pack (339 MB) not downloaded yet. Tap to download or open Me → General & Voice.'
+          : '尚未下载高清多语离线语音包（339 MB），可立即下载或前往「我 → 语音与通用」。',
     'sensevoice_model_missing' =>
       isEnglish
-          ? 'SenseVoice Small model not downloaded yet. Open Me → Network & Relays to download (228 MB).'
-          : '尚未下载 SenseVoice Small 离线模型，请前往「我 → 网络与服务器」一键下载（228 MB）。',
+          ? 'Offline voice pack (228 MB) not downloaded yet. Tap to download or open Me → General & Voice.'
+          : '尚未下载轻量极速离线语音包（228 MB），可立即下载或前往「我 → 语音与通用」。',
     'crispasr_runtime_unavailable' =>
       isEnglish
-          ? 'Model found, but local crispasr runtime (libcrispasr / crispasr CLI / loopback server) is not installed.'
-          : '已检测到模型文件，但本机未安装 crispasr 推理引擎（libcrispasr / crispasr CLI / 本地回环服务）。',
+          ? 'Voice pack found, but the local transcription runtime is not bundled on this device.'
+          : '已检测到离线语音包，但当前设备未包含对应的本地转写组件。',
     'sherpa_runtime_unavailable' =>
       isEnglish
-          ? 'SenseVoice model found, but local sherpa-onnx runtime (libvoxbar_sherpa / sherpa-onnx-offline CLI / loopback server) is not installed.'
-          : '已检测到 SenseVoice 模型文件，但本机未安装 sherpa-onnx 推理引擎（libvoxbar_sherpa / sherpa-onnx-offline / 本地回环服务）。',
+          ? 'Voice pack found, but the local SenseVoice transcription runtime is not bundled on this device.'
+          : '已检测到离线语音包，但当前设备未包含轻量语音转写组件。',
+    'insufficient_disk_space' =>
+      isEnglish
+          ? 'Not enough free storage space to download this voice pack.'
+          : '设备剩余存储空间不足，请先在「我 → 存储空间与缓存」清理后再下载。',
+    'download_cancelled' =>
+      isEnglish ? 'Voice pack download cancelled.' : '已取消下载离线语音包。',
+    'transcription_queue_full' =>
+      isEnglish
+          ? 'Too many voice notes queued. Please wait a moment.'
+          : '排队转写的语音较多，请稍候片刻再试。',
     'non_loopback_server_rejected' =>
       isEnglish
           ? 'Blocked non-loopback ASR URL to preserve zero-cloud privacy.'
@@ -933,16 +1012,88 @@ class CohereTranscribeNanoService {
           : '当前设备暂无法完成离线语音转写。',
   };
 
+  static bool _hasRelayChatCrispShim(ffi.DynamicLibrary lib) {
+    if (!lib.providesSymbol('relaychat_crispasr_transcribe_pcm16') ||
+        !lib.providesSymbol('relaychat_asr_free_string') ||
+        !lib.providesSymbol('relaychat_asr_release_cached_models') ||
+        !lib.providesSymbol('relaychat_asr_capabilities')) {
+      return false;
+    }
+    final capabilities = lib
+        .lookupFunction<ffi.Int32 Function(), int Function()>(
+          'relaychat_asr_capabilities',
+        );
+    const crispAsrCapability = 1 << 3;
+    return (capabilities() & crispAsrCapability) != 0;
+  }
+
+  static bool _hasLegacyVoxbarCrispShim(ffi.DynamicLibrary lib) {
+    if (!lib.providesSymbol('voxbar_crispasr_transcribe_pcm16') ||
+        !lib.providesSymbol('voxbar_free_string') ||
+        !lib.providesSymbol('voxbar_release_cached_models') ||
+        !lib.providesSymbol('voxbar_shim_capabilities')) {
+      return false;
+    }
+    final capabilities = lib
+        .lookupFunction<ffi.Int32 Function(), int Function()>(
+          'voxbar_shim_capabilities',
+        );
+    const crispAsrCapability = 1 << 3;
+    return (capabilities() & crispAsrCapability) != 0;
+  }
+
+  static bool _hasRelayChatSherpaShim(ffi.DynamicLibrary lib) {
+    if (!lib.providesSymbol('relaychat_sherpa_transcribe_pcm16') ||
+        !lib.providesSymbol('relaychat_asr_free_string') ||
+        !lib.providesSymbol('relaychat_asr_release_cached_models') ||
+        !lib.providesSymbol('relaychat_asr_capabilities')) {
+      return false;
+    }
+    final capabilities = lib
+        .lookupFunction<ffi.Int32 Function(), int Function()>(
+          'relaychat_asr_capabilities',
+        );
+    const sherpaCapability = 1 << 1;
+    return (capabilities() & sherpaCapability) != 0;
+  }
+
+  static bool _hasLegacyVoxbarSherpaShim(ffi.DynamicLibrary lib) {
+    if (!lib.providesSymbol('voxbar_sherpa_transcribe_pcm16') ||
+        !lib.providesSymbol('voxbar_free_string') ||
+        !lib.providesSymbol('voxbar_release_cached_models') ||
+        !lib.providesSymbol('voxbar_shim_capabilities')) {
+      return false;
+    }
+    final capabilities = lib
+        .lookupFunction<ffi.Int32 Function(), int Function()>(
+          'voxbar_shim_capabilities',
+        );
+    const sherpaCapability = 1 << 1;
+    return (capabilities() & sherpaCapability) != 0;
+  }
+
   static ffi.DynamicLibrary? _openCrispAsrLibrary(
     List<String> customLibraryPaths,
   ) {
     if (kIsWeb) return null;
     final libNames = Platform.isLinux || Platform.isAndroid
-        ? const ['libvoxbar_crispasr.so', 'libcrispasr.so']
+        ? const [
+            'librelaychat_crispasr.so',
+            'libvoxbar_crispasr.so',
+            'libcrispasr.so',
+          ]
         : Platform.isMacOS
-        ? const ['libvoxbar_crispasr.dylib', 'libcrispasr.dylib']
+        ? const [
+            'librelaychat_crispasr.dylib',
+            'libvoxbar_crispasr.dylib',
+            'libcrispasr.dylib',
+          ]
         : Platform.isWindows
-        ? const ['voxbar_crispasr.dll', 'crispasr.dll']
+        ? const [
+            'relaychat_crispasr.dll',
+            'voxbar_crispasr.dll',
+            'crispasr.dll',
+          ]
         : const <String>[];
     final sep = Platform.pathSeparator;
     final envDirCandidates = <String>[];
@@ -980,18 +1131,10 @@ class CohereTranscribeNanoService {
     for (final candidate in candidates) {
       try {
         final lib = ffi.DynamicLibrary.open(candidate);
-        if (lib.providesSymbol('voxbar_crispasr_transcribe_pcm16')) {
-          if (lib.providesSymbol('voxbar_free_string') &&
-              lib.providesSymbol('voxbar_release_cached_models') &&
-              lib.providesSymbol('voxbar_shim_capabilities')) {
-            final capabilities = lib
-                .lookupFunction<ffi.Int32 Function(), int Function()>(
-                  'voxbar_shim_capabilities',
-                );
-            const crispAsrCapability = 1 << 3;
-            if (capabilities() & crispAsrCapability != 0) return lib;
-          }
-        } else if (const [
+        if (_hasRelayChatCrispShim(lib) || _hasLegacyVoxbarCrispShim(lib)) {
+          return lib;
+        }
+        if (const [
           'crispasr_session_open',
           'crispasr_session_transcribe',
           'crispasr_session_result_n_segments',
@@ -1012,11 +1155,11 @@ class CohereTranscribeNanoService {
   ) {
     if (kIsWeb) return null;
     final libNames = Platform.isLinux || Platform.isAndroid
-        ? const ['libvoxbar_sherpa.so']
+        ? const ['librelaychat_sherpa.so', 'libvoxbar_sherpa.so']
         : Platform.isMacOS
-        ? const ['libvoxbar_sherpa.dylib']
+        ? const ['librelaychat_sherpa.dylib', 'libvoxbar_sherpa.dylib']
         : Platform.isWindows
-        ? const ['voxbar_sherpa.dll']
+        ? const ['relaychat_sherpa.dll', 'voxbar_sherpa.dll']
         : const <String>[];
     final sep = Platform.pathSeparator;
     final envDirCandidates = <String>[];
@@ -1051,16 +1194,8 @@ class CohereTranscribeNanoService {
     for (final candidate in candidates) {
       try {
         final lib = ffi.DynamicLibrary.open(candidate);
-        if (lib.providesSymbol('voxbar_sherpa_transcribe_pcm16') &&
-            lib.providesSymbol('voxbar_free_string') &&
-            lib.providesSymbol('voxbar_release_cached_models') &&
-            lib.providesSymbol('voxbar_shim_capabilities')) {
-          final capabilities = lib
-              .lookupFunction<ffi.Int32 Function(), int Function()>(
-                'voxbar_shim_capabilities',
-              );
-          const sherpaCapability = 1 << 1;
-          if (capabilities() & sherpaCapability != 0) return lib;
+        if (_hasRelayChatSherpaShim(lib) || _hasLegacyVoxbarSherpaShim(lib)) {
+          return lib;
         }
         lib.close();
       } catch (_) {}
@@ -1068,11 +1203,11 @@ class CohereTranscribeNanoService {
     return null;
   }
 
-  /// Probes whether an in-process `libcrispasr` / `libvoxbar_crispasr` native
-  /// library is loadable with CrispASR session symbols.
+  /// Probes whether an in-process `librelaychat_crispasr` / `libcrispasr`
+  /// native library is loadable with CrispASR session symbols.
   bool probeCrispAsrFfiAvailable() => _probe(customLibraryPaths);
 
-  /// Probes whether an in-process `libvoxbar_sherpa` native library is
+  /// Probes whether an in-process `librelaychat_sherpa` native library is
   /// loadable with SenseVoice / sherpa-onnx capabilities (`1 << 1`).
   bool probeSherpaFfiAvailable() => _probeSherpa(customSherpaLibraryPaths);
 
@@ -1088,6 +1223,11 @@ class CohereTranscribeNanoService {
     return lib != null;
   }
 
+  static (bool, bool) _probeBoth((List<String>, List<String>) args) {
+    final (crispPaths, sherpaPaths) = args;
+    return (_probe(crispPaths), _probeSherpa(sherpaPaths));
+  }
+
   // These handles never cross the worker isolate boundary.
   ffi.DynamicLibrary? _library;
   ffi.DynamicLibrary? _sherpaLibrary;
@@ -1097,7 +1237,11 @@ class CohereTranscribeNanoService {
   void _releaseModel() {
     final lib = _library;
     if (lib != null) {
-      if (lib.providesSymbol('voxbar_release_cached_models')) {
+      if (lib.providesSymbol('relaychat_asr_release_cached_models')) {
+        lib.lookupFunction<ffi.Void Function(), void Function()>(
+          'relaychat_asr_release_cached_models',
+        )();
+      } else if (lib.providesSymbol('voxbar_release_cached_models')) {
         lib.lookupFunction<ffi.Void Function(), void Function()>(
           'voxbar_release_cached_models',
         )();
@@ -1112,7 +1256,11 @@ class CohereTranscribeNanoService {
     }
     final sherpa = _sherpaLibrary;
     if (sherpa != null) {
-      if (sherpa.providesSymbol('voxbar_release_cached_models')) {
+      if (sherpa.providesSymbol('relaychat_asr_release_cached_models')) {
+        sherpa.lookupFunction<ffi.Void Function(), void Function()>(
+          'relaychat_asr_release_cached_models',
+        )();
+      } else if (sherpa.providesSymbol('voxbar_release_cached_models')) {
         sherpa.lookupFunction<ffi.Void Function(), void Function()>(
           'voxbar_release_cached_models',
         )();
@@ -1144,15 +1292,20 @@ class CohereTranscribeNanoService {
       for (var i = 0; i < pcm16.length; i++) {
         floats[i] = pcm16[i] / 32768.0;
       }
-      // Matches VoxBar's CPU benchmark: 2 threads cuts SenseVoice CPU usage
-      // by ~56% compared to 4 threads with comparable latency.
+      // 2 threads keeps mobile/desktop CPU usage ~56% lower than 4 threads
+      // with comparable SenseVoice latency.
       const threads = 2;
+      final isFirstParty = lib.providesSymbol(
+        'relaychat_sherpa_transcribe_pcm16',
+      );
       final transcribe = lib
           .lookupFunction<_VoxbarTranscribeNative, _VoxbarTranscribeDart>(
-            'voxbar_sherpa_transcribe_pcm16',
+            isFirstParty
+                ? 'relaychat_sherpa_transcribe_pcm16'
+                : 'voxbar_sherpa_transcribe_pcm16',
           );
       final freeStr = lib.lookupFunction<_VoxbarFreeNative, _VoxbarFreeDart>(
-        'voxbar_free_string',
+        isFirstParty ? 'relaychat_asr_free_string' : 'voxbar_free_string',
       );
       final ptr = transcribe(
         dirPtr,
@@ -1202,13 +1355,19 @@ class CohereTranscribeNanoService {
       }
       const threads = 4;
       String text;
-      if (lib.providesSymbol('voxbar_crispasr_transcribe_pcm16')) {
+      final isFirstParty = lib.providesSymbol(
+        'relaychat_crispasr_transcribe_pcm16',
+      );
+      if (isFirstParty ||
+          lib.providesSymbol('voxbar_crispasr_transcribe_pcm16')) {
         final transcribe = lib
             .lookupFunction<_VoxbarTranscribeNative, _VoxbarTranscribeDart>(
-              'voxbar_crispasr_transcribe_pcm16',
+              isFirstParty
+                  ? 'relaychat_crispasr_transcribe_pcm16'
+                  : 'voxbar_crispasr_transcribe_pcm16',
             );
         final freeStr = lib.lookupFunction<_VoxbarFreeNative, _VoxbarFreeDart>(
-          'voxbar_free_string',
+          isFirstParty ? 'relaychat_asr_free_string' : 'voxbar_free_string',
         );
         final ptr = transcribe(
           modelPtr,
@@ -1331,13 +1490,17 @@ class CohereTranscribeNanoService {
     final loopback = parseStrictLoopbackUrl(
       loopbackServerUrl ?? Platform.environment['RELAYCHAT_CRISPASR_URL'],
     );
+    final (crispReady, sherpaReady) = await compute(_probeBoth, (
+      customLibraryPaths,
+      customSherpaLibraryPaths,
+    ));
     return CohereNanoRuntimeStatus(
       modelPath: modelPath,
-      crispAsrFfiReady: await compute(_probe, customLibraryPaths),
+      crispAsrFfiReady: crispReady,
       crispAsrCliPath: cliPath,
       loopbackServerUrl: loopback?.toString(),
       senseVoiceModelDir: senseVoiceDir,
-      sherpaFfiReady: await compute(_probeSherpa, customSherpaLibraryPaths),
+      sherpaFfiReady: sherpaReady,
       sherpaCliPath: sherpaCliPath,
       activeModelId: _activeModelId,
     );
@@ -1427,7 +1590,9 @@ class CohereTranscribeNanoService {
 
       // 3a. Local sherpa-onnx-offline CLI with SenseVoice Small INT8 ONNX.
       final sherpaCli = await resolveSherpaCliPath();
-      final inspected = svDir != null ? inspectSenseVoiceDir(svDir) : null;
+      final inspected = svDir != null
+          ? await inspectSenseVoiceDirAsync(svDir)
+          : null;
       if (!_stopping && inspected != null && sherpaCli != null) {
         try {
           final args = <String>[
@@ -1778,4 +1943,227 @@ class _SingleDigestSink implements Sink<crypto.Digest> {
 
   @override
   void close() {}
+}
+
+class _DownloadHandle {
+  SendPort? controlPort;
+  bool cancelled = false;
+
+  void cancel() {
+    cancelled = true;
+    controlPort?.send('cancel');
+  }
+}
+
+typedef _DownloadArtifactTuple = (String, String, int, String);
+typedef _DownloadWorkerInit = (
+  SendPort,
+  bool,
+  String,
+  List<_DownloadArtifactTuple>,
+);
+
+Future<CohereModelDownloadResult> _runBackgroundDownload({
+  required _DownloadHandle handle,
+  required void Function(double progress)? onProgress,
+  required bool isMultiFile,
+  required String destinationPath,
+  required List<_DownloadArtifactTuple> artifacts,
+}) async {
+  final receive = ReceivePort();
+  final completer = Completer<CohereModelDownloadResult>();
+  receive.listen((msg) {
+    if (msg is SendPort) {
+      handle.controlPort = msg;
+      if (handle.cancelled) msg.send('cancel');
+    } else if (msg is double) {
+      onProgress?.call(msg);
+    } else if (msg is Map<Object?, Object?>) {
+      if (!completer.isCompleted) {
+        completer.complete(
+          CohereModelDownloadResult(
+            ok: msg['ok'] == true,
+            path: msg['path'] as String?,
+            sha256: msg['sha256'] as String?,
+            bytesDownloaded: (msg['bytes'] as int?) ?? 0,
+            reason: msg['reason'] as String?,
+          ),
+        );
+      }
+      receive.close();
+    } else if (msg == null) {
+      if (!completer.isCompleted) {
+        completer.complete(
+          CohereModelDownloadResult(
+            ok: false,
+            reason: handle.cancelled ? 'download_cancelled' : 'download_failed',
+          ),
+        );
+      }
+      receive.close();
+    }
+  });
+  try {
+    await Isolate.spawn<_DownloadWorkerInit>(
+      _downloadWorkerMain,
+      (receive.sendPort, isMultiFile, destinationPath, artifacts),
+      onExit: receive.sendPort,
+      debugName: 'asr-model-download',
+    );
+  } catch (e) {
+    receive.close();
+    return CohereModelDownloadResult(ok: false, reason: 'download_failed:$e');
+  }
+  return completer.future;
+}
+
+Future<void> _downloadWorkerMain(_DownloadWorkerInit init) async {
+  final (reply, isMultiFile, destinationPath, artifacts) = init;
+  final control = ReceivePort();
+  reply.send(control.sendPort);
+
+  var cancelled = false;
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+  IOSink? sink;
+  Directory? staging;
+
+  control.listen((msg) {
+    if (msg == 'cancel') {
+      cancelled = true;
+      client.close(force: true);
+    }
+  });
+
+  void finish(Map<String, Object?> payload) {
+    control.close();
+    reply.send(payload);
+  }
+
+  try {
+    final parentDir = isMultiFile
+        ? Directory(destinationPath).parent
+        : File(destinationPath).parent;
+    staging = await parentDir.createTemp(
+      isMultiFile ? '.sensevoice-' : '.nano-',
+    );
+    final totalExpected = artifacts.fold<int>(
+      0,
+      (sum, a) => sum + (a.$3 > 0 ? a.$3 : 1),
+    );
+    var totalReceived = 0;
+    var lastProgressMs = 0;
+    var lastProgressVal = -1.0;
+    String? primaryHash;
+
+    for (final (fileName, urlStr, expectedLen, expectedHash) in artifacts) {
+      if (cancelled) {
+        finish({'ok': false, 'reason': 'download_cancelled'});
+        return;
+      }
+      final uri = Uri.parse(urlStr);
+      final req = await client.getUrl(uri);
+      final resp = await req.close().timeout(const Duration(minutes: 15));
+      if (cancelled) {
+        finish({'ok': false, 'reason': 'download_cancelled'});
+        return;
+      }
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        finish({'ok': false, 'reason': 'http_${resp.statusCode}'});
+        return;
+      }
+      final effectiveTotal = !isMultiFile && resp.contentLength > 0
+          ? resp.contentLength
+          : (totalExpected > 0 ? totalExpected : expectedLen);
+      final outPath = isMultiFile
+          ? '${staging.path}${Platform.pathSeparator}$fileName'
+          : '${staging.path}${Platform.pathSeparator}model.part';
+      sink = File(outPath).openWrite();
+      final digestSink = _SingleDigestSink();
+      final hasher = crypto.sha256.startChunkedConversion(digestSink);
+      await for (final chunk in resp) {
+        if (cancelled) {
+          finish({'ok': false, 'reason': 'download_cancelled'});
+          return;
+        }
+        sink.add(chunk);
+        hasher.add(chunk);
+        totalReceived += chunk.length;
+        if (effectiveTotal > 0) {
+          final p = (totalReceived / effectiveTotal).clamp(0.0, 0.99);
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (p - lastProgressVal >= 0.01 || nowMs - lastProgressMs >= 120) {
+            lastProgressVal = p;
+            lastProgressMs = nowMs;
+            reply.send(p);
+          }
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      hasher.close();
+
+      final actualHash = digestSink.digest.toString().toLowerCase();
+      if (actualHash != expectedHash) {
+        finish({
+          'ok': false,
+          'sha256': actualHash,
+          'bytes': totalReceived,
+          'reason': 'sha256_mismatch',
+        });
+        return;
+      }
+      primaryHash ??= actualHash;
+    }
+
+    if (cancelled) {
+      finish({'ok': false, 'reason': 'download_cancelled'});
+      return;
+    }
+
+    if (isMultiFile) {
+      final destDir = Directory(destinationPath);
+      if (await FileSystemEntity.type(destinationPath, followLinks: false) ==
+          FileSystemEntityType.directory) {
+        if (await destDir.resolveSymbolicLinks() != destDir.absolute.path) {
+          finish({'ok': false, 'reason': 'shared_model_path'});
+          return;
+        }
+        await destDir.delete(recursive: true);
+      }
+      await staging.rename(destinationPath);
+      staging = null;
+    } else {
+      final partFile = File(
+        '${staging.path}${Platform.pathSeparator}model.part',
+      );
+      await partFile.rename(destinationPath);
+    }
+
+    finish({
+      'ok': true,
+      'path': destinationPath,
+      'sha256': primaryHash,
+      'bytes': totalReceived,
+    });
+  } catch (e) {
+    if (sink != null) {
+      try {
+        await sink.close();
+      } catch (_) {}
+    }
+    finish({
+      'ok': false,
+      'reason': cancelled ? 'download_cancelled' : 'download_failed:$e',
+    });
+  } finally {
+    client.close(force: true);
+    try {
+      if (staging != null && await staging.exists()) {
+        await staging.delete(recursive: true);
+      }
+    } on FileSystemException {
+      // Cleanup errors must not turn a verified install into a failure.
+    }
+  }
 }

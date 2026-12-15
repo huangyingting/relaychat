@@ -1363,6 +1363,17 @@ class RelayChatShellSlice {
   );
 }
 
+/// Per-attachment voice transcription status tracked by [RelayChatStore] so
+/// progress survives conversation navigation and queued taps run smoothly.
+enum VoiceTranscriptionState { idle, queued, transcribing }
+
+class _VoiceTranscriptionJob {
+  _VoiceTranscriptionJob(this.attachment, this.completer);
+
+  final AttachmentSummary attachment;
+  final Completer<OfflineTranscriptResult> completer;
+}
+
 class RelayChatStore extends ChangeNotifier {
   RelayChatStore(
     this.controller, {
@@ -1376,6 +1387,20 @@ class RelayChatStore extends ChangeNotifier {
        livekitBridge = livekitBridge ?? RelayChatLiveKitBridge(),
        assetCache = assetCache ?? UiAssetCache.shared,
        cohereNanoService = cohereNanoService ?? CohereTranscribeNanoService() {
+    _offlineAsrModel = this.cohereNanoService.activeModelId;
+    if ((Platform.isAndroid || Platform.isIOS) &&
+        this.cohereNanoService.modelsRootDir == null) {
+      unawaited(
+        this.mediaBridge.getVaultDirectory().then((dir) {
+          if (dir != null && dir.trim().isNotEmpty) {
+            final clean = dir.trim().replaceAll(RegExp(r'[/\\]+$'), '');
+            this.cohereNanoService.setModelsRootDir(
+              '$clean${Platform.pathSeparator}models',
+            );
+          }
+        }),
+      );
+    }
     _lastAccountRev = controller.accountRev;
     _lastConversationsRev = controller.conversationsRev;
     _lastTimelineRev = controller.timelineRev;
@@ -1522,8 +1547,54 @@ class RelayChatStore extends ChangeNotifier {
   bool _wifiDirectEnabled = false;
   bool _autoTranscribe = false;
   bool get autoTranscribe => _autoTranscribe;
-  String _offlineAsrModel = CohereTranscribeNanoSpec.modelId;
+  String _offlineAsrModel =
+      CohereTranscribeNanoService.recommendedDefaultModelId;
   String get offlineAsrModel => _offlineAsrModel;
+
+  // Cached offline ASR runtime readiness + Store-hosted background download
+  // state (#37, #38) so navigating across tabs never loses download progress
+  // or repeatedly spawns probe isolates.
+  CohereNanoRuntimeStatus? _asrStatus;
+  CohereNanoRuntimeStatus? get asrStatus => _asrStatus;
+  bool _probingAsrStatus = false;
+  bool _downloadingAsrModel = false;
+  String? _downloadingAsrModelId;
+  double _asrDownloadProgress = 0.0;
+  String? _asrDownloadFeedback;
+  bool get isDownloadingAsrModel => _downloadingAsrModel;
+  String? get downloadingAsrModelId => _downloadingAsrModelId;
+  double get asrDownloadProgress => _asrDownloadProgress;
+  String? get asrDownloadFeedback => _asrDownloadFeedback;
+
+  // Bounded FIFO voice transcription queue (max 5: 1 running + 4 queued) (#38).
+  static const int maxVoiceTranscriptionQueue = 5;
+  final List<_VoiceTranscriptionJob> _transcriptionQueue =
+      <_VoiceTranscriptionJob>[];
+  String? _activeTranscribingAttachmentId;
+  final Map<String, String> _transcriptionErrors = <String, String>{};
+
+  VoiceTranscriptionState transcriptionStateFor(String attachmentId) {
+    if (_activeTranscribingAttachmentId == attachmentId) {
+      return VoiceTranscriptionState.transcribing;
+    }
+    if (_transcriptionQueue.any(
+      (j) => j.attachment.attachmentId == attachmentId,
+    )) {
+      return VoiceTranscriptionState.queued;
+    }
+    return VoiceTranscriptionState.idle;
+  }
+
+  String? transcriptionErrorFor(String attachmentId) =>
+      _transcriptionErrors[attachmentId];
+
+  void clearTranscriptionError(String attachmentId) {
+    if (_transcriptionErrors.remove(attachmentId) != null) {
+      _timelineNotifier.value++;
+      notifyListeners();
+    }
+  }
+
   String? _lastAutoAttachment;
   bool _autoBusy = false;
   (String, int)? _hostSession;
@@ -1570,9 +1641,136 @@ class RelayChatStore extends ChangeNotifier {
     }
     _offlineAsrModel = normalized;
     cohereNanoService.activeModelId = normalized;
+    _asrDownloadFeedback = null;
     unawaited(controller.saveLocalSetting('ui_offline_asr_model', normalized));
     _statusNotifier.value++;
     notifyListeners();
+    unawaited(refreshAsrStatus(force: true));
+  }
+
+  /// Refreshes cached offline ASR model & runtime status without repeatedly
+  /// spawning native probes unless [force] is true or no snapshot is cached.
+  Future<CohereNanoRuntimeStatus> refreshAsrStatus({bool force = false}) async {
+    if (!force && _asrStatus != null) return _asrStatus!;
+    if (_probingAsrStatus && _asrStatus != null) return _asrStatus!;
+    _probingAsrStatus = true;
+    try {
+      final st = await cohereNanoService.probeStatus();
+      _asrStatus = st;
+      _statusNotifier.value++;
+      notifyListeners();
+      return st;
+    } finally {
+      _probingAsrStatus = false;
+    }
+  }
+
+  /// Downloads the active (or specified) offline ASR voice pack in a
+  /// background isolate, keeping progress alive across page navigation (#38).
+  Future<CohereModelDownloadResult> startAsrModelDownload({
+    String? modelId,
+  }) async {
+    if (_downloadingAsrModel) {
+      return const CohereModelDownloadResult(
+        ok: false,
+        reason: 'download_in_progress',
+      );
+    }
+    final target = CohereTranscribeNanoService.normalizeModelId(
+      modelId ?? _offlineAsrModel,
+    );
+    _downloadingAsrModel = true;
+    _downloadingAsrModelId = target;
+    _asrDownloadProgress = 0.0;
+    _asrDownloadFeedback = null;
+    _statusNotifier.value++;
+    notifyListeners();
+    try {
+      final res = target == SenseVoiceSmallSpec.modelId
+          ? await cohereNanoService.downloadSenseVoiceModel(
+              onProgress: (p) {
+                _asrDownloadProgress = p;
+                _statusNotifier.value++;
+                notifyListeners();
+              },
+            )
+          : await cohereNanoService.downloadModel(
+              onProgress: (p) {
+                _asrDownloadProgress = p;
+                _statusNotifier.value++;
+                notifyListeners();
+              },
+            );
+      await refreshAsrStatus(force: true);
+      final s = strings;
+      _asrDownloadFeedback = res.ok
+          ? s.t('离线语音包已就绪', 'Offline voice pack is ready')
+          : res.reason == 'download_cancelled'
+          ? s.t('已取消下载', 'Download cancelled')
+          : CohereTranscribeNanoService.describeFailureReason(
+              res.reason,
+              isEnglish: s.isEnglish,
+            );
+      return res;
+    } finally {
+      _downloadingAsrModel = false;
+      _downloadingAsrModelId = null;
+      _asrDownloadProgress = 0.0;
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+  }
+
+  /// Cancels any active offline ASR model download immediately.
+  void cancelAsrModelDownload() {
+    if (!_downloadingAsrModel) return;
+    cohereNanoService.cancelActiveDownload();
+  }
+
+  /// Deletes an owned local offline ASR model to reclaim disk space.
+  Future<bool> deleteAsrModel({String? modelId}) async {
+    final target = CohereTranscribeNanoService.normalizeModelId(
+      modelId ?? _offlineAsrModel,
+    );
+    final removed = target == SenseVoiceSmallSpec.modelId
+        ? await cohereNanoService.deleteInstalledSenseVoiceModel()
+        : await cohereNanoService.deleteInstalledModel();
+    await refreshAsrStatus(force: true);
+    if (removed) {
+      _asrDownloadFeedback = strings.t(
+        '已删除离线语音包，释放本地空间',
+        'Removed offline voice pack to free space',
+      );
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+    return removed;
+  }
+
+  /// Issue #39: One-tap in-chat setup — downloads the active voice pack in a
+  /// background isolate and automatically transcribes [att] once complete.
+  Future<OfflineTranscriptResult> downloadModelAndTranscribe(
+    AttachmentSummary att, {
+    String? modelId,
+  }) async {
+    final target = CohereTranscribeNanoService.normalizeModelId(
+      modelId ?? _offlineAsrModel,
+    );
+    if (target != _offlineAsrModel) {
+      setOfflineAsrModel(target);
+    }
+    final dl = await startAsrModelDownload(modelId: target);
+    if (!dl.ok) {
+      final err = CohereTranscribeNanoService.describeFailureReason(
+        dl.reason,
+        isEnglish: strings.isEnglish,
+      );
+      _transcriptionErrors[att.attachmentId] = err;
+      _timelineNotifier.value++;
+      notifyListeners();
+      return OfflineTranscriptResult(ok: false, reason: dl.reason);
+    }
+    return transcribeVoiceAttachment(att);
   }
 
   Future<void> _maybeTranscribe() async {
@@ -1819,21 +2017,56 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _clearTranscriptionQueue(String reason) {
+    for (final job in _transcriptionQueue) {
+      if (!job.completer.isCompleted) {
+        job.completer.complete(
+          OfflineTranscriptResult(ok: false, reason: reason),
+        );
+      }
+    }
+    _transcriptionQueue.clear();
+    _activeTranscribingAttachmentId = null;
+    _transcriptionErrors.clear();
+  }
+
+  /// Cancels a queued or active voice transcription cleanly (#38).
+  void cancelTranscription(String attachmentId) {
+    final idx = _transcriptionQueue.indexWhere(
+      (j) => j.attachment.attachmentId == attachmentId,
+    );
+    if (idx != -1) {
+      final job = _transcriptionQueue.removeAt(idx);
+      if (!job.completer.isCompleted) {
+        job.completer.complete(
+          const OfflineTranscriptResult(
+            ok: false,
+            reason: 'transcription_cancelled',
+          ),
+        );
+      }
+      _timelineNotifier.value++;
+      notifyListeners();
+      return;
+    }
+    if (_activeTranscribingAttachmentId == attachmentId) {
+      cohereNanoService.cancelPending();
+    }
+  }
+
   Future<OfflineTranscriptResult> transcribeVoiceAttachment(
     AttachmentSummary att,
   ) async {
     final account = controller.activeAccount;
-    bool current() =>
-        account != null &&
-        !controller.isAccountLocked &&
-        controller.activeAccount?.accountId == account.accountId &&
-        controller.activeAccount?.sessionGeneration ==
-            account.sessionGeneration;
-    const stale = OfflineTranscriptResult(ok: false, reason: 'session_changed');
-    if (!current()) return stale;
+    if (account == null || controller.isAccountLocked) {
+      return const OfflineTranscriptResult(
+        ok: false,
+        reason: 'session_changed',
+      );
+    }
     final cached = await controller.loadAttachmentTranscript(att.attachmentId);
-    if (!current()) return stale;
     if (cached != null && cached.isNotEmpty) {
+      _transcriptionErrors.remove(att.attachmentId);
       return OfflineTranscriptResult(ok: true, text: cached);
     }
     final path = att.localCachePath;
@@ -1843,17 +2076,116 @@ class RelayChatStore extends ChangeNotifier {
         reason: 'audio_file_missing',
       );
     }
-    final res = await mediaBridge.transcribeAudioOffline(
-      path,
-      locale: _localePreference,
-      modelId: _offlineAsrModel,
-      cohereNano: cohereNanoService,
-    );
-    if (!current()) return stale;
-    if (res.ok && res.text != null && res.text!.trim().isNotEmpty) {
-      await controller.saveAttachmentTranscript(att.attachmentId, res.text!);
+    // Deduplicate if already running or queued.
+    if (_activeTranscribingAttachmentId == att.attachmentId) {
+      return const OfflineTranscriptResult(
+        ok: false,
+        reason: 'transcription_busy',
+      );
     }
-    return res;
+    for (final existing in _transcriptionQueue) {
+      if (existing.attachment.attachmentId == att.attachmentId) {
+        return existing.completer.future;
+      }
+    }
+    final totalPending =
+        (_activeTranscribingAttachmentId != null ? 1 : 0) +
+        _transcriptionQueue.length;
+    if (totalPending >= maxVoiceTranscriptionQueue) {
+      return const OfflineTranscriptResult(
+        ok: false,
+        reason: 'transcription_queue_full',
+      );
+    }
+
+    _transcriptionErrors.remove(att.attachmentId);
+    final job = _VoiceTranscriptionJob(
+      att,
+      Completer<OfflineTranscriptResult>(),
+    );
+    _transcriptionQueue.add(job);
+    _timelineNotifier.value++;
+    notifyListeners();
+    if (_activeTranscribingAttachmentId == null) {
+      unawaited(_drainTranscriptionQueue());
+    }
+    return job.completer.future;
+  }
+
+  Future<void> _drainTranscriptionQueue() async {
+    if (_activeTranscribingAttachmentId != null) return;
+    while (_transcriptionQueue.isNotEmpty) {
+      final job = _transcriptionQueue.removeAt(0);
+      final att = job.attachment;
+      final account = controller.activeAccount;
+      bool current() =>
+          account != null &&
+          !controller.isAccountLocked &&
+          controller.activeAccount?.accountId == account.accountId &&
+          controller.activeAccount?.sessionGeneration ==
+              account.sessionGeneration;
+      const stale = OfflineTranscriptResult(
+        ok: false,
+        reason: 'session_changed',
+      );
+      if (!current()) {
+        if (!job.completer.isCompleted) job.completer.complete(stale);
+        continue;
+      }
+      _activeTranscribingAttachmentId = att.attachmentId;
+      _timelineNotifier.value++;
+      notifyListeners();
+      try {
+        final path = att.localCachePath;
+        if (path == null || path.isEmpty) {
+          if (!job.completer.isCompleted) {
+            job.completer.complete(
+              const OfflineTranscriptResult(
+                ok: false,
+                reason: 'audio_file_missing',
+              ),
+            );
+          }
+          continue;
+        }
+        final res = await mediaBridge.transcribeAudioOffline(
+          path,
+          locale: _localePreference,
+          modelId: _offlineAsrModel,
+          cohereNano: cohereNanoService,
+        );
+        if (!current()) {
+          if (!job.completer.isCompleted) job.completer.complete(stale);
+          continue;
+        }
+        if (res.ok && res.text != null && res.text!.trim().isNotEmpty) {
+          await controller.saveAttachmentTranscript(
+            att.attachmentId,
+            res.text!,
+          );
+          _transcriptionErrors.remove(att.attachmentId);
+        } else if (res.reason != 'transcription_cancelled') {
+          _transcriptionErrors[att.attachmentId] =
+              CohereTranscribeNanoService.describeFailureReason(
+                res.reason,
+                isEnglish: strings.isEnglish,
+              );
+        }
+        if (!job.completer.isCompleted) job.completer.complete(res);
+      } catch (_) {
+        const fail = OfflineTranscriptResult(
+          ok: false,
+          reason: 'transcription_failed',
+        );
+        if (!job.completer.isCompleted) job.completer.complete(fail);
+      } finally {
+        if (_activeTranscribingAttachmentId == att.attachmentId) {
+          _activeTranscribingAttachmentId = null;
+        }
+        _timelineNotifier.value++;
+        notifyListeners();
+      }
+    }
   }
 
   void _syncNativeDarkTheme(ThemeMode mode) {
@@ -2137,6 +2469,7 @@ class RelayChatStore extends ChangeNotifier {
         : (acct.accountId, acct.sessionGeneration);
     if (session != _hostSession) {
       cohereNanoService.cancelPending();
+      _clearTranscriptionQueue('session_changed');
       _hostSession = session;
       _lastAutoAttachment = null;
       _autoTranscribe = false;
@@ -2333,7 +2666,9 @@ class RelayChatStore extends ChangeNotifier {
     _hostSession = null;
     _autoTranscribe = false;
     unawaited(_reminderSub.cancel());
+    cohereNanoService.cancelActiveDownload();
     cohereNanoService.cancelPending();
+    _clearTranscriptionQueue('session_changed');
     livekitBridge.removeListener(_onLiveKitChanged);
     livekitBridge.dispose();
     unawaited(mediaBridge.stopCallAudioStream());

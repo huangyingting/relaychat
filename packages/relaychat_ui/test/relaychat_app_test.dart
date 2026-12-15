@@ -3379,11 +3379,11 @@ void main() {
       await tester.tap(find.byKey(const Key('lora-ingest-btn')));
       await tester.pumpAndSettle();
 
-      // #12 & #14 & #15 & #18: Settings -> Copy Invite Link + Network panel (Cohere Nano status/download + Dual-Plane + Tray switch)
+      // #12 & #14 & #15 & #18 & #39: Settings -> Copy Invite Link + General & Voice panel (jargon-free voice pack switcher + Dual-Plane + Tray switch)
       await tester.tap(find.byKey(const Key('nav-tab-3')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('me-copy-invite-link-btn')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
+      await tester.tap(find.byKey(const Key('me-general-voice-cell')));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('settings-cohere-nano-card')),
@@ -3397,6 +3397,15 @@ void main() {
         find.byKey(const Key('settings-unified-dual-plane-switch')),
         findsOneWidget,
       );
+      // #39: Raw filenames stay hidden by default until user expands Technical Details
+      expect(
+        find.textContaining('cohere-transcribe-2-nano-q5_k.gguf'),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const Key('settings-asr-tech-details-toggle')),
+      );
+      await tester.pumpAndSettle();
       expect(
         find.textContaining('cohere-transcribe-2-nano-q5_k.gguf'),
         findsOneWidget,
@@ -3405,7 +3414,7 @@ void main() {
         find.byKey(const Key('settings-asr-model-segmented')),
         findsOneWidget,
       );
-      await tester.tap(find.text('SenseVoice'));
+      await tester.tap(find.text('轻量极速'));
       await tester.pumpAndSettle();
       expect(store.offlineAsrModel, SenseVoiceSmallSpec.modelId);
       expect(find.textContaining('sensevoice-small.int8.onnx'), findsOneWidget);
@@ -3795,6 +3804,177 @@ void main() {
 
       await tester.pumpWidget(const SizedBox());
     },
+  );
+
+  testWidgets(
+    'Issues #37-#39 UI: FIFO voice transcription queue, one-tap in-chat voice pack setup sheet, and compact mobile Appearance & General/Voice Me sections',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      // 1. FIFO queue in RelayChatStore drains multiple rapid voice transcriptions in order
+      final queueGw = InMemoryMultiPlaneGateway();
+      final gatedNano = _GatedAsrService();
+      final queueStore = RelayChatStore(
+        RelayChatController(queueGw),
+        cohereNanoService: gatedNano,
+      );
+      addTearDown(() async {
+        queueStore.dispose();
+        await queueStore.controller.dispose();
+        await queueGw.close();
+      });
+      await queueStore.controller.initialize();
+      await queueStore.controller.createNostrAccount(displayName: 'QueueUser');
+      await queueStore.controller.openSavedMessages();
+      final dir = Directory.systemTemp.createTempSync('rc_q38_');
+      addTearDown(() {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final wav1 = File('${dir.path}/v1.wav')..writeAsBytesSync(Uint8List(64));
+      final wav2 = File('${dir.path}/v2.wav')..writeAsBytesSync(Uint8List(64));
+      final att1 = AttachmentSummary(
+        attachmentId: 'att-q1',
+        messageId: 'msg-q1',
+        fileName: 'v1.wav',
+        mimeType: 'audio/wav',
+        bytes: 64,
+        url: 'https://relaychat.example/v1.wav',
+        ciphertextSha256: 'a' * 64,
+        state: 'downloaded',
+        localCachePath: wav1.path,
+      );
+      final att2 = AttachmentSummary(
+        attachmentId: 'att-q2',
+        messageId: 'msg-q2',
+        fileName: 'v2.wav',
+        mimeType: 'audio/wav',
+        bytes: 64,
+        url: 'https://relaychat.example/v2.wav',
+        ciphertextSha256: 'b' * 64,
+        state: 'downloaded',
+        localCachePath: wav2.path,
+      );
+      final f1 = queueStore.transcribeVoiceAttachment(att1);
+      final f2 = queueStore.transcribeVoiceAttachment(att2);
+      await tester.pump();
+      expect(
+        queueStore.transcriptionStateFor('att-q1'),
+        VoiceTranscriptionState.transcribing,
+      );
+      expect(
+        queueStore.transcriptionStateFor('att-q2'),
+        VoiceTranscriptionState.queued,
+      );
+      gatedNano.releaseNext('第一条语音');
+      final r1 = await f1;
+      expect(r1.ok, isTrue);
+      expect(r1.text, '第一条语音');
+      await tester.pump();
+      gatedNano.releaseNext('第二条语音');
+      final r2 = await f2;
+      expect(r2.ok, isTrue);
+      expect(r2.text, '第二条语音');
+      expect(
+        queueStore.transcriptionStateFor('att-q2'),
+        VoiceTranscriptionState.idle,
+      );
+
+      // 2. UI: tapping Transcribe when model is missing opens one-tap Voice Pack Setup Sheet,
+      // and mobile Me shows compact Appearance & General/Voice above the fold.
+      final uiGw = InMemoryMultiPlaneGateway();
+      addTearDown(uiGw.close);
+      final missingAsr = _MissingModelAsrService();
+      await tester.pumpWidget(
+        RelayChatRootApp(
+          gatewayOverride: uiGw,
+          cohereNanoServiceOverride: missingAsr,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        '林小薇',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      final chatsView = tester.widget<ChatsView>(find.byType(ChatsView));
+      final ctrl = chatsView.store.controller;
+      await ctrl.openSavedMessages();
+      await ctrl.sendVoiceNoteMessage(pcmPath: wav1.path, durationMs: 2400);
+      await tester.pumpAndSettle();
+
+      final voiceMsg = ctrl
+          .effectiveTimelineFor(ctrl.selectedConversationId!)
+          .firstWhere((m) => m.attachments.isNotEmpty);
+      final voiceAtt = voiceMsg.attachments.first;
+      await tester.tap(
+        find.byKey(Key('transcribe-voice-${voiceAtt.attachmentId}')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('voice-pack-setup-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const Key('voice-pack-download-transcribe-btn')),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('稍后再说'));
+      await tester.pumpAndSettle();
+
+      // Mobile Me: compact Appearance & Language (collapsed) + top-level General & Voice
+      await tester.tap(find.byKey(const Key('conv-back-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('me-general-voice-cell')), findsOneWidget);
+      expect(find.byKey(const Key('me-appearance-cell')), findsOneWidget);
+      expect(find.byKey(const Key('me-theme-segmented')), findsNothing);
+      await tester.tap(find.byKey(const Key('me-appearance-cell')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('me-theme-segmented')), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+}
+
+class _GatedAsrService extends CohereTranscribeNanoService {
+  final List<Completer<String>> _gates = <Completer<String>>[];
+
+  void releaseNext(String text) {
+    if (_gates.isNotEmpty) {
+      _gates.removeAt(0).complete(text);
+    }
+  }
+
+  @override
+  Future<OfflineTranscriptResult> transcribeWavFile(
+    String wavPath, {
+    String? locale,
+    String? modelId,
+  }) async {
+    final c = Completer<String>();
+    _gates.add(c);
+    final out = await c.future;
+    return OfflineTranscriptResult(
+      ok: true,
+      text: out,
+      backend: 'sherpa-onnx-ffi:sensevoice-small-int8',
+    );
+  }
+}
+
+class _MissingModelAsrService extends CohereTranscribeNanoService {
+  @override
+  Future<OfflineTranscriptResult> transcribeWavFile(
+    String wavPath, {
+    String? locale,
+    String? modelId,
+  }) async => const OfflineTranscriptResult(
+    ok: false,
+    reason: 'sensevoice_model_missing',
   );
 }
 

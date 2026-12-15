@@ -49,6 +49,9 @@ class _SettingsViewState extends State<SettingsView> {
   final _favoritesSearchCtrl = TextEditingController();
 
   bool _showProfileEdit = false;
+  bool _showAppearanceSection = false;
+  bool _showGeneralVoiceSection = false;
+  bool _showAsrTechDetails = false;
   bool _showSecuritySection = false;
   bool _showDevicesSection = false;
   bool _showBackupSection = false;
@@ -60,10 +63,6 @@ class _SettingsViewState extends State<SettingsView> {
   String? _loadedForAccountId;
   bool? _personalSync;
   bool _savingSync = false;
-  CohereNanoRuntimeStatus? _cohereStatus;
-  bool _cohereDownloading = false;
-  double _cohereDownloadProgress = 0.0;
-  String? _cohereFeedback;
   bool _loadingFavorites = false;
   List<MessageItem> _allStarred = const [];
   bool _loadingStorage = false;
@@ -88,61 +87,16 @@ class _SettingsViewState extends State<SettingsView> {
     _serviceCtrl = TextEditingController();
     _callCtrl = TextEditingController();
     _syncFieldsFromStore();
-    unawaited(_refreshCohereStatus());
+    unawaited(widget.store.refreshAsrStatus());
   }
 
-  Future<void> _refreshCohereStatus() async {
-    final st = await widget.store.cohereNanoService.probeStatus();
-    if (mounted) setState(() => _cohereStatus = st);
-  }
+  Future<void> _refreshCohereStatus() =>
+      widget.store.refreshAsrStatus(force: true);
 
-  Future<void> _downloadCohereModel() async {
-    if (_cohereDownloading) return;
-    final isSenseVoice =
-        widget.store.offlineAsrModel == SenseVoiceSmallSpec.modelId;
-    setState(() {
-      _cohereDownloading = true;
-      _cohereDownloadProgress = 0.0;
-      _cohereFeedback = null;
-    });
-    final res = isSenseVoice
-        ? await widget.store.cohereNanoService.downloadSenseVoiceModel(
-            onProgress: (p) {
-              if (mounted) setState(() => _cohereDownloadProgress = p);
-            },
-          )
-        : await widget.store.cohereNanoService.downloadModel(
-            onProgress: (p) {
-              if (mounted) setState(() => _cohereDownloadProgress = p);
-            },
-          );
-    await _refreshCohereStatus();
-    if (mounted) {
-      final s = widget.store.strings;
-      setState(() {
-        _cohereDownloading = false;
-        _cohereFeedback = res.ok
-            ? s.t('模型已下载并通过 SHA-256 校验', 'Model downloaded & SHA-256 verified')
-            : '${s.t("下载失败：", "Download failed: ")}${res.reason ?? s.t("网络异常", "network error")}';
-      });
-    }
-  }
+  Future<void> _downloadCohereModel() => widget.store.startAsrModelDownload();
 
-  Future<void> _deleteCohereModel({String? modelId}) async {
-    final target = modelId ?? widget.store.offlineAsrModel;
-    final removed = target == SenseVoiceSmallSpec.modelId
-        ? await widget.store.cohereNanoService.deleteInstalledSenseVoiceModel()
-        : await widget.store.cohereNanoService.deleteInstalledModel();
-    await _refreshCohereStatus();
-    if (mounted) {
-      final s = widget.store.strings;
-      setState(() {
-        _cohereFeedback = removed
-            ? s.t('已删除本地离线模型释放空间', 'Removed local offline ASR model')
-            : null;
-      });
-    }
-  }
+  Future<void> _deleteCohereModel({String? modelId}) =>
+      widget.store.deleteAsrModel(modelId: modelId);
 
   @override
   void dispose() {
@@ -297,6 +251,9 @@ class _SettingsViewState extends State<SettingsView> {
     _exportedProvisionUri = null;
     _desktopSection = 'overview';
     _showProfileEdit = false;
+    _showAppearanceSection = false;
+    _showGeneralVoiceSection = false;
+    _showAsrTechDetails = false;
     _showSecuritySection = false;
     _showDevicesSection = false;
     _showBackupSection = false;
@@ -1451,8 +1408,55 @@ class _SettingsViewState extends State<SettingsView> {
       ],
     );
 
+    final asrStatus = widget.store.asrStatus;
+    final asrDownloading = widget.store.isDownloadingAsrModel;
+    final asrDownloadProgress = widget.store.asrDownloadProgress;
+    final asrFeedback = widget.store.asrDownloadFeedback;
+    final activeAsrModel = widget.store.offlineAsrModel;
+    final isSenseVoiceActive = activeAsrModel == SenseVoiceSmallSpec.modelId;
+    final activeAsrReady = isSenseVoiceActive
+        ? (asrStatus?.isSenseVoiceReady ?? false)
+        : (asrStatus?.isReady ?? false);
+    final activeAsrInstalled = isSenseVoiceActive
+        ? (asrStatus?.hasSenseVoiceModel ?? false)
+        : (asrStatus?.hasModel ?? false);
+    final generalVoiceSubtitle = asrDownloading
+        ? s.t(
+            '正在后台下载离线语音包 (${(asrDownloadProgress * 100).round()}%)',
+            'Downloading voice pack (${(asrDownloadProgress * 100).round()}%)',
+          )
+        : activeAsrReady
+        ? s.t(
+            '离线语音转文字已就绪 · 图片画质与常规偏好',
+            'Offline voice-to-text ready · Media & general preferences',
+          )
+        : s.t(
+            '离线语音转文字、图片画质与消息偏好',
+            'Offline voice-to-text, image quality & general preferences',
+          );
+
     Widget buildUtilityCells({required bool wide}) => WeChatCellGroup(
       children: [
+        WeChatCell(
+          key: const Key('me-general-voice-cell'),
+          icon: Icons.graphic_eq_rounded,
+          iconColor: WeChatColors.brandGreen,
+          title: s.t('语音与通用', 'General & Voice'),
+          subtitle: generalVoiceSubtitle,
+          selected: wide && _desktopSection == 'general',
+          expanded: !wide && _showGeneralVoiceSection,
+          onTap: () {
+            setState(() {
+              if (wide) {
+                _desktopSection = 'general';
+                _showGeneralVoiceSection = true;
+              } else {
+                _showGeneralVoiceSection = !_showGeneralVoiceSection;
+              }
+            });
+            unawaited(widget.store.refreshAsrStatus());
+          },
+        ),
         WeChatCell(
           key: const Key('me-favorites-cell'),
           icon: Icons.star_rounded,
@@ -1839,26 +1843,24 @@ class _SettingsViewState extends State<SettingsView> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  (_cohereStatus?.hasModel ?? false)
+                  (asrStatus?.hasSenseVoiceModel ?? false)
                       ? s.t(
-                          'Cohere Nano 离线模型已安装 (${CohereTranscribeNanoSpec.sizeLabel})',
-                          'Cohere Nano Model Installed (${CohereTranscribeNanoSpec.sizeLabel})',
+                          '轻量极速语音包已安装 (${SenseVoiceSmallSpec.sizeLabel})',
+                          'Fast Voice Pack Installed (${SenseVoiceSmallSpec.sizeLabel})',
                         )
                       : s.t(
-                          'Cohere Nano 离线模型未下载 (0 B)',
-                          'Cohere Nano Model Not Installed (0 B)',
+                          '轻量极速语音包未下载 (0 B)',
+                          'Fast Voice Pack Not Installed (0 B)',
                         ),
                   style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
                 ),
               ),
-              if (_cohereStatus?.hasModel ?? false)
+              if (asrStatus?.hasSenseVoiceModel ?? false)
                 TextButton(
                   onPressed: () => unawaited(
-                    _deleteCohereModel(
-                      modelId: CohereTranscribeNanoSpec.modelId,
-                    ),
+                    _deleteCohereModel(modelId: SenseVoiceSmallSpec.modelId),
                   ),
-                  child: Text(s.t('移除模型', 'Remove')),
+                  child: Text(s.t('移除', 'Remove')),
                 ),
             ],
           ),
@@ -1869,27 +1871,312 @@ class _SettingsViewState extends State<SettingsView> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  (_cohereStatus?.hasSenseVoiceModel ?? false)
+                  (asrStatus?.hasModel ?? false)
                       ? s.t(
-                          'SenseVoice Small 离线模型已安装 (${SenseVoiceSmallSpec.sizeLabel})',
-                          'SenseVoice Small Model Installed (${SenseVoiceSmallSpec.sizeLabel})',
+                          '高清多语语音包已安装 (${CohereTranscribeNanoSpec.sizeLabel})',
+                          'HQ Multilingual Voice Pack Installed (${CohereTranscribeNanoSpec.sizeLabel})',
                         )
                       : s.t(
-                          'SenseVoice Small 离线模型未下载 (0 B)',
-                          'SenseVoice Small Model Not Installed (0 B)',
+                          '高清多语语音包未下载 (0 B)',
+                          'HQ Multilingual Voice Pack Not Installed (0 B)',
                         ),
                   style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
                 ),
               ),
-              if (_cohereStatus?.hasSenseVoiceModel ?? false)
+              if (asrStatus?.hasModel ?? false)
                 TextButton(
                   onPressed: () => unawaited(
-                    _deleteCohereModel(modelId: SenseVoiceSmallSpec.modelId),
+                    _deleteCohereModel(
+                      modelId: CohereTranscribeNanoSpec.modelId,
+                    ),
                   ),
-                  child: Text(s.t('移除模型', 'Remove')),
+                  child: Text(s.t('移除', 'Remove')),
                 ),
             ],
           ),
+        ],
+      ),
+    );
+
+    final generalVoicePanel = WeChatPanel(
+      key: const Key('me-general-voice-panel'),
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            key: const Key('settings-cohere-nano-card'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: pal.surfaceSubtle,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: pal.cardBorder, width: 0.7),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.graphic_eq_rounded, size: 18, color: pal.accent),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            s.t('离线语音转文字', 'Offline Voice-to-Text'),
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: pal.textPrimary,
+                            ),
+                          ),
+                          Text(
+                            isSenseVoiceActive
+                                ? s.t(
+                                    '轻量极速 · 228 MB · 推荐手机（普通话/粤语/英/日/韩）',
+                                    'Fast & Compact · 228 MB · Mobile recommended (ZH/YUE/EN/JA/KO)',
+                                  )
+                                : s.t(
+                                    '高清多语 · 339 MB · 推荐电脑（支持 14 种语言）',
+                                    'High Accuracy · 339 MB · Desktop recommended (14 languages)',
+                                  ),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: pal.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: activeAsrReady
+                            ? pal.chipSelectedBg
+                            : pal.surface,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: pal.cardBorder, width: 0.6),
+                      ),
+                      child: Text(
+                        activeAsrReady
+                            ? s.t('已就绪', 'Ready')
+                            : activeAsrInstalled
+                            ? s.t('已下载', 'Downloaded')
+                            : s.t('未下载', 'Not Installed'),
+                        key: const Key('settings-cohere-nano-status-badge'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: activeAsrReady
+                              ? pal.accent
+                              : pal.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: WeChatSegmentedControl<String>(
+                    key: const Key('settings-asr-model-segmented'),
+                    selected: activeAsrModel,
+                    onChanged: (next) {
+                      widget.store.setOfflineAsrModel(next);
+                    },
+                    options: [
+                      WeChatSegmentOption(
+                        value: SenseVoiceSmallSpec.modelId,
+                        label: s.t('轻量极速', 'Fast (228M)'),
+                      ),
+                      WeChatSegmentOption(
+                        value: CohereTranscribeNanoSpec.modelId,
+                        label: s.t('高清多语', 'HQ (339M)'),
+                      ),
+                    ],
+                  ),
+                ),
+                if (Platform.isLinux) ...[
+                  const SizedBox(height: 6),
+                  WeChatSwitchRow(
+                    key: const Key('auto-transcribe-ac'),
+                    title: s.t('接电时自动转写', 'Auto-transcribe on AC power'),
+                    subtitle: s.t(
+                      '仅当前加密会话中新收到并已下载的非限时语音',
+                      'New downloaded, non-expiring voice notes in the open chat only',
+                    ),
+                    value: widget.store.autoTranscribe,
+                    onChanged: widget.store.setAutoTranscribe,
+                  ),
+                ],
+                if (asrDownloading) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: LinearProgressIndicator(
+                          value: asrDownloadProgress > 0
+                              ? asrDownloadProgress
+                              : null,
+                          color: pal.accent,
+                          backgroundColor: pal.divider,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '${(asrDownloadProgress * 100).round()}%',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: pal.textSecondary,
+                          fontFeatures: WeChatTypography.tabular,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (asrDownloading)
+                      OutlinedButton.icon(
+                        key: const Key('settings-asr-cancel-download-btn'),
+                        onPressed: widget.store.cancelAsrModelDownload,
+                        icon: const Icon(Icons.close_rounded, size: 15),
+                        label: Text(s.t('取消下载', 'Cancel Download')),
+                      )
+                    else if (!activeAsrInstalled)
+                      OutlinedButton.icon(
+                        key: Key(
+                          isSenseVoiceActive
+                              ? 'settings-sensevoice-download-btn'
+                              : 'settings-cohere-download-btn',
+                        ),
+                        onPressed: () => unawaited(_downloadCohereModel()),
+                        icon: const Icon(Icons.download_rounded, size: 15),
+                        label: Text(
+                          s.t(
+                            '下载语音包 (${isSenseVoiceActive ? SenseVoiceSmallSpec.sizeLabel : CohereTranscribeNanoSpec.sizeLabel})',
+                            'Download Voice Pack (${isSenseVoiceActive ? SenseVoiceSmallSpec.sizeLabel : CohereTranscribeNanoSpec.sizeLabel})',
+                          ),
+                        ),
+                      )
+                    else
+                      OutlinedButton.icon(
+                        key: Key(
+                          isSenseVoiceActive
+                              ? 'settings-sensevoice-delete-btn'
+                              : 'settings-cohere-delete-btn',
+                        ),
+                        onPressed: () => unawaited(_deleteCohereModel()),
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 15,
+                        ),
+                        label: Text(s.t('删除语音包', 'Remove Pack')),
+                      ),
+                    TextButton(
+                      key: const Key('settings-cohere-refresh-btn'),
+                      onPressed: () => unawaited(_refreshCohereStatus()),
+                      child: Text(s.t('重新检测', 'Re-check')),
+                    ),
+                    TextButton(
+                      key: const Key('settings-asr-tech-details-toggle'),
+                      onPressed: () => setState(
+                        () => _showAsrTechDetails = !_showAsrTechDetails,
+                      ),
+                      child: Text(
+                        _showAsrTechDetails
+                            ? s.t('收起详情', 'Hide Details')
+                            : s.t('技术详情', 'Details'),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_showAsrTechDetails) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    isSenseVoiceActive
+                        ? '${SenseVoiceSmallSpec.displayName} · ${SenseVoiceSmallSpec.fileName} (${SenseVoiceSmallSpec.runtimeEngine}, librelaychat_sherpa)'
+                        : '${CohereTranscribeNanoSpec.displayName} · ${CohereTranscribeNanoSpec.fileName} (${CohereTranscribeNanoSpec.runtimeEngine}, librelaychat_crispasr)',
+                    key: const Key('settings-asr-tech-details-text'),
+                    style: WeChatTypography.mono(
+                      fontSize: 11,
+                      color: pal.textHint,
+                    ),
+                  ),
+                ],
+                if (asrFeedback != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    asrFeedback,
+                    style: TextStyle(fontSize: 11.5, color: pal.accent),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  s.t(
+                    '发送图片画质（自动隐藏位置信息）',
+                    'Image Quality (location always stripped)',
+                  ),
+                  style: TextStyle(fontSize: 13, color: pal.textPrimary),
+                ),
+              ),
+              WeChatSegmentedControl<String>(
+                key: const Key('settings-image-quality-segmented'),
+                selected: widget.store.imageQuality,
+                options: [
+                  WeChatSegmentOption(
+                    value: 'standard',
+                    label: s.t('省流', 'Standard'),
+                  ),
+                  WeChatSegmentOption(
+                    value: 'original',
+                    label: s.t('原图', 'Original'),
+                  ),
+                ],
+                onChanged: widget.store.setImageQuality,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Divider(height: 1, thickness: 0.6, color: pal.divider),
+          const SizedBox(height: 8),
+          WeChatSwitchRow(
+            key: const Key('settings-unified-dual-plane-switch'),
+            title: s.t('有网 / 附近无网自动切换', 'Auto-Switch Online & Nearby Offline'),
+            subtitle: s.t(
+              '断网时自动切到身边无网直连，同一好友消息自动合并在一个聊天窗口',
+              'Merge online and nearby chats per contact and fail over automatically',
+            ),
+            value: ctrl.unifiedDualPlaneEnabled,
+            onChanged: ctrl.setUnifiedDualPlaneEnabled,
+          ),
+          if (WeChatPlatform.isDesktop()) ...[
+            const SizedBox(height: 8),
+            WeChatSwitchRow(
+              key: const Key('settings-tray-switch'),
+              title: s.t('关闭窗口最小化到后台', 'Minimize to Tray on Close'),
+              subtitle: s.t(
+                '关闭桌面主窗口时保持后台在线并同步标题未读数',
+                'Keep sync alive in background when closing window',
+              ),
+              value: widget.store.minimizeToTray,
+              onChanged: widget.store.setMinimizeToTray,
+            ),
+          ],
         ],
       ),
     );
@@ -2041,35 +2328,6 @@ class _SettingsViewState extends State<SettingsView> {
                 ),
               ),
             ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  s.t(
-                    '发送图片质量（始终自动抹除 GPS/EXIF）',
-                    'Image Upload Quality (EXIF always stripped)',
-                  ),
-                  style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
-                ),
-              ),
-              WeChatSegmentedControl<String>(
-                key: const Key('settings-image-quality-segmented'),
-                selected: widget.store.imageQuality,
-                options: [
-                  WeChatSegmentOption(
-                    value: 'standard',
-                    label: s.t('标准压缩', 'Standard'),
-                  ),
-                  WeChatSegmentOption(
-                    value: 'original',
-                    label: s.t('原图', 'Original'),
-                  ),
-                ],
-                onChanged: widget.store.setImageQuality,
-              ),
-            ],
-          ),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -2362,235 +2620,6 @@ class _SettingsViewState extends State<SettingsView> {
               ],
             ),
           ],
-          const SizedBox(height: 14),
-          Divider(height: 1, thickness: 0.6, color: pal.divider),
-          const SizedBox(height: 12),
-          WeChatSwitchRow(
-            key: const Key('settings-unified-dual-plane-switch'),
-            title: s.t(
-              '统一在线与附近无网会话（自动切换）',
-              'Unified Dual-Plane & Auto-Failover',
-            ),
-            subtitle: s.t(
-              '中继断网时自动改走附近 RelayMesh 发送，并合并同一好友双通道消息',
-              'Merge paired Nostr + RelayMesh chats and auto-failover offline',
-            ),
-            value: ctrl.unifiedDualPlaneEnabled,
-            onChanged: ctrl.setUnifiedDualPlaneEnabled,
-          ),
-          if (WeChatPlatform.isDesktop()) ...[
-            const SizedBox(height: 8),
-            WeChatSwitchRow(
-              key: const Key('settings-tray-switch'),
-              title: s.t('关闭窗口最小化到后台', 'Minimize to Tray on Close'),
-              subtitle: s.t(
-                '关闭桌面主窗口时保持后台在线并同步标题未读数',
-                'Keep encrypted sync alive in background when closing window',
-              ),
-              value: widget.store.minimizeToTray,
-              onChanged: widget.store.setMinimizeToTray,
-            ),
-          ],
-          const SizedBox(height: 10),
-          Container(
-            key: const Key('settings-cohere-nano-card'),
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: pal.surfaceSubtle,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: pal.cardBorder, width: 0.7),
-            ),
-            child: Builder(
-              builder: (context) {
-                final activeModel = widget.store.offlineAsrModel;
-                final isSenseVoice = activeModel == SenseVoiceSmallSpec.modelId;
-                final activeReady = isSenseVoice
-                    ? (_cohereStatus?.isSenseVoiceReady ?? false)
-                    : (_cohereStatus?.isReady ?? false);
-                final activeInstalled = isSenseVoice
-                    ? (_cohereStatus?.hasSenseVoiceModel ?? false)
-                    : (_cohereStatus?.hasModel ?? false);
-                final activeSize = isSenseVoice
-                    ? SenseVoiceSmallSpec.sizeLabel
-                    : CohereTranscribeNanoSpec.sizeLabel;
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.graphic_eq_rounded,
-                          size: 18,
-                          color: pal.accent,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                isSenseVoice
-                                    ? s.t(
-                                        '端侧离线语音转文字 · SenseVoice Small',
-                                        'Offline Voice-to-Text · SenseVoice Small',
-                                      )
-                                    : s.t(
-                                        '端侧离线语音转文字 · Cohere Transcribe 2.0 Nano',
-                                        'Offline Voice-to-Text · Cohere Transcribe 2.0 Nano',
-                                      ),
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  color: pal.textPrimary,
-                                ),
-                              ),
-                              Text(
-                                isSenseVoice
-                                    ? '${SenseVoiceSmallSpec.fileName} (${SenseVoiceSmallSpec.sizeLabel} · ${SenseVoiceSmallSpec.runtimeEngine} · 中文/粤语/EN/JA/KO · 零云端上传)'
-                                    : '${CohereTranscribeNanoSpec.fileName} (${CohereTranscribeNanoSpec.sizeLabel} · ${CohereTranscribeNanoSpec.runtimeEngine} · 零云端上传)',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: pal.textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: activeReady
-                                ? pal.chipSelectedBg
-                                : pal.surface,
-                            borderRadius: BorderRadius.circular(5),
-                            border: Border.all(
-                              color: pal.cardBorder,
-                              width: 0.6,
-                            ),
-                          ),
-                          child: Text(
-                            activeReady
-                                ? s.t('已就绪', 'Ready')
-                                : activeInstalled
-                                ? s.t('待装引擎', 'Model OK')
-                                : s.t('未下载', 'Not Installed'),
-                            key: const Key('settings-cohere-nano-status-badge'),
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              color: activeReady
-                                  ? pal.accent
-                                  : pal.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: WeChatSegmentedControl<String>(
-                        key: const Key('settings-asr-model-segmented'),
-                        selected: activeModel,
-                        onChanged: (next) {
-                          widget.store.setOfflineAsrModel(next);
-                          setState(() => _cohereFeedback = null);
-                          unawaited(_refreshCohereStatus());
-                        },
-                        options: const [
-                          WeChatSegmentOption(
-                            value: CohereTranscribeNanoSpec.modelId,
-                            label: 'Cohere Nano',
-                          ),
-                          WeChatSegmentOption(
-                            value: SenseVoiceSmallSpec.modelId,
-                            label: 'SenseVoice',
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (Platform.isLinux)
-                      WeChatSwitchRow(
-                        key: const Key('auto-transcribe-ac'),
-                        title: s.t('接电时自动转写', 'Auto-transcribe on AC power'),
-                        subtitle: s.t(
-                          '仅当前加密会话中新收到并已下载的非限时语音',
-                          'New downloaded, non-expiring voice notes in the open encrypted chat only',
-                        ),
-                        value: widget.store.autoTranscribe,
-                        onChanged: widget.store.setAutoTranscribe,
-                      ),
-                    if (_cohereDownloading) ...[
-                      const SizedBox(height: 8),
-                      LinearProgressIndicator(
-                        value: _cohereDownloadProgress > 0
-                            ? _cohereDownloadProgress
-                            : null,
-                        color: pal.accent,
-                        backgroundColor: pal.divider,
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        if (!activeInstalled)
-                          OutlinedButton.icon(
-                            key: Key(
-                              isSenseVoice
-                                  ? 'settings-sensevoice-download-btn'
-                                  : 'settings-cohere-download-btn',
-                            ),
-                            onPressed: _cohereDownloading
-                                ? null
-                                : _downloadCohereModel,
-                            icon: const Icon(Icons.download_rounded, size: 15),
-                            label: Text(
-                              s.t(
-                                '下载模型 ($activeSize · SHA-256 校验)',
-                                'Download Model ($activeSize)',
-                              ),
-                            ),
-                          )
-                        else
-                          OutlinedButton.icon(
-                            key: Key(
-                              isSenseVoice
-                                  ? 'settings-sensevoice-delete-btn'
-                                  : 'settings-cohere-delete-btn',
-                            ),
-                            onPressed: _cohereDownloading
-                                ? null
-                                : () => unawaited(_deleteCohereModel()),
-                            icon: const Icon(
-                              Icons.delete_outline_rounded,
-                              size: 15,
-                            ),
-                            label: Text(s.t('删除本地模型', 'Remove Model')),
-                          ),
-                        TextButton(
-                          key: const Key('settings-cohere-refresh-btn'),
-                          onPressed: _refreshCohereStatus,
-                          child: Text(s.t('重新检测', 'Re-check')),
-                        ),
-                      ],
-                    ),
-                    if (_cohereFeedback != null) ...[
-                      const SizedBox(height: 4),
-                      Text(
-                        _cohereFeedback!,
-                        style: TextStyle(fontSize: 11.5, color: pal.accent),
-                      ),
-                    ],
-                  ],
-                );
-              },
-            ),
-          ),
         ],
       ),
     );
@@ -3213,6 +3242,7 @@ class _SettingsViewState extends State<SettingsView> {
       'devices' => s.t('登录设备管理', 'Linked Devices'),
       'backup' => s.t('聊天与账号备份', 'Account & Vault Backup'),
       'network' => s.t('网络与服务器设置（高级）', 'Network, Relays & Proxy'),
+      'general' => s.t('语音与通用', 'General & Voice'),
       'favorites' => s.t('收藏与提醒', 'Favorites & Reminders'),
       'storage' => s.t('存储空间与缓存', 'Storage & Cache'),
       _ => s.t('个人资料与账号安全', 'Profile & Security'),
@@ -3324,6 +3354,8 @@ class _SettingsViewState extends State<SettingsView> {
                                   backupPanel
                                 else if (_desktopSection == 'network')
                                   advancedNetworkPanel
+                                else if (_desktopSection == 'general')
+                                  generalVoicePanel
                                 else if (_desktopSection == 'favorites')
                                   favoritesPanel
                                 else if (_desktopSection == 'storage')
@@ -3350,6 +3382,16 @@ class _SettingsViewState extends State<SettingsView> {
         // Mobile view: render each expandable section panel immediately
         // beneath its own cell with a smooth rotating chevron so tapping
         // never opens a disconnected panel further down the list.
+        final styleLabel = switch (widget.store.visualStyle) {
+          RelayChatVisualStyle.pineTeal => s.t('松墨', 'Pine'),
+          RelayChatVisualStyle.signalCobalt => s.t('钴蓝', 'Cobalt'),
+          RelayChatVisualStyle.warmPaper => s.t('宣纸', 'Paper'),
+        };
+        final localeLabel = switch (widget.store.localePreference) {
+          'en' => 'English',
+          'system' => s.t('系统', 'System'),
+          _ => '中文',
+        };
         return ColoredBox(
           color: pal.canvasBg,
           child: ListView(
@@ -3358,7 +3400,44 @@ class _SettingsViewState extends State<SettingsView> {
               buildHeroProfileCard(wide: false),
               if (_showProfileEdit && acct.isNostr) profileEditPanel,
               ?accountSwitcher,
-              themeCard,
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-general-voice-cell'),
+                    icon: Icons.graphic_eq_rounded,
+                    iconColor: WeChatColors.brandGreen,
+                    title: s.t('语音与通用', 'General & Voice'),
+                    subtitle: generalVoiceSubtitle,
+                    expanded: _showGeneralVoiceSection,
+                    onTap: () {
+                      setState(
+                        () => _showGeneralVoiceSection =
+                            !_showGeneralVoiceSection,
+                      );
+                      if (_showGeneralVoiceSection) {
+                        unawaited(widget.store.refreshAsrStatus());
+                      }
+                    },
+                  ),
+                ],
+              ),
+              if (_showGeneralVoiceSection) generalVoicePanel,
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-appearance-cell'),
+                    icon: Icons.palette_outlined,
+                    iconColor: WeChatColors.indigoAccent,
+                    title: s.t('外观与语言', 'Appearance & Language'),
+                    valueText: '$styleLabel · $localeLabel',
+                    expanded: _showAppearanceSection,
+                    onTap: () => setState(
+                      () => _showAppearanceSection = !_showAppearanceSection,
+                    ),
+                  ),
+                ],
+              ),
+              if (_showAppearanceSection) themeCard,
               WeChatCellGroup(
                 children: [
                   WeChatCell(

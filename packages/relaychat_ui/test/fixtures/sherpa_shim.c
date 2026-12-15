@@ -13,12 +13,12 @@ static void record(char event) {
   }
 }
 
-/* VOXBAR_CAP_SHERPA = 1 << 1 = 2 */
-int32_t voxbar_shim_capabilities(void) { return 2; }
+/* RELAYCHAT_ASR_CAP_SHERPA = 1 << 1 = 2 */
+int32_t relaychat_asr_capabilities(void) { return 2; }
 
-char *voxbar_sherpa_transcribe_pcm16(const char *path, const float *pcm,
-                                     int32_t count, int32_t rate,
-                                     const char *language, int32_t threads) {
+char *relaychat_sherpa_transcribe_pcm16(const char *path, const float *pcm,
+                                        int32_t count, int32_t rate,
+                                        const char *language, int32_t threads) {
   if (count != 2 || pcm[0] != -1.f || pcm[1] != .5f || rate != 16000 ||
       threads != 2)
     return NULL;
@@ -38,12 +38,12 @@ char *voxbar_sherpa_transcribe_pcm16(const char *path, const float *pcm,
   return NULL;
 }
 
-void voxbar_free_string(char *text) {
+void relaychat_asr_free_string(char *text) {
   free(text);
   record('F');
 }
 
-void voxbar_release_cached_models(void) {
+void relaychat_asr_release_cached_models(void) {
   if (model_dir) {
     record('R');
     free(model_dir);

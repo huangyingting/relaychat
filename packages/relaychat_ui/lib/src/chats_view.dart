@@ -68,8 +68,6 @@ class _ChatsViewState extends State<ChatsView> {
   bool _showScrollToBottomPill = false;
   int _unreadWhileScrolledUp = 0;
   int _inChatSearchMatchIndex = 0;
-  final Set<String> _transcribingAttachmentIds = <String>{};
-  final Map<String, String> _voiceTranscriptErrors = <String, String>{};
   GroupInviteToken? _activeGroupInviteToken;
   String? _lastAccountId;
   String? _lastSelectedConversationId;
@@ -1112,7 +1110,6 @@ class _ChatsViewState extends State<ChatsView> {
       _inChatSearchCtrl.clear();
       _inChatSearchMatchIndex = 0;
       _unreadWhileScrolledUp = 0;
-      _voiceTranscriptErrors.clear();
       _searchCtrl.clear();
       _composerCtrl.clear();
       _groupAddPeerCtrl.clear();
@@ -1121,6 +1118,9 @@ class _ChatsViewState extends State<ChatsView> {
       return;
     }
     if (selectedId != _lastSelectedConversationId) {
+      if (_playingAttachmentId != null) {
+        _stopVoicePlayback();
+      }
       _navigation++;
       _anchorId = null;
       final prevId = _lastSelectedConversationId;
@@ -3081,6 +3081,139 @@ class _ChatsViewState extends State<ChatsView> {
         children: spans,
       ),
     );
+  }
+
+  /// Issue #39: One-tap in-chat setup sheet when the user taps "Transcribe" on
+  /// a voice note before downloading an offline voice pack.
+  Future<void> _showVoicePackSetupSheet(
+    BuildContext context,
+    AttachmentSummary att,
+  ) async {
+    final s = widget.store.strings;
+    final pal = WeChatColors.of(context);
+    var selectedModel = widget.store.offlineAsrModel;
+    final confirmed = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: pal.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final isLight = selectedModel == SenseVoiceSmallSpec.modelId;
+          final sizeLabel = isLight
+              ? SenseVoiceSmallSpec.sizeLabel
+              : CohereTranscribeNanoSpec.sizeLabel;
+          return SafeArea(
+            child: Padding(
+              key: const Key('voice-pack-setup-sheet'),
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.graphic_eq_rounded,
+                        size: 20,
+                        color: pal.accent,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          s.t('开启离线语音转文字', 'Enable Offline Voice-to-Text'),
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: pal.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    s.t(
+                      '首次使用需下载离线语音包。下载后完全在本机识别，断网可用，语音永不上传云端。',
+                      'Download an offline voice pack once. Runs 100% locally with zero cloud uploads, even offline.',
+                    ),
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.4,
+                      color: pal.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: WeChatSegmentedControl<String>(
+                      key: const Key('voice-pack-sheet-model-segmented'),
+                      selected: selectedModel,
+                      onChanged: (v) => setSheetState(() => selectedModel = v),
+                      options: [
+                        WeChatSegmentOption(
+                          value: SenseVoiceSmallSpec.modelId,
+                          label: s.t('轻量极速 (228M)', 'Fast (228M)'),
+                        ),
+                        WeChatSegmentOption(
+                          value: CohereTranscribeNanoSpec.modelId,
+                          label: s.t('高清多语 (339M)', 'HQ (339M)'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    isLight
+                        ? s.t(
+                            '推荐手机 · 识别快、省电，支持中文 / 粤语 / 英语 / 日韩',
+                            'Recommended for mobile · Fast & battery-friendly (ZH/YUE/EN/JA/KO)',
+                          )
+                        : s.t(
+                            '推荐电脑 · 识别更准，支持 14 种常用语言',
+                            'Recommended for desktop · Higher accuracy across 14 languages',
+                          ),
+                    style: TextStyle(fontSize: 12, color: pal.textSecondary),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: Text(s.t('稍后再说', 'Later')),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        flex: 2,
+                        child: FilledButton.icon(
+                          key: const Key('voice-pack-download-transcribe-btn'),
+                          onPressed: () => Navigator.pop(ctx, selectedModel),
+                          icon: const Icon(Icons.download_rounded, size: 17),
+                          label: Text(
+                            s.t(
+                              '下载 ($sizeLabel) 并转写',
+                              'Download ($sizeLabel) & Transcribe',
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (confirmed != null && mounted) {
+      unawaited(
+        widget.store.downloadModelAndTranscribe(att, modelId: confirmed),
+      );
+    }
   }
 
   void _stopVoicePlayback() {
@@ -8749,9 +8882,10 @@ class _ChatsViewState extends State<ChatsView> {
 
     if (att.isAudio) {
       final isPlaying = _playingAttachmentId == att.attachmentId;
-      final isTranscribing = _transcribingAttachmentIds.contains(
-        att.attachmentId,
-      );
+      final txState = widget.store.transcriptionStateFor(att.attachmentId);
+      final isTranscribing = txState == VoiceTranscriptionState.transcribing;
+      final isQueued = txState == VoiceTranscriptionState.queued;
+      final txError = widget.store.transcriptionErrorFor(att.attachmentId);
       final cachedTranscript = ctrl.transcriptForAttachment(att.attachmentId);
       final durSec = (att.durationMs ?? 1800) / 1000.0;
       final waveWidth = (64.0 + durSec * 14.0).clamp(76.0, 180.0);
@@ -8924,36 +9058,21 @@ class _ChatsViewState extends State<ChatsView> {
                   InkWell(
                     key: Key('transcribe-voice-${att.attachmentId}'),
                     borderRadius: BorderRadius.circular(5),
-                    onTap: isTranscribing
-                        ? null
-                        : () async {
-                            setState(() {
-                              _transcribingAttachmentIds.add(att.attachmentId);
-                              _voiceTranscriptErrors.remove(att.attachmentId);
-                            });
-                            try {
-                              final res = await widget.store
-                                  .transcribeVoiceAttachment(att);
-                              if (!res.ok && mounted) {
-                                setState(() {
-                                  _voiceTranscriptErrors[att.attachmentId] =
-                                      CohereTranscribeNanoService.describeFailureReason(
-                                        res.reason,
-                                        isEnglish:
-                                            widget.store.strings.isEnglish,
-                                      );
-                                });
-                              }
-                            } finally {
-                              if (mounted) {
-                                setState(
-                                  () => _transcribingAttachmentIds.remove(
-                                    att.attachmentId,
-                                  ),
-                                );
-                              }
-                            }
-                          },
+                    onTap: () async {
+                      if (isTranscribing || isQueued) {
+                        widget.store.cancelTranscription(att.attachmentId);
+                        return;
+                      }
+                      final res = await widget.store.transcribeVoiceAttachment(
+                        att,
+                      );
+                      if (!res.ok &&
+                          context.mounted &&
+                          (res.reason == 'sensevoice_model_missing' ||
+                              res.reason == 'cohere_nano_model_missing')) {
+                        unawaited(_showVoicePackSetupSheet(context, att));
+                      }
+                    },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 6,
@@ -8964,7 +9083,11 @@ class _ChatsViewState extends State<ChatsView> {
                         borderRadius: BorderRadius.circular(5),
                       ),
                       child: Text(
-                        isTranscribing ? '转写中…' : '转文字',
+                        isTranscribing
+                            ? widget.store.strings.t('转写中…', 'Working…')
+                            : isQueued
+                            ? widget.store.strings.t('排队中…', 'Queued…')
+                            : widget.store.strings.t('转文字', 'Transcribe'),
                         style: TextStyle(
                           fontSize: 10.5,
                           fontWeight: FontWeight.w600,
@@ -9014,7 +9137,41 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                 ),
               )
-            else if (_voiceTranscriptErrors[att.attachmentId] != null)
+            else if (widget.store.isDownloadingAsrModel && txError != null)
+              Container(
+                key: Key('voice-pack-downloading-${att.attachmentId}'),
+                margin: const EdgeInsets.only(top: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                decoration: BoxDecoration(
+                  color: pal.replyChipBg,
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.store.strings.t(
+                        '正在后台下载离线语音包 (${(widget.store.asrDownloadProgress * 100).round()}%)…',
+                        'Downloading offline voice pack (${(widget.store.asrDownloadProgress * 100).round()}%)…',
+                      ),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: pal.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    LinearProgressIndicator(
+                      value: widget.store.asrDownloadProgress > 0
+                          ? widget.store.asrDownloadProgress
+                          : null,
+                      minHeight: 3,
+                      color: pal.accent,
+                      backgroundColor: pal.divider,
+                    ),
+                  ],
+                ),
+              )
+            else if (txError != null)
               Container(
                 key: Key('voice-transcript-error-${att.attachmentId}'),
                 margin: const EdgeInsets.only(top: 6),
@@ -9025,7 +9182,7 @@ class _ChatsViewState extends State<ChatsView> {
                   border: Border.all(color: pal.bannerWarnBorder, width: 0.6),
                 ),
                 child: Text(
-                  _voiceTranscriptErrors[att.attachmentId]!,
+                  txError,
                   style: TextStyle(
                     fontSize: 11.5,
                     color: pal.textSecondary,

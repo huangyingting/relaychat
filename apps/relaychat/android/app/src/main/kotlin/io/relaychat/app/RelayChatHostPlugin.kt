@@ -352,52 +352,94 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     result.error("invalid_argument", "Invalid audio file path", null)
                     return
                 }
-                val targetFile = File(path)
-                if (!targetFile.exists() || !targetFile.isFile || Files.isSymbolicLink(targetFile.toPath())) {
-                    result.error("not_found", "Audio file missing", null)
-                    return
+                // Issue #38: Run path canonicalization and MediaPlayer preparation
+                // off the Android UI thread so tapping voice notes never drops frames.
+                val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+                fun replySuccess() {
+                    if (replied.compareAndSet(false, true)) {
+                        activity.runOnUiThread { result.success(true) }
+                    }
                 }
-                val allowedRoots = listOf(
-                    activity.applicationContext.noBackupFilesDir.canonicalFile,
-                    activity.applicationContext.filesDir.canonicalFile,
-                    activity.applicationContext.cacheDir.canonicalFile
-                )
-                val canonTarget = targetFile.canonicalFile
-                if (allowedRoots.none { root -> canonTarget.path.startsWith(root.path + File.separator) }) {
-                    result.error("forbidden", "Audio path outside app sandbox", null)
-                    return
+                fun replyError(code: String, msg: String?) {
+                    if (replied.compareAndSet(false, true)) {
+                        activity.runOnUiThread { result.error(code, msg, null) }
+                    }
                 }
-                var mp: MediaPlayer? = null
-                try {
-                    mediaPlayer?.release()
-                    mediaPlayer = null
-                    val player = MediaPlayer()
-                    mp = player
-                    player.apply {
-                        setOnCompletionListener { p ->
-                            p.release()
-                            if (mediaPlayer === p) mediaPlayer = null
+                audioExecutor.execute {
+                    val targetFile = File(path)
+                    if (!targetFile.exists() || !targetFile.isFile || Files.isSymbolicLink(targetFile.toPath())) {
+                        replyError("not_found", "Audio file missing")
+                        return@execute
+                    }
+                    val allowedRoots = listOf(
+                        activity.applicationContext.noBackupFilesDir.canonicalFile,
+                        activity.applicationContext.filesDir.canonicalFile,
+                        activity.applicationContext.cacheDir.canonicalFile
+                    )
+                    val canonTarget = targetFile.canonicalFile
+                    if (allowedRoots.none { root -> canonTarget.path.startsWith(root.path + File.separator) }) {
+                        replyError("forbidden", "Audio path outside app sandbox")
+                        return@execute
+                    }
+                    var mp: MediaPlayer? = null
+                    try {
+                        synchronized(this@RelayChatHostPlugin) {
+                            runCatching { mediaPlayer?.stop() }
+                            runCatching { mediaPlayer?.release() }
+                            mediaPlayer = null
                         }
-                        setOnErrorListener { p, _, _ ->
-                            p.release()
-                            if (mediaPlayer === p) mediaPlayer = null
+                        val player = MediaPlayer()
+                        mp = player
+                        player.setOnCompletionListener { p ->
+                            synchronized(this@RelayChatHostPlugin) {
+                                runCatching { p.release() }
+                                if (mediaPlayer === p) mediaPlayer = null
+                            }
+                        }
+                        player.setOnErrorListener { p, _, _ ->
+                            synchronized(this@RelayChatHostPlugin) {
+                                runCatching { p.release() }
+                                if (mediaPlayer === p) mediaPlayer = null
+                            }
+                            replyError("playback_failed", "MediaPlayer error")
                             true
                         }
-                        setDataSource(canonTarget.absolutePath)
-                        prepare()
-                        start()
+                        player.setOnPreparedListener { p ->
+                            val started = synchronized(this@RelayChatHostPlugin) {
+                                if (mediaPlayer === p) {
+                                    p.start()
+                                    true
+                                } else {
+                                    runCatching { p.release() }
+                                    false
+                                }
+                            }
+                            if (started) {
+                                replySuccess()
+                            } else {
+                                replySuccess()
+                            }
+                        }
+                        player.setDataSource(canonTarget.absolutePath)
+                        synchronized(this@RelayChatHostPlugin) {
+                            mediaPlayer = player
+                        }
+                        player.prepareAsync()
+                    } catch (e: Exception) {
+                        synchronized(this@RelayChatHostPlugin) {
+                            runCatching { mp?.release() }
+                            if (mediaPlayer === mp) mediaPlayer = null
+                        }
+                        replyError("playback_failed", e.message)
                     }
-                    mediaPlayer = player
-                    result.success(true)
-                } catch (e: Exception) {
-                    runCatching { mp?.release() }
-                    result.error("playback_failed", e.message, null)
                 }
             }
             "stopAudio" -> {
-                runCatching { mediaPlayer?.stop() }
-                runCatching { mediaPlayer?.release() }
-                mediaPlayer = null
+                synchronized(this@RelayChatHostPlugin) {
+                    runCatching { mediaPlayer?.stop() }
+                    runCatching { mediaPlayer?.release() }
+                    mediaPlayer = null
+                }
                 result.success(true)
             }
             "getOrCreateVaultKek" -> {

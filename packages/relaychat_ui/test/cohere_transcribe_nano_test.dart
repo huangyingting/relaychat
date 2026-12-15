@@ -44,11 +44,14 @@ void main() {
 
   final svFixture = Platform.environment['RELAYCHAT_SENSEVOICE_FIXTURES'];
   test(
-    'real SenseVoice Small Mandarin, Cantonese, and English offline speech via libvoxbar_sherpa.so',
+    'real SenseVoice Small Mandarin, Cantonese, and English offline speech via librelaychat_sherpa.so',
     () async {
       final service = CohereTranscribeNanoService(
         activeModelId: SenseVoiceSmallSpec.modelId,
-        customSherpaLibraryPaths: ['$svFixture/lib/libvoxbar_sherpa.so'],
+        customSherpaLibraryPaths: [
+          '$svFixture/lib/librelaychat_sherpa.so',
+          '$svFixture/lib/libvoxbar_sherpa.so',
+        ],
         customSenseVoiceModelDirs: ['$svFixture/sensevoice-small-int8'],
         loopbackServerUrl: '',
       );
@@ -498,6 +501,56 @@ void main() {
     expect(lbRes.backend, 'sherpa-onnx-loopback:sensevoice-small-int8');
     expect(captured, contains(SenseVoiceSmallSpec.modelId));
     expect(captured, contains('yue'));
+
+    // #37: Persistent mobile modelsRootDir + free-space guard + async inspect
+    final mobileRoot = '${dir.path}/vault/models';
+    final mobileSvc = CohereTranscribeNanoService(modelsRootDir: mobileRoot);
+    expect(
+      mobileSvc.defaultInstallPath(),
+      '$mobileRoot/${CohereTranscribeNanoSpec.fileName}',
+    );
+    expect(
+      mobileSvc.defaultSenseVoiceInstallDir(),
+      '$mobileRoot/${SenseVoiceSmallSpec.directoryName}',
+    );
+    expect(
+      await CohereTranscribeNanoService.inspectSenseVoiceDirAsync(
+        '${dir.path}/nested',
+      ),
+      isNotNull,
+    );
+    final noSpace = await mobileSvc.downloadModel(
+      downloadUriOverride: Uri.parse('http://127.0.0.1:${srv.port}/m.gguf'),
+      expectedSha256Override: onnxSha,
+      requiredFreeBytesOverride: 1 << 60, // 1 EiB > any real disk
+    );
+    expect(noSpace.ok, isFalse);
+    expect(noSpace.reason, 'insufficient_disk_space');
+
+    // #38: Background-isolate download cancellation cleans up cleanly
+    final stalled = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => stalled.close(force: true));
+    final gotReq = Completer<void>();
+    stalled.listen((req) async {
+      req.response.statusCode = 200;
+      req.response.contentLength = 1024 * 1024;
+      req.response.add(Uint8List(64));
+      await req.response.flush();
+      if (!gotReq.isCompleted) gotReq.complete();
+    });
+    final cancelSvc = CohereTranscribeNanoService(modelsRootDir: mobileRoot);
+    final cancelFut = cancelSvc.downloadModel(
+      downloadUriOverride: Uri.parse(
+        'http://127.0.0.1:${stalled.port}/slow.gguf',
+      ),
+      expectedSha256Override: onnxSha,
+      requiredFreeBytesOverride: 0,
+    );
+    await gotReq.future.timeout(const Duration(seconds: 5));
+    cancelSvc.cancelActiveDownload();
+    final cancelRes = await cancelFut.timeout(const Duration(seconds: 5));
+    expect(cancelRes.ok, isFalse);
+    expect(cancelRes.reason, 'download_cancelled');
   });
 }
 

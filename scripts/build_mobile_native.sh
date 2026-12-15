@@ -112,6 +112,13 @@ if [[ "$BUILD_ANDROID" -eq 1 ]]; then
   )
   for abi in arm64-v8a armeabi-v7a x86_64; do
     test -s "$JNI_OUT/$abi/librelaychat_nostr.so"
+    if [[ -n "${RELAYCHAT_ANDROID_ASR_JNILIBS:-}" && -d "${RELAYCHAT_ANDROID_ASR_JNILIBS}/$abi" ]]; then
+      for lib in librelaychat_sherpa.so librelaychat_crispasr.so libsherpa-onnx-c-api.so libonnxruntime.so; do
+        if [[ -f "${RELAYCHAT_ANDROID_ASR_JNILIBS}/$abi/$lib" ]]; then
+          cp -f "${RELAYCHAT_ANDROID_ASR_JNILIBS}/$abi/$lib" "$JNI_OUT/$abi/$lib"
+        fi
+      done
+    fi
   done
   echo "[RelayChat] Android JNI libraries staged in: $JNI_OUT"
 fi
