@@ -108,18 +108,47 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/relaychat.desktop"
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
-# Opt-in offline ASR. Keep the VoxBar shim's $ORIGIN/crispasr dependency layout.
-if(DEFINED ENV{RELAYCHAT_CRISPASR_LIB_DIR})
-  set(CRISPASR_LIB_DIR "$ENV{RELAYCHAT_CRISPASR_LIB_DIR}")
-  if(NOT EXISTS "${CRISPASR_LIB_DIR}/libvoxbar_crispasr.so" OR
-     NOT EXISTS "${CRISPASR_LIB_DIR}/crispasr/libcrispasr.so.1")
+# Opt-in offline ASR (CrispASR for Cohere Transcribe 2.0 Nano and/or Sherpa-ONNX
+# for SenseVoice Small). Preserves VoxBar's $ORIGIN/lib + $ORIGIN/lib/crispasr layout.
+set(RELAYCHAT_ASR_SOURCE_DIR "")
+if(DEFINED ENV{RELAYCHAT_ASR_LIB_DIR} AND EXISTS "$ENV{RELAYCHAT_ASR_LIB_DIR}")
+  set(RELAYCHAT_ASR_SOURCE_DIR "$ENV{RELAYCHAT_ASR_LIB_DIR}")
+elseif(DEFINED ENV{RELAYCHAT_CRISPASR_LIB_DIR})
+  set(RELAYCHAT_ASR_SOURCE_DIR "$ENV{RELAYCHAT_CRISPASR_LIB_DIR}")
+  if(NOT EXISTS "${RELAYCHAT_ASR_SOURCE_DIR}/libvoxbar_crispasr.so" OR
+     NOT EXISTS "${RELAYCHAT_ASR_SOURCE_DIR}/crispasr/libcrispasr.so.1")
     message(FATAL_ERROR "Expected a VoxBar lib directory with shim and crispasr/ runtime")
   endif()
-  install(FILES "${CRISPASR_LIB_DIR}/libvoxbar_crispasr.so"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
-  install(DIRECTORY "${CRISPASR_LIB_DIR}/crispasr"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime
-    FILES_MATCHING PATTERN "*.so*")
+endif()
+if(NOT "${RELAYCHAT_ASR_SOURCE_DIR}" STREQUAL "")
+  if(EXISTS "${RELAYCHAT_ASR_SOURCE_DIR}/libvoxbar_crispasr.so")
+    install(FILES "${RELAYCHAT_ASR_SOURCE_DIR}/libvoxbar_crispasr.so"
+      DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+  endif()
+  if(EXISTS "${RELAYCHAT_ASR_SOURCE_DIR}/crispasr")
+    install(DIRECTORY "${RELAYCHAT_ASR_SOURCE_DIR}/crispasr"
+      DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime
+      FILES_MATCHING PATTERN "*.so*")
+  endif()
+  foreach(sherpa_lib libvoxbar_sherpa.so libsherpa-onnx-c-api.so libonnxruntime.so)
+    if(EXISTS "${RELAYCHAT_ASR_SOURCE_DIR}/${sherpa_lib}")
+      install(FILES "${RELAYCHAT_ASR_SOURCE_DIR}/${sherpa_lib}"
+        DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+    endif()
+  endforeach()
+endif()
+if(DEFINED ENV{RELAYCHAT_SHERPA_LIB_DIR} AND EXISTS "$ENV{RELAYCHAT_SHERPA_LIB_DIR}")
+  set(SHERPA_LIB_DIR "$ENV{RELAYCHAT_SHERPA_LIB_DIR}")
+  if(NOT EXISTS "${SHERPA_LIB_DIR}/libvoxbar_sherpa.so" OR
+     NOT EXISTS "${SHERPA_LIB_DIR}/libsherpa-onnx-c-api.so")
+    message(FATAL_ERROR "Expected a VoxBar Sherpa-ONNX lib directory with libvoxbar_sherpa.so and libsherpa-onnx-c-api.so")
+  endif()
+  foreach(sherpa_lib libvoxbar_sherpa.so libsherpa-onnx-c-api.so libonnxruntime.so)
+    if(EXISTS "${SHERPA_LIB_DIR}/${sherpa_lib}")
+      install(FILES "${SHERPA_LIB_DIR}/${sherpa_lib}"
+        DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+    endif()
+  endforeach()
 endif()
 
 foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})

@@ -98,33 +98,48 @@ class _SettingsViewState extends State<SettingsView> {
 
   Future<void> _downloadCohereModel() async {
     if (_cohereDownloading) return;
+    final isSenseVoice =
+        widget.store.offlineAsrModel == SenseVoiceSmallSpec.modelId;
     setState(() {
       _cohereDownloading = true;
       _cohereDownloadProgress = 0.0;
       _cohereFeedback = null;
     });
-    final res = await widget.store.cohereNanoService.downloadModel(
-      onProgress: (p) {
-        if (mounted) setState(() => _cohereDownloadProgress = p);
-      },
-    );
+    final res = isSenseVoice
+        ? await widget.store.cohereNanoService.downloadSenseVoiceModel(
+            onProgress: (p) {
+              if (mounted) setState(() => _cohereDownloadProgress = p);
+            },
+          )
+        : await widget.store.cohereNanoService.downloadModel(
+            onProgress: (p) {
+              if (mounted) setState(() => _cohereDownloadProgress = p);
+            },
+          );
     await _refreshCohereStatus();
     if (mounted) {
+      final s = widget.store.strings;
       setState(() {
         _cohereDownloading = false;
         _cohereFeedback = res.ok
-            ? '模型已下载并通过 SHA-256 校验'
-            : '下载失败：${res.reason ?? "网络异常"}';
+            ? s.t('模型已下载并通过 SHA-256 校验', 'Model downloaded & SHA-256 verified')
+            : '${s.t("下载失败：", "Download failed: ")}${res.reason ?? s.t("网络异常", "network error")}';
       });
     }
   }
 
-  Future<void> _deleteCohereModel() async {
-    final removed = await widget.store.cohereNanoService.deleteInstalledModel();
+  Future<void> _deleteCohereModel({String? modelId}) async {
+    final target = modelId ?? widget.store.offlineAsrModel;
+    final removed = target == SenseVoiceSmallSpec.modelId
+        ? await widget.store.cohereNanoService.deleteInstalledSenseVoiceModel()
+        : await widget.store.cohereNanoService.deleteInstalledModel();
     await _refreshCohereStatus();
     if (mounted) {
+      final s = widget.store.strings;
       setState(() {
-        _cohereFeedback = removed ? '已删除本地离线模型释放空间' : null;
+        _cohereFeedback = removed
+            ? s.t('已删除本地离线模型释放空间', 'Removed local offline ASR model')
+            : null;
       });
     }
   }
@@ -1826,19 +1841,51 @@ class _SettingsViewState extends State<SettingsView> {
                 child: Text(
                   (_cohereStatus?.hasModel ?? false)
                       ? s.t(
-                          '离线转写模型已安装 (${CohereTranscribeNanoSpec.sizeLabel})',
-                          'Offline ASR Model Installed (${CohereTranscribeNanoSpec.sizeLabel})',
+                          'Cohere Nano 离线模型已安装 (${CohereTranscribeNanoSpec.sizeLabel})',
+                          'Cohere Nano Model Installed (${CohereTranscribeNanoSpec.sizeLabel})',
                         )
                       : s.t(
-                          '离线转写模型未下载 (0 B)',
-                          'Offline ASR Model Not Installed (0 B)',
+                          'Cohere Nano 离线模型未下载 (0 B)',
+                          'Cohere Nano Model Not Installed (0 B)',
                         ),
                   style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
                 ),
               ),
               if (_cohereStatus?.hasModel ?? false)
                 TextButton(
-                  onPressed: _deleteCohereModel,
+                  onPressed: () => unawaited(
+                    _deleteCohereModel(
+                      modelId: CohereTranscribeNanoSpec.modelId,
+                    ),
+                  ),
+                  child: Text(s.t('移除模型', 'Remove')),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Icon(Icons.graphic_eq_rounded, size: 17, color: pal.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  (_cohereStatus?.hasSenseVoiceModel ?? false)
+                      ? s.t(
+                          'SenseVoice Small 离线模型已安装 (${SenseVoiceSmallSpec.sizeLabel})',
+                          'SenseVoice Small Model Installed (${SenseVoiceSmallSpec.sizeLabel})',
+                        )
+                      : s.t(
+                          'SenseVoice Small 离线模型未下载 (0 B)',
+                          'SenseVoice Small Model Not Installed (0 B)',
+                        ),
+                  style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+                ),
+              ),
+              if (_cohereStatus?.hasSenseVoiceModel ?? false)
+                TextButton(
+                  onPressed: () => unawaited(
+                    _deleteCohereModel(modelId: SenseVoiceSmallSpec.modelId),
+                  ),
                   child: Text(s.t('移除模型', 'Remove')),
                 ),
             ],
@@ -2353,135 +2400,195 @@ class _SettingsViewState extends State<SettingsView> {
               borderRadius: BorderRadius.circular(8),
               border: Border.all(color: pal.cardBorder, width: 0.7),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+            child: Builder(
+              builder: (context) {
+                final activeModel = widget.store.offlineAsrModel;
+                final isSenseVoice = activeModel == SenseVoiceSmallSpec.modelId;
+                final activeReady = isSenseVoice
+                    ? (_cohereStatus?.isSenseVoiceReady ?? false)
+                    : (_cohereStatus?.isReady ?? false);
+                final activeInstalled = isSenseVoice
+                    ? (_cohereStatus?.hasSenseVoiceModel ?? false)
+                    : (_cohereStatus?.hasModel ?? false);
+                final activeSize = isSenseVoice
+                    ? SenseVoiceSmallSpec.sizeLabel
+                    : CohereTranscribeNanoSpec.sizeLabel;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.graphic_eq_rounded, size: 18, color: pal.accent),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            s.t(
-                              '端侧离线语音转文字 · Cohere Transcribe 2.0 Nano',
-                              'Offline Voice-to-Text · Cohere Transcribe 2.0 Nano',
-                            ),
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: pal.textPrimary,
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.graphic_eq_rounded,
+                          size: 18,
+                          color: pal.accent,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                isSenseVoice
+                                    ? s.t(
+                                        '端侧离线语音转文字 · SenseVoice Small',
+                                        'Offline Voice-to-Text · SenseVoice Small',
+                                      )
+                                    : s.t(
+                                        '端侧离线语音转文字 · Cohere Transcribe 2.0 Nano',
+                                        'Offline Voice-to-Text · Cohere Transcribe 2.0 Nano',
+                                      ),
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: pal.textPrimary,
+                                ),
+                              ),
+                              Text(
+                                isSenseVoice
+                                    ? '${SenseVoiceSmallSpec.fileName} (${SenseVoiceSmallSpec.sizeLabel} · ${SenseVoiceSmallSpec.runtimeEngine} · 中文/粤语/EN/JA/KO · 零云端上传)'
+                                    : '${CohereTranscribeNanoSpec.fileName} (${CohereTranscribeNanoSpec.sizeLabel} · ${CohereTranscribeNanoSpec.runtimeEngine} · 零云端上传)',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: pal.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: activeReady
+                                ? pal.chipSelectedBg
+                                : pal.surface,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: pal.cardBorder,
+                              width: 0.6,
                             ),
                           ),
-                          Text(
-                            '${CohereTranscribeNanoSpec.fileName} (${CohereTranscribeNanoSpec.sizeLabel} · ${CohereTranscribeNanoSpec.runtimeEngine} · 零云端上传)',
+                          child: Text(
+                            activeReady
+                                ? s.t('已就绪', 'Ready')
+                                : activeInstalled
+                                ? s.t('待装引擎', 'Model OK')
+                                : s.t('未下载', 'Not Installed'),
+                            key: const Key('settings-cohere-nano-status-badge'),
                             style: TextStyle(
-                              fontSize: 11.5,
-                              color: pal.textSecondary,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: activeReady
+                                  ? pal.accent
+                                  : pal.textSecondary,
                             ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: WeChatSegmentedControl<String>(
+                        key: const Key('settings-asr-model-segmented'),
+                        selected: activeModel,
+                        onChanged: (next) {
+                          widget.store.setOfflineAsrModel(next);
+                          setState(() => _cohereFeedback = null);
+                          unawaited(_refreshCohereStatus());
+                        },
+                        options: const [
+                          WeChatSegmentOption(
+                            value: CohereTranscribeNanoSpec.modelId,
+                            label: 'Cohere Nano',
+                          ),
+                          WeChatSegmentOption(
+                            value: SenseVoiceSmallSpec.modelId,
+                            label: 'SenseVoice',
                           ),
                         ],
                       ),
                     ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2.5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: (_cohereStatus?.isReady ?? false)
-                            ? pal.chipSelectedBg
-                            : pal.surface,
-                        borderRadius: BorderRadius.circular(5),
-                        border: Border.all(color: pal.cardBorder, width: 0.6),
-                      ),
-                      child: Text(
-                        (_cohereStatus?.isReady ?? false)
-                            ? s.t('已就绪', 'Ready')
-                            : (_cohereStatus?.hasModel ?? false)
-                            ? s.t('待装引擎', 'Model OK')
-                            : s.t('未下载', 'Not Installed'),
-                        key: const Key('settings-cohere-nano-status-badge'),
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          color: (_cohereStatus?.isReady ?? false)
-                              ? pal.accent
-                              : pal.textSecondary,
+                    if (Platform.isLinux)
+                      WeChatSwitchRow(
+                        key: const Key('auto-transcribe-ac'),
+                        title: s.t('接电时自动转写', 'Auto-transcribe on AC power'),
+                        subtitle: s.t(
+                          '仅当前加密会话中新收到并已下载的非限时语音',
+                          'New downloaded, non-expiring voice notes in the open encrypted chat only',
                         ),
+                        value: widget.store.autoTranscribe,
+                        onChanged: widget.store.setAutoTranscribe,
                       ),
-                    ),
-                  ],
-                ),
-                if (Platform.isLinux)
-                  WeChatSwitchRow(
-                    key: const Key('auto-transcribe-ac'),
-                    title: s.t('接电时自动转写', 'Auto-transcribe on AC power'),
-                    subtitle: s.t(
-                      '仅当前加密会话中新收到并已下载的非限时语音',
-                      'New downloaded, non-expiring voice notes in the open encrypted chat only',
-                    ),
-                    value: widget.store.autoTranscribe,
-                    onChanged: widget.store.setAutoTranscribe,
-                  ),
-                if (_cohereDownloading) ...[
-                  const SizedBox(height: 8),
-                  LinearProgressIndicator(
-                    value: _cohereDownloadProgress > 0
-                        ? _cohereDownloadProgress
-                        : null,
-                    color: pal.accent,
-                    backgroundColor: pal.divider,
-                  ),
-                ],
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    if (!(_cohereStatus?.hasModel ?? false))
-                      OutlinedButton.icon(
-                        key: const Key('settings-cohere-download-btn'),
-                        onPressed: _cohereDownloading
-                            ? null
-                            : _downloadCohereModel,
-                        icon: const Icon(Icons.download_rounded, size: 15),
-                        label: Text(
-                          s.t(
-                            '下载模型 (${CohereTranscribeNanoSpec.sizeLabel} · SHA-256 校验)',
-                            'Download Model (${CohereTranscribeNanoSpec.sizeLabel})',
+                    if (_cohereDownloading) ...[
+                      const SizedBox(height: 8),
+                      LinearProgressIndicator(
+                        value: _cohereDownloadProgress > 0
+                            ? _cohereDownloadProgress
+                            : null,
+                        color: pal.accent,
+                        backgroundColor: pal.divider,
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        if (!activeInstalled)
+                          OutlinedButton.icon(
+                            key: Key(
+                              isSenseVoice
+                                  ? 'settings-sensevoice-download-btn'
+                                  : 'settings-cohere-download-btn',
+                            ),
+                            onPressed: _cohereDownloading
+                                ? null
+                                : _downloadCohereModel,
+                            icon: const Icon(Icons.download_rounded, size: 15),
+                            label: Text(
+                              s.t(
+                                '下载模型 ($activeSize · SHA-256 校验)',
+                                'Download Model ($activeSize)',
+                              ),
+                            ),
+                          )
+                        else
+                          OutlinedButton.icon(
+                            key: Key(
+                              isSenseVoice
+                                  ? 'settings-sensevoice-delete-btn'
+                                  : 'settings-cohere-delete-btn',
+                            ),
+                            onPressed: _cohereDownloading
+                                ? null
+                                : () => unawaited(_deleteCohereModel()),
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 15,
+                            ),
+                            label: Text(s.t('删除本地模型', 'Remove Model')),
                           ),
+                        TextButton(
+                          key: const Key('settings-cohere-refresh-btn'),
+                          onPressed: _refreshCohereStatus,
+                          child: Text(s.t('重新检测', 'Re-check')),
                         ),
-                      )
-                    else
-                      OutlinedButton.icon(
-                        key: const Key('settings-cohere-delete-btn'),
-                        onPressed: _cohereDownloading
-                            ? null
-                            : _deleteCohereModel,
-                        icon: const Icon(
-                          Icons.delete_outline_rounded,
-                          size: 15,
-                        ),
-                        label: Text(s.t('删除本地模型', 'Remove Model')),
-                      ),
-                    TextButton(
-                      key: const Key('settings-cohere-refresh-btn'),
-                      onPressed: _refreshCohereStatus,
-                      child: Text(s.t('重新检测', 'Re-check')),
+                      ],
                     ),
+                    if (_cohereFeedback != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        _cohereFeedback!,
+                        style: TextStyle(fontSize: 11.5, color: pal.accent),
+                      ),
+                    ],
                   ],
-                ),
-                if (_cohereFeedback != null) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    _cohereFeedback!,
-                    style: TextStyle(fontSize: 11.5, color: pal.accent),
-                  ),
-                ],
-              ],
+                );
+              },
             ),
           ),
         ],

@@ -1197,16 +1197,22 @@ class RelayChatMediaHostBridge {
     }
   }
 
-  /// Issue #18: 100% local offline voice-to-text transcription powered by
-  /// Cohere Transcribe 2.0 Nano (Q5_K GGUF via `crispasr`) on desktop and
+  /// Issue #18 + SenseVoice: 100% local offline voice-to-text transcription
+  /// powered by **SenseVoice Small (INT8 ONNX via `sherpa-onnx`)** or
+  /// **Cohere Transcribe 2.0 Nano (Q5_K GGUF via `crispasr`)** on desktop and
   /// strict on-device speech recognition fallback on iOS/Android.
   Future<OfflineTranscriptResult> transcribeAudioOffline(
     String wavPath, {
     String? locale,
+    String? modelId,
     CohereTranscribeNanoService? cohereNano,
   }) async {
     final nano = cohereNano ?? CohereTranscribeNanoService();
-    final nanoResult = await nano.transcribeWavFile(wavPath, locale: locale);
+    final nanoResult = await nano.transcribeWavFile(
+      wavPath,
+      locale: locale,
+      modelId: modelId,
+    );
     if (nanoResult.ok) return nanoResult;
     if (_hasMobileHostPlugin) {
       try {
@@ -1516,6 +1522,8 @@ class RelayChatStore extends ChangeNotifier {
   bool _wifiDirectEnabled = false;
   bool _autoTranscribe = false;
   bool get autoTranscribe => _autoTranscribe;
+  String _offlineAsrModel = CohereTranscribeNanoSpec.modelId;
+  String get offlineAsrModel => _offlineAsrModel;
   String? _lastAutoAttachment;
   bool _autoBusy = false;
   (String, int)? _hostSession;
@@ -1552,6 +1560,19 @@ class RelayChatStore extends ChangeNotifier {
       controller.saveLocalSetting('ui_auto_transcribe', enabled ? '1' : '0'),
     );
     _statusNotifier.value++;
+  }
+
+  void setOfflineAsrModel(String modelId) {
+    final normalized = CohereTranscribeNanoService.normalizeModelId(modelId);
+    if (_offlineAsrModel == normalized &&
+        cohereNanoService.activeModelId == normalized) {
+      return;
+    }
+    _offlineAsrModel = normalized;
+    cohereNanoService.activeModelId = normalized;
+    unawaited(controller.saveLocalSetting('ui_offline_asr_model', normalized));
+    _statusNotifier.value++;
+    notifyListeners();
   }
 
   Future<void> _maybeTranscribe() async {
@@ -1825,6 +1846,7 @@ class RelayChatStore extends ChangeNotifier {
     final res = await mediaBridge.transcribeAudioOffline(
       path,
       locale: _localePreference,
+      modelId: _offlineAsrModel,
       cohereNano: cohereNanoService,
     );
     if (!current()) return stale;
@@ -1926,6 +1948,7 @@ class RelayChatStore extends ChangeNotifier {
       controller.loadLocalSetting('ui_visual_style'),
       controller.loadLocalSetting('ui_minimize_to_tray'),
       controller.loadLocalSetting('ui_auto_transcribe'),
+      controller.loadLocalSetting('ui_offline_asr_model'),
     ]);
     final themeRaw = results[0];
     final localeRaw = results[1];
@@ -1936,12 +1959,23 @@ class RelayChatStore extends ChangeNotifier {
     final wtRaw = results[6];
     final styleRaw = results[7];
     final trayRaw = results[8];
+    final asrModelRaw = results[10];
     if (controller.activeAccount?.accountId != accountId ||
         controller.isAccountLocked) {
       return;
     }
     var changed = _autoTranscribe != (results[9] == '1');
     _autoTranscribe = results[9] == '1';
+    if (asrModelRaw != null && asrModelRaw.isNotEmpty) {
+      final normModel = CohereTranscribeNanoService.normalizeModelId(
+        asrModelRaw,
+      );
+      if (normModel != _offlineAsrModel) {
+        _offlineAsrModel = normModel;
+        cohereNanoService.activeModelId = normModel;
+        changed = true;
+      }
+    }
     var localeChanged = false;
     var avatarChanged = false;
     var walkieChanged = false;

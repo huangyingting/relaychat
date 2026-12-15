@@ -3401,6 +3401,18 @@ void main() {
         find.textContaining('cohere-transcribe-2-nano-q5_k.gguf'),
         findsOneWidget,
       );
+      expect(
+        find.byKey(const Key('settings-asr-model-segmented')),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('SenseVoice'));
+      await tester.pumpAndSettle();
+      expect(store.offlineAsrModel, SenseVoiceSmallSpec.modelId);
+      expect(find.textContaining('sensevoice-small.int8.onnx'), findsOneWidget);
+      expect(
+        find.byKey(const Key('settings-sensevoice-download-btn')),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('settings-tray-switch')), findsOneWidget);
 
       // #14: Deliver combined relaychat://invite deep link
@@ -3791,17 +3803,22 @@ class _FakeCohereTranscribeNanoService extends CohereTranscribeNanoService {
 
   final String transcript;
   int calls = 0;
+  String? lastModelId;
 
   @override
   Future<OfflineTranscriptResult> transcribeWavFile(
     String wavPath, {
     String? locale,
+    String? modelId,
   }) async {
     calls += 1;
+    lastModelId = modelId ?? activeModelId;
     return OfflineTranscriptResult(
       ok: true,
       text: transcript,
-      backend: 'cohere-transcribe-2.0-nano',
+      backend: lastModelId == SenseVoiceSmallSpec.modelId
+          ? 'sherpa-onnx-ffi:sensevoice-small-int8'
+          : 'cohere-transcribe-2.0-nano',
     );
   }
 }
