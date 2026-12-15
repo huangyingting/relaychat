@@ -58,7 +58,7 @@ tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 rm -rf "dist/${STAGE}"
 ```
 
-### Android (Universal APK, ARM64 Split APK, AAB)
+### Android (Per-ABI Split APKs & Play Store AAB)
 
 Requires Android NDK `27.2.12479018` (`ANDROID_NDK_HOME`) and `cargo-ndk` (`cargo install cargo-ndk --locked`).
 
@@ -66,9 +66,8 @@ Requires Android NDK `27.2.12479018` (`ANDROID_NDK_HOME`) and `cargo-ndk` (`carg
 ./scripts/build_mobile_native.sh --android
 cd apps/relaychat
 flutter pub get
-flutter build apk --release
-flutter build apk --release --split-per-abi --target-platform android-arm64
-flutter build appbundle --release
+flutter build apk --release --split-per-abi --split-debug-info=build/app/symbols --obfuscate
+flutter build appbundle --release --split-debug-info=build/app/symbols --obfuscate
 ```
 
 Release builds are **R8-minified and resource-shrunk** (`proguard-rules.pro`) and **fail fast** if no release keystore is configured:
@@ -123,36 +122,32 @@ Every official release uses a consistent naming schema derived from `apps/relayc
 
 | Platform | Standardized Filename | Notes |
 | :--- | :--- | :--- |
-| Android (Universal) | `relaychat-<version>-android-universal.apk` | Bundles `arm64-v8a`, `armeabi-v7a`, `x86_64` |
-| Android (ARM64) | `relaychat-<version>-android-arm64-v8a.apk` | Smaller split APK for modern 64-bit devices |
-| Android (Play Store) | `relaychat-<version>-android.aab` | Android App Bundle |
+| Android (ARM64 — Recommended) | `relaychat-<version>-android-arm64-v8a.apk` | Lean compressed split APK for modern 64-bit devices (`~25–30 MB`) |
+| Android (ARMv7 32-bit) | `relaychat-<version>-android-armeabi-v7a.apk` | Split APK for legacy 32-bit ARM devices |
+| Android (x86_64) | `relaychat-<version>-android-x86_64.apk` | Split APK for emulators & x86_64 Chromebooks |
+| Android (Play Store) | `relaychat-<version>-android.aab` | Signed Android App Bundle |
 | iOS (ARM64) | `relaychat-<version>-ios-arm64-unsigned.ipa` | Unsigned IPA ready for ad-hoc or enterprise re-signing |
-| Linux (x64) | `relaychat-<version>-linux-x64.tar.gz` | Portable tarball (`relaychat` + `lib/librelaychat_nostr.so`) |
-| macOS (ARM64) | `relaychat-<version>-macos-arm64.zip` | `RelayChat.app` bundle with embedded `librelaychat_nostr.dylib` |
-| Windows (x64) | `relaychat-<version>-windows-x64.zip` | Portable zip (`relaychat.exe` + `relaychat_nostr.dll`) |
+| Linux (x64) | `relaychat-<version>-linux-x64.tar.gz` | Portable tarball (`relaychat` + `lib/librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
+| macOS (ARM64) | `relaychat-<version>-macos-arm64.zip` | `RelayChat.app` bundle with embedded `librelaychat_nostr.dylib` + `librelaychat_sherpa.dylib` |
+| Windows (x64) | `relaychat-<version>-windows-x64.zip` | Portable zip (`relaychat.exe` + `relaychat_nostr.dll` + `relaychat_sherpa.dll`) |
+| Self-Host Services | `relaychatd-<version>-linux-x64`, `relaychat-bot-<version>-linux-x64` | Standalone Linux x64 Rust service binaries |
 | Checksums | `SHA256SUMS.txt` | Sorted SHA-256 digest manifest covering all release files |
 
 ---
 
-## 4. CI, CD & Release Automation (`.github/workflows/`)
+## 4. 3-File CI, CD & `dev -> main` Release Automation (`.github/workflows/`)
 
 | Workflow | Trigger | Purpose |
 | :--- | :--- | :--- |
-| `.github/workflows/relaychat.yml` | Push to `main`, Pull Requests, Manual | **7 parallel cached jobs**: Security (`gitleaks`, blocking `cargo-audit`, version parity, OpenAPI/SQLite/PG16 live DDL & doc-hub check), Rust (`relaychatd` + `relaychat_nostr` + `cargo-llvm-cov`), Flutter packages + real-engine E2E + LCOV, Linux native tests (C ASR ASan/UBSan CTest, Secret Service KEK, GTK tray) + release bundle, Android Kotlin JUnit + R8 APK compile, macOS Swift Keychain compile + `RunnerTests`, and Windows DPAPI + Rust DLL compile |
-| `.github/workflows/deploy-vm.yml` | After `RelayChat checks` passes on `main`, or Manual (`ref` / `rollback_image`) | Builds & pushes `deploy/Dockerfile.relaychatd` to GHCR, runs **Trivy** `CRITICAL` CVE scan, deploys via WebStack to `relaychat.genisisiq.com`, and executes automated post-deploy **Live Smoke Verification** (`/v1/healthz`, `/v1/capabilities`, `x-request-id`, and `403` guards on `/v1/diagnostics/summary` & `/metrics`) |
-| `.github/workflows/relaychat-release.yml` | Push tag `v*`, or Manual `workflow_dispatch` | Validates tag against `apps/relaychat/pubspec.yaml`, runs Android JUnit, builds all 5 client platforms + `librelaychat_sherpa` + Rust self-host services (`relaychatd`, `relaychat_bot`), verifies native library packaging, generates `SHA256SUMS.txt`, and publishes the GitHub Release |
+| `.github/workflows/ci.yml` | Push to `dev`/`main`, Pull Requests, Manual | **Smart path-filtered 7-job CI**: always runs `security-and-contracts` (40s: `gitleaks`, blocking `cargo-audit`, version parity, shell lint, OpenAPI/SQLite/PG16 live DDL & doc-hub check), skips heavy native/desktop jobs on docs-only commits, runs full 5-platform verification on `dev -> main` PRs & `main`, and automatically maintains the single rolling **`dev -> main` Release PR** on every push to `dev` |
+| `.github/workflows/deploy-vm.yml` | Called in parallel by `release.yml`, or standalone `workflow_dispatch` (`ref` / `rollback_image`) | Builds & pushes `deploy/Dockerfile.relaychatd` to GHCR, runs **Trivy** `CRITICAL` CVE scan, deploys via WebStack to `relaychat.genisisiq.com`, and runs **`verify-live`** (`/v1/healthz`, `x-request-id`, `/v1/capabilities`, and `403` guards on `/v1/diagnostics/summary` & `/metrics`). Standalone dispatch enables 2-minute server hotfixes or instant rollback without waiting for client builds |
+| `.github/workflows/release.yml` | After `CI` passes on `main`, push tag `v*`, or Manual `workflow_dispatch` | **Single-DAG unified release pipeline**: auto-computes next SemVer from Conventional Commits, syncs `pubspec.yaml` / `Cargo.toml` / `Cargo.lock` / `CHANGELOG.md`, tags `vX.Y.Z` & fast-forwards `dev`, then runs **`deploy-server` + all 5 signed client platforms** (per-ABI Android APKs + AAB, Linux, Windows, macOS, iOS, `librelaychat_sherpa`, Rust services) in parallel, and publishes directly to **GitHub Releases** with `SHA256SUMS.txt` |
 
-### Cutting a New Versioned Release
+### Cutting a New Versioned Release (`dev -> main` Workflow)
 
-1. Bump `version:` in **both** `apps/relaychat/pubspec.yaml` and `native/relaychat_nostr/Cargo.toml` (CI enforces exact `X.Y.Z` parity), plus `packages/relaychat_{core,native,ui}/pubspec.yaml` if package contracts changed.
-2. Run the full verification suite ([Getting Started §4](getting-started.md#4-verification--test-suite-by-layer)).
-3. Commit and push to `main` and wait for all 7 CI jobs + `Deploy VM` to pass.
-4. Tag and push matching `pubspec.yaml`:
-   ```sh
-   git tag -a v0.2.2 -m "RelayChat v0.2.2"
-   git push origin v0.2.2
-   ```
-5. The `RelayChat Release` workflow validates the tag, builds all five platform bundles (including `librelaychat_sherpa`), computes `SHA256SUMS.txt`, and publishes the GitHub Release.
+1. Do all day-to-day development on `dev` (or feature branches merged into `dev`). Every push to `dev` runs path-filtered CI and refreshes the single open **`dev -> main` Release PR** with an up-to-date SemVer & Changelog preview.
+2. When ready to ship a release, review the green 5-platform CI checks on the `dev -> main` PR and click **Merge**.
+3. Merging into `main` automatically runs `CI` and then launches the single-DAG **`Release`** pipeline: bumps versions + `CHANGELOG.md`, tags `vX.Y.Z`, fast-forwards `dev`, deploys `relaychatd` live (`Deploy VM`), builds all 5 signed platform packages, and publishes directly to **GitHub Releases**.
 
 ### Required Repository Secrets for Tagged Android Releases
 

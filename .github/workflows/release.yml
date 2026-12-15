@@ -1,6 +1,10 @@
-name: RelayChat Release
+name: Release
 
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   push:
     tags:
       - 'v*'
@@ -18,70 +22,232 @@ on:
           - macos
           - windows
       version:
-        description: Optional version tag override (e.g. v0.2.0; defaults to apps/relaychat/pubspec.yaml)
+        description: Optional version tag override (e.g. v0.2.2; defaults to apps/relaychat/pubspec.yaml)
         type: string
         default: ''
       publish_release:
         description: Publish or update a GitHub Release with the built assets
         type: boolean
         default: false
+      deploy_server:
+        description: Also deploy relaychatd to production VM
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
+  id-token: write
+  packages: write
 
 concurrency:
-  group: relaychat-release-${{ github.ref }}-${{ inputs.platform || 'tag' }}
+  group: relaychat-release-${{ github.event_name }}-${{ inputs.platform || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  meta:
-    name: Resolve Release Metadata
+  prepare:
+    name: Prepare Version, Tag & Changelog
+    if: >-
+      github.event_name != 'workflow_run'
+      || (
+        github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      version: ${{ steps.ver.outputs.version }}
-      is_tag: ${{ steps.ver.outputs.is_tag }}
+      should_release: ${{ steps.prep.outputs.should_release }}
+      version: ${{ steps.prep.outputs.version }}
+      target_ref: ${{ steps.prep.outputs.target_ref }}
+      should_publish: ${{ steps.prep.outputs.should_publish }}
+      should_deploy_server: ${{ steps.prep.outputs.should_deploy_server }}
+      platform: ${{ steps.prep.outputs.platform }}
     steps:
       - uses: actions/checkout@v7
-      - id: ver
-        name: Resolve and validate release version
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
+          fetch-depth: 0
+      - id: prep
+        name: Resolve or auto-bump SemVer, sync manifests & tag
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_DEPLOY: ${{ inputs.deploy_server }}
         run: |
+          set -euo pipefail
+
+          # Case 1: Automatic release after CI passes on main (dev -> main merge)
+          if [[ "${EVENT_NAME}" == "workflow_run" ]]; then
+            HEAD_SHA="$(git rev-parse HEAD)"
+            if [[ "${HEAD_SHA}" != "${TESTED_SHA}" ]]; then
+              echo "HEAD (${HEAD_SHA}) moved ahead of tested commit (${TESTED_SHA}); deferring to newer CI run."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            HEAD_SUBJECT="$(git log -1 --format=%s)"
+            if [[ "${HEAD_SUBJECT}" == chore\(release\):* ]] || git tag --points-at HEAD 'v*' | grep -q .; then
+              echo "HEAD already released (${HEAD_SUBJECT}); skipping."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            CUR_FULL="$(awk '/^version:/ {print $2; exit}' apps/relaychat/pubspec.yaml)"
+            CUR_VER="${CUR_FULL%%+*}"
+            CUR_BUILD="${CUR_FULL#*+}"
+            if [[ "${CUR_BUILD}" == "${CUR_FULL}" || ! "${CUR_BUILD}" =~ ^[0-9]+$ ]]; then
+              CUR_BUILD=1
+            fi
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${CUR_VER}"
+
+            LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+            RANGE="${LAST_TAG:+${LAST_TAG}..}HEAD"
+            LOG_TEXT="$(git log --format='%s%n%b' "${RANGE}")"
+            BUMP="patch"
+            if echo "${LOG_TEXT}" | grep -Eq 'BREAKING CHANGE:|^[a-z]+(\([^)]+\))?!:'; then
+              BUMP="major"
+            elif echo "${LOG_TEXT}" | grep -Eq '^feat(\([^)]+\))?:'; then
+              BUMP="minor"
+            fi
+            case "${BUMP}" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              patch) PATCH=$((PATCH + 1)) ;;
+            esac
+            NEXT_VER="${MAJOR}.${MINOR}.${PATCH}"
+            NEXT_BUILD=$((CUR_BUILD + 1))
+            NEXT_TAG="v${NEXT_VER}"
+            while git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null; do
+              PATCH=$((PATCH + 1))
+              NEXT_VER="${MAJOR}.${MINOR}.${PATCH}"
+              NEXT_TAG="v${NEXT_VER}"
+            done
+
+            echo "Auto-releasing ${CUR_FULL} -> ${NEXT_VER}+${NEXT_BUILD} (${BUMP}, tag ${NEXT_TAG})"
+            python3 - "${NEXT_VER}" "${NEXT_BUILD}" "${NEXT_TAG}" "${RANGE}" <<'PY'
+          import datetime, re, subprocess, sys
+          from pathlib import Path
+
+          ver, build, tag, git_range = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+          pubspec = Path("apps/relaychat/pubspec.yaml")
+          text, n = re.subn(r"^version:\s*\S+", f"version: {ver}+{build}", pubspec.read_text(encoding="utf-8"), count=1, flags=re.M)
+          assert n == 1
+          pubspec.write_text(text, encoding="utf-8")
+
+          cargo_toml = Path("native/relaychat_nostr/Cargo.toml")
+          ct, n = re.subn(r'^version\s*=\s*"[^"]+"', f'version = "{ver}"', cargo_toml.read_text(encoding="utf-8"), count=1, flags=re.M)
+          assert n == 1
+          cargo_toml.write_text(ct, encoding="utf-8")
+
+          cargo_lock = Path("native/relaychat_nostr/Cargo.lock")
+          cl, n = re.subn(
+              r'(\[\[package\]\]\nname = "relaychat-nostr"\nversion = )"[^"]+"',
+              rf'\g<1>"{ver}"',
+              cargo_lock.read_text(encoding="utf-8"),
+              count=1,
+          )
+          assert n == 1
+          cargo_lock.write_text(cl, encoding="utf-8")
+
+          commits = subprocess.check_output(
+              ["git", "log", "--no-merges", "--pretty=format:- %s (`%h`)", git_range],
+              text=True,
+          ).strip()
+          today = datetime.date.today().isoformat()
+          section = f"## {tag} ({today})\n\n{commits or '- Maintenance release'}\n\n"
+          changelog = Path("CHANGELOG.md")
+          if changelog.is_file():
+              existing = changelog.read_text(encoding="utf-8")
+              if existing.startswith("# Changelog"):
+                  head, _, rest = existing.partition("\n\n")
+                  changelog.write_text(f"{head}\n\n{section}{rest}", encoding="utf-8")
+              else:
+                  changelog.write_text(f"# Changelog\n\n{section}{existing}", encoding="utf-8")
+          else:
+              changelog.write_text(f"# Changelog\n\n{section}", encoding="utf-8")
+          PY
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add apps/relaychat/pubspec.yaml native/relaychat_nostr/Cargo.toml native/relaychat_nostr/Cargo.lock CHANGELOG.md
+            git commit -m "chore(release): ${NEXT_TAG} [skip ci]"
+            git tag -a "${NEXT_TAG}" -m "RelayChat ${NEXT_TAG}"
+            git push origin main
+            git push origin "${NEXT_TAG}"
+
+            # Keep dev fast-forwarded to the release bump when it has not diverged.
+            if git ls-remote --exit-code --heads origin dev >/dev/null 2>&1; then
+              git fetch origin dev
+              if git merge-base --is-ancestor origin/dev HEAD~1; then
+                git push origin HEAD:refs/heads/dev || true
+              fi
+            fi
+
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "target_ref=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "should_deploy_server=true" >> "$GITHUB_OUTPUT"
+            echo "platform=all" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Case 2: Explicit v* tag push or manual workflow_dispatch
           PUBSPEC_VER="$(awk '/^version:/ {print $2}' apps/relaychat/pubspec.yaml | cut -d+ -f1)"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VERSION="${GITHUB_REF_NAME}"
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION="${REF_NAME}"
             if [[ "${VERSION}" != "v${PUBSPEC_VER}" && "${VERSION}" != "v${PUBSPEC_VER}-"* ]]; then
-              echo "::error::Tag ${VERSION} does not match apps/relaychat/pubspec.yaml version (${PUBSPEC_VER}). Bump pubspec.yaml first."
+              echo "::error::Tag ${VERSION} does not match apps/relaychat/pubspec.yaml (${PUBSPEC_VER})."
               exit 1
             fi
-            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            SHOULD_PUBLISH="true"
+            SHOULD_DEPLOY="false"
+            PLATFORM="all"
           else
-            if [[ -n "${INPUT_VERSION:-}" ]]; then
-              VERSION="${INPUT_VERSION}"
-            else
-              VERSION="v${PUBSPEC_VER}"
-            fi
-            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            VERSION="${INPUT_VERSION:-v${PUBSPEC_VER}}"
+            SHOULD_PUBLISH="${INPUT_PUBLISH:-false}"
+            SHOULD_DEPLOY="${INPUT_DEPLOY:-false}"
+            PLATFORM="${INPUT_PLATFORM:-all}"
           fi
           if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$ ]]; then
-            echo "::error::Invalid release version '${VERSION}'. Expected semantic tag like v0.2.0."
+            echo "::error::Invalid release version '${VERSION}'."
             exit 1
           fi
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Resolved RelayChat release version: ${VERSION}"
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
+          echo "target_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "should_deploy_server=${SHOULD_DEPLOY}" >> "$GITHUB_OUTPUT"
+          echo "platform=${PLATFORM}" >> "$GITHUB_OUTPUT"
+
+  deploy-server:
+    name: Deploy Backend (relaychatd -> VM)
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.should_deploy_server == 'true'
+    uses: ./.github/workflows/deploy-vm.yml
+    with:
+      ref: ${{ needs.prepare.outputs.target_ref }}
+    secrets: inherit
 
   android:
-    name: Android (Universal APK, ARM64 APK, AAB)
-    needs: meta
-    if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'android'
+    name: Android (Split ABIs & Play AAB)
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'android')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
       SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -100,9 +266,9 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
-      - name: Cross-compile Rust Android JNI libraries
+      - name: Cross-compile stripped Rust Android JNI libraries
         run: ./scripts/build_mobile_native.sh --android
-      - name: Cross-compile & stage first-party librelaychat_sherpa.so across Android ABIs (#50)
+      - name: Cross-compile & stage first-party librelaychat_sherpa.so across Android ABIs
         run: |
           SHERPA_TMP="$RUNNER_TEMP/sherpa-android"
           mkdir -p "$SHERPA_TMP/include/sherpa-onnx/c-api"
@@ -132,11 +298,10 @@ jobs:
           flutter pub get
           flutter build apk --config-only
           (cd android && ./gradlew testDebugUnitTest --no-daemon)
-      - name: Configure Android release signing (strict on tag/publish, opt-in debug only for dry-run #50)
+      - name: Configure Android release signing (strict on publish, opt-in debug only for dry-run)
         env:
           RELAYCHAT_KEYSTORE_BASE64: ${{ secrets.RELAYCHAT_KEYSTORE_BASE64 }}
-          IS_TAG: ${{ needs.meta.outputs.is_tag }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
         run: |
           if [[ -n "${RELAYCHAT_KEYSTORE_BASE64:-}" ]]; then
             (
@@ -144,53 +309,52 @@ jobs:
               printf '%s' "$RELAYCHAT_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/relaychat-release.jks"
             )
             echo "RELAYCHAT_KEYSTORE_PATH=$RUNNER_TEMP/relaychat-release.jks" >> "$GITHUB_ENV"
-          elif [[ "${IS_TAG}" == "true" || "${PUBLISH_RELEASE}" == "true" ]]; then
-            echo "::error::RELAYCHAT_KEYSTORE_BASE64 secret is required for tagged or published Android releases."
+          elif [[ "${SHOULD_PUBLISH}" == "true" ]]; then
+            echo "::error::RELAYCHAT_KEYSTORE_BASE64 secret is required for published Android releases."
             exit 1
           else
-            echo "::warning::Dry-run dispatch without RELAYCHAT_KEYSTORE_BASE64: enabling RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING=1 for unsigned verification only."
+            echo "::warning::Dry-run without RELAYCHAT_KEYSTORE_BASE64: enabling RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING=1."
             echo "RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING=1" >> "$GITHUB_ENV"
           fi
-      - name: Build Android APK (universal + arm64-v8a) and AAB
+      - name: Build per-ABI Android APKs (arm64-v8a, armeabi-v7a, x86_64) & Play AAB
         working-directory: apps/relaychat
         env:
-          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           RELAYCHAT_KEYSTORE_PASSWORD: ${{ secrets.RELAYCHAT_KEYSTORE_PASSWORD }}
           RELAYCHAT_KEY_ALIAS: ${{ secrets.RELAYCHAT_KEY_ALIAS }}
           RELAYCHAT_KEY_PASSWORD: ${{ secrets.RELAYCHAT_KEY_PASSWORD }}
         run: |
-          flutter build apk --release
-          flutter build apk --release --split-per-abi --target-platform android-arm64
-          flutter build appbundle --release
+          flutter build apk --release --split-per-abi --split-debug-info=build/app/symbols --obfuscate
+          flutter build appbundle --release --split-debug-info=build/app/symbols --obfuscate
 
           mkdir -p dist
-          cp build/app/outputs/flutter-apk/app-release.apk "dist/relaychat-${VERSION}-android-universal.apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/relaychat-${VERSION}-android-arm64-v8a.apk"
-          cp build/app/outputs/bundle/release/app-release.aab "dist/relaychat-${VERSION}-android.aab"
-
-          # Verify Rust engine AND first-party ASR native libraries are packaged across all ABIs
           for abi in arm64-v8a armeabi-v7a x86_64; do
-            unzip -l "dist/relaychat-${VERSION}-android-universal.apk" | grep -q "lib/${abi}/librelaychat_nostr.so"
-            unzip -l "dist/relaychat-${VERSION}-android-universal.apk" | grep -q "lib/${abi}/librelaychat_sherpa.so"
+            OUT_APK="dist/relaychat-${VERSION}-android-${abi}.apk"
+            cp "build/app/outputs/flutter-apk/app-${abi}-release.apk" "${OUT_APK}"
+            unzip -l "${OUT_APK}" | grep -q "lib/${abi}/librelaychat_nostr.so"
+            unzip -l "${OUT_APK}" | grep -q "lib/${abi}/librelaychat_sherpa.so"
           done
-          unzip -l "dist/relaychat-${VERSION}-android-arm64-v8a.apk" | grep -q "lib/arm64-v8a/librelaychat_nostr.so"
-          unzip -l "dist/relaychat-${VERSION}-android-arm64-v8a.apk" | grep -q "lib/arm64-v8a/librelaychat_sherpa.so"
+          cp build/app/outputs/bundle/release/app-release.aab "dist/relaychat-${VERSION}-android.aab"
+          ls -lh dist/
       - uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: apps/relaychat/dist/*
+          retention-days: 1
           if-no-files-found: error
 
   linux:
     name: Linux x64 (tar.gz)
-    needs: meta
-    if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'linux'
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'linux')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
       SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -206,7 +370,7 @@ jobs:
           sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libgtk-3-dev libcurl4-openssl-dev
       - name: Build Rust Linux engine
         run: ./scripts/build_mobile_native.sh --linux
-      - name: Build first-party librelaychat_sherpa.so (#50)
+      - name: Build first-party librelaychat_sherpa.so
         run: |
           SHERPA_TMP="$RUNNER_TEMP/sherpa-linux"
           mkdir -p "$SHERPA_TMP" "$RUNNER_TEMP/asr-lib"
@@ -222,10 +386,10 @@ jobs:
       - name: Build and package Linux x64 client
         working-directory: apps/relaychat
         env:
-          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           flutter pub get
-          flutter build linux --release
+          flutter build linux --release --split-debug-info=build/symbols
           cp -P "$RUNNER_TEMP"/asr-lib/* build/linux/x64/release/bundle/lib/
           test -x build/linux/x64/release/bundle/relaychat
           test -f build/linux/x64/release/bundle/lib/librelaychat_nostr.so
@@ -240,18 +404,21 @@ jobs:
         with:
           name: release-linux
           path: apps/relaychat/dist/*.tar.gz
+          retention-days: 1
           if-no-files-found: error
 
   windows:
     name: Windows x64 (zip)
-    needs: meta
-    if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'windows'
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'windows')
     runs-on: windows-latest
     timeout-minutes: 30
     env:
       SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -268,7 +435,7 @@ jobs:
           if (-not (Test-Path native/relaychat_nostr/target/release/relaychat_nostr.dll)) {
             throw "relaychat_nostr.dll not produced"
           }
-      - name: Build first-party relaychat_sherpa.dll (#50)
+      - name: Build first-party relaychat_sherpa.dll
         shell: pwsh
         run: |
           $sherpaTmp = Join-Path $env:RUNNER_TEMP "sherpa-win"
@@ -294,10 +461,10 @@ jobs:
         working-directory: apps/relaychat
         shell: pwsh
         env:
-          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           flutter pub get
-          flutter build windows --release
+          flutter build windows --release --split-debug-info=build/symbols
           $releaseDir = "build/windows/x64/runner/Release"
           Copy-Item -Force "$($env:RUNNER_TEMP)/asr-win/*.dll" "$releaseDir/"
           if (-not (Test-Path "$releaseDir/relaychat.exe")) { throw "relaychat.exe missing" }
@@ -314,18 +481,21 @@ jobs:
         with:
           name: release-windows
           path: apps/relaychat/dist/*.zip
+          retention-days: 1
           if-no-files-found: error
 
   macos:
     name: macOS ARM64 (zip)
-    needs: meta
-    if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'macos'
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'macos')
     runs-on: macos-15
     timeout-minutes: 35
     env:
       SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -337,7 +507,7 @@ jobs:
           cache: true
       - name: Build Rust macOS engine
         run: ./scripts/build_mobile_native.sh --macos
-      - name: Build first-party librelaychat_sherpa.dylib (#50)
+      - name: Build first-party librelaychat_sherpa.dylib
         run: |
           SHERPA_TMP="$RUNNER_TEMP/sherpa-macos"
           mkdir -p "$SHERPA_TMP" "$RUNNER_TEMP/asr-macos"
@@ -350,13 +520,13 @@ jobs:
             --lib "$SHERPA_DIR/lib/libsherpa-onnx-c-api.dylib" \
             --out-dir "$RUNNER_TEMP/asr-macos"
           cp -P "$SHERPA_DIR"/lib/libsherpa-onnx-c-api.dylib "$SHERPA_DIR"/lib/libonnxruntime*.dylib "$RUNNER_TEMP/asr-macos/"
-      - name: Build, test and package macOS app bundle
+      - name: Build and package macOS app bundle
         working-directory: apps/relaychat
         env:
-          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           flutter pub get
-          flutter build macos --release
+          flutter build macos --release --split-debug-info=build/symbols
 
           APP_BUNDLE="build/macos/Build/Products/Release/RelayChat.app"
           test -d "${APP_BUNDLE}"
@@ -378,16 +548,19 @@ jobs:
         with:
           name: release-macos
           path: apps/relaychat/dist/*.zip
+          retention-days: 1
           if-no-files-found: error
 
   ios:
     name: iOS ARM64 (unsigned IPA)
-    needs: meta
-    if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'ios'
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'ios')
     runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
@@ -404,11 +577,11 @@ jobs:
       - name: Build and package unsigned iOS IPA
         working-directory: apps/relaychat
         env:
-          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           flutter pub get
           (cd ios && pod install --repo-update)
-          if ! flutter build ios --release --no-codesign; then
+          if ! flutter build ios --release --no-codesign --split-debug-info=build/symbols; then
             echo "::group::Verbose xcodebuild diagnostics"
             flutter build ios --release --no-codesign --verbose 2>&1 | tail -n 120 || true
             echo "::endgroup::"
@@ -423,16 +596,19 @@ jobs:
         with:
           name: release-ios
           path: apps/relaychat/dist/*.ipa
+          retention-days: 1
           if-no-files-found: error
 
   services:
     name: Rust Self-Host Services (relaychatd & relaychat_bot)
-    needs: meta
-    if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'linux'
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'linux')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -442,7 +618,7 @@ jobs:
             native/relaychat_nostr -> target
       - name: Build Rust relaychatd & relaychat_bot release binaries
         env:
-          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cargo build --manifest-path services/relaychatd/Cargo.toml --locked --release --bin relaychatd
           cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --bin relaychat_bot
@@ -453,18 +629,22 @@ jobs:
         with:
           name: release-services
           path: dist-services/*
+          retention-days: 1
           if-no-files-found: error
 
   publish:
     name: Checksums & GitHub Release
-    needs: [meta, android, linux, windows, macos, ios, services]
-    if: ${{ always() && needs.meta.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    needs: [prepare, android, linux, windows, macos, ios, services]
+    if: ${{ always() && needs.prepare.outputs.should_release == 'true' && needs.prepare.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
+          fetch-depth: 0
       - name: Download built platform artifacts
         uses: actions/download-artifact@v8
         with:
@@ -480,22 +660,36 @@ jobs:
           files=(relaychat-* relaychatd-*)
           sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Upload combined release bundle artifact
+      - name: Upload combined bundle artifact (dry-run only to save Actions storage)
+        if: needs.prepare.outputs.should_publish != 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: relaychat-${{ needs.meta.outputs.version }}-release-bundle
+          name: relaychat-${{ needs.prepare.outputs.version }}-release-bundle
           path: release-dist/*
+          retention-days: 3
           if-no-files-found: error
-      - name: Publish GitHub Release on v* tag or explicit dispatch
-        if: needs.meta.outputs.is_tag == 'true' || inputs.publish_release == true
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          PREV_TAG="$(git tag --sort=-v:refname 'v*' | grep -vxF "${VERSION}" | head -n 1 || true)"
           {
             echo "## RelayChat (微联) ${VERSION}"
             echo ""
-            echo "Multi-platform client release (\`io.relaychat.app\`) bundling the Rust sovereign multi-plane engine (\`librelaychat_nostr\`)."
+            echo "Multi-platform client release (\`io.relaychat.app\`) bundling the stripped Rust sovereign engine (\`librelaychat_nostr\`) and first-party offline ASR (\`librelaychat_sherpa\`)."
+            echo ""
+            echo "### Download Guide"
+            echo "- **Android (Most modern 64-bit phones)**: \`relaychat-${VERSION}-android-arm64-v8a.apk\`"
+            echo "- **Android (Legacy 32-bit ARM)**: \`relaychat-${VERSION}-android-armeabi-v7a.apk\`"
+            echo "- **Android (x86_64 Emulator / Chromebook)**: \`relaychat-${VERSION}-android-x86_64.apk\`"
+            echo "- **Linux x64 / macOS ARM64 / Windows x64 / iOS ARM64**: see platform archives below"
+            if [[ -n "${PREV_TAG}" ]]; then
+              echo ""
+              echo "### Changes since ${PREV_TAG}"
+              git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_TAG}..HEAD" | grep -v 'chore(release):' || true
+            fi
             echo ""
             echo "### SHA-256 Checksums"
             echo '```'

@@ -73,13 +73,14 @@ For full toolchain prerequisites, Android/iOS/macOS/Windows cross-builds, and Do
 
 ## Multi-Platform Release Artifacts
 
-Automated releases are built by [`.github/workflows/relaychat-release.yml`](.github/workflows/relaychat-release.yml) on every `v*` tag or manual dispatch (`io.relaychat.app`):
+Automated releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) whenever `dev` is merged into `main` (or on any `v*` tag / manual dispatch, `io.relaychat.app`):
 
 | Platform | Standardized Filename (`<version>` = `vX.Y.Z`) | Format |
 | :--- | :--- | :--- |
-| Android (Universal) | `relaychat-<version>-android-universal.apk` | R8-minified Universal APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`, includes `librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
-| Android (ARM64) | `relaychat-<version>-android-arm64-v8a.apk` | Split ABI APK (`arm64-v8a`, includes `librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
-| Android (Google Play) | `relaychat-<version>-android.aab` | Android App Bundle |
+| Android (ARM64 — Recommended) | `relaychat-<version>-android-arm64-v8a.apk` | Lean R8-minified & compressed split APK (`arm64-v8a`, includes stripped `librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
+| Android (ARMv7 32-bit) | `relaychat-<version>-android-armeabi-v7a.apk` | Split ABI APK for legacy 32-bit ARM devices |
+| Android (x86_64) | `relaychat-<version>-android-x86_64.apk` | Split ABI APK for x86_64 emulators / Chromebooks |
+| Android (Google Play) | `relaychat-<version>-android.aab` | Signed Android App Bundle |
 | iOS (ARM64) | `relaychat-<version>-ios-arm64-unsigned.ipa` | Unsigned IPA (re-sign ready) |
 | Linux (x64) | `relaychat-<version>-linux-x64.tar.gz` | Portable tarball (`relaychat` + `librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
 | macOS (ARM64) | `relaychat-<version>-macos-arm64.zip` | `.app` bundle (`RelayChat.app` + `librelaychat_nostr.dylib` + `librelaychat_sherpa.dylib`) |

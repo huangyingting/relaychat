@@ -203,7 +203,7 @@ Defined by `api/relaychat-services.openapi.yaml`, `api/relaychat-calls.openapi.y
 
 ## 8. End-to-End Verification & Quality Matrix
 
-RelayChat is continuously verified across all layers by automated CI suites (`.github/workflows/relaychat.yml`, `.github/workflows/deploy-vm.yml`, `.github/workflows/relaychat-release.yml`):
+RelayChat is continuously verified across all layers by a 3-workflow CI/CD architecture (`.github/workflows/ci.yml`, `.github/workflows/deploy-vm.yml`, `.github/workflows/release.yml`):
 
 - **Design & Contract Validation**: `python3 tools/validate_design.py` & `python3 -m unittest discover -s tools/tests` — validates OpenAPI 3.1 specs, JSON Schemas, SQLite/PostgreSQL DDL, Rust route parity, Markdown link & screenshot integrity, and safe XML/SVG diagrams.
 - **Rust Sovereign Engine (`native/relaychat_nostr`)**: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, & `cargo test --locked` — 18 integration and regression suites covering NIP-17/44/59, OpenMLS buffered epochs, Noise XX handshakes, BitChat LZ4 framing, Blossom AEAD, Call rekey authorization, NIP-42 re-subscribe, proxy SSRF hardening, `relaychat_bot`, zero-plaintext SQLite encryption, and PIN/Duress lockouts.

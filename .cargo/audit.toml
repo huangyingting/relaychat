@@ -1,4 +1,4 @@
-# Blocking Rust supply-chain audit policy enforced by `relaychat.yml` (#50).
+# Blocking Rust supply-chain audit policy enforced by `ci.yml` (#50).
 # Only explicitly audited, non-applicable transitive advisories are listed below;
 # any new vulnerability in either `services/relaychatd/Cargo.lock` or
 # `native/relaychat_nostr/Cargo.lock` immediately fails CI.

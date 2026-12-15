@@ -1,10 +1,18 @@
 name: Deploy VM
 
 on:
-  workflow_run:
-    workflows: ["RelayChat checks"]
-    types: [completed]
-    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or tag to deploy
+        required: false
+        default: main
+        type: string
+      rollback_image:
+        description: Optional existing GHCR image to redeploy directly without rebuilding
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       ref:
@@ -25,16 +33,7 @@ permissions:
 
 jobs:
   build:
-    if: >-
-      vars.VM_DEPLOY_ENABLED == 'true'
-      && (
-        github.event_name == 'workflow_dispatch'
-        || (
-          github.event.workflow_run.conclusion == 'success'
-          && github.event.workflow_run.event == 'push'
-          && github.event.workflow_run.head_repository.full_name == github.repository
-        )
-      )
+    if: vars.VM_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -46,7 +45,7 @@ jobs:
       - uses: actions/checkout@v7
         if: ${{ inputs.rollback_image == '' }}
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.ref }}
+          ref: ${{ inputs.ref || 'main' }}
       - name: Determine target image tag
         id: image
         env:
@@ -80,7 +79,7 @@ jobs:
           tags: ${{ steps.image.outputs.name }}
           cache-from: type=gha,scope=relaychatd
           cache-to: type=gha,mode=max,scope=relaychatd
-      - name: Scan container image for fixable CRITICAL vulnerabilities (Trivy, #50)
+      - name: Scan container image for fixable CRITICAL vulnerabilities (Trivy)
         if: ${{ inputs.rollback_image == '' }}
         uses: aquasecurity/trivy-action@0.35.0
         with:
@@ -93,16 +92,7 @@ jobs:
 
   deploy:
     needs: build
-    if: >-
-      vars.VM_DEPLOY_ENABLED == 'true'
-      && (
-        github.event_name == 'workflow_dispatch'
-        || (
-          github.event.workflow_run.conclusion == 'success'
-          && github.event.workflow_run.event == 'push'
-          && github.event.workflow_run.head_repository.full_name == github.repository
-        )
-      )
+    if: vars.VM_DEPLOY_ENABLED == 'true'
     uses: huangyingting/webstack/.github/workflows/webstack-deploy.yml@v1.0.0
     with:
       mode: deploy-webapp
@@ -111,12 +101,12 @@ jobs:
       container_port: 8787
       host_port: 10007
       image: ${{ needs.build.outputs.image }}
-      ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.ref }}
+      ref: ${{ inputs.ref || 'main' }}
     secrets:
       APPLICATION_ENV: ${{ secrets.VM_APP_ENV }}
 
   verify-live:
-    name: Post-Deploy Live Smoke Verification (#50)
+    name: Post-Deploy Live Smoke Verification
     needs: [build, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -162,7 +152,7 @@ jobs:
 
           echo "### Live Deployment Verified (${APP_DOMAIN})" >> "$GITHUB_STEP_SUMMARY"
           echo "- Image: \`${DEPLOYED_IMAGE}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`GET /v1/healthz\`: **200 OK**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`GET /v1/healthz\`: **200 OK** (\`x-request-id\` verified)" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`GET /v1/capabilities\`: **200 OK**" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`GET /v1/diagnostics/summary\` (unauthenticated): **403 Forbidden**" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`GET /metrics\` (unauthenticated): **403 Forbidden**" >> "$GITHUB_STEP_SUMMARY"

@@ -1,8 +1,8 @@
-name: RelayChat checks
+name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
@@ -10,10 +10,132 @@ permissions:
   contents: read
 
 concurrency:
-  group: relaychat-checks-${{ github.ref }}
+  group: relaychat-ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    name: Detect Affected Layers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust_backend: ${{ steps.detect.outputs.rust_backend }}
+      rust_engine: ${{ steps.detect.outputs.rust_engine }}
+      flutter: ${{ steps.detect.outputs.flutter }}
+      linux: ${{ steps.detect.outputs.linux }}
+      android: ${{ steps.detect.outputs.android }}
+      macos: ${{ steps.detect.outputs.macos }}
+      windows: ${{ steps.detect.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: detect
+        name: Compute affected build/test layers
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          # Always run the full 5-platform matrix on main, manual dispatch, or PRs targeting main (e.g. dev -> main Release PR).
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" || "${REF_NAME}" == "main" || "${PR_BASE_REF}" == "main" ]]; then
+            for k in rust_backend rust_engine flutter linux android macos windows; do
+              echo "${k}=true" >> "$GITHUB_OUTPUT"
+            done
+            echo "Full multi-platform CI matrix enabled (${EVENT_NAME} / ${REF_NAME} -> ${PR_BASE_REF:-none})."
+            exit 0
+          fi
+
+          BASE=""
+          if [[ -n "${PR_BASE_SHA:-}" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE="${PR_BASE_SHA}"
+          elif [[ -n "${PUSH_BEFORE:-}" && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            BASE="${PUSH_BEFORE}"
+          elif git rev-parse -q --verify HEAD~1 >/dev/null 2>&1; then
+            BASE="HEAD~1"
+          fi
+
+          if [[ -z "${BASE}" ]]; then
+            for k in rust_backend rust_engine flutter linux android macos windows; do
+              echo "${k}=true" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+
+          FILES="$(git diff --name-only "${BASE}..HEAD")"
+          echo "Changed files (${BASE}..HEAD):"
+          echo "${FILES}"
+
+          rust_backend=false
+          rust_engine=false
+          flutter=false
+          linux=false
+          android=false
+          macos=false
+          windows=false
+
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            case "$f" in
+              docs/*|*.md|.gitignore|LICENSE|CHANGELOG.md|tools/*|research/*)
+                ;;
+              services/relaychatd/*|deploy/*|schema/*|api/*)
+                rust_backend=true
+                ;;
+              native/relaychat_asr/*|apps/relaychat/linux/*)
+                rust_engine=true
+                linux=true
+                ;;
+              apps/relaychat/android/*)
+                android=true
+                ;;
+              apps/relaychat/macos/*)
+                macos=true
+                ;;
+              apps/relaychat/windows/*)
+                windows=true
+                ;;
+              apps/relaychat/pubspec.*|packages/relaychat_ui/pubspec.yaml)
+                rust_backend=true
+                rust_engine=true
+                flutter=true
+                linux=true
+                android=true
+                macos=true
+                windows=true
+                ;;
+              native/relaychat_nostr/*|packages/*|apps/relaychat/*|scripts/*|.github/workflows/ci.yml|.cargo/*)
+                rust_backend=true
+                rust_engine=true
+                flutter=true
+                linux=true
+                android=true
+                ;;
+              *)
+                rust_backend=true
+                rust_engine=true
+                flutter=true
+                linux=true
+                ;;
+            esac
+          done <<< "${FILES}"
+
+          # Flutter real-stack E2E needs both relaychatd and librelaychat_nostr binaries.
+          if [[ "${flutter}" == "true" ]]; then
+            rust_backend=true
+            rust_engine=true
+          fi
+
+          for k in rust_backend rust_engine flutter linux android macos windows; do
+            echo "${k}=${!k}" >> "$GITHUB_OUTPUT"
+            echo "  ${k}=${!k}"
+          done
+
   security-and-contracts:
     name: Security, Contracts & PG16 DDL
     runs-on: ubuntu-latest
@@ -71,7 +193,7 @@ jobs:
           python3 -m pip install -r tools/requirements-design.txt
           python3 -m unittest discover -s tools/tests -v
           python3 tools/validate_design.py
-      - name: Execute SQLite & live PostgreSQL 16 DDL migrations (#53)
+      - name: Execute SQLite & live PostgreSQL 16 DDL migrations
         env:
           PGPASSWORD: testpassword
         run: |
@@ -80,10 +202,11 @@ jobs:
           sqlite3 :memory: < schema/client.sql
           psql -h 127.0.0.1 -U relaychat -d relaychat_test -v ON_ERROR_STOP=1 -f schema/services.sql
           psql -h 127.0.0.1 -U relaychat -d relaychat_test -v ON_ERROR_STOP=1 -f schema/calls.sql
-          echo "Verified SQLite client.sql and PostgreSQL 16 services.sql + calls.sql DDL cleanly."
 
   rust-backend-and-engine:
     name: Rust Backend, Engine & Coverage
+    needs: changes
+    if: needs.changes.outputs.rust_backend == 'true' || needs.changes.outputs.rust_engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -97,16 +220,19 @@ jobs:
             services/relaychatd -> target
             native/relaychat_nostr -> target
       - name: Install cargo-llvm-cov
+        if: needs.changes.outputs.rust_backend == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
       - name: Rust service checks & release build (relaychatd)
+        if: needs.changes.outputs.rust_backend == 'true'
         run: |
           cargo fmt --manifest-path services/relaychatd/Cargo.toml --check
           cargo clippy --manifest-path services/relaychatd/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path services/relaychatd/Cargo.toml --locked
           cargo build --manifest-path services/relaychatd/Cargo.toml --locked --release --bin relaychatd
-      - name: Generate relaychatd LCOV coverage report (#53)
+      - name: Generate relaychatd LCOV coverage report
+        if: needs.changes.outputs.rust_backend == 'true'
         working-directory: services/relaychatd
         run: |
           cargo llvm-cov --locked --lcov --output-path relaychatd-lcov.info
@@ -122,6 +248,7 @@ jobs:
           print(f"### Rust `relaychatd` Coverage\n- Lines covered: **{lh}/{lf} ({pct:.1f}%)**")
           PY
       - name: Rust multi-plane engine checks, OpenMLS, RelayMesh & release artifacts (relaychat_nostr)
+        if: needs.changes.outputs.rust_engine == 'true'
         run: |
           cargo fmt --manifest-path native/relaychat_nostr/Cargo.toml --check
           cargo clippy --manifest-path native/relaychat_nostr/Cargo.toml --all-targets --locked -- -D warnings
@@ -129,21 +256,25 @@ jobs:
           cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --lib
           cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --example local_relay
       - name: Stage native binaries for downstream E2E & desktop jobs
+        if: needs.changes.outputs.rust_engine == 'true'
         run: |
           mkdir -p ci-native-bin
           cp native/relaychat_nostr/target/release/librelaychat_nostr.so ci-native-bin/
           cp native/relaychat_nostr/target/release/examples/local_relay ci-native-bin/
-          cp services/relaychatd/target/release/relaychatd ci-native-bin/
-          cp services/relaychatd/relaychatd-lcov.info ci-native-bin/
-      - uses: actions/upload-artifact@v7
+          if [[ -f services/relaychatd/target/release/relaychatd ]]; then
+            cp services/relaychatd/target/release/relaychatd ci-native-bin/
+          fi
+      - if: needs.changes.outputs.rust_engine == 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: relaychat-rust-ci-binaries
           path: ci-native-bin/*
-          retention-days: 3
+          retention-days: 1
 
   flutter-packages-and-e2e:
     name: Flutter Packages, Real-Engine E2E & Coverage
-    needs: rust-backend-and-engine
+    needs: [changes, rust-backend-and-engine]
+    if: needs.changes.outputs.flutter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -170,14 +301,14 @@ jobs:
           dart format --output=none --set-exit-if-changed .
           dart analyze
           dart test
-      - name: Worker-Isolate FFI & real-stack E2E checks (relaychat_native, #52)
+      - name: Worker-Isolate FFI & real-stack E2E checks (relaychat_native)
         working-directory: packages/relaychat_native
         run: |
           dart pub get
           dart format --output=none --set-exit-if-changed .
           dart analyze
           dart test
-      - name: Multi-plane Material 3 UI checks & LCOV coverage (relaychat_ui, #53)
+      - name: Multi-plane Material 3 UI checks & LCOV coverage (relaychat_ui)
         working-directory: packages/relaychat_ui
         run: |
           flutter pub get
@@ -195,7 +326,7 @@ jobs:
           pct = (lh * 100.0 / lf) if lf else 0.0
           print(f"### Flutter `relaychat_ui` Coverage\n- Lines covered: **{lh}/{lf} ({pct:.1f}%)**")
           PY
-      - name: App widget & real-engine Flutter UI E2E checks (apps/relaychat, #52)
+      - name: App widget & real-engine Flutter UI E2E checks (apps/relaychat)
         working-directory: apps/relaychat
         run: |
           flutter pub get
@@ -206,11 +337,12 @@ jobs:
         with:
           name: relaychat-ui-coverage-lcov
           path: packages/relaychat_ui/coverage/lcov.info
-          retention-days: 7
+          retention-days: 3
 
   linux-desktop-and-native:
     name: Linux Native Tests, C ASR CTest & Release Bundle
-    needs: rust-backend-and-engine
+    needs: [changes, rust-backend-and-engine]
+    if: needs.changes.outputs.linux == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -227,7 +359,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libgtk-3-dev libcurl4-openssl-dev xvfb
-      - name: Build & test first-party C ASR shim with ASan/UBSan (#51)
+      - name: Build & test first-party C ASR shim with ASan/UBSan
         run: |
           cmake -S native/relaychat_asr -B build-asr-sherpa -DRELAYCHAT_ASR_TARGET=sherpa -DRELAYCHAT_ASR_BUILD_TESTS=ON
           cmake --build build-asr-sherpa
@@ -235,7 +367,7 @@ jobs:
           cmake -S native/relaychat_asr -B build-asr-crisp -DRELAYCHAT_ASR_TARGET=crispasr -DRELAYCHAT_ASR_BUILD_TESTS=ON
           cmake --build build-asr-crisp
           ctest --test-dir build-asr-crisp --output-on-failure
-      - name: Compile & run Linux C++ security helper and GTK system tray tests (#51)
+      - name: Compile & run Linux C++ security helper and GTK system tray tests
         run: |
           clang++ -std=c++17 -Wall -Wextra -Werror \
             apps/relaychat/linux/test/linux_security_helpers_test.cc \
@@ -257,14 +389,11 @@ jobs:
           flutter build linux --release
           test -x build/linux/x64/release/bundle/relaychat
           test -f build/linux/x64/release/bundle/lib/librelaychat_nostr.so
-      - uses: actions/upload-artifact@v7
-        with:
-          name: relaychat-linux-x64-ci
-          path: apps/relaychat/build/linux/x64/release/bundle
-          retention-days: 5
 
   android-ci:
     name: Android Kotlin JUnit & R8 Release Compile
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -287,12 +416,14 @@ jobs:
           flutter pub get
           flutter build apk --release --target-platform android-arm64
           test -f build/app/outputs/flutter-apk/app-release.apk
-      - name: Run Android Kotlin unit & security guard tests (#51)
+      - name: Run Android Kotlin unit & security guard tests
         working-directory: apps/relaychat/android
         run: ./gradlew testDebugUnitTest --no-daemon
 
   macos-ci:
     name: macOS Keychain Swift Compile & RunnerTests
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -301,7 +432,7 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: Compile macOS runner & run Swift Keychain KEK RunnerTests (#51)
+      - name: Compile macOS runner & run Swift Keychain KEK RunnerTests
         working-directory: apps/relaychat
         run: |
           flutter pub get
@@ -316,6 +447,8 @@ jobs:
 
   windows-ci:
     name: Windows DPAPI & Rust Engine Compile
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -347,3 +480,75 @@ jobs:
           if (-not (Test-Path build/windows/x64/runner/Release/relaychat_nostr.dll)) {
             throw "relaychat_nostr.dll missing"
           }
+
+  sync-dev-release-pr:
+    name: Sync dev -> main Release PR
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+      - name: Create or update rolling Release PR (dev -> main)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+
+          AHEAD="$(git rev-list --count origin/main..HEAD)"
+          if [[ "${AHEAD}" == "0" ]]; then
+            echo "dev has no commits ahead of main; skipping Release PR."
+            exit 0
+          fi
+
+          CUR_FULL="$(awk '/^version:/ {print $2; exit}' apps/relaychat/pubspec.yaml)"
+          CUR_VER="${CUR_FULL%%+*}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${CUR_VER}"
+
+          LOG_TEXT="$(git log --format='%s%n%b' origin/main..HEAD)"
+          BUMP="patch"
+          if echo "${LOG_TEXT}" | grep -Eq 'BREAKING CHANGE:|^[a-z]+(\([^)]+\))?!:'; then
+            BUMP="major"
+          elif echo "${LOG_TEXT}" | grep -Eq '^feat(\([^)]+\))?:'; then
+            BUMP="minor"
+          fi
+          case "${BUMP}" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+          esac
+          NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          while git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null; do
+            PATCH=$((PATCH + 1))
+            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          done
+
+          TITLE="chore(release): prepare ${NEXT_TAG}"
+          {
+            echo "## Release Preview: \`${NEXT_TAG}\` (${BUMP} bump, ${AHEAD} commit(s) ahead of \`main\`)"
+            echo ""
+            echo "Merging this PR from \`dev\` into \`main\` triggers the unified **Release** pipeline:"
+            echo "1. Full 5-platform **CI** verification on \`main\`"
+            echo "2. Auto-bump \`pubspec.yaml\` / \`Cargo.toml\` / \`Cargo.lock\` / \`CHANGELOG.md\`, tag \`${NEXT_TAG}\`, and sync \`dev\`"
+            echo "3. Parallel **Deploy VM** (Trivy + WebStack + live smoke) & **5-platform signed client builds** (per-ABI Android APKs + AAB, Linux, Windows, macOS, iOS)"
+            echo "4. Automatic publication directly to **GitHub Releases** with \`SHA256SUMS.txt\`"
+            echo ""
+            echo "### Changes Included"
+            git log --no-merges --pretty=format:'- %s (`%h`)' origin/main..HEAD
+            echo ""
+          } > /tmp/pr-body.md
+
+          EXISTING_PR="$(gh pr list --base main --head dev --state open --json number --jq '.[0].number // ""')"
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr edit "${EXISTING_PR}" --title "${TITLE}" --body-file /tmp/pr-body.md
+            echo "Updated Release PR #${EXISTING_PR}: ${TITLE}"
+          else
+            gh pr create --base main --head dev --title "${TITLE}" --body-file /tmp/pr-body.md
+            echo "Created Release PR: ${TITLE}"
+          fi

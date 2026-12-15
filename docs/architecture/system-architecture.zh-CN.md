@@ -183,7 +183,7 @@ RelayChat 默认无需任何自建后端即可通过公共中继与蓝牙 Mesh �
 
 ## 8. 全栈质量验证与自动化回归体系
 
-RelayChat 由全套自动化 CI/CD 工作流（`.github/workflows/relaychat.yml`、`.github/workflows/deploy-vm.yml`、`.github/workflows/relaychat-release.yml`）持续守护：
+RelayChat 由极简三文件自动化 CI/CD 架构（`.github/workflows/ci.yml`、`.github/workflows/deploy-vm.yml`、`.github/workflows/release.yml`）持续守护：
 
 - **设计契约与文档静态校验**：`python3 tools/validate_design.py` 与 `python3 -m unittest discover -s tools/tests`（校验 OpenAPI 3.1、JSON Schema、SQL DDL、Rust 路由一致性、Markdown 链接与截图完整性及 SVG 安全 XML）；
 - **Rust 核心密码学与协议测试（`native/relaychat_nostr`）**：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked`（18 套集成与回归测试，覆盖 NIP-17/44/59、OpenMLS 乱序缓冲、Noise XX、BitChat LZ4、Blossom AEAD、通话 `rekey` 授权、NIP-42 重订、代理 SSRF、SQLite 零明文加密与 `relaychat_bot`）；

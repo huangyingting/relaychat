@@ -47,7 +47,8 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Compress .so payloads inside APK/AAB to keep per-ABI downloads lean (~25-30 MB).
+            useLegacyPackaging = true
         }
     }
 

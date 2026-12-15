@@ -119,7 +119,7 @@ For hosts managed by [WebStack](https://github.com/huangyingting/webstack) (nati
    - Point DNS `A` record `relaychat.genisisiq.com` to the VM public IP.
    - Add `huangyingting/relaychat` to the WebStack Terraform OIDC identity list and copy its `AZURE_CLIENT_ID` into the repository's GitHub `production` environment variables alongside `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, and `AZURE_VM_NAME`.
    - Set repository variable `VM_DEPLOY_ENABLED=true` (and optional `VM_APP_NAME=relaychat`, `VM_APP_DOMAIN=relaychat.genisisiq.com`).
-   - Every successful `RelayChat checks` run on `main` (or manual `workflow_dispatch`) builds `deploy/Dockerfile.relaychatd`, pushes `ghcr.io/<owner>/relaychat:<commit_sha>`, scans the image with **Trivy** (`CRITICAL`, fixable CVEs), invokes `webstack-deploy`, and runs the automated **`verify-live`** smoke job (`/v1/healthz`, `/v1/capabilities`, `x-request-id`, and `403` access checks on `/v1/diagnostics/summary` & `/metrics`).
+   - Merging `dev -> main` runs `ci.yml` and automatically triggers `release.yml`, which calls `deploy-vm.yml` in parallel with client builds (or run `deploy-vm.yml` standalone via `workflow_dispatch` for 2-minute server hotfixes): builds `deploy/Dockerfile.relaychatd`, pushes `ghcr.io/<owner>/relaychat:<commit_sha>`, scans with **Trivy** (`CRITICAL`, fixable CVEs), invokes `webstack-deploy`, and runs **`verify-live`** (`/v1/healthz`, `x-request-id`, `/v1/capabilities`, and `403` access checks on `/v1/diagnostics/summary` & `/metrics`).
    - **Instant Rollback**: To re-deploy a previously verified GHCR image without rebuilding, run:
      ```sh
      gh workflow run deploy-vm.yml --ref main -f rollback_image=ghcr.io/huangyingting/relaychat:<previous_commit_sha>

@@ -49,6 +49,8 @@ tokio = { version = "1", features = ["net", "io-util"] }
 tokio-tungstenite = "0.28"
 
 [profile.release]
+opt-level = "z"
+strip = "symbols"
 overflow-checks = true
 lto = "thin"
 codegen-units = 1

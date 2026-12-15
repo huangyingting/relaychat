@@ -36,7 +36,7 @@ For cross-compilation (`--android`, `--ios`, `--macos`, `--windows`), signing se
 ### First-Party Offline Voice Transcription (`native/relaychat_asr/`)
 
 RelayChat ships first-party C FFI offline speech shims (`native/relaychat_asr/`):
-- **SenseVoice Small (`librelaychat_sherpa`)**: Built automatically in `.github/workflows/relaychat-release.yml` via `scripts/build_asr_native.sh` against `k2-fsa/sherpa-onnx` (`v1.12.14`) for Android, Linux, macOS, and Windows. The 228 MB INT8 ONNX pack (`zh`/`yue`/`en`/`ja`/`ko`/auto) is an opt-in SHA-256-verified in-app download.
+- **SenseVoice Small (`librelaychat_sherpa`)**: Built automatically in `.github/workflows/release.yml` via `scripts/build_asr_native.sh` against `k2-fsa/sherpa-onnx` (`v1.12.14`) for Android, Linux, macOS, and Windows. The 228 MB INT8 ONNX pack (`zh`/`yue`/`en`/`ja`/`ko`/auto) is an opt-in SHA-256-verified in-app download.
 - **Cohere Transcribe 2.0 Nano (`librelaychat_crispasr`)**: Optional desktop GGUF runtime (339 MB Q5_K model); set `RELAYCHAT_CRISPASR_LIB_DIR` before `flutter build linux --release` to bundle a locally built runtime (`librelaychat_crispasr.so` or dev-only read-only fallback). In release builds (`kReleaseMode`), only app-bundled libraries are loaded (no external `PATH`/system search).
 
 For a real CPU smoke test with local fixtures (`nano.gguf` or SenseVoice `model.int8.onnx` + `tokens.txt`, plus sample WAVs), run from `packages/relaychat_ui`:
