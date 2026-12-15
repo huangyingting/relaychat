@@ -57,6 +57,21 @@ paths:
                 properties:
                   status: {type: string, const: ok}
         default: {$ref: '#/components/responses/Error'}
+  /metrics:
+    get:
+      operationId: getPrometheusMetrics
+      tags: [Public]
+      security: []
+      responses:
+        '200':
+          description: Access-controlled Prometheus text metrics (loopback or Bearer RELAYCHATD_METRICS_TOKEN).
+          content:
+            text/plain:
+              schema:
+                type: string
+        '403':
+          $ref: '#/components/responses/Error'
+        default: {$ref: '#/components/responses/Error'}
   /v1/provision:
     get:
       operationId: getProvisionBundle
