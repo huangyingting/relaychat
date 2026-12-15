@@ -924,7 +924,7 @@ async fn v18_metrics_auth_request_id_and_trusted_proxy_rate_limit() {
             "Authorization",
             make_nip98(&alice, &sess_url, "POST", &sess_body),
         )
-        .header("Idempotency-Key", "idem-establish-diag-1")
+        .header("Idempotency-Key", "diag-00000000001")
         .header("Content-Type", "application/json")
         .body(sess_body)
         .send()
@@ -939,7 +939,7 @@ async fn v18_metrics_auth_request_id_and_trusted_proxy_rate_limit() {
         .post(format!("{base}/v1/diagnostics"))
         .header("X-Forwarded-For", "198.51.100.79")
         .header("Authorization", format!("Bearer {bearer}"))
-        .header("Idempotency-Key", "idem-diag-v19-0001")
+        .header("Idempotency-Key", "diag-00000000002")
         .json(&json!({
             "consent": true,
             "consented_at": relaychatd::auth::format_rfc3339_utc(relaychatd::auth::now_unix_secs()),
@@ -958,7 +958,7 @@ async fn v18_metrics_auth_request_id_and_trusted_proxy_rate_limit() {
         .post(format!("{base}/v1/diagnostics"))
         .header("X-Forwarded-For", "198.51.100.80")
         .header("Authorization", format!("Bearer {bearer}"))
-        .header("Idempotency-Key", "idem-diag-v19-bad1")
+        .header("Idempotency-Key", "diag-00000000003")
         .json(&json!({
             "consent": true,
             "consented_at": relaychatd::auth::format_rfc3339_utc(relaychatd::auth::now_unix_secs()),
