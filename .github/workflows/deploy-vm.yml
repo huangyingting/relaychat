@@ -36,6 +36,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -118,16 +119,17 @@ jobs:
     name: Post-Deploy Live Smoke Verification (#50)
     needs: [build, deploy]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       APP_DOMAIN: ${{ vars.VM_APP_DOMAIN || 'relaychat.genisisiq.com' }}
       DEPLOYED_IMAGE: ${{ needs.build.outputs.image }}
     steps:
-      - name: Verify live healthz, capabilities, and protected ops endpoints
+      - name: Verify live healthz, x-request-id, capabilities, and protected ops endpoints
         run: |
           BASE="https://${APP_DOMAIN}"
           ok=0
           for attempt in 1 2 3 4 5 6; do
-            HEALTH="$(curl -fsS --max-time 10 "${BASE}/v1/healthz" || true)"
+            HEALTH="$(curl -fsS -D /tmp/healthz.hdr --max-time 10 "${BASE}/v1/healthz" || true)"
             if echo "${HEALTH}" | grep -q '"status":"ok"'; then
               ok=1
               break
@@ -137,6 +139,10 @@ jobs:
           done
           if [[ "${ok}" != "1" ]]; then
             echo "::error::Live healthz check failed for ${DEPLOYED_IMAGE}. Roll back via: gh workflow run deploy-vm.yml -f rollback_image=ghcr.io/huangyingting/relaychat:<previous_sha>"
+            exit 1
+          fi
+          if ! grep -iq '^x-request-id:' /tmp/healthz.hdr; then
+            echo "::error::Missing x-request-id header on ${BASE}/v1/healthz"
             exit 1
           fi
 

@@ -1,4 +1,6 @@
-# RelayChat Self-Hosted Observability & Crash Diagnostics (`v1.8`)
+# RelayChat Self-Hosted Observability & Crash Diagnostics
+
+> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [Deployment & Operations](deployment.md) · [Security Summary](../security/audit-summary.md)
 
 RelayChat follows a **zero-tracking, data-sovereign observability model**: no third-party analytics SDKs (no Firebase, GA4, Mixpanel, or device fingerprinting) ever ship in the app.
 

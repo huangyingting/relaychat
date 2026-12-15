@@ -100,6 +100,7 @@ def validate_links(root):
             paths += list(candidate.glob("*.md"))
     for extra_file in (
         root / "README.md",
+        root / "SECURITY.md",
         root / "docs/README.md",
         root / "docs/mosavi-reverse-engineering.md",
         root / "apps/relaychat/README.md",
@@ -122,7 +123,30 @@ def validate_links(root):
                 raise ValueError(f"Missing contract in {path.relative_to(root)}: {target}")
 
 
-def validate_go_openapi_parity(root):
+def validate_doc_hub_coverage(root):
+    hub = root / "docs/README.md"
+    if not hub.is_file():
+        raise ValueError("Missing documentation hub docs/README.md")
+    text = hub.read_text(encoding="utf-8")
+    linked = set()
+    for target in re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", text):
+        parsed = urlsplit(target)
+        if parsed.scheme or parsed.netloc or not parsed.path:
+            continue
+        resolved = (hub.parent / unquote(parsed.path)).resolve()
+        if resolved.is_relative_to(root.resolve()):
+            linked.add(resolved)
+
+    expected = {p.resolve() for p in (root / "docs").rglob("*.md") if p.resolve() != hub.resolve()}
+    security_md = root / "SECURITY.md"
+    if security_md.is_file():
+        expected.add(security_md.resolve())
+    orphans = sorted(str(p.relative_to(root.resolve())) for p in expected - linked)
+    if orphans:
+        raise ValueError(f"Orphaned documentation files not linked from docs/README.md: {orphans}")
+
+
+def validate_relaychatd_openapi_parity(root):
     server_rs = root / "services/relaychatd/src/server.rs"
     if not server_rs.is_file():
         return
@@ -194,6 +218,7 @@ def validate_design(root=ROOT):
             failures.append(f"{name}: {error}")
 
     check("documentation links", lambda: validate_links(root))
+    check("documentation hub coverage", lambda: validate_doc_hub_coverage(root))
     for path in [*sorted((root / "api").glob("*.json")), *sorted((root / "research").glob("*.json"))]:
         check(str(path.relative_to(root)), lambda path=path: json.loads(path.read_text()))
     operation_ids = []
@@ -242,7 +267,7 @@ def validate_design(root=ROOT):
             raise ValueError("BridgeEvent enum diverged between native-bridge.json and native-types.schema.json")
         validate_rust_bridge_events(root, bridge_events)
 
-    check("Go/OpenAPI route parity", lambda: validate_go_openapi_parity(root))
+    check("relaychatd/OpenAPI route parity", lambda: validate_relaychatd_openapi_parity(root))
     check("native DTO/command contracts", native_contract)
     check(
         "SVG syntax (system-architecture)",

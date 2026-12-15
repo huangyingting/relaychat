@@ -1,14 +1,19 @@
-# RelayChat Local Vault Threat Model (`v1.8`)
+# RelayChat Local Vault Threat Model
+
+> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [Security Policy](../../SECURITY.md) · [Hardening Audit Summary](audit-summary.md)
 
 This document defines the cryptographic storage guarantees and explicit threat boundaries of the RelayChat local SQLite vault (`native/relaychat_nostr/src/store.rs`).
 
 ## 1. Key Hierarchy & OS Keychain Wrapping
 - **Master Vault Key (`vault.key`)**: 256-bit random key generated per data directory with `0o700` directory and `0o600` file permissions.
-- **Hardware / OS Keychain KEK (`KEK1` envelope)**:
+- **Hardware / OS Keychain KEK (`KEK1` envelope across all 5 platforms)**:
   - **Android**: AES-GCM / hardware-backed Android Keystore KEK (`RelayChatHostPlugin.kt` `getOrCreateVaultKek`).
-  - **iOS**: iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
-  - **Linux Desktop**: Secret Service (`secret-tool` backed by GNOME Keyring / KWallet in `my_application.cc`).
+  - **iOS**: iOS Keychain (`RelayChatHostPlugin.swift`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+  - **macOS**: macOS Keychain (`MainFlutterWindow.swift`, `SecItemCopyMatching` / `SecItemAdd` / `SecRandomCopyBytes`).
+  - **Windows**: Windows DPAPI user-credential-bound blob (`flutter_window.cpp`, `CryptProtectData` / `CryptUnprotectData` / `BCryptGenRandom`).
+  - **Linux Desktop**: Secret Service (`linux_security_helpers.h` / `my_application.cc`, `secret-tool` backed by GNOME Keyring / KWallet, fail-closed with zero plaintext fallback).
   - When a KEK is supplied, `vault.key` is encrypted on disk as `KEK1 || ChaCha20-Poly1305(master_key)` and legacy unwrapped `vault.key` files are transparently migrated in-place.
+- **Diagnostics Hygiene**: Local sanitized ring-buffer logs (`diagnostics.log`, `last_crash.json`) are written with `0o600` permissions and unconditionally deleted on account wipe (`eraseLocalData: true`) or Duress PIN wipe.
 - **Domain-Separated HKDF Subkeys**:
   - `vault-account-secrets-v1`: account Nostr/Noise/MLS secret key bundles.
   - `vault-metadata-v1`: private self-hosted endpoint configurations (`engine_endpoints`: Relays, DM Relays, Blossom, Service, Call SFU).

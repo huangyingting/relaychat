@@ -1,4 +1,6 @@
-# Personal state on paired devices
+# Personal State Sync on Paired Devices
+
+> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [Local Vault Threat Model](local-vault-threat-model.md) · [Security Policy](../../SECURITY.md)
 
 Personal sync is off by default. For devices using the same Nostr account,
 exchange pairing bundles in **both directions** so each device has verified

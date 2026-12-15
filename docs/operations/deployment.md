@@ -1,6 +1,6 @@
 # Self-Hosting & Operations Guide (`relaychatd`)
 
-> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [System Architecture](../architecture/system-architecture.md) · [Security Summary](../security/audit-summary.md)
+> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [Observability & Crash Diagnostics](observability.md) · [System Architecture](../architecture/system-architecture.md) · [Security Summary](../security/audit-summary.md)
 
 `services/relaychatd` is RelayChat's optional, single-binary **Rust** zero-plaintext auxiliary daemon (`axum` + bundled SQLite WAL). RelayChat clients work directly against public or private Nostr relays and offline Bluetooth mesh without it; deploying `relaychatd` adds:
 
@@ -75,11 +75,12 @@ All flags in `services/relaychatd/src/main.rs` support environment-variable defa
 | `--relays` | `RELAYCHATD_RELAYS` | `wss://relay.damus.io,wss://nos.lol` | Comma-separated bootstrap Nostr relays |
 | `--rate-limit-rps` | `RELAYCHATD_RATE_LIMIT_RPS` | `200` | Per-IP token-bucket requests/sec (`<0` disables) |
 | `--rate-limit-burst` | `RELAYCHATD_RATE_LIMIT_BURST` | `400` | Per-IP token-bucket burst (`<0` disables) |
-| `--trust-proxy` | `RELAYCHATD_TRUST_PROXY` | `false` | Trust rightmost `X-Forwarded-For` / `X-Forwarded-Proto` from reverse proxy |
+| `--trust-proxy` | `RELAYCHATD_TRUST_PROXY` | `false` (`true` in Docker image) | Trust rightmost `X-Forwarded-For` / `X-Forwarded-Proto` only from private/loopback proxy peers |
 | `--blossom-require-list-auth` | `RELAYCHATD_BLOSSOM_REQUIRE_LIST_AUTH` | `false` | Require BUD-11 `t=list` auth on `GET /list/{pubkey}` |
 | `--nip05-directory` | `RELAYCHATD_NIP05_DIRECTORY` | `""` | Team NIP-05 `name=pubkey,...` directory served at `/.well-known/nostr.json` |
 | `--android-cert-sha256` | `RELAYCHATD_ANDROID_CERT_SHA256` | `""` | Android App Links SHA-256 cert fingerprint |
 | `--apple-app-id` | `RELAYCHATD_APPLE_APP_ID` | `""` | Apple Universal Links TeamID.BundleID |
+| `--metrics-token` | `RELAYCHATD_METRICS_TOKEN` | `""` | Optional Bearer token guarding remote `GET /metrics` and `GET /v1/diagnostics/summary` access |
 
 ---
 
@@ -118,5 +119,10 @@ For hosts managed by [WebStack](https://github.com/huangyingting/webstack) (nati
    - Point DNS `A` record `relaychat.genisisiq.com` to the VM public IP.
    - Add `huangyingting/relaychat` to the WebStack Terraform OIDC identity list and copy its `AZURE_CLIENT_ID` into the repository's GitHub `production` environment variables alongside `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, and `AZURE_VM_NAME`.
    - Set repository variable `VM_DEPLOY_ENABLED=true` (and optional `VM_APP_NAME=relaychat`, `VM_APP_DOMAIN=relaychat.genisisiq.com`).
-   - Every successful `RelayChat checks` run on `main` (or manual `workflow_dispatch`) builds `deploy/Dockerfile.relaychatd`, pushes `ghcr.io/<owner>/relaychat:<commit_sha>`, and invokes `webstack-deploy` with automatic health-checked rollback.
+   - Every successful `RelayChat checks` run on `main` (or manual `workflow_dispatch`) builds `deploy/Dockerfile.relaychatd`, pushes `ghcr.io/<owner>/relaychat:<commit_sha>`, scans the image with **Trivy** (`CRITICAL`, fixable CVEs), invokes `webstack-deploy`, and runs the automated **`verify-live`** smoke job (`/v1/healthz`, `/v1/capabilities`, `x-request-id`, and `403` access checks on `/v1/diagnostics/summary` & `/metrics`).
+   - **Instant Rollback**: To re-deploy a previously verified GHCR image without rebuilding, run:
+     ```sh
+     gh workflow run deploy-vm.yml --ref main -f rollback_image=ghcr.io/huangyingting/relaychat:<previous_commit_sha>
+     ```
+   - For Prometheus scraping, Uptime Kuma (`--profile observability`), and opt-in self-hosted GlitchTip crash reporting, see [Observability & Crash Diagnostics](observability.md).
 

@@ -39,7 +39,8 @@ Use the role-based map below to jump straight to the guide you need. Every local
 - [Client Host App Reference (`apps/relaychat/README.md`)](../apps/relaychat/README.md) — Platform host layout and native bundling details for `io.relaychat.app`.
 
 ### 3. Self-Hosting & Operations (`docs/operations/`) — **Current**
-- [Deployment & Operations Guide](operations/deployment.md) — Running pure-Rust `relaychatd` (bundled SQLite WAL), turnkey Docker Compose (`deploy/docker-compose.yml`), WebStack single-host VM CI/CD (`.github/workflows/deploy-vm.yml`), environment variable & CLI flag reference, Blossom ciphertext storage, LiveKit SFU & wake-only push setup, and production hardening checklist.
+- [Deployment & Operations Guide](operations/deployment.md) — Running pure-Rust `relaychatd` (bundled SQLite WAL), turnkey Docker Compose (`deploy/docker-compose.yml`), WebStack single-host VM CI/CD (`.github/workflows/deploy-vm.yml` with Trivy scan, live smoke verification, and `rollback_image`), environment variable & CLI flag reference, Blossom ciphertext storage, LiveKit SFU & wake-only push setup, and production hardening checklist.
+- [Self-Hosted Observability & Crash Diagnostics](operations/observability.md) — Zero-tracking crash ring-buffer, PII scrubbing, Prometheus `/metrics` & `/v1/diagnostics/summary`, Docker `--profile observability` (Prometheus + Uptime Kuma), and opt-in self-hosted GlitchTip / `sentry_flutter` setup.
 
 ### 4. Architecture & Machine-Validated Contracts (`docs/architecture/`, `api/`, `schema/`) — **Current / Reference**
 - [System Architecture & Detailed Design (English)](architecture/system-architecture.md) — 5-isolate / 4-lane concurrency model, C-ABI FFI surface, multi-plane protocols (`NIP-17`, `Marmot/OpenMLS`, `RelayMesh v1`, `BitChat v1`, `Blossom`, `LiveKit E2EE`), and pure-Rust `relaychatd` design.
@@ -52,8 +53,11 @@ Use the role-based map below to jump straight to the guide you need. Every local
   - `api/relaychat-services.openapi.yaml` & `api/relaychat-calls.openapi.yaml` — OpenAPI 3.1 backend specifications
   - `schema/client.sql`, `schema/services.sql`, `schema/calls.sql` — Canonical SQLite & PostgreSQL DDL
 
-### 5. Security & Verification (`docs/security/`) — **Current**
-- [Security Model & Hardening Audit Summary](security/audit-summary.md) — Threat model, cross-layer security invariants, hardening milestones, and verification baseline.
+### 5. Security & Verification (`docs/security/`, `SECURITY.md`) — **Current**
+- [Security Policy & Threat Model (`SECURITY.md`)](../SECURITY.md) — Cryptographic primitives, trust boundaries, continuous parser fuzzing, and vulnerability disclosure policy.
+- [Security Model & Hardening Audit Summary](security/audit-summary.md) — Cross-layer security invariants, hardening milestones, and full multi-platform CI/CD verification baseline.
+- [Local Vault Threat Model](security/local-vault-threat-model.md) — Hardware/OS Keychain KEK (`KEK1`) wrapping across all 5 platforms, encrypted SQLite columns, deletion hygiene, and residual metadata boundaries.
+- [Personal State Sync Across Paired Devices](security/personal-sync.md) — Opt-in self-addressed NIP-17 LWW sync for drafts, stars, and read positions with per-device X25519 + HKDF envelopes.
 
 ### 6. Reverse-Engineering Research & Analysis Tools (`research/`, `tools/`) — **Reference**
 - [Mosavi Android Technical Dossier](mosavi-reverse-engineering.md) — Clean-room static APK, DEX/JADX, ELF/JNI, API contract, and environment analysis.

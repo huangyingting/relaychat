@@ -27,6 +27,17 @@ The helper script `scripts/build_mobile_native.sh` compiles `native/relaychat_no
 | **macOS ARM64** | `librelaychat_nostr.dylib` (`@rpath/librelaychat_nostr.dylib`) | `RelayChat.app/Contents/Frameworks/librelaychat_nostr.dylib` |
 | **Windows x64** | `relaychat_nostr.dll` | `Release/relaychat_nostr.dll` beside `relaychat.exe` |
 
+### First-Party Offline ASR Shims (`scripts/build_asr_native.sh`)
+
+Release builds also compile and bundle RelayChat's first-party C FFI offline speech shim (`native/relaychat_asr/`, linked against `k2-fsa/sherpa-onnx` `v1.12.14`) so SenseVoice Small offline voice transcription works out-of-the-box without external runtimes:
+
+| Platform | Bundled ASR Artifacts |
+| :--- | :--- |
+| **Android** | `lib/<abi>/{librelaychat_sherpa.so, libsherpa-onnx-c-api.so, libonnxruntime.so}` |
+| **Linux x64** | `bundle/lib/{librelaychat_sherpa.so, libsherpa-onnx-c-api.so, libonnxruntime.so}` |
+| **macOS ARM64** | `RelayChat.app/Contents/Frameworks/{librelaychat_sherpa.dylib, libsherpa-onnx-c-api.dylib, libonnxruntime*.dylib}` |
+| **Windows x64** | `Release/{relaychat_sherpa.dll, sherpa-onnx-c-api.dll, onnxruntime*.dll}` |
+
 ---
 
 ## 2. Platform Release Builds (Local)
@@ -60,11 +71,9 @@ flutter build apk --release --split-per-abi --target-platform android-arm64
 flutter build appbundle --release
 ```
 
-For production signing, provide these environment variables (when omitted, Gradle falls back to debug signing):
-- `RELAYCHAT_KEYSTORE_PATH`
-- `RELAYCHAT_KEYSTORE_PASSWORD`
-- `RELAYCHAT_KEY_ALIAS`
-- `RELAYCHAT_KEY_PASSWORD`
+Release builds are **R8-minified and resource-shrunk** (`proguard-rules.pro`) and **fail fast** if no release keystore is configured:
+- **Production signing**: set `RELAYCHAT_KEYSTORE_PATH`, `RELAYCHAT_KEYSTORE_PASSWORD`, `RELAYCHAT_KEY_ALIAS`, and `RELAYCHAT_KEY_PASSWORD`.
+- **Local / CI dry-run testing only**: pass `-PallowDebugReleaseSigning` or set `RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING=1` to opt into debug signing explicitly.
 
 ### macOS ARM64
 
@@ -125,28 +134,29 @@ Every official release uses a consistent naming schema derived from `apps/relayc
 
 ---
 
-## 4. CI & Release Automation (`.github/workflows/`)
+## 4. CI, CD & Release Automation (`.github/workflows/`)
 
 | Workflow | Trigger | Purpose |
 | :--- | :--- | :--- |
-| `.github/workflows/relaychat.yml` | Push to `main`, Pull Requests, Manual | Runs Go checks, Rust fmt/clippy/tests/release lib, Python design contracts, Dart/Flutter analyze & tests, and Linux release bundle verification |
-| `.github/workflows/relaychat-release.yml` | Push tag `v*`, or Manual `workflow_dispatch` | Validates tag against `apps/relaychat/pubspec.yaml`, builds Android/Linux/Windows/macOS/iOS artifacts, verifies native library inclusion, generates `SHA256SUMS.txt`, and publishes/updates the GitHub Release |
+| `.github/workflows/relaychat.yml` | Push to `main`, Pull Requests, Manual | **7 parallel cached jobs**: Security (`gitleaks`, blocking `cargo-audit`, version parity, OpenAPI/SQLite/PG16 live DDL & doc-hub check), Rust (`relaychatd` + `relaychat_nostr` + `cargo-llvm-cov`), Flutter packages + real-engine E2E + LCOV, Linux native tests (C ASR ASan/UBSan CTest, Secret Service KEK, GTK tray) + release bundle, Android Kotlin JUnit + R8 APK compile, macOS Swift Keychain compile + `RunnerTests`, and Windows DPAPI + Rust DLL compile |
+| `.github/workflows/deploy-vm.yml` | After `RelayChat checks` passes on `main`, or Manual (`ref` / `rollback_image`) | Builds & pushes `deploy/Dockerfile.relaychatd` to GHCR, runs **Trivy** `CRITICAL` CVE scan, deploys via WebStack to `relaychat.genisisiq.com`, and executes automated post-deploy **Live Smoke Verification** (`/v1/healthz`, `/v1/capabilities`, `x-request-id`, and `403` guards on `/v1/diagnostics/summary` & `/metrics`) |
+| `.github/workflows/relaychat-release.yml` | Push tag `v*`, or Manual `workflow_dispatch` | Validates tag against `apps/relaychat/pubspec.yaml`, runs Android JUnit, builds all 5 client platforms + `librelaychat_sherpa` + Rust self-host services (`relaychatd`, `relaychat_bot`), verifies native library packaging, generates `SHA256SUMS.txt`, and publishes the GitHub Release |
 
 ### Cutting a New Versioned Release
 
-1. Bump `version:` in `apps/relaychat/pubspec.yaml` (and `packages/relaychat_{core,native,ui}/pubspec.yaml` if package contracts changed).
+1. Bump `version:` in **both** `apps/relaychat/pubspec.yaml` and `native/relaychat_nostr/Cargo.toml` (CI enforces exact `X.Y.Z` parity), plus `packages/relaychat_{core,native,ui}/pubspec.yaml` if package contracts changed.
 2. Run the full verification suite ([Getting Started §4](getting-started.md#4-verification--test-suite-by-layer)).
-3. Commit and push to `main`.
+3. Commit and push to `main` and wait for all 7 CI jobs + `Deploy VM` to pass.
 4. Tag and push matching `pubspec.yaml`:
    ```sh
    git tag -a v0.2.2 -m "RelayChat v0.2.2"
    git push origin v0.2.2
    ```
-5. The `RelayChat Release` workflow automatically validates the tag matches `pubspec.yaml`, builds all five platform bundles, computes `SHA256SUMS.txt`, and publishes the GitHub Release.
+5. The `RelayChat Release` workflow validates the tag, builds all five platform bundles (including `librelaychat_sherpa`), computes `SHA256SUMS.txt`, and publishes the GitHub Release.
 
-### Optional Repository Secrets (Android Production Signing)
+### Required Repository Secrets for Tagged Android Releases
 
-Configure these secrets in GitHub Actions to sign Android releases instead of using the debug fallback:
+Tagged (`v*`) or published (`publish_release=true`) Android releases **fail fast** unless these secrets are configured (non-tag dry-run dispatches opt into debug signing automatically):
 - `RELAYCHAT_KEYSTORE_BASE64` — Base64-encoded JKS/PKCS12 keystore (decoded under `umask 077` in the runner)
 - `RELAYCHAT_KEYSTORE_PASSWORD`
 - `RELAYCHAT_KEY_ALIAS`

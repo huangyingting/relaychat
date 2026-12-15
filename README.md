@@ -38,9 +38,9 @@ All documentation is organized systematically under [**`docs/README.md`**](docs/
 | **Documentation Hub** | [Master Index & Reading Map (`docs/README.md`)](docs/README.md) | Current |
 | **End-User Guides** | [English (`docs/user-guide/README.md`)](docs/user-guide/README.md) · [简体中文 (`docs/user-guide/README.zh-CN.md`)](docs/user-guide/README.zh-CN.md) (with 12 high-DPI screenshots across all 3 signature themes) | Current |
 | **Developer & Release** | [Getting Started (`docs/developer/getting-started.md`)](docs/developer/getting-started.md) · [Build & Release (`docs/developer/build-and-release.md`)](docs/developer/build-and-release.md) · [Client App (`apps/relaychat/README.md`)](apps/relaychat/README.md) | Current |
-| **Self-Hosting & Ops** | [Deployment & Operations (`docs/operations/deployment.md`)](docs/operations/deployment.md) | Current |
+| **Self-Hosting & Ops** | [Deployment & Operations (`docs/operations/deployment.md`)](docs/operations/deployment.md) · [Observability & Crash Diagnostics (`docs/operations/observability.md`)](docs/operations/observability.md) | Current |
 | **System Architecture** | [English (`docs/architecture/system-architecture.md`)](docs/architecture/system-architecture.md) · [简体中文 (`docs/architecture/system-architecture.zh-CN.md`)](docs/architecture/system-architecture.zh-CN.md) · [Client Reactive Architecture & Design Considerations (`docs/architecture/client-reactive-and-design-considerations.md`)](docs/architecture/client-reactive-and-design-considerations.md) | Current |
-| **Security & Audits** | [Security Model & Audit Summary (`docs/security/audit-summary.md`)](docs/security/audit-summary.md) | Current |
+| **Security & Audits** | [Security Policy (`SECURITY.md`)](SECURITY.md) · [Audit Summary (`docs/security/audit-summary.md`)](docs/security/audit-summary.md) · [Local Vault Threat Model (`docs/security/local-vault-threat-model.md`)](docs/security/local-vault-threat-model.md) · [Personal Sync (`docs/security/personal-sync.md`)](docs/security/personal-sync.md) | Current |
 | **Research & RE Tools** | [Mosavi Technical Dossier (`docs/mosavi-reverse-engineering.md`)](docs/mosavi-reverse-engineering.md) · `research/` · `tools/apk_inspector.py` | Reference |
 
 ---
@@ -77,13 +77,14 @@ Automated releases are built by [`.github/workflows/relaychat-release.yml`](.git
 
 | Platform | Standardized Filename (`<version>` = `vX.Y.Z`) | Format |
 | :--- | :--- | :--- |
-| Android (Universal) | `relaychat-<version>-android-universal.apk` | Universal APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`) |
-| Android (ARM64) | `relaychat-<version>-android-arm64-v8a.apk` | Split ABI APK (`arm64-v8a`) |
+| Android (Universal) | `relaychat-<version>-android-universal.apk` | R8-minified Universal APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`, includes `librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
+| Android (ARM64) | `relaychat-<version>-android-arm64-v8a.apk` | Split ABI APK (`arm64-v8a`, includes `librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
 | Android (Google Play) | `relaychat-<version>-android.aab` | Android App Bundle |
 | iOS (ARM64) | `relaychat-<version>-ios-arm64-unsigned.ipa` | Unsigned IPA (re-sign ready) |
-| Linux (x64) | `relaychat-<version>-linux-x64.tar.gz` | Portable tarball (`relaychat` + `librelaychat_nostr.so`) |
-| macOS (ARM64) | `relaychat-<version>-macos-arm64.zip` | Signed/ad-hoc `.app` bundle (`RelayChat.app`) |
-| Windows (x64) | `relaychat-<version>-windows-x64.zip` | Portable zip (`relaychat.exe` + `relaychat_nostr.dll`) |
+| Linux (x64) | `relaychat-<version>-linux-x64.tar.gz` | Portable tarball (`relaychat` + `librelaychat_nostr.so` + `librelaychat_sherpa.so`) |
+| macOS (ARM64) | `relaychat-<version>-macos-arm64.zip` | `.app` bundle (`RelayChat.app` + `librelaychat_nostr.dylib` + `librelaychat_sherpa.dylib`) |
+| Windows (x64) | `relaychat-<version>-windows-x64.zip` | Portable zip (`relaychat.exe` + `relaychat_nostr.dll` + `relaychat_sherpa.dll`) |
+| Self-Host Services | `relaychatd-<version>-linux-x64`, `relaychat-bot-<version>-linux-x64` | Standalone Linux x64 Rust service binaries |
 | Checksums | `SHA256SUMS.txt` | SHA-256 manifest covering every published artifact |
 
 ---

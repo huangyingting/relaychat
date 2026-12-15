@@ -5,7 +5,13 @@ import unittest
 import yaml
 from jsonschema import ValidationError
 
-from tools.validate_design import ROOT, schema_validator, validate_design
+from tools.validate_design import (
+    ROOT,
+    schema_validator,
+    validate_design,
+    validate_doc_hub_coverage,
+    validate_relaychatd_openapi_parity,
+)
 
 
 class ClientSchemaTest(unittest.TestCase):
@@ -184,6 +190,14 @@ class DesignContractTest(unittest.TestCase):
             with self.subTest(changed=changed):
                 with self.assertRaises(ValidationError):
                     validator.validate(changed)
+
+    def test_doc_hub_coverage_and_observability_openapi_routes(self):
+        # Every maintained doc under docs/ plus SECURITY.md must be linked from docs/README.md.
+        validate_doc_hub_coverage(ROOT)
+        validate_relaychatd_openapi_parity(ROOT)
+        services_spec = yaml.safe_load((ROOT / "api/relaychat-services.openapi.yaml").read_text())
+        self.assertIn("/metrics", services_spec["paths"])
+        self.assertIn("/v1/diagnostics/summary", services_spec["paths"])
 
 
 if __name__ == "__main__":

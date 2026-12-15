@@ -30,13 +30,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: relaychat-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: relaychat-release-${{ github.ref }}-${{ inputs.platform || 'tag' }}
+  cancel-in-progress: false
 
 jobs:
   meta:
     name: Resolve Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.ver.outputs.version }}
       is_tag: ${{ steps.ver.outputs.is_tag }}
@@ -76,6 +77,7 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     env:
       SHERPA_VERSION: v1.12.14
     steps:
@@ -84,9 +86,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
+          cache-dependency-path: apps/relaychat/android/**
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+          workspaces: native/relaychat_nostr -> target
       - name: Install Android NDK 27.2.12479018 & cargo-ndk
         run: |
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
@@ -178,11 +186,16 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+          workspaces: native/relaychat_nostr -> target
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -234,11 +247,16 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+          workspaces: native/relaychat_nostr -> target
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -303,11 +321,16 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-15
+    timeout-minutes: 35
     env:
       SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+          workspaces: native/relaychat_nostr -> target
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -361,12 +384,17 @@ jobs:
     name: iOS ARM64 (unsigned IPA)
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'ios'
-    runs-on: macos-15-intel
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-ios
+          workspaces: native/relaychat_nostr -> target
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -402,9 +430,16 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-services
+          workspaces: |
+            services/relaychatd -> target
+            native/relaychat_nostr -> target
       - name: Build Rust relaychatd & relaychat_bot release binaries
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -425,6 +460,7 @@ jobs:
     needs: [meta, android, linux, windows, macos, ios, services]
     if: ${{ always() && needs.meta.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

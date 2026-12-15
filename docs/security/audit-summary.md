@@ -1,6 +1,6 @@
 # Security Model & Full-Stack Hardening Audit Summary
 
-> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [System Architecture](../architecture/system-architecture.md) · [Developer Guide](../developer/getting-started.md)
+> **Back to Hub**: [Documentation Hub](../README.md) · **Related**: [Security Policy](../../SECURITY.md) · [Local Vault Threat Model](local-vault-threat-model.md) · [System Architecture](../architecture/system-architecture.md) · [Developer Guide](../developer/getting-started.md)
 
 This document summarizes RelayChat's threat model, enforced security invariants across all five engineering layers, and the cumulative hardening milestones completed through **`main` (`v0.5` Pure-Rust `relaychatd`, 5-Isolate Reactive UI, & WebStack Deployment)** .
 
@@ -56,6 +56,8 @@ This document summarizes RelayChat's threat model, enforced security invariants 
 | **Post-v0.2.1 Convergence (Passes 1–29)** | Cross-account & release hardening | Cross-account call isolation, fail-closed lock/disabled checks, Android/iOS host concurrency & ANR fixes, Dart lock sync, Linux file picker fix, CLI response zeroization, and release verification |
 | **Pure-Rust `relaychatd` & Full-Stack Review (`23dfedcc`)** | 31 cross-layer fixes across 30 files | Pure-Rust `relaychatd` (`axum` + SQLite WAL), atomic SQLite idempotency, strict Ed25519 verification, Marmot buffered `kind 445` sort fix, NIP-42 re-subscribe, ISO 18004 Copy 1 QR format-bit fix, SSRF `.local`/`.internal` proxy guard, LiveKit SFrame fallback, and Linux/iOS host hardening |
 | **Reactive UI, 4-Lane FFI, Flat WeChat 4.0 Style, Slim Typography & WebStack** | Architecture & production polish | 5-Isolate / 4-Lane FFI gateway, zero-refetch delta-patch event engine, optimistic concurrent messaging, fine-grained `ValueNotifier` slices, zero-sync-I/O `UiAssetCache`, shadow-free WeChat 4.0 flat design, ~1.5 MB bundled `Inter`+`JetBrainsMono` + OS-native CJK, and automated WebStack VM CI/CD |
+| **v1.7–v1.9 (`#37`–`#49`)** | First-party ASR, 5-platform KEK, closed-loop observability & bilingual UX | First-party `native/relaychat_asr` (`librelaychat_sherpa`/`librelaychat_crispasr`), SenseVoice Small offline ASR, non-blocking model downloads & voice queue, 5-platform KEK (`Keystore`/`Keychain`/`DPAPI`/`Secret Service`), Android R8 + `network_security_config.xml` + nonce-isolated notification routing, encrypted `engine_endpoints` (`ENC1:`), opt-in GlitchTip `sentry_flutter` + `/metrics` + `/v1/diagnostics/summary`, 100% bilingual parity static guard |
+| **v2.0 (`#50`–`#54`)** | Multi-platform CI/CD & full-stack testing completeness | 7-job parallel CI across Linux/Android/macOS/Windows, blocking `cargo-audit` (patched `snow` & `serde_json`), live PostgreSQL 16 DDL validation, C ASR ASan/UBSan CTest, Android Kotlin security JUnit, Linux C++/GTK tests, macOS Swift `RunnerTests`, real-engine FFI + UI E2E suites, `relaychatd` concurrency stress tests, Trivy + live smoke CD, and `librelaychat_sherpa` bundled in multi-platform releases |
 
 ---
 
@@ -63,10 +65,12 @@ This document summarizes RelayChat's threat model, enforced security invariants 
 
 | Layer | Verification Command | Result |
 | :--- | :--- | :--- |
-| **Rust Engine** | `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` | **15 Suites PASS** |
-| **Pure-Rust Backend (`relaychatd`)** | `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` | **PASS** |
-| **Dart Core** | `dart format`, `dart analyze`, `dart test` | **12 / 12 PASS** |
-| **Dart Native FFI** | `dart format`, `dart analyze`, `dart test` | **3 / 3 PASS** |
-| **Flutter UI** | `dart format`, `flutter analyze`, `flutter test` | **23 / 23 PASS** |
-| **Client App** | `dart format`, `flutter analyze`, `flutter test`, `flutter build linux --release` | **2 / 2 PASS + Release Bundle** |
-| **Design Contracts & Links** | `tools/validate_design.py` link, schema & contract validation | **PASS** |
+| **Rust Engine (`relaychat_nostr`)** | `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` | **18 Suites PASS** |
+| **Pure-Rust Backend (`relaychatd`)** | `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `cargo llvm-cov` | **8 / 8 PASS (incl. concurrency stress) + LCOV** |
+| **C ASR & Linux Native** | `ctest` (Stub ABI + Mock Sherpa/CrispASR ASan/UBSan), `linux_security_helpers_test`, `xvfb-run system_tray_test` | **PASS** |
+| **Android / macOS Native** | `./gradlew testDebugUnitTest` (`RelayChatSecurityGuardsTest`, `RelayMeshPeerLinkTest`), `xcodebuild test -only-testing:RunnerTests` | **PASS** |
+| **Dart Core (`relaychat_core`)** | `dart format`, `dart analyze`, `dart test` | **17 / 17 PASS** |
+| **Dart Native FFI + Real Stack E2E** | `dart format`, `dart analyze`, `dart test` (live `librelaychat_nostr` + `relaychatd` + `local_relay`) | **5 / 5 PASS** |
+| **Flutter UI (`relaychat_ui`)** | `dart format`, `flutter analyze`, `flutter test --coverage` | **52 / 52 PASS (~71.7% line coverage)** |
+| **Client App + Real UI E2E** | `dart format`, `flutter analyze`, `flutter test`, `flutter build linux --release` | **3 / 3 PASS + Release Bundle** |
+| **Contracts, Supply Chain & Live PG16** | `gitleaks`, blocking `cargo-audit`, `tools/validate_design.py`, `psql` PG16 DDL, `Trivy` image scan | **PASS** |

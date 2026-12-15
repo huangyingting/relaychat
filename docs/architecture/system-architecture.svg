@@ -58,7 +58,7 @@
 
   <!-- LAYER 2: Persistent Background Worker Isolate & C-ABI FFI -->
   <rect x="20" y="246" width="770" height="84" rx="12" fill="#FEF3C7" stroke="#D97706" stroke-width="1.6"/>
-  <text x="38" y="270" font-family="Inter, Roboto, sans-serif" font-size="15" font-weight="700" fill="#92400E">2. 3-Isolate FFI Bridge &amp; C-ABI Boundary (packages/relaychat_native)</text>
+  <text x="38" y="270" font-family="Inter, Roboto, sans-serif" font-size="15" font-weight="700" fill="#92400E">2. 5-Isolate / 4-Lane FFI Bridge &amp; C-ABI Boundary (packages/relaychat_native)</text>
   <text x="38" y="292" font-family="Inter, Roboto, sans-serif" font-size="12" fill="#451A03">• Command Isolate (relaychat-ffi-worker) + Realtime Isolate (relaychat-ffi-realtime) + Event-Pump Isolate (relaychat-event-pump).</text>
   <text x="38" y="311" font-family="Inter, Roboto, sans-serif" font-size="12" fill="#451A03">• Narrow JSON C-ABI (relaychat_engine_new / relaychat_engine_invoke / relaychat_engine_poll_events / relaychat_string_free).</text>
 

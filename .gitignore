@@ -29,6 +29,8 @@ services/relaychatd/bin/
 
 # Flutter/Dart/Pub related
 **/doc/api/
+**/coverage/
+*.lcov
 .dart_tool/
 .flutter-plugins
 .flutter-plugins-dependencies

@@ -17,6 +17,7 @@ jobs:
   security-and-contracts:
     name: Security, Contracts & PG16 DDL
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine
@@ -64,8 +65,9 @@ jobs:
             echo "::error::Version drift detected: apps/relaychat/pubspec.yaml (${APP_VER}) != native/relaychat_nostr/Cargo.toml (${RUST_VER})"
             exit 1
           fi
-      - name: Validate OpenAPI, SQLite & PostgreSQL design contracts
+      - name: Validate shell scripts & OpenAPI/SQLite/PostgreSQL/doc-hub contracts
         run: |
+          bash -n scripts/build_mobile_native.sh scripts/build_asr_native.sh
           python3 -m pip install -r tools/requirements-design.txt
           python3 -m unittest discover -s tools/tests -v
           python3 tools/validate_design.py
@@ -83,6 +85,7 @@ jobs:
   rust-backend-and-engine:
     name: Rust Backend, Engine & Coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -142,6 +145,7 @@ jobs:
     name: Flutter Packages, Real-Engine E2E & Coverage
     needs: rust-backend-and-engine
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -208,6 +212,7 @@ jobs:
     name: Linux Native Tests, C ASR CTest & Release Bundle
     needs: rust-backend-and-engine
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -261,12 +266,15 @@ jobs:
   android-ci:
     name: Android Kotlin JUnit & R8 Release Compile
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
+          cache-dependency-path: apps/relaychat/android/**
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -286,6 +294,7 @@ jobs:
   macos-ci:
     name: macOS Keychain Swift Compile & RunnerTests
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2
@@ -308,6 +317,7 @@ jobs:
   windows-ci:
     name: Windows DPAPI & Rust Engine Compile
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

@@ -186,6 +186,6 @@ RelayChat 默认无需任何自建后端即可通过公共中继与蓝牙 Mesh �
 RelayChat 由全套自动化 CI/CD 工作流（`.github/workflows/relaychat.yml`、`.github/workflows/deploy-vm.yml`、`.github/workflows/relaychat-release.yml`）持续守护：
 
 - **设计契约与文档静态校验**：`python3 tools/validate_design.py` 与 `python3 -m unittest discover -s tools/tests`（校验 OpenAPI 3.1、JSON Schema、SQL DDL、Rust 路由一致性、Markdown 链接与截图完整性及 SVG 安全 XML）；
-- **Rust 核心密码学与协议测试（`native/relaychat_nostr`）**：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked`（15 套集成与回归测试，覆盖 NIP-17/44/59、OpenMLS 乱序缓冲、Noise XX、BitChat LZ4、Blossom AEAD、通话 `rekey` 授权、NIP-42 重订、代理 SSRF 与 `relaychat_bot`）；
+- **Rust 核心密码学与协议测试（`native/relaychat_nostr`）**：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked`（18 套集成与回归测试，覆盖 NIP-17/44/59、OpenMLS 乱序缓冲、Noise XX、BitChat LZ4、Blossom AEAD、通话 `rekey` 授权、NIP-42 重订、代理 SSRF、SQLite 零明文加密与 `relaychat_bot`）；
 - **纯 Rust 辅助守护进程测试（`services/relaychatd`）**：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked`（覆盖 SQLite 原子事务幂等、严格 Ed25519 验签、NIP-98 防重放、Blossom 流式校验、禁用账号 fail-closed 拦截与 LiveKit 准入控制）；
 - **Dart / Flutter 跨平台测试与原生构建**：`dart format`、`dart/flutter analyze` 与全量单测/组件测试（`relaychat_core` 12 项含增量事件零重拉与乐观并发重发、`relaychat_native` 3 项含真实 4 通道并发 FFI、`relaychat_ui` 23 项含细粒度切片隔离/`UiAssetCache`/内嵌字体栈/U01–U15 旅程、`apps/relaychat` 2 项及 Linux x64 Release 构建）。
