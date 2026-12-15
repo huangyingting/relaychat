@@ -398,7 +398,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = io.relaychat.app.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/relaychat.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/relaychat";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/RelayChat.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/RelayChat";
 			};
 			name = Debug;
 		};
@@ -412,7 +412,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = io.relaychat.app.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/relaychat.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/relaychat";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/RelayChat.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/RelayChat";
 			};
 			name = Release;
 		};
@@ -426,7 +426,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = io.relaychat.app.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/relaychat.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/relaychat";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/RelayChat.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/RelayChat";
 			};
 			name = Profile;
 		};

@@ -122,7 +122,8 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
       if (_room != null ||
           _activeCallId != null ||
           _connecting ||
-          _failedCallId != null) {
+          _failedCallId != null ||
+          _statusNote != null) {
         await disconnect();
       }
       return;

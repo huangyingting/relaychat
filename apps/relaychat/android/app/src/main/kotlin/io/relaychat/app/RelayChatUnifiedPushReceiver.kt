@@ -80,14 +80,9 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val expectedToken = prefs.getString(KEY_TOKEN, null)?.trim()
-        val incomingToken = intent.getStringExtra("token")?.trim()
-        if (expectedToken.isNullOrEmpty() || incomingToken.isNullOrEmpty()) {
-            return
-        }
-        val expectedBytes = expectedToken.toByteArray(Charsets.UTF_8)
-        val incomingBytes = incomingToken.toByteArray(Charsets.UTF_8)
-        if (!java.security.MessageDigest.isEqual(expectedBytes, incomingBytes)) {
+        val expectedToken = prefs.getString(KEY_TOKEN, null)
+        val incomingToken = intent.getStringExtra("token")
+        if (!RelayChatSecurityGuards.verifyConstantTimeToken(expectedToken, incomingToken)) {
             return
         }
         when (action) {

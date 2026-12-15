@@ -35,11 +35,24 @@ class MainFlutterWindow: NSWindow {
     }
   }
 
-  private func getOrCreateVaultKek() -> String? {
+  static func generateRandomVaultKekBytes() -> Data? {
+    var raw = Data(count: 32)
+    let genStatus = raw.withUnsafeMutableBytes { buf -> OSStatus in
+      guard let ptr = buf.baseAddress else { return errSecParam }
+      return SecRandomCopyBytes(kSecRandomDefault, 32, ptr)
+    }
+    guard genStatus == errSecSuccess else { return nil }
+    return raw
+  }
+
+  static func getOrCreateVaultKek(
+    service: String = kekService,
+    account: String = kekAccount
+  ) -> String? {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: Self.kekService,
-      kSecAttrAccount as String: Self.kekAccount,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
       kSecReturnData as String: true,
       kSecMatchLimit as String: kSecMatchLimitOne,
     ]
@@ -48,16 +61,11 @@ class MainFlutterWindow: NSWindow {
     if status == errSecSuccess, let data = item as? Data, data.count == 32 {
       return data.base64EncodedString()
     }
-    var raw = Data(count: 32)
-    let genStatus = raw.withUnsafeMutableBytes { buf -> OSStatus in
-      guard let ptr = buf.baseAddress else { return errSecParam }
-      return SecRandomCopyBytes(kSecRandomDefault, 32, ptr)
-    }
-    guard genStatus == errSecSuccess else { return nil }
+    guard let raw = generateRandomVaultKekBytes() else { return nil }
     let addQuery: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: Self.kekService,
-      kSecAttrAccount as String: Self.kekAccount,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
       kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
       kSecValueData as String: raw,
     ]
@@ -66,5 +74,9 @@ class MainFlutterWindow: NSWindow {
       return nil
     }
     return raw.base64EncodedString()
+  }
+
+  private func getOrCreateVaultKek() -> String? {
+    return Self.getOrCreateVaultKek()
   }
 }

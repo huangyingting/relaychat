@@ -33,8 +33,13 @@ class LocalRelay {
   final String url;
 
   static Future<LocalRelay> start() async {
+    final ext = Platform.isWindows ? '.exe' : '';
+    final relBin =
+        '$repositoryRoot/native/relaychat_nostr/target/release/examples/local_relay$ext';
+    final dbgBin =
+        '$repositoryRoot/native/relaychat_nostr/target/debug/examples/local_relay$ext';
     final executable = Platform.environment['RELAYCHAT_TEST_RELAY_BIN'] ??
-        '$repositoryRoot/native/relaychat_nostr/target/debug/examples/local_relay';
+        (File(relBin).existsSync() ? relBin : dbgBin);
     if (!File(executable).existsSync() ||
         !File(nativeTestLibrary).existsSync()) {
       throw StateError(

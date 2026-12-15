@@ -998,3 +998,208 @@ async fn v18_metrics_auth_request_id_and_trusted_proxy_rate_limit() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn v20_concurrency_idempotency_blossom_and_diagnostics_stress() {
+    let cfg = Config {
+        rate_limit_rps: 500.0,
+        rate_limit_burst: 500,
+        metrics_bearer_token: "stress-tok-000001".to_owned(),
+        ..Config::default()
+    };
+    let (base, _srv, dir) = spawn_test_server(cfg).await;
+    let client = reqwest::Client::new();
+
+    // Establish authenticated session for Alice
+    let alice = Keys::generate();
+    let alice_pk = alice.public_key().to_hex();
+    let dev_sk = SigningKey::from_bytes(&[9u8; 32]);
+    let dev_pub_b64 = B64_URL_NP.encode(dev_sk.verifying_key().as_bytes());
+    let ch_resp: Value = client
+        .post(format!("{base}/v1/sessions/challenges"))
+        .json(&json!({
+            "nostr_public_key": alice_pk,
+            "device_public_key": dev_pub_b64,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jws = make_device_jws(
+        &dev_sk,
+        &dev_pub_b64,
+        ch_resp["challenge_id"].as_str().unwrap(),
+        ch_resp["nonce"].as_str().unwrap(),
+        ch_resp["audience"].as_str().unwrap(),
+        &alice_pk,
+    );
+    let sess_url = format!("{base}/v1/sessions");
+    let sess_body = serde_json::to_vec(&json!({
+        "challenge_id": ch_resp["challenge_id"],
+        "nostr_public_key": alice_pk,
+        "device_public_key": dev_pub_b64,
+        "device_label": "Stress Runner",
+        "device_proof_jws": jws,
+    }))
+    .unwrap();
+    let sess_resp: Value = client
+        .post(&sess_url)
+        .header(
+            "Authorization",
+            make_nip98(&alice, &sess_url, "POST", &sess_body),
+        )
+        .header("Idempotency-Key", "stress-000000000")
+        .header("Content-Type", "application/json")
+        .body(sess_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = sess_resp["access_token"].as_str().unwrap().to_owned();
+    let consented_at = relaychatd::auth::format_rfc3339_utc(relaychatd::auth::now_unix_secs());
+
+    // 1. 12 concurrent identical POST /v1/diagnostics with the SAME Idempotency-Key
+    // must never duplicate rows under SQLite lock contention.
+    let mut same_key_tasks = Vec::new();
+    for _ in 0..12 {
+        let c = client.clone();
+        let u = format!("{base}/v1/diagnostics");
+        let b = bearer.clone();
+        let ts = consented_at.clone();
+        same_key_tasks.push(tokio::spawn(async move {
+            let res = c
+                .post(&u)
+                .header("Authorization", format!("Bearer {b}"))
+                .header("Idempotency-Key", "stress-000000001")
+                .json(&json!({
+                    "consent": true,
+                    "consented_at": ts,
+                    "platform": "desktop",
+                    "app_version": "v0.2.1",
+                    "error_code": "race_dedup_probe",
+                    "crash_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "counters": {"sync_failures": 1},
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = res.status().as_u16();
+            let body: Value = res.json().await.unwrap();
+            (
+                status,
+                body["diagnostic_id"].as_str().unwrap_or("").to_owned(),
+            )
+        }));
+    }
+    let mut ids = Vec::new();
+    for t in same_key_tasks {
+        let (status, diag_id) = t.await.unwrap();
+        assert_eq!(status, 201);
+        assert!(!diag_id.is_empty());
+        ids.push(diag_id);
+    }
+    let first_id = ids[0].clone();
+    assert!(ids.iter().all(|id| id == &first_id));
+
+    // 2. 16 concurrent distinct diagnostics writes + concurrent /v1/diagnostics/summary & /metrics reads.
+    let mut mixed_tasks = Vec::new();
+    for i in 0..16usize {
+        let c = client.clone();
+        let u = format!("{base}/v1/diagnostics");
+        let b = bearer.clone();
+        let ts = consented_at.clone();
+        let idem = format!("stress-0000001{:02}", i);
+        let code = if i % 2 == 0 {
+            "sync_timeout"
+        } else {
+            "ffi_panic"
+        };
+        mixed_tasks.push(tokio::spawn(async move {
+            let res = c
+                .post(&u)
+                .header("Authorization", format!("Bearer {b}"))
+                .header("Idempotency-Key", idem)
+                .json(&json!({
+                    "consent": true,
+                    "consented_at": ts,
+                    "platform": "android",
+                    "app_version": "v0.2.1",
+                    "error_code": code,
+                    "counters": {"sync_failures": i},
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status().as_u16(), 201);
+        }));
+    }
+    for _ in 0..6 {
+        let c = client.clone();
+        let sum_u = format!("{base}/v1/diagnostics/summary");
+        let met_u = format!("{base}/metrics");
+        mixed_tasks.push(tokio::spawn(async move {
+            let r1 = c.get(&sum_u).send().await.unwrap();
+            assert_eq!(r1.status().as_u16(), 200);
+            let r2 = c.get(&met_u).send().await.unwrap();
+            assert_eq!(r2.status().as_u16(), 200);
+        }));
+    }
+    for t in mixed_tasks {
+        t.await.unwrap();
+    }
+
+    let final_sum: Value = client
+        .get(format!("{base}/v1/diagnostics/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_sum["total"].as_u64(), Some(17));
+    assert_eq!(
+        final_sum["by_error_code"]["race_dedup_probe"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(final_sum["by_error_code"]["sync_timeout"].as_u64(), Some(8));
+    assert_eq!(final_sum["by_error_code"]["ffi_panic"].as_u64(), Some(8));
+
+    // 3. 8 concurrent Blossom blob uploads & verified GET reads.
+    let mut blob_tasks = Vec::new();
+    for i in 0..8usize {
+        let c = client.clone();
+        let base_c = base.clone();
+        let keys = alice.clone();
+        blob_tasks.push(tokio::spawn(async move {
+            let payload = format!(
+                "concurrent-blossom-blob-payload-{i:04}-{}",
+                "Z".repeat(256 + i)
+            )
+            .into_bytes();
+            use sha2::Digest;
+            let sha = hex::encode(sha2::Sha256::digest(&payload));
+            let auth = make_bud11(&keys, "upload", &base_c, Some(&sha));
+            let up = c
+                .put(format!("{base_c}/upload"))
+                .header("Authorization", auth)
+                .header("Content-Type", "application/octet-stream")
+                .body(payload.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(up.status().as_u16(), 200);
+            let got = c.get(format!("{base_c}/{sha}")).send().await.unwrap();
+            assert_eq!(got.status().as_u16(), 200);
+            assert_eq!(got.bytes().await.unwrap().as_ref(), payload.as_slice());
+        }));
+    }
+    for t in blob_tasks {
+        t.await.unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

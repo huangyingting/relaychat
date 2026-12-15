@@ -76,6 +76,8 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
+    env:
+      SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -92,13 +94,40 @@ jobs:
           cargo install cargo-ndk --locked
       - name: Cross-compile Rust Android JNI libraries
         run: ./scripts/build_mobile_native.sh --android
+      - name: Cross-compile & stage first-party librelaychat_sherpa.so across Android ABIs (#50)
+        run: |
+          SHERPA_TMP="$RUNNER_TEMP/sherpa-android"
+          mkdir -p "$SHERPA_TMP/include/sherpa-onnx/c-api"
+          curl -fsSL "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${SHERPA_VERSION}/sherpa-onnx/c-api/c-api.h" \
+            -o "$SHERPA_TMP/include/sherpa-onnx/c-api/c-api.h"
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_VERSION}/sherpa-onnx-${SHERPA_VERSION}-android.tar.bz2" \
+            | tar -xjf - -C "$SHERPA_TMP"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            JNI_OUT="apps/relaychat/android/app/src/main/jniLibs/${abi}"
+            ./scripts/build_asr_native.sh \
+              --target sherpa \
+              --android-abi "${abi}" \
+              --include-dir "$SHERPA_TMP/include" \
+              --lib "$SHERPA_TMP/jniLibs/${abi}/libsherpa-onnx-c-api.so" \
+              --out-dir "${JNI_OUT}"
+            cp -P "$SHERPA_TMP/jniLibs/${abi}/libsherpa-onnx-c-api.so" \
+                  "$SHERPA_TMP/jniLibs/${abi}/libonnxruntime.so" \
+                  "${JNI_OUT}/"
+          done
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
-      - name: Decode optional Android release keystore
+      - name: Run Android Kotlin unit & security tests
+        working-directory: apps/relaychat
+        run: |
+          flutter pub get
+          (cd android && ./gradlew testDebugUnitTest --no-daemon)
+      - name: Configure Android release signing (strict on tag/publish, opt-in debug only for dry-run #50)
         env:
           RELAYCHAT_KEYSTORE_BASE64: ${{ secrets.RELAYCHAT_KEYSTORE_BASE64 }}
+          IS_TAG: ${{ needs.meta.outputs.is_tag }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           if [[ -n "${RELAYCHAT_KEYSTORE_BASE64:-}" ]]; then
             (
@@ -106,8 +135,12 @@ jobs:
               printf '%s' "$RELAYCHAT_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/relaychat-release.jks"
             )
             echo "RELAYCHAT_KEYSTORE_PATH=$RUNNER_TEMP/relaychat-release.jks" >> "$GITHUB_ENV"
+          elif [[ "${IS_TAG}" == "true" || "${PUBLISH_RELEASE}" == "true" ]]; then
+            echo "::error::RELAYCHAT_KEYSTORE_BASE64 secret is required for tagged or published Android releases."
+            exit 1
           else
-            echo "No RELAYCHAT_KEYSTORE_BASE64 configured; Android release build will use debug signing fallback."
+            echo "::warning::Dry-run dispatch without RELAYCHAT_KEYSTORE_BASE64: enabling RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING=1 for unsigned verification only."
+            echo "RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING=1" >> "$GITHUB_ENV"
           fi
       - name: Build Android APK (universal + arm64-v8a) and AAB
         working-directory: apps/relaychat
@@ -117,7 +150,6 @@ jobs:
           RELAYCHAT_KEY_ALIAS: ${{ secrets.RELAYCHAT_KEY_ALIAS }}
           RELAYCHAT_KEY_PASSWORD: ${{ secrets.RELAYCHAT_KEY_PASSWORD }}
         run: |
-          flutter pub get
           flutter build apk --release
           flutter build apk --release --split-per-abi --target-platform android-arm64
           flutter build appbundle --release
@@ -127,11 +159,13 @@ jobs:
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/relaychat-${VERSION}-android-arm64-v8a.apk"
           cp build/app/outputs/bundle/release/app-release.aab "dist/relaychat-${VERSION}-android.aab"
 
-          # Verify Rust native library is packaged across all ABIs
+          # Verify Rust engine AND first-party ASR native libraries are packaged across all ABIs
           for abi in arm64-v8a armeabi-v7a x86_64; do
             unzip -l "dist/relaychat-${VERSION}-android-universal.apk" | grep -q "lib/${abi}/librelaychat_nostr.so"
+            unzip -l "dist/relaychat-${VERSION}-android-universal.apk" | grep -q "lib/${abi}/librelaychat_sherpa.so"
           done
           unzip -l "dist/relaychat-${VERSION}-android-arm64-v8a.apk" | grep -q "lib/arm64-v8a/librelaychat_nostr.so"
+          unzip -l "dist/relaychat-${VERSION}-android-arm64-v8a.apk" | grep -q "lib/arm64-v8a/librelaychat_sherpa.so"
       - uses: actions/upload-artifact@v7
         with:
           name: release-android
@@ -143,6 +177,8 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-latest
+    env:
+      SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -156,6 +192,19 @@ jobs:
           sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libgtk-3-dev libcurl4-openssl-dev
       - name: Build Rust Linux engine
         run: ./scripts/build_mobile_native.sh --linux
+      - name: Build first-party librelaychat_sherpa.so (#50)
+        run: |
+          SHERPA_TMP="$RUNNER_TEMP/sherpa-linux"
+          mkdir -p "$SHERPA_TMP" "$RUNNER_TEMP/asr-lib"
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_VERSION}/sherpa-onnx-${SHERPA_VERSION}-linux-x64-shared-no-tts.tar.bz2" \
+            | tar -xjf - -C "$SHERPA_TMP"
+          SHERPA_DIR="$(find "$SHERPA_TMP" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          ./scripts/build_asr_native.sh \
+            --target sherpa \
+            --include-dir "$SHERPA_DIR/include" \
+            --lib "$SHERPA_DIR/lib/libsherpa-onnx-c-api.so" \
+            --out-dir "$RUNNER_TEMP/asr-lib"
+          cp -P "$SHERPA_DIR"/lib/libsherpa-onnx-c-api.so* "$SHERPA_DIR"/lib/libonnxruntime.so* "$RUNNER_TEMP/asr-lib/"
       - name: Build and package Linux x64 client
         working-directory: apps/relaychat
         env:
@@ -163,8 +212,10 @@ jobs:
         run: |
           flutter pub get
           flutter build linux --release
+          cp -P "$RUNNER_TEMP"/asr-lib/* build/linux/x64/release/bundle/lib/
           test -x build/linux/x64/release/bundle/relaychat
           test -f build/linux/x64/release/bundle/lib/librelaychat_nostr.so
+          test -f build/linux/x64/release/bundle/lib/librelaychat_sherpa.so
 
           STAGE="relaychat-${VERSION}-linux-x64"
           mkdir -p "dist/${STAGE}"
@@ -182,6 +233,8 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
+    env:
+      SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -196,6 +249,28 @@ jobs:
           if (-not (Test-Path native/relaychat_nostr/target/release/relaychat_nostr.dll)) {
             throw "relaychat_nostr.dll not produced"
           }
+      - name: Build first-party relaychat_sherpa.dll (#50)
+        shell: pwsh
+        run: |
+          $sherpaTmp = Join-Path $env:RUNNER_TEMP "sherpa-win"
+          $asrOut = Join-Path $env:RUNNER_TEMP "asr-win"
+          New-Item -ItemType Directory -Force -Path $sherpaTmp, $asrOut | Out-Null
+          $archive = Join-Path $sherpaTmp "sherpa.tar.bz2"
+          curl.exe -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/$($env:SHERPA_VERSION)/sherpa-onnx-$($env:SHERPA_VERSION)-win-x64-shared.tar.bz2" -o $archive
+          tar.exe -xjf $archive -C $sherpaTmp
+          $sherpaDir = (Get-ChildItem -Directory $sherpaTmp | Select-Object -First 1).FullName
+          $buildDir = Join-Path $env:RUNNER_TEMP "asr-win-build"
+          cmake -S native/relaychat_asr -B $buildDir -DCMAKE_BUILD_TYPE=Release `
+            -DRELAYCHAT_ASR_TARGET=sherpa `
+            "-DRELAYCHAT_SHERPA_INCLUDE_DIR=$sherpaDir/include" `
+            "-DRELAYCHAT_SHERPA_LIBS=$sherpaDir/lib/sherpa-onnx-c-api.lib"
+          cmake --build $buildDir --config Release
+          Copy-Item -Force "$buildDir/Release/relaychat_sherpa.dll" "$asrOut/"
+          Copy-Item -Force "$sherpaDir/lib/sherpa-onnx-c-api.dll" "$asrOut/"
+          Copy-Item -Force "$sherpaDir/lib/onnxruntime.dll" "$asrOut/"
+          if (Test-Path "$sherpaDir/lib/onnxruntime_providers_shared.dll") {
+            Copy-Item -Force "$sherpaDir/lib/onnxruntime_providers_shared.dll" "$asrOut/"
+          }
       - name: Build and package Windows x64 client
         working-directory: apps/relaychat
         shell: pwsh
@@ -205,8 +280,10 @@ jobs:
           flutter pub get
           flutter build windows --release
           $releaseDir = "build/windows/x64/runner/Release"
+          Copy-Item -Force "$($env:RUNNER_TEMP)/asr-win/*.dll" "$releaseDir/"
           if (-not (Test-Path "$releaseDir/relaychat.exe")) { throw "relaychat.exe missing" }
           if (-not (Test-Path "$releaseDir/relaychat_nostr.dll")) { throw "relaychat_nostr.dll missing" }
+          if (-not (Test-Path "$releaseDir/relaychat_sherpa.dll")) { throw "relaychat_sherpa.dll missing" }
 
           $version = $env:VERSION
           $stage = "relaychat-$version-windows-x64"
@@ -225,6 +302,8 @@ jobs:
     needs: meta
     if: github.ref_type == 'tag' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-15
+    env:
+      SHERPA_VERSION: v1.12.14
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -234,7 +313,20 @@ jobs:
           cache: true
       - name: Build Rust macOS engine
         run: ./scripts/build_mobile_native.sh --macos
-      - name: Build and package macOS app bundle
+      - name: Build first-party librelaychat_sherpa.dylib (#50)
+        run: |
+          SHERPA_TMP="$RUNNER_TEMP/sherpa-macos"
+          mkdir -p "$SHERPA_TMP" "$RUNNER_TEMP/asr-macos"
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_VERSION}/sherpa-onnx-${SHERPA_VERSION}-osx-universal2-shared-no-tts.tar.bz2" \
+            | tar -xjf - -C "$SHERPA_TMP"
+          SHERPA_DIR="$(find "$SHERPA_TMP" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          ./scripts/build_asr_native.sh \
+            --target sherpa \
+            --include-dir "$SHERPA_DIR/include" \
+            --lib "$SHERPA_DIR/lib/libsherpa-onnx-c-api.dylib" \
+            --out-dir "$RUNNER_TEMP/asr-macos"
+          cp -P "$SHERPA_DIR"/lib/libsherpa-onnx-c-api.dylib "$SHERPA_DIR"/lib/libonnxruntime*.dylib "$RUNNER_TEMP/asr-macos/"
+      - name: Build, test and package macOS app bundle
         working-directory: apps/relaychat
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -247,10 +339,14 @@ jobs:
           mkdir -p "${APP_BUNDLE}/Contents/Frameworks"
           cp ../../native/relaychat_nostr/target/release/librelaychat_nostr.dylib \
             "${APP_BUNDLE}/Contents/Frameworks/librelaychat_nostr.dylib"
+          cp -P "$RUNNER_TEMP"/asr-macos/*.dylib "${APP_BUNDLE}/Contents/Frameworks/"
           install_name_tool -id "@rpath/librelaychat_nostr.dylib" \
             "${APP_BUNDLE}/Contents/Frameworks/librelaychat_nostr.dylib"
+          install_name_tool -id "@rpath/librelaychat_sherpa.dylib" \
+            "${APP_BUNDLE}/Contents/Frameworks/librelaychat_sherpa.dylib"
           codesign --force --deep --sign - "${APP_BUNDLE}"
           test -f "${APP_BUNDLE}/Contents/Frameworks/librelaychat_nostr.dylib"
+          test -f "${APP_BUNDLE}/Contents/Frameworks/librelaychat_sherpa.dylib"
 
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "dist/relaychat-${VERSION}-macos-arm64.zip"

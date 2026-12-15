@@ -1,0 +1,325 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:relaychat_core/relaychat_core.dart';
+import 'package:relaychat_ui/relaychat_app.dart';
+
+CallSessionView _sampleCall({
+  String callId = 'call-1',
+  int keyEpoch = 1,
+  String keyFingerprint = 'fp-abc',
+  String? invitationCapability = 'cap-xyz',
+  String? sfuUrl = 'wss://sfu.relaychat.org',
+  String? joinToken = 'jwt-token-test',
+  bool muted = false,
+  bool cameraEnabled = false,
+}) => CallSessionView(
+  callId: callId,
+  conversationId: 'conv-1',
+  state: 'connected',
+  mediaE2ee: true,
+  muted: muted,
+  cameraEnabled: cameraEnabled,
+  revision: 1,
+  keyEpoch: keyEpoch,
+  keyFingerprint: keyFingerprint,
+  invitationCapability: invitationCapability,
+  sfuUrl: sfuUrl,
+  joinToken: joinToken,
+);
+
+void main() {
+  group('RelayChatLiveKitBridge (#53)', () {
+    test(
+      'isConnectableSfuUrl validates schemes and rejects RFC-2606 hosts',
+      () {
+        expect(
+          RelayChatLiveKitBridge.isConnectableSfuUrl('wss://sfu.relaychat.org'),
+          isTrue,
+        );
+        expect(
+          RelayChatLiveKitBridge.isConnectableSfuUrl('ws://127.0.0.1:7880'),
+          isTrue,
+        );
+        expect(RelayChatLiveKitBridge.isConnectableSfuUrl(null), isFalse);
+        expect(RelayChatLiveKitBridge.isConnectableSfuUrl('   '), isFalse);
+        expect(
+          RelayChatLiveKitBridge.isConnectableSfuUrl(
+            'https://sfu.relaychat.org',
+          ),
+          isFalse,
+        );
+        expect(
+          RelayChatLiveKitBridge.isConnectableSfuUrl(
+            'wss://sfu.relaychat.example',
+          ),
+          isFalse,
+        );
+        expect(
+          RelayChatLiveKitBridge.isConnectableSfuUrl('wss://sfu.test.invalid'),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'deriveEpochKeyMaterial binds callId, epoch, fingerprint & capability',
+      () {
+        final k1 = RelayChatLiveKitBridge.deriveEpochKeyMaterial(
+          _sampleCall(keyEpoch: 1),
+        );
+        final k2 = RelayChatLiveKitBridge.deriveEpochKeyMaterial(
+          _sampleCall(keyEpoch: 2),
+        );
+        final kCap = RelayChatLiveKitBridge.deriveEpochKeyMaterial(
+          _sampleCall(keyEpoch: 1, invitationCapability: 'cap-rotated'),
+        );
+        expect(k1, isNot(equals(k2)));
+        expect(k1, isNot(equals(kCap)));
+        expect(k1, startsWith('relaychat-sframe-v1:call-1:1:fp-abc:cap-xyz'));
+      },
+    );
+
+    test(
+      'blocks direct WebRTC SFU connection while Tor/SOCKS5 proxy is active',
+      () async {
+        final bridge = RelayChatLiveKitBridge(enabled: true);
+        var notifications = 0;
+        bridge.addListener(() => notifications++);
+
+        await bridge.syncCall(
+          _sampleCall(callId: 'call-tor'),
+          proxyActive: true,
+        );
+        expect(bridge.isConnected, isFalse);
+        expect(bridge.isConnecting, isFalse);
+        expect(bridge.failedCallId, 'call-tor');
+        expect(bridge.statusNote, contains('SOCKS5/Tor'));
+        expect(notifications, greaterThan(0));
+
+        // Clearing proxy with null call cleanly resets failure state.
+        await bridge.syncCall(null, proxyActive: false);
+        expect(bridge.failedCallId, isNull);
+        expect(bridge.statusNote, isNull);
+        expect(bridge.localVideoTrack, isNull);
+        expect(bridge.remoteVideoTracks, isEmpty);
+
+        // Disabled bridge is a safe no-op.
+        final disabled = RelayChatLiveKitBridge(enabled: false);
+        await disabled.syncCall(_sampleCall(), proxyActive: true);
+        expect(disabled.failedCallId, isNull);
+
+        bridge.dispose();
+        disabled.dispose();
+      },
+    );
+  });
+
+  group('RelayChatLockScreen (#53)', () {
+    testWidgets(
+      'wrong PIN triggers cooldown after 3 attempts; valid PIN unlocks; biometric unlock clears stale PIN on mismatch',
+      (tester) async {
+        final gw = InMemoryMultiPlaneGateway();
+        final ctrl = RelayChatController(gw);
+        final store = RelayChatStore(
+          ctrl,
+          mediaBridge: RelayChatMediaHostBridge(mobileHostOverride: true),
+        );
+        addTearDown(() async {
+          store.dispose();
+          await ctrl.dispose();
+        });
+
+        await ctrl.initialize();
+        await ctrl.createLocalMeshAccount(displayName: 'Vault Owner');
+        final acctId = ctrl.activeAccount!.accountId;
+        await gw.setAccountPin(
+          accountId: acctId,
+          sessionGeneration: ctrl.activeAccount!.sessionGeneration,
+          pin: '135790',
+        );
+        await ctrl.lockCurrentAccount();
+        expect(ctrl.isAccountLocked, isTrue);
+
+        var switchTapped = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildWeChatTheme(brightness: Brightness.light),
+            home: RelayChatLockScreen(
+              store: store,
+              onAddAnotherAccount: () => switchTapped = true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 3 consecutive wrong PIN attempts trigger exponential cooldown banner.
+        for (var i = 0; i < 3; i++) {
+          await tester.enterText(
+            find.byKey(const Key('pin-unlock-input')),
+            '00000$i',
+          );
+          await tester.tap(find.byKey(const Key('pin-unlock-btn')));
+          await tester.pump();
+        }
+        expect(ctrl.isAccountLocked, isTrue);
+        expect(find.byKey(const Key('pin-cooldown-banner')), findsOneWidget);
+
+        // Wait out the 2-second initial cooldown.
+        await tester.pump(const Duration(seconds: 3));
+        expect(find.byKey(const Key('pin-cooldown-banner')), findsNothing);
+
+        // Mock native biometric channel returning a stale/wrong PIN first, then the valid PIN.
+        const bioChannel = MethodChannel('io.relaychat.security/biometrics');
+        var clearedBiometric = false;
+        var bioAttempt = 0;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(bioChannel, (call) async {
+              if (call.method == 'unlockPin') {
+                bioAttempt++;
+                return bioAttempt == 1 ? 'wrong-bio-pin' : '135790';
+              }
+              if (call.method == 'clearPin') {
+                clearedBiometric = true;
+                return true;
+              }
+              return null;
+            });
+        addTearDown(
+          () => TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .setMockMethodCallHandler(bioChannel, null),
+        );
+
+        // First biometric unlock fails and proactively wipes the stale stored PIN.
+        await tester.tap(find.byKey(const Key('biometric-unlock-btn')));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(ctrl.isAccountLocked, isTrue);
+        expect(clearedBiometric, isTrue);
+
+        // Wait out 4s cooldown (4th total failure), then biometric unlock succeeds!
+        await tester.pump(const Duration(seconds: 5));
+        await tester.tap(find.byKey(const Key('biometric-unlock-btn')));
+        await tester.pumpAndSettle();
+        expect(ctrl.isAccountLocked, isFalse);
+
+        // Re-lock and verify Switch Account callback works.
+        await ctrl.lockCurrentAccount();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('切换账号'));
+        expect(switchTapped, isTrue);
+      },
+    );
+  });
+
+  group('QrCodeView & Scanner Fallback (#53)', () {
+    testWidgets(
+      'renders valid QR CustomPaint and handles empty/oversize payloads in Chinese and English',
+      (tester) async {
+        // Valid payload renders CustomPaint matrix.
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: QrCodeView(
+                data: 'relaychat://invite?npub=npub1qqqqqqqqqqqqqqqqqq',
+                size: 180,
+              ),
+            ),
+          ),
+        );
+        expect(
+          find.byKey(const Key('rendered-qr-custom-paint')),
+          findsOneWidget,
+        );
+
+        // Empty payload shows localized fallback (Chinese default & English flag).
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(body: QrCodeView(data: '')),
+          ),
+        );
+        expect(find.byKey(const Key('rendered-qr-custom-paint')), findsNothing);
+        expect(find.text('暂无可生成的二维码数据'), findsOneWidget);
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(body: QrCodeView(data: '', isEnglish: true)),
+          ),
+        );
+        expect(find.text('No QR data available'), findsOneWidget);
+
+        // Oversize payload (>3500 bytes) renders safe fallback instead of throwing.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: QrCodeView(data: 'A' * 3600, isEnglish: true)),
+          ),
+        );
+        expect(find.byKey(const Key('rendered-qr-custom-paint')), findsNothing);
+        expect(
+          find.text('Payload exceeds single QR capacity; copy as text instead'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'showQrScannerOrPasteDialog falls back cleanly to paste dialog when scanner returns null',
+      (tester) async {
+        final gw = InMemoryMultiPlaneGateway();
+        final ctrl = RelayChatController(gw);
+        final store = RelayChatStore(ctrl);
+        addTearDown(() async {
+          store.dispose();
+          await ctrl.dispose();
+        });
+        await ctrl.initialize();
+
+        const scanChannel = MethodChannel('io.relaychat.media/scanner');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(scanChannel, (call) async => null);
+        addTearDown(
+          () => TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .setMockMethodCallHandler(scanChannel, null),
+        );
+
+        String? dialogResult;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildWeChatTheme(brightness: Brightness.light),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  key: const Key('open-qr-paste'),
+                  onPressed: () async {
+                    dialogResult = await showQrScannerOrPasteDialog(
+                      context: context,
+                      store: store,
+                      title: 'Import QR',
+                    );
+                  },
+                  child: const Text('Scan'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open-qr-paste')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byType(TextField),
+          '  relaychat://provision?url=https://relaychat.genisisiq.com  ',
+        );
+        await tester.tap(find.text('确认导入'));
+        await tester.pumpAndSettle();
+        expect(
+          dialogResult,
+          'relaychat://provision?url=https://relaychat.genisisiq.com',
+        );
+      },
+    );
+  });
+}

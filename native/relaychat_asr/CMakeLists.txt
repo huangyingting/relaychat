@@ -64,3 +64,40 @@ elseif(RELAYCHAT_ASR_TARGET STREQUAL "crispasr")
 else()
   message(FATAL_ERROR "Unsupported RELAYCHAT_ASR_TARGET=${RELAYCHAT_ASR_TARGET} (expected sherpa or crispasr)")
 endif()
+
+option(RELAYCHAT_ASR_BUILD_TESTS "Build C unit tests for relaychat_asr_shim" OFF)
+if(RELAYCHAT_ASR_BUILD_TESTS)
+  enable_testing()
+
+  add_executable(test_relaychat_asr_stub tests/test_relaychat_asr_shim.c)
+  set_target_properties(test_relaychat_asr_stub PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  if(RELAYCHAT_ASR_TARGET STREQUAL "sherpa")
+    target_link_libraries(test_relaychat_asr_stub PRIVATE relaychat_sherpa)
+  else()
+    target_link_libraries(test_relaychat_asr_stub PRIVATE relaychat_crispasr)
+  endif()
+  if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_relaychat_asr_stub PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME relaychat_asr_stub_abi COMMAND test_relaychat_asr_stub)
+
+  if(UNIX AND NOT ANDROID)
+    add_executable(test_relaychat_asr_engines
+      relaychat_asr_shim.c
+      tests/test_relaychat_asr_shim.c
+    )
+    set_target_properties(test_relaychat_asr_engines PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_include_directories(test_relaychat_asr_engines PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_headers")
+    target_compile_definitions(test_relaychat_asr_engines PRIVATE
+      RELAYCHAT_ASR_TEST_MOCK_ENGINES=1
+      RELAYCHAT_ASR_WITH_SHERPA_ONNX=1
+      RELAYCHAT_ASR_WITH_CRISPASR=1
+    )
+    target_link_libraries(test_relaychat_asr_engines PRIVATE m pthread dl)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+      target_compile_options(test_relaychat_asr_engines PRIVATE -Wall -Wextra -Werror -fsanitize=address,undefined)
+      target_link_options(test_relaychat_asr_engines PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME relaychat_asr_engines_asan COMMAND test_relaychat_asr_engines)
+  endif()
+endif()

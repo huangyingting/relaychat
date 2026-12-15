@@ -15,6 +15,7 @@ class QrCodeView extends StatelessWidget {
     this.size = 200,
     this.quietZoneModules = 4,
     this.semanticLabel,
+    this.isEnglish = false,
   });
 
   static final LinkedHashMap<String, QrCodeMatrix> _matrixCache =
@@ -44,6 +45,7 @@ class QrCodeView extends StatelessWidget {
   final double size;
   final int quietZoneModules;
   final String? semanticLabel;
+  final bool isEnglish;
 
   @override
   Widget build(BuildContext context) {
@@ -51,6 +53,7 @@ class QrCodeView extends StatelessWidget {
     final effectiveQuietZone = quietZoneModules.clamp(1, 8);
     final matrix = _cachedMatrixFor(data);
 
+    final isEn = isEnglish;
     if (matrix == null) {
       return Container(
         width: effectiveSize,
@@ -62,14 +65,22 @@ class QrCodeView extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
         ),
         child: Text(
-          data.isEmpty ? '暂无可生成的二维码数据' : '载荷超过单张 QR 容量，请复制文本传输',
+          data.isEmpty
+              ? (isEn ? 'No QR data available' : '暂无可生成的二维码数据')
+              : (isEn
+                    ? 'Payload exceeds single QR capacity; copy as text instead'
+                    : '载荷超过单张 QR 容量，请复制文本传输'),
           textAlign: TextAlign.center,
         ),
       );
     }
 
     return Semantics(
-      label: semanticLabel ?? '安全核验二维码 (${matrix.size}x${matrix.size})',
+      label:
+          semanticLabel ??
+          (isEn
+              ? 'Security verification QR (${matrix.size}x${matrix.size})'
+              : '安全核验二维码 (${matrix.size}x${matrix.size})'),
       image: true,
       child: Container(
         width: effectiveSize,

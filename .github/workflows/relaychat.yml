@@ -9,9 +9,28 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: relaychat-checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  relaychat-full-stack:
+  security-and-contracts:
+    name: Security, Contracts & PG16 DDL
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: relaychat
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: relaychat_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U relaychat -d relaychat_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -20,40 +39,118 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Rust supply-chain advisory audit (cargo-audit)
+      - name: Install cargo-audit
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - name: Run cargo audit against relaychatd and relaychat_nostr lockfiles
+      - name: Blocking Rust supply-chain audit (relaychatd & relaychat_nostr)
         run: |
-          cargo audit -f services/relaychatd/Cargo.lock
-          cargo audit -f native/relaychat_nostr/Cargo.lock
-        continue-on-error: true
-      - name: Rust Auxiliary, Blossom & Call Admission service checks (relaychatd)
+          cargo audit --config .cargo/audit.toml -f services/relaychatd/Cargo.lock
+          cargo audit --config .cargo/audit.toml -f native/relaychat_nostr/Cargo.lock
+      - name: Enforce app & native engine version parity
+        run: |
+          APP_VER="$(awk '/^version:/ {print $2}' apps/relaychat/pubspec.yaml | cut -d+ -f1)"
+          RUST_VER="$(awk -F'"' '/^version *= *"/ {print $2; exit}' native/relaychat_nostr/Cargo.toml)"
+          echo "pubspec.yaml=${APP_VER}, native/relaychat_nostr/Cargo.toml=${RUST_VER}"
+          if [[ "${APP_VER}" != "${RUST_VER}" ]]; then
+            echo "::error::Version drift detected: apps/relaychat/pubspec.yaml (${APP_VER}) != native/relaychat_nostr/Cargo.toml (${RUST_VER})"
+            exit 1
+          fi
+      - name: Validate OpenAPI, SQLite & PostgreSQL design contracts
+        run: |
+          python3 -m pip install -r tools/requirements-design.txt
+          python3 -m unittest discover -s tools/tests -v
+          python3 tools/validate_design.py
+      - name: Execute SQLite & live PostgreSQL 16 DDL migrations (#53)
+        env:
+          PGPASSWORD: testpassword
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends sqlite3 postgresql-client
+          sqlite3 :memory: < schema/client.sql
+          psql -h 127.0.0.1 -U relaychat -d relaychat_test -v ON_ERROR_STOP=1 -f schema/services.sql
+          psql -h 127.0.0.1 -U relaychat -d relaychat_test -v ON_ERROR_STOP=1 -f schema/calls.sql
+          echo "Verified SQLite client.sql and PostgreSQL 16 services.sql + calls.sql DDL cleanly."
+
+  rust-backend-and-engine:
+    name: Rust Backend, Engine & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            services/relaychatd -> target
+            native/relaychat_nostr -> target
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Rust service checks & release build (relaychatd)
         run: |
           cargo fmt --manifest-path services/relaychatd/Cargo.toml --check
           cargo clippy --manifest-path services/relaychatd/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path services/relaychatd/Cargo.toml --locked
           cargo build --manifest-path services/relaychatd/Cargo.toml --locked --release --bin relaychatd
-      - name: Rust multi-plane engine, OpenMLS, RelayMesh, and relaychatd interop checks
+      - name: Generate relaychatd LCOV coverage report (#53)
+        working-directory: services/relaychatd
+        run: |
+          cargo llvm-cov --locked --lcov --output-path relaychatd-lcov.info
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          lf = lh = 0
+          with open("relaychatd-lcov.info", "r", encoding="utf-8") as f:
+              for line in f:
+                  if line.startswith("LF:"):
+                      lf += int(line[3:])
+                  elif line.startswith("LH:"):
+                      lh += int(line[3:])
+          pct = (lh * 100.0 / lf) if lf else 0.0
+          print(f"### Rust `relaychatd` Coverage\n- Lines covered: **{lh}/{lf} ({pct:.1f}%)**")
+          PY
+      - name: Rust multi-plane engine checks, OpenMLS, RelayMesh & release artifacts (relaychat_nostr)
         run: |
           cargo fmt --manifest-path native/relaychat_nostr/Cargo.toml --check
           cargo clippy --manifest-path native/relaychat_nostr/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path native/relaychat_nostr/Cargo.toml --locked
           cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --lib
+          cargo build --manifest-path native/relaychat_nostr/Cargo.toml --locked --release --example local_relay
+      - name: Stage native binaries for downstream E2E & desktop jobs
+        run: |
+          mkdir -p ci-native-bin
+          cp native/relaychat_nostr/target/release/librelaychat_nostr.so ci-native-bin/
+          cp native/relaychat_nostr/target/release/examples/local_relay ci-native-bin/
+          cp services/relaychatd/target/release/relaychatd ci-native-bin/
+          cp services/relaychatd/relaychatd-lcov.info ci-native-bin/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relaychat-rust-ci-binaries
+          path: ci-native-bin/*
+          retention-days: 3
+
+  flutter-packages-and-e2e:
+    name: Flutter Packages, Real-Engine E2E & Coverage
+    needs: rust-backend-and-engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: relaychat-rust-ci-binaries
+          path: ci-native-bin
+      - name: Restore compiled Rust native artifacts
+        run: |
+          mkdir -p native/relaychat_nostr/target/release/examples services/relaychatd/target/release
+          cp ci-native-bin/librelaychat_nostr.so native/relaychat_nostr/target/release/
+          cp ci-native-bin/local_relay native/relaychat_nostr/target/release/examples/
+          cp ci-native-bin/relaychatd services/relaychatd/target/release/
+          chmod +x native/relaychat_nostr/target/release/examples/local_relay services/relaychatd/target/release/relaychatd
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
-      - name: Install design contract validators
-        run: python3 -m pip install -r tools/requirements-design.txt
-      - name: Validate design contracts, OpenAPI, SQLite & PostgreSQL schemas
-        run: |
-          python3 -m unittest discover -s tools/tests -v
-          python3 tools/validate_design.py
       - name: Pure-Dart reactive domain checks (relaychat_core)
         working-directory: packages/relaychat_core
         run: |
@@ -61,31 +158,89 @@ jobs:
           dart format --output=none --set-exit-if-changed .
           dart analyze
           dart test
-      - name: Worker-Isolate FFI gateway checks (relaychat_native)
+      - name: Worker-Isolate FFI & real-stack E2E checks (relaychat_native, #52)
         working-directory: packages/relaychat_native
         run: |
           dart pub get
           dart format --output=none --set-exit-if-changed .
           dart analyze
           dart test
-      - name: Multi-plane Material 3 UI checks (relaychat_ui)
+      - name: Multi-plane Material 3 UI checks & LCOV coverage (relaychat_ui, #53)
         working-directory: packages/relaychat_ui
         run: |
           flutter pub get
           dart format --output=none --set-exit-if-changed lib test
           flutter analyze
-          flutter test
-      - name: Linux build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libgtk-3-dev libcurl4-openssl-dev
-      - name: Build & verify standalone RelayChat desktop release bundle
+          flutter test --coverage
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          lf = lh = 0
+          with open("coverage/lcov.info", "r", encoding="utf-8") as f:
+              for line in f:
+                  if line.startswith("LF:"):
+                      lf += int(line[3:])
+                  elif line.startswith("LH:"):
+                      lh += int(line[3:])
+          pct = (lh * 100.0 / lf) if lf else 0.0
+          print(f"### Flutter `relaychat_ui` Coverage\n- Lines covered: **{lh}/{lf} ({pct:.1f}%)**")
+          PY
+      - name: App widget & real-engine Flutter UI E2E checks (apps/relaychat, #52)
         working-directory: apps/relaychat
         run: |
           flutter pub get
           dart format --output=none --set-exit-if-changed lib test
           flutter analyze
           flutter test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relaychat-ui-coverage-lcov
+          path: packages/relaychat_ui/coverage/lcov.info
+          retention-days: 7
+
+  linux-desktop-and-native:
+    name: Linux Native Tests, C ASR CTest & Release Bundle
+    needs: rust-backend-and-engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: relaychat-rust-ci-binaries
+          path: ci-native-bin
+      - name: Restore compiled librelaychat_nostr.so
+        run: |
+          mkdir -p native/relaychat_nostr/target/release
+          cp ci-native-bin/librelaychat_nostr.so native/relaychat_nostr/target/release/
+      - name: Install Linux build & Xvfb test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang llvm lld cmake ninja-build pkg-config libgtk-3-dev libcurl4-openssl-dev xvfb
+      - name: Build & test first-party C ASR shim with ASan/UBSan (#51)
+        run: |
+          cmake -S native/relaychat_asr -B build-asr-sherpa -DRELAYCHAT_ASR_TARGET=sherpa -DRELAYCHAT_ASR_BUILD_TESTS=ON
+          cmake --build build-asr-sherpa
+          ctest --test-dir build-asr-sherpa --output-on-failure
+          cmake -S native/relaychat_asr -B build-asr-crisp -DRELAYCHAT_ASR_TARGET=crispasr -DRELAYCHAT_ASR_BUILD_TESTS=ON
+          cmake --build build-asr-crisp
+          ctest --test-dir build-asr-crisp --output-on-failure
+      - name: Compile & run Linux C++ security helper and GTK system tray tests (#51)
+        run: |
+          clang++ -std=c++17 -Wall -Wextra -Werror \
+            apps/relaychat/linux/test/linux_security_helpers_test.cc \
+            $(pkg-config --cflags --libs gio-2.0 glib-2.0) \
+            -o /tmp/linux_sec_test
+          /tmp/linux_sec_test
+          clang++ -std=c++14 apps/relaychat/linux/test/system_tray_test.cc \
+            $(pkg-config --cflags --libs gtk+-3.0) \
+            -o /tmp/tray_test
+          xvfb-run -a /tmp/tray_test
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build & verify standalone RelayChat Linux x64 release bundle
+        working-directory: apps/relaychat
+        run: |
+          flutter pub get
           flutter build linux --release
           test -x build/linux/x64/release/bundle/relaychat
           test -f build/linux/x64/release/bundle/lib/librelaychat_nostr.so
@@ -93,3 +248,85 @@ jobs:
         with:
           name: relaychat-linux-x64-ci
           path: apps/relaychat/build/linux/x64/release/bundle
+          retention-days: 5
+
+  android-ci:
+    name: Android Kotlin JUnit & R8 Release Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Run Android Kotlin unit & security guard tests (#51)
+        working-directory: apps/relaychat
+        run: |
+          flutter pub get
+          (cd android && ./gradlew testDebugUnitTest --no-daemon)
+      - name: Compile-verify Android Kotlin, R8 ProGuard, Sentry & Network Security Config
+        working-directory: apps/relaychat
+        env:
+          RELAYCHAT_ALLOW_DEBUG_RELEASE_SIGNING: "1"
+        run: |
+          flutter build apk --release --target-platform android-arm64
+          test -f build/app/outputs/flutter-apk/app-release.apk
+
+  macos-ci:
+    name: macOS Keychain Swift Compile & RunnerTests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Compile macOS runner & run Swift Keychain KEK RunnerTests (#51)
+        working-directory: apps/relaychat
+        run: |
+          flutter pub get
+          flutter build macos --debug
+          xcodebuild test \
+            -workspace macos/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -only-testing:RunnerTests \
+            CODE_SIGNING_ALLOWED=NO
+
+  windows-ci:
+    name: Windows DPAPI & Rust Engine Compile
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/relaychat_nostr -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build Rust Windows engine DLL
+        shell: pwsh
+        run: |
+          cargo build --manifest-path native/relaychat_nostr/Cargo.toml --release --lib --locked
+          if (-not (Test-Path native/relaychat_nostr/target/release/relaychat_nostr.dll)) {
+            throw "relaychat_nostr.dll not produced"
+          }
+      - name: Compile-verify Windows DPAPI runner & Sentry native integration
+        working-directory: apps/relaychat
+        shell: pwsh
+        run: |
+          flutter pub get
+          flutter build windows --release
+          if (-not (Test-Path build/windows/x64/runner/Release/relaychat.exe)) {
+            throw "relaychat.exe missing"
+          }
+          if (-not (Test-Path build/windows/x64/runner/Release/relaychat_nostr.dll)) {
+            throw "relaychat_nostr.dll missing"
+          }
