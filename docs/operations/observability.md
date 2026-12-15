@@ -29,5 +29,16 @@ scrape_configs:
       - targets: ["relaychat.example.org"]
 ```
 
-## 3. Recommended Self-Hosted Crash Aggregation (GlitchTip)
-For team crash aggregation with stack-trace grouping and release crash-rate alerts, deploy **GlitchTip** (open-source, Sentry-protocol-compatible, `<200 MB` RAM) on your own VM and paste its project DSN in **Me → Network & Relays → Diagnostics** (strictly opt-in, disabled by default).
+## 3. Recommended Self-Hosted Crash Aggregation (GlitchTip) & Observability Stack
+For team crash aggregation with Android NDK / ANR / OOM native crash capture, stack-trace grouping, and release crash-rate alerts:
+1. Start the optional self-hosted observability stack alongside `relaychatd`:
+   ```bash
+   docker compose --profile selfhost --profile observability up -d
+   ```
+   This starts **Prometheus** (`127.0.0.1:9090`, scraping `relaychatd:8787/metrics` via `deploy/prometheus.yml`) and **Uptime Kuma** (`127.0.0.1:3001`, monitoring `/v1/healthz`).
+2. Query aggregated zero-PII client diagnostics & crash fingerprints from `relaychatd`:
+   ```bash
+   curl -H "Authorization: Bearer $RELAYCHATD_METRICS_TOKEN" \
+     https://relaychat.example.org/v1/diagnostics/summary
+   ```
+3. Optionally deploy **GlitchTip** (open-source, Sentry-protocol-compatible, `<200 MB` RAM) on your own VM and configure its HTTPS DSN in **Me → Network & Relays → Diagnostics** (`Enable Native Crash Reporting` is strictly **off by default**; when opted in, `sentry_flutter` enforces `sendDefaultPii = false` and scrubs every event through `RelayChatDiagnosticsLog.sanitize`).

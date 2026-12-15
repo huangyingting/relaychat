@@ -90,6 +90,10 @@ class RelayChatHostPlugin(private val activity: Activity) {
         private const val CALL_NOTIF_ID = 42017
         private const val MSG_NOTIF_CHANNEL = "io.relaychat.messages"
         private const val MSG_NOTIF_ID = 42018
+        const val ACTION_OPEN_CONVERSATION = "io.relaychat.app.OPEN_CONVERSATION"
+        const val EXTRA_CONVERSATION_ID = "relaychat_conv_id"
+        const val EXTRA_INTERNAL_NONCE = "relaychat_internal_nonce"
+        val INTERNAL_NAV_NONCE: String = java.util.UUID.randomUUID().toString()
         private const val MAX_PICKED_FILE_BYTES = 20L * 1024L * 1024L
 
         fun registerWith(flutterEngine: FlutterEngine, activity: Activity): RelayChatHostPlugin {
@@ -555,6 +559,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
                 result.success(true)
             }
+            "getNetworkTransport" -> {
+                result.success(detectActiveNetworkTransport())
+            }
             "getOfflineLocation" -> {
                 fetchOfflineLocationAsync(result)
             }
@@ -874,8 +881,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
             val launchIntent = Intent(activity, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 if (!conversationId.isNullOrEmpty()) {
-                    action = Intent.ACTION_VIEW
-                    data = Uri.parse("relaychat://open?conversation=${Uri.encode(conversationId)}")
+                    action = ACTION_OPEN_CONVERSATION
+                    putExtra(EXTRA_CONVERSATION_ID, conversationId)
+                    putExtra(EXTRA_INTERNAL_NONCE, INTERNAL_NAV_NONCE)
                 }
             }
             val pending = PendingIntent.getActivity(
@@ -1587,6 +1595,19 @@ class RelayChatHostPlugin(private val activity: Activity) {
             runCatching { callAudioTrack?.stop() }
             runCatching { callAudioTrack?.release() }
             callAudioTrack = null
+        }
+    }
+
+    private fun detectActiveNetworkTransport(): String {
+        val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            ?: return "unknown"
+        val active = cm.activeNetwork ?: return "none"
+        val caps = cm.getNetworkCapabilities(active) ?: return "unknown"
+        return when {
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            else -> "other"
         }
     }
 

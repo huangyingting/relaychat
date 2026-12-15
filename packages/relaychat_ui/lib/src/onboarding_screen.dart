@@ -437,8 +437,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   controller: _bunkerUriCtrl,
                                   enableSuggestions: false,
                                   autocorrect: false,
-                                  decoration: const InputDecoration(
-                                    labelText: '远程签名连接地址',
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '远程签名连接地址',
+                                      'Remote Signer URL',
+                                    ),
                                     hintText: 'bunker://...',
                                   ),
                                 ),
@@ -463,9 +466,15 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                         autocorrect: false,
                                         minLines: 2,
                                         maxLines: 3,
-                                        decoration: const InputDecoration(
-                                          labelText: '同步登录码',
-                                          hintText: '点击右侧扫码或粘贴登录码',
+                                        decoration: InputDecoration(
+                                          labelText: widget.store.strings.t(
+                                            '同步登录码',
+                                            'Device Pairing Code',
+                                          ),
+                                          hintText: widget.store.strings.t(
+                                            '点击右侧扫码或粘贴登录码',
+                                            'Tap scan on the right or paste pairing code',
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -501,9 +510,15 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   obscureText: true,
                                   enableSuggestions: false,
                                   autocorrect: false,
-                                  decoration: const InputDecoration(
-                                    labelText: '账号密钥',
-                                    hintText: '粘贴备份的账号密钥',
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '账号密钥',
+                                      'Account Key',
+                                    ),
+                                    hintText: widget.store.strings.t(
+                                      '粘贴备份的账号密钥',
+                                      'Paste your backed-up account key',
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 12),
@@ -513,8 +528,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   obscureText: true,
                                   enableSuggestions: false,
                                   autocorrect: false,
-                                  decoration: const InputDecoration(
-                                    labelText: '保护密码（若设置了密码请填写）',
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '保护密码（若设置了密码请填写）',
+                                      'Passphrase (if encrypted)',
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 16),
@@ -543,8 +561,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   autocorrect: false,
                                   minLines: 2,
                                   maxLines: 4,
-                                  decoration: const InputDecoration(
-                                    labelText: '粘贴账号备份内容',
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '粘贴账号备份内容',
+                                      'Paste Account Backup Bundle',
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 12),
@@ -556,8 +577,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   obscureText: true,
                                   enableSuggestions: false,
                                   autocorrect: false,
-                                  decoration: const InputDecoration(
-                                    labelText: '备份时设置的密码',
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '备份时设置的密码',
+                                      'Backup Passphrase',
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 16),
@@ -572,8 +596,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                   controller: _relaysCtrl,
                                   minLines: 1,
                                   maxLines: 2,
-                                  decoration: const InputDecoration(
-                                    labelText: '消息服务器地址（已自动配置默认节点）',
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '消息服务器地址（已自动配置默认节点）',
+                                      'Relay URLs (auto-configured by default)',
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 10),
@@ -585,8 +612,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                           'onboarding-service-url',
                                         ),
                                         controller: _serviceUrlCtrl,
-                                        decoration: const InputDecoration(
-                                          labelText: '私有文件与通话服务器（选填）',
+                                        decoration: InputDecoration(
+                                          labelText: widget.store.strings.t(
+                                            '私有文件与通话服务器（选填）',
+                                            'Private Media & Call Server (optional)',
+                                          ),
                                         ),
                                       ),
                                     ),

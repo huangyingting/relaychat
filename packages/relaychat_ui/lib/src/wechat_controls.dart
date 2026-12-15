@@ -1319,7 +1319,8 @@ class WeChatDialog extends StatelessWidget {
                     ),
                     if (showCloseButton)
                       IconButton(
-                        tooltip: '关闭',
+                        tooltip: MaterialLocalizations.of(context)
+                            .closeButtonTooltip,
                         visualDensity: VisualDensity.compact,
                         splashRadius: 18,
                         icon: Icon(

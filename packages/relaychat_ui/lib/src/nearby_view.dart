@@ -38,6 +38,7 @@ class _NearbyViewState extends State<NearbyView> {
   bool _bindNostrInQr = true;
   bool _showQrPanel = false;
   bool _showAdvancedMesh = false;
+  bool _shownMeshPermissionRationale = false;
   String? _loadedAccountId;
   Map<String, dynamic>? _radio;
   Future<void> _radioStatus() async {
@@ -361,6 +362,39 @@ class _NearbyViewState extends State<NearbyView> {
             onChanged: ctrl.busy
                 ? null
                 : (on) async {
+                    if (on &&
+                        (Platform.isAndroid || Platform.isIOS) &&
+                        !_shownMeshPermissionRationale) {
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => WeChatDialog(
+                          key: const Key('permission-rationale-dialog'),
+                          title: s.t('附近无网权限说明', 'Nearby Offline Permission'),
+                          icon: Icons.bluetooth_searching_rounded,
+                          content: Text(
+                            s.t(
+                              '开启「附近无网畅聊」需要蓝牙与附近设备权限，仅用于与身边好友加密直连，微联绝不采集或上传位置信息。',
+                              'Offline Nearby Mesh uses Bluetooth/Nearby Devices strictly for local encrypted peer-to-peer chat. Location is never tracked or uploaded.',
+                            ),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: Text(s.t('暂不开启', 'Not Now')),
+                            ),
+                            FilledButton(
+                              key: const Key(
+                                'permission-rationale-confirm-btn',
+                              ),
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: Text(s.t('知道了，继续', 'Continue')),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (ok != true || !mounted) return;
+                      _shownMeshPermissionRationale = true;
+                    }
                     await widget.store.setMeshMode(
                       on ? 'foreground' : 'off',
                       peerUdpAddrs: _parsePeers(),
@@ -614,15 +648,18 @@ class _NearbyViewState extends State<NearbyView> {
                       controller: _verifyQrInputCtrl,
                       enableSuggestions: false,
                       autocorrect: false,
-                      decoration: const InputDecoration(
-                        labelText: '粘贴朋友的名片口令',
+                      decoration: InputDecoration(
+                        labelText: widget.store.strings.t(
+                          '粘贴朋友的名片口令',
+                          'Paste Friend Card Code',
+                        ),
                         isDense: true,
                       ),
                     ),
                   ),
                   const SizedBox(width: 8),
                   IconButton.outlined(
-                    tooltip: '扫一扫二维码',
+                    tooltip: widget.store.strings.t('扫一扫二维码', 'Scan QR Code'),
                     onPressed: ctrl.busy
                         ? null
                         : () async {
@@ -1050,8 +1087,11 @@ class _NearbyViewState extends State<NearbyView> {
           TextField(
             key: const Key('mesh-udp-peers-input'),
             controller: _peerUdpCtrl,
-            decoration: const InputDecoration(
-              labelText: '局域网直连地址（同一 Wi-Fi 测试选填，如 127.0.0.1:49200）',
+            decoration: InputDecoration(
+              labelText: widget.store.strings.t(
+                '局域网直连地址（同一 Wi-Fi 测试选填，如 127.0.0.1:49200）',
+                'LAN Peer Addr (optional, e.g. 127.0.0.1:49200)',
+              ),
               isDense: true,
             ),
           ),
@@ -1145,9 +1185,14 @@ class _NearbyViewState extends State<NearbyView> {
                         controller: _loraEncodeCtrl,
                         onChanged: (_) => setState(() {}),
                         decoration: InputDecoration(
-                          labelText:
-                              '发送内容（${utf8.encode(_loraEncodeCtrl.text.trim()).length}/200 B）',
-                          hintText: '输入要编码为 LoRa 帧的短消息或坐标…',
+                          labelText: widget.store.strings.t(
+                            '发送内容（${utf8.encode(_loraEncodeCtrl.text.trim()).length}/200 B）',
+                            'Payload (${utf8.encode(_loraEncodeCtrl.text.trim()).length}/200 B)',
+                          ),
+                          hintText: widget.store.strings.t(
+                            '输入要编码为 LoRa 帧的短消息或坐标…',
+                            'Enter short message or coordinates for LoRa…',
+                          ),
                           isDense: true,
                         ),
                       ),
@@ -1211,9 +1256,15 @@ class _NearbyViewState extends State<NearbyView> {
                       child: TextField(
                         key: const Key('lora-ingest-input'),
                         controller: _loraIngestCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '注入接收到的 LoRa Base64 帧',
-                          hintText: '粘贴外接电台收到的 Base64 帧…',
+                        decoration: InputDecoration(
+                          labelText: widget.store.strings.t(
+                            '注入接收到的 LoRa Base64 帧',
+                            'Ingest Received LoRa Base64 Frame',
+                          ),
+                          hintText: widget.store.strings.t(
+                            '粘贴外接电台收到的 Base64 帧…',
+                            'Paste Base64 frame received from radio…',
+                          ),
                           isDense: true,
                         ),
                       ),

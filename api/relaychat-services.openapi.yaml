@@ -612,6 +612,28 @@ paths:
                 properties:
                   diagnostic_id: {type: string, format: uuid}
         default: {$ref: '#/components/responses/Error'}
+  /v1/diagnostics/summary:
+    get:
+      operationId: getDiagnosticsSummary
+      tags: [Diagnostics]
+      security: []
+      description: Aggregated zero-PII diagnostic counts by platform, version, and error_code (loopback or Bearer RELAYCHATD_METRICS_TOKEN).
+      responses:
+        '200':
+          description: Aggregated diagnostic summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [total, by_platform, by_version, by_error_code]
+                properties:
+                  total: {type: integer, minimum: 0}
+                  by_platform: {type: object, additionalProperties: {type: integer, minimum: 0}}
+                  by_version: {type: object, additionalProperties: {type: integer, minimum: 0}}
+                  by_error_code: {type: object, additionalProperties: {type: integer, minimum: 0}}
+        '403': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     AppSession:
@@ -808,6 +830,8 @@ components:
         consented_at: {type: string, format: date-time}
         platform: {type: string, enum: [ios, android, web, desktop]}
         app_version: {type: string, minLength: 1, maxLength: 40}
+        error_code: {type: string, pattern: '^[a-z0-9_.-]{1,64}$'}
+        crash_fingerprint: {type: string, pattern: '^[0-9a-f]{16,64}$'}
         counters:
           type: object
           additionalProperties: false

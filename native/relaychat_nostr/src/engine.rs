@@ -5929,7 +5929,7 @@ impl RelayChatEngine {
         aux_submit_diagnostics(
             &self.store,
             account_id,
-            "2.0.0",
+            concat!("v", env!("CARGO_PKG_VERSION")),
             std::env::consts::OS,
             summary,
             &json!({"entries": entries}),

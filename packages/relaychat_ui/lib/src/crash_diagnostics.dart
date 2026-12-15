@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:sentry_flutter/sentry_flutter.dart';
 
 /// Zero-tracking, strictly sanitized local ring-buffer diagnostics and crash
 /// capture manager (`#42`).
@@ -69,6 +70,32 @@ class RelayChatDiagnosticsLog {
     _appendRotatingFile(line);
   }
 
+  static void _restrictTo0600(String path) {
+    if (Platform.isLinux || Platform.isMacOS || Platform.isAndroid) {
+      try {
+        Process.runSync('chmod', ['600', path]);
+      } catch (_) {}
+    }
+  }
+
+  /// Issue #46: Immediately wipes all in-memory and on-disk diagnostic/crash
+  /// files (invoked on account wipe or duress reset).
+  void purgeAll() {
+    _entries.clear();
+    final dir = _storageDir;
+    if (dir == null) return;
+    for (final name in const [
+      'diagnostics.log',
+      'diagnostics.log.1',
+      'last_crash.json',
+    ]) {
+      try {
+        final f = File('$dir${Platform.pathSeparator}$name');
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
+  }
+
   /// Records an uncaught exception and writes a sanitized `last_crash.json`
   /// marker so the next launch can offer an opt-in submission prompt.
   void recordCrash(String source, Object error, [StackTrace? stack]) {
@@ -94,6 +121,7 @@ class RelayChatDiagnosticsLog {
         }),
         flush: true,
       );
+      _restrictTo0600(crashFile.path);
     } catch (_) {}
   }
 
@@ -133,7 +161,9 @@ class RelayChatDiagnosticsLog {
         if (prev.existsSync()) prev.deleteSync();
         f.renameSync(prev.path);
       }
+      final created = !f.existsSync();
       f.writeAsStringSync('$line\n', mode: FileMode.append);
+      if (created) _restrictTo0600(f.path);
     } catch (_) {}
   }
 
@@ -215,6 +245,101 @@ class RelayChatDiagnosticsLog {
       return false;
     } finally {
       client.close(force: true);
+    }
+  }
+
+  /// Issue #47: Opt-in native crash capture via `sentry_flutter` (Android NDK,
+  /// Android 11+ ApplicationExitInfo ANR/OOM, iOS Mach, Desktop) pointing ONLY
+  /// to a user-configured self-hosted GlitchTip/Sentry DSN. Disabled by default;
+  /// strictly scrubs every message, exception, and breadcrumb via `beforeSend`.
+  static Future<bool> configureNativeCrashCapture({
+    required bool enabled,
+    required String dsn,
+  }) async {
+    final parsed = enabled ? parseSelfHostedDsn(dsn) : null;
+    if (!enabled || parsed == null) {
+      if (Sentry.isEnabled) {
+        try {
+          await Sentry.close();
+        } catch (_) {}
+      }
+      return false;
+    }
+    try {
+      await SentryFlutter.init((options) {
+        options.dsn = dsn.trim();
+        options.sendDefaultPii = false;
+        options.attachScreenshot = false;
+        options.attachViewHierarchy = false;
+        options.enableAutoSessionTracking = false;
+        options.tracesSampleRate = 0.0;
+        options.beforeSend = (SentryEvent event, Hint hint) {
+          if (event.message != null) {
+            event.message = SentryMessage(sanitize(event.message!.formatted));
+          }
+          if (event.exceptions != null) {
+            event.exceptions = event.exceptions!
+                .map(
+                  (ex) => SentryException(
+                    type: ex.type,
+                    value: ex.value == null ? null : sanitize(ex.value!),
+                    module: ex.module,
+                    stackTrace: ex.stackTrace,
+                    mechanism: ex.mechanism,
+                    threadId: ex.threadId,
+                  ),
+                )
+                .toList();
+          }
+          if (event.breadcrumbs != null) {
+            event.breadcrumbs = event.breadcrumbs!
+                .map(
+                  (b) => Breadcrumb(
+                    message: b.message == null ? null : sanitize(b.message!),
+                    timestamp: b.timestamp,
+                    category: b.category,
+                    type: b.type,
+                    level: b.level,
+                  ),
+                )
+                .toList();
+          }
+          event.user = null;
+          event.serverName = null;
+          return event;
+        };
+      });
+      return Sentry.isEnabled;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Exports a scrubbed, zero-PII diagnostic text bundle into a temporary file
+  /// suitable for user inspection or sharing with self-host operators.
+  Future<String?> exportSanitizedBundle({
+    required String summary,
+    List<String> extraLines = const [],
+  }) async {
+    try {
+      final base = _storageDir ?? Directory.systemTemp.path;
+      final outPath =
+          '$base${Platform.pathSeparator}relaychat-diagnostics-${DateTime.now().millisecondsSinceEpoch}.txt';
+      final lines = <String>[
+        '# RelayChat Sanitized Diagnostics Bundle (Zero PII)',
+        'timestamp=${DateTime.now().toUtc().toIso8601String()}',
+        'platform=${Platform.operatingSystem}',
+        'summary=${sanitize(summary)}',
+        for (final l in extraLines) sanitize(l),
+        '--- recent ring buffer ---',
+        ...recentEntries(limit: 100),
+      ];
+      final f = File(outPath);
+      await f.writeAsString('${lines.join('\n')}\n', flush: true);
+      _restrictTo0600(outPath);
+      return outPath;
+    } catch (_) {
+      return null;
     }
   }
 }

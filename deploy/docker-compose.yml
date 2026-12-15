@@ -99,8 +99,34 @@ services:
       - relaychat_caddy_data:/data
       - relaychat_caddy_config:/config
 
+  # Optional self-hosted observability profile (`docker compose --profile observability up -d`)
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: ["observability"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - relaychat_prom_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:1.23.16
+    profiles: ["observability"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - relaychat_kuma_data:/app/data
+    ports:
+      - "127.0.0.1:3001:3001"
+
 volumes:
   relaychat_data:
   relaychat_nostr_data:
   relaychat_caddy_data:
   relaychat_caddy_config:
+  relaychat_prom_data:
+  relaychat_kuma_data:

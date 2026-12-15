@@ -507,6 +507,7 @@ impl Server {
                 get(handle_get_preferences).put(handle_put_preferences),
             )
             .route("/v1/diagnostics", post(handle_diagnostics))
+            .route("/v1/diagnostics/summary", get(handle_diagnostics_summary))
             .route("/v1/push/wake", post(handle_wake_push))
             // Call Admission (api/relaychat-calls.openapi.yaml)
             .route("/v1/calls", post(handle_create_call))
@@ -3682,6 +3683,91 @@ struct DiagnosticsReq {
     platform: String,
     app_version: String,
     counters: DiagCounters,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    crash_fingerprint: Option<String>,
+}
+
+fn valid_diag_error_code(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+}
+
+fn valid_diag_fingerprint(s: &str) -> bool {
+    (16..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn handle_diagnostics_summary(
+    State(srv): State<Arc<Server>>,
+    req: Request<Body>,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let expected_token = srv.cfg.metrics_bearer_token.trim();
+    let bearer_ok = !expected_token.is_empty()
+        && req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .is_some_and(|tok| constant_time_eq(tok.trim().as_bytes(), expected_token.as_bytes()));
+    let trusted_local = peer_ip.is_loopback()
+        && (!srv.cfg.trust_forwarded_headers
+            || header_str(req.headers(), "x-forwarded-for").is_empty());
+    if !trusted_local && !bearer_ok {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "diagnostics summary restricted to loopback or metrics bearer token",
+            false,
+        );
+    }
+    let now = srv.now();
+    let mut by_platform: HashMap<String, u64> = HashMap::new();
+    let mut by_version: HashMap<String, u64> = HashMap::new();
+    let mut by_error_code: HashMap<String, u64> = HashMap::new();
+    let mut total: u64 = 0;
+    if let Ok(conn) = srv.store.lock()
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT platform, app_version, counters_json FROM service_diagnostics WHERE expires_at > ?1",
+        )
+        && let Ok(rows) = stmt.query_map(params![now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for (platform, version, raw_json) in rows.flatten() {
+            total += 1;
+            *by_platform.entry(platform).or_insert(0) += 1;
+            *by_version.entry(version).or_insert(0) += 1;
+            if let Ok(v) = serde_json::from_str::<Value>(&raw_json)
+                && let Some(code) = v.get("error_code").and_then(|c| c.as_str())
+            {
+                *by_error_code.entry(code.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    json_response(
+        StatusCode::OK,
+        json!({
+            "total": total,
+            "by_platform": by_platform,
+            "by_version": by_version,
+            "by_error_code": by_error_code,
+        }),
+    )
 }
 
 async fn handle_diagnostics(
@@ -3714,6 +3800,10 @@ async fn handle_diagnostics(
                 && !v.app_version.trim().is_empty()
                 && v.app_version.len() <= 40
                 && !has_control_chars(&v.app_version)
+                && v.error_code.as_deref().is_none_or(valid_diag_error_code)
+                && v.crash_fingerprint
+                    .as_deref()
+                    .is_none_or(valid_diag_fingerprint)
                 && [
                     v.counters.sync_failures,
                     v.counters.mesh_disconnects,
@@ -3756,7 +3846,16 @@ async fn handle_diagnostics(
     }
 
     let diag_id = Uuid::new_v4().to_string();
-    let counters_json = serde_json::to_string(&req.counters).unwrap_or_else(|_| "{}".to_owned());
+    let mut stored_meta = serde_json::to_value(&req.counters).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = stored_meta.as_object_mut() {
+        if let Some(code) = &req.error_code {
+            obj.insert("error_code".to_owned(), json!(code));
+        }
+        if let Some(fp) = &req.crash_fingerprint {
+            obj.insert("crash_fingerprint".to_owned(), json!(fp));
+        }
+    }
+    let counters_json = stored_meta.to_string();
     {
         let Ok(conn) = srv.store.lock() else {
             return api_error(

@@ -886,5 +886,115 @@ async fn v18_metrics_auth_request_id_and_trusted_proxy_rate_limit() {
         .unwrap();
     assert_eq!(proxied_auth.status().as_u16(), 200);
 
+    // 4. Issue #47: POST /v1/diagnostics with error_code + crash_fingerprint -> GET /v1/diagnostics/summary
+    let alice = Keys::generate();
+    let alice_pk = alice.public_key().to_hex();
+    let dev_sk = SigningKey::from_bytes(&[7u8; 32]);
+    let dev_pub_b64 = B64_URL_NP.encode(dev_sk.verifying_key().as_bytes());
+    let ch_resp: Value = client
+        .post(format!("{base}/v1/sessions/challenges"))
+        .header("X-Forwarded-For", "198.51.100.77")
+        .json(&json!({
+            "nostr_public_key": alice_pk,
+            "device_public_key": dev_pub_b64,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cid = ch_resp["challenge_id"].as_str().unwrap();
+    let nonce = ch_resp["nonce"].as_str().unwrap();
+    let aud = ch_resp["audience"].as_str().unwrap();
+    let jws = make_device_jws(&dev_sk, &dev_pub_b64, cid, nonce, aud, &alice_pk);
+    let sess_url = format!("{base}/v1/sessions");
+    let sess_body = serde_json::to_vec(&json!({
+        "challenge_id": cid,
+        "nostr_public_key": alice_pk,
+        "device_public_key": dev_pub_b64,
+        "device_label": "Diag Phone",
+        "device_proof_jws": jws,
+    }))
+    .unwrap();
+    let sess_resp: Value = client
+        .post(&sess_url)
+        .header("X-Forwarded-For", "198.51.100.78")
+        .header(
+            "Authorization",
+            make_nip98(&alice, &sess_url, "POST", &sess_body),
+        )
+        .header("Idempotency-Key", "idem-establish-diag-1")
+        .header("Content-Type", "application/json")
+        .body(sess_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = sess_resp["access_token"].as_str().unwrap();
+
+    let diag_ok = client
+        .post(format!("{base}/v1/diagnostics"))
+        .header("X-Forwarded-For", "198.51.100.79")
+        .header("Authorization", format!("Bearer {bearer}"))
+        .header("Idempotency-Key", "idem-diag-v19-0001")
+        .json(&json!({
+            "consent": true,
+            "consented_at": relaychatd::auth::format_rfc3339_utc(relaychatd::auth::now_unix_secs()),
+            "platform": "android",
+            "app_version": "v0.2.1",
+            "error_code": "flutter_error",
+            "crash_fingerprint": "0123456789abcdef0123456789abcdef",
+            "counters": {"sync_failures": 1},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diag_ok.status().as_u16(), 201);
+
+    let diag_bad_code = client
+        .post(format!("{base}/v1/diagnostics"))
+        .header("X-Forwarded-For", "198.51.100.80")
+        .header("Authorization", format!("Bearer {bearer}"))
+        .header("Idempotency-Key", "idem-diag-v19-bad1")
+        .json(&json!({
+            "consent": true,
+            "consented_at": relaychatd::auth::format_rfc3339_utc(relaychatd::auth::now_unix_secs()),
+            "platform": "android",
+            "app_version": "v0.2.1",
+            "error_code": "INVALID SPACE!",
+            "counters": {},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diag_bad_code.status().as_u16(), 400);
+
+    let sum_denied = client
+        .get(format!("{base}/v1/diagnostics/summary"))
+        .header("X-Forwarded-For", "203.0.113.99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sum_denied.status().as_u16(), 403);
+
+    let sum_ok = client
+        .get(format!("{base}/v1/diagnostics/summary"))
+        .header("X-Forwarded-For", "203.0.113.100")
+        .header("Authorization", "Bearer secret-scrape-token-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sum_ok.status().as_u16(), 200);
+    let summary_json = sum_ok.json::<Value>().await.unwrap();
+    assert_eq!(summary_json["total"].as_u64(), Some(1));
+    assert_eq!(
+        summary_json["by_error_code"]["flutter_error"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(summary_json["by_version"]["v0.2.1"].as_u64(), Some(1));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

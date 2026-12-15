@@ -70,6 +70,8 @@ class _SettingsViewState extends State<SettingsView> {
   bool _loadingStorage = false;
   bool _cleaningStorage = false;
   String? _storageFeedback;
+  String? _sentryFeedback;
+  bool _testingSentry = false;
   List<
     ({
       ConversationSummary conversation,
@@ -95,7 +97,44 @@ class _SettingsViewState extends State<SettingsView> {
   Future<void> _refreshCohereStatus() =>
       widget.store.refreshAsrStatus(force: true);
 
-  Future<void> _downloadCohereModel() => widget.store.startAsrModelDownload();
+  Future<void> _downloadCohereModel() async {
+    // Issue #49: Warn mobile users before downloading 228-339 MB over cellular data.
+    final transport = await widget.store.mediaBridge.getNetworkTransport();
+    if (transport == 'cellular' && mounted) {
+      final s = widget.store.strings;
+      final sizeLabel =
+          widget.store.offlineAsrModel == SenseVoiceSmallSpec.modelId
+          ? SenseVoiceSmallSpec.sizeLabel
+          : CohereTranscribeNanoSpec.sizeLabel;
+      final proceed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => WeChatDialog(
+          key: const Key('cellular-download-confirm-dialog'),
+          title: s.t('当前使用移动数据网络', 'Using Cellular Data'),
+          icon: Icons.signal_cellular_alt_rounded,
+          content: Text(
+            s.t(
+              '下载离线语音包约需消耗 $sizeLabel 移动流量，建议连接 Wi-Fi 后下载。仍要继续吗？',
+              'Downloading this offline voice pack uses about $sizeLabel of cellular data. Continue anyway?',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.t('连接 Wi-Fi 再下', 'Wait for Wi-Fi')),
+            ),
+            FilledButton(
+              key: const Key('cellular-download-confirm-btn'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(s.t('继续下载', 'Download Anyway')),
+            ),
+          ],
+        ),
+      );
+      if (proceed != true || !mounted) return;
+    }
+    await widget.store.startAsrModelDownload();
+  }
 
   Future<void> _deleteCohereModel({String? modelId}) =>
       widget.store.deleteAsrModel(modelId: modelId);
@@ -267,6 +306,8 @@ class _SettingsViewState extends State<SettingsView> {
     _storageRows = const [];
     _storageFeedback = null;
     _favoritesSearchCtrl.clear();
+    _glitchtipDsnCtrl.text = widget.store.glitchtipDsn;
+    _sentryFeedback = null;
     final ep = ctrl.endpoints;
     _relaysCtrl.text = ep.relays.join(', ');
     _dmRelaysCtrl.text = ep.dmRelays.join(', ');
@@ -658,8 +699,8 @@ class _SettingsViewState extends State<SettingsView> {
                 child: TextField(
                   key: const Key('settings-profile-display-name'),
                   controller: _profileDisplayCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '昵称',
+                  decoration: InputDecoration(
+                    labelText: widget.store.strings.t('昵称', 'Display Name'),
                     isDense: true,
                   ),
                 ),
@@ -669,8 +710,11 @@ class _SettingsViewState extends State<SettingsView> {
                 child: TextField(
                   key: const Key('settings-profile-nip05'),
                   controller: _profileNip05Ctrl,
-                  decoration: const InputDecoration(
-                    labelText: '认证账号（如 name@domain.com）',
+                  decoration: InputDecoration(
+                    labelText: widget.store.strings.t(
+                      '认证账号（如 name@domain.com）',
+                      'Verified Handle (e.g. name@domain.com)',
+                    ),
                     isDense: true,
                   ),
                 ),
@@ -681,7 +725,10 @@ class _SettingsViewState extends State<SettingsView> {
           TextField(
             key: const Key('settings-profile-about'),
             controller: _profileAboutCtrl,
-            decoration: const InputDecoration(labelText: '个性签名', isDense: true),
+            decoration: InputDecoration(
+              labelText: widget.store.strings.t('个性签名', 'Bio'),
+              isDense: true,
+            ),
           ),
           const SizedBox(height: 12),
           Align(
@@ -1179,8 +1226,11 @@ class _SettingsViewState extends State<SettingsView> {
                   controller: _pairAcceptCtrl,
                   enableSuggestions: false,
                   autocorrect: false,
-                  decoration: const InputDecoration(
-                    labelText: '输入另一台设备的登录同步码',
+                  decoration: InputDecoration(
+                    labelText: widget.store.strings.t(
+                      '输入另一台设备的登录同步码',
+                      'Enter Pairing Code from Other Device',
+                    ),
                     isDense: true,
                   ),
                 ),
@@ -1188,7 +1238,7 @@ class _SettingsViewState extends State<SettingsView> {
               const SizedBox(width: 8),
               IconButton.outlined(
                 key: const Key('scan-device-pair-qr-btn'),
-                tooltip: '扫码同步',
+                tooltip: widget.store.strings.t('扫码同步', 'Scan to Pair'),
                 onPressed: ctrl.busy
                     ? null
                     : () async {
@@ -1303,8 +1353,11 @@ class _SettingsViewState extends State<SettingsView> {
             obscureText: true,
             enableSuggestions: false,
             autocorrect: false,
-            decoration: const InputDecoration(
-              labelText: '设置备份保护密码',
+            decoration: InputDecoration(
+              labelText: widget.store.strings.t(
+                '设置备份保护密码',
+                'Backup Encryption Passphrase',
+              ),
               isDense: true,
             ),
           ),
@@ -2221,8 +2274,11 @@ class _SettingsViewState extends State<SettingsView> {
           TextField(
             key: const Key('settings-relays'),
             controller: _relaysCtrl,
-            decoration: const InputDecoration(
-              labelText: '主消息服务器地址',
+            decoration: InputDecoration(
+              labelText: widget.store.strings.t(
+                '主消息服务器地址',
+                'Primary Relay URLs',
+              ),
               isDense: true,
             ),
           ),
@@ -2230,8 +2286,11 @@ class _SettingsViewState extends State<SettingsView> {
           TextField(
             key: const Key('settings-dm-relays'),
             controller: _dmRelaysCtrl,
-            decoration: const InputDecoration(
-              labelText: '私聊收件服务器地址',
+            decoration: InputDecoration(
+              labelText: widget.store.strings.t(
+                '私聊收件服务器地址',
+                'DM Inbox Relay URLs',
+              ),
               isDense: true,
             ),
           ),
@@ -2239,8 +2298,11 @@ class _SettingsViewState extends State<SettingsView> {
           TextField(
             key: const Key('settings-blossom-url'),
             controller: _blossomCtrl,
-            decoration: const InputDecoration(
-              labelText: '图片与文件传输服务地址',
+            decoration: InputDecoration(
+              labelText: widget.store.strings.t(
+                '图片与文件传输服务地址',
+                'Media Storage (Blossom) URL',
+              ),
               isDense: true,
             ),
           ),
@@ -2248,8 +2310,11 @@ class _SettingsViewState extends State<SettingsView> {
           TextField(
             key: const Key('settings-service-url'),
             controller: _serviceCtrl,
-            decoration: const InputDecoration(
-              labelText: '通知与同步辅助服务地址',
+            decoration: InputDecoration(
+              labelText: widget.store.strings.t(
+                '通知与同步辅助服务地址',
+                'Auxiliary Sync & Push Service URL',
+              ),
               isDense: true,
             ),
           ),
@@ -2576,7 +2641,7 @@ class _SettingsViewState extends State<SettingsView> {
                       : () async {
                           final recent = RelayChatDiagnosticsLog.shared
                               .recentEntries(limit: 20);
-                          final summary = 'RelayChat v1.8 client health ok';
+                          final summary = 'RelayChat v1.9 client health ok';
                           final entries = [
                             'mesh=${ctrl.mesh.mode}',
                             'asr=${widget.store.offlineAsrModel}',
@@ -2588,19 +2653,71 @@ class _SettingsViewState extends State<SettingsView> {
                           );
                           final dsn = _glitchtipDsnCtrl.text.trim();
                           if (dsn.isNotEmpty) {
-                            unawaited(
-                              RelayChatDiagnosticsLog.sendSentryEvent(
-                                dsn: dsn,
-                                summary: summary,
-                                entries: entries,
-                              ),
-                            );
+                            final ok =
+                                await RelayChatDiagnosticsLog.sendSentryEvent(
+                                  dsn: dsn,
+                                  summary: summary,
+                                  entries: entries,
+                                );
+                            if (mounted) {
+                              setState(() {
+                                _sentryFeedback = ok
+                                    ? s.t(
+                                        '已发送脱敏诊断事件到自建 GlitchTip / Sentry',
+                                        'Sent scrubbed event to GlitchTip / Sentry',
+                                      )
+                                    : s.t(
+                                        'DSN 发送失败，请检查地址与网络',
+                                        'Failed to reach GlitchTip / Sentry DSN',
+                                      );
+                              });
+                            }
                           }
                         },
                   child: Text(s.t('发送脱敏诊断日志', 'Submit Scrubbed Diagnostics')),
                 ),
               ],
               const SizedBox(height: 10),
+              WeChatSwitchRow(
+                key: const Key('settings-crash-opt-in-switch'),
+                title: s.t(
+                  '启用自建原生崩溃上报（默认关闭）',
+                  'Enable Self-Hosted Native Crash Capture (Off by Default)',
+                ),
+                subtitle: s.t(
+                  '仅发送到你下方填写的自建 GlitchTip / Sentry，支持捕获 Android NDK 与 ANR',
+                  'Sends strictly scrubbed events to your DSN below (captures NDK/ANR)',
+                ),
+                value: widget.store.crashReportingOptIn,
+                onChanged: (enabled) async {
+                  final dsn = _glitchtipDsnCtrl.text.trim();
+                  if (enabled &&
+                      RelayChatDiagnosticsLog.parseSelfHostedDsn(dsn) == null) {
+                    setState(() {
+                      _sentryFeedback = s.t(
+                        '请先填写有效的 https:// 自建 GlitchTip / Sentry DSN',
+                        'Enter a valid https:// self-hosted GlitchTip / Sentry DSN first',
+                      );
+                    });
+                    return;
+                  }
+                  await widget.store.setCrashReportingConfig(
+                    optIn: enabled,
+                    dsn: dsn,
+                  );
+                  if (mounted) {
+                    setState(() {
+                      _sentryFeedback = enabled
+                          ? s.t(
+                              '已保存并启用脱敏崩溃上报',
+                              'Saved & enabled scrubbed crash reporting',
+                            )
+                          : s.t('已关闭崩溃上报', 'Crash reporting disabled');
+                    });
+                  }
+                },
+              ),
+              const SizedBox(height: 6),
               TextField(
                 key: const Key('settings-sentry-dsn-input'),
                 controller: _glitchtipDsnCtrl,
@@ -2613,6 +2730,127 @@ class _SettingsViewState extends State<SettingsView> {
                   isDense: true,
                 ),
               ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  OutlinedButton(
+                    key: const Key('settings-save-sentry-dsn-btn'),
+                    onPressed: () async {
+                      final dsn = _glitchtipDsnCtrl.text.trim();
+                      if (dsn.isNotEmpty &&
+                          RelayChatDiagnosticsLog.parseSelfHostedDsn(dsn) ==
+                              null) {
+                        setState(() {
+                          _sentryFeedback = s.t(
+                            'DSN 格式无效，仅允许 https://（或本机回环测试）',
+                            'Invalid DSN format (must be https://)',
+                          );
+                        });
+                        return;
+                      }
+                      await widget.store.setCrashReportingConfig(
+                        optIn:
+                            dsn.isNotEmpty && widget.store.crashReportingOptIn,
+                        dsn: dsn,
+                      );
+                      if (mounted) {
+                        setState(() {
+                          _sentryFeedback = s.t(
+                            '已加密保存 DSN 设置',
+                            'DSN saved securely',
+                          );
+                        });
+                      }
+                    },
+                    child: Text(s.t('保存 DSN', 'Save DSN')),
+                  ),
+                  OutlinedButton(
+                    key: const Key('settings-test-sentry-btn'),
+                    onPressed: _testingSentry
+                        ? null
+                        : () async {
+                            final dsn = _glitchtipDsnCtrl.text.trim();
+                            if (RelayChatDiagnosticsLog.parseSelfHostedDsn(
+                                  dsn,
+                                ) ==
+                                null) {
+                              setState(() {
+                                _sentryFeedback = s.t(
+                                  '请先填写有效的 https:// DSN',
+                                  'Enter a valid https:// DSN first',
+                                );
+                              });
+                              return;
+                            }
+                            setState(() {
+                              _testingSentry = true;
+                              _sentryFeedback = null;
+                            });
+                            final ok =
+                                await RelayChatDiagnosticsLog.sendSentryEvent(
+                                  dsn: dsn,
+                                  summary: 'RelayChat GlitchTip/Sentry connectivity test',
+                                  entries: const ['connectivity_test=ok'],
+                                );
+                            if (mounted) {
+                              setState(() {
+                                _testingSentry = false;
+                                _sentryFeedback = ok
+                                    ? s.t(
+                                        '测试连接成功，服务端已接收',
+                                        'Connection test succeeded',
+                                      )
+                                    : s.t(
+                                        '测试连接失败，请检查 DSN 与网络',
+                                        'Connection test failed',
+                                      );
+                              });
+                            }
+                          },
+                    child: Text(
+                      _testingSentry
+                          ? s.t('测试中…', 'Testing…')
+                          : s.t('测试连接', 'Test DSN'),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('settings-export-diag-btn'),
+                    onPressed: () async {
+                      final path = await RelayChatDiagnosticsLog.shared
+                          .exportSanitizedBundle(
+                            summary: 'Manual sanitized diagnostics export',
+                            extraLines: [
+                              'mesh=${ctrl.mesh.mode}',
+                              'asr=${widget.store.offlineAsrModel}',
+                              'relays=${ctrl.endpoints.relays.length}',
+                            ],
+                          );
+                      if (mounted) {
+                        setState(() {
+                          _sentryFeedback = path != null
+                              ? s.t(
+                                  '已导出脱敏诊断文件：$path',
+                                  'Exported sanitized diagnostics: $path',
+                                )
+                              : s.t('导出诊断文件失败', 'Failed to export diagnostics');
+                        });
+                      }
+                    },
+                    icon: const Icon(Icons.file_download_outlined, size: 15),
+                    label: Text(s.t('导出脱敏日志', 'Export Scrubbed Log')),
+                  ),
+                ],
+              ),
+              if (_sentryFeedback != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  _sentryFeedback!,
+                  key: const Key('settings-sentry-feedback'),
+                  style: TextStyle(fontSize: 12, color: pal.accent),
+                ),
+              ],
             ],
           ),
           if (_exportedProvisionUri != null) ...[
@@ -2652,8 +2890,11 @@ class _SettingsViewState extends State<SettingsView> {
                     controller: _pushTokenCtrl,
                     enableSuggestions: false,
                     autocorrect: false,
-                    decoration: const InputDecoration(
-                      labelText: '系统消息推送标识',
+                    decoration: InputDecoration(
+                      labelText: widget.store.strings.t(
+                        '系统消息推送标识',
+                        'Push Notification Token',
+                      ),
                       isDense: true,
                     ),
                   ),
@@ -2994,6 +3235,7 @@ class _SettingsViewState extends State<SettingsView> {
                       accountId: targetAccountId,
                     ),
                   );
+                  RelayChatDiagnosticsLog.shared.purgeAll();
                   await ctrl.logoutCurrentAccount(eraseLocalData: true);
                 },
           child: Padding(

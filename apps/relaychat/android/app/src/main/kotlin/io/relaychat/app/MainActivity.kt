@@ -39,14 +39,33 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun extractDeepLink(intent: Intent?): String? {
-        if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        if (intent == null) return null
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
-        val raw = intent.dataString?.trim() ?: return null
-        return if (raw.startsWith("relaychat://", ignoreCase = true) && raw.length <= 4096) {
-            raw
-        } else {
-            null
+        // Issue #46: Accept private notification taps only via internal Intent action
+        // carrying our process-scoped random nonce (blocking external BROWSABLE URI spoofing).
+        if (intent.action == RelayChatHostPlugin.ACTION_OPEN_CONVERSATION) {
+            val nonce = intent.getStringExtra(RelayChatHostPlugin.EXTRA_INTERNAL_NONCE) ?: return null
+            val convId = intent.getStringExtra(RelayChatHostPlugin.EXTRA_CONVERSATION_ID)?.trim() ?: return null
+            if (convId.isEmpty() || convId.length > 128) return null
+            if (!java.security.MessageDigest.isEqual(
+                    nonce.toByteArray(Charsets.UTF_8),
+                    RelayChatHostPlugin.INTERNAL_NAV_NONCE.toByteArray(Charsets.UTF_8)
+                )
+            ) {
+                return null
+            }
+            return "relaychat://open?conversation=${android.net.Uri.encode(convId)}"
         }
+        if (intent.action != Intent.ACTION_VIEW) return null
+        val raw = intent.dataString?.trim() ?: return null
+        if (!raw.startsWith("relaychat://", ignoreCase = true) || raw.length > 4096) {
+            return null
+        }
+        // Reject external browser attempts to invoke internal notification routing.
+        if (raw.startsWith("relaychat://open", ignoreCase = true)) {
+            return null
+        }
+        return raw
     }
 
     private fun configureEdgeToEdge() {

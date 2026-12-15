@@ -11,6 +11,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'livekit_bridge.dart';
 
 import 'cohere_transcribe_nano.dart';
+import 'crash_diagnostics.dart';
 import 'l10n.dart';
 import 'ui_asset_cache.dart';
 import 'wechat_theme.dart';
@@ -258,6 +259,13 @@ class RelayChatMediaHostBridge {
   Stream<void> get wakeSyncRequests => _wakeSyncController.stream;
 
   @visibleForTesting
+  void emitDroppedFile(String path) {
+    final clean = path.trim();
+    if (clean.isEmpty || _droppedFilesController.isClosed) return;
+    _droppedFilesController.add(clean);
+  }
+
+  @visibleForTesting
   void emitDeepLink(String uri) {
     final clean = uri.trim();
     if (clean.isEmpty || _deepLinksController.isClosed) return;
@@ -372,6 +380,16 @@ class RelayChatMediaHostBridge {
     try {
       await _media.invokeMethod<bool>('seekAudio', {'position_ms': positionMs});
     } catch (_) {}
+  }
+
+  Future<String> getNetworkTransport() async {
+    if (!_hasMobileHostPlugin) return 'unknown';
+    try {
+      final raw = await _media.invokeMethod<String>('getNetworkTransport');
+      return (raw ?? 'unknown').trim().toLowerCase();
+    } catch (_) {
+      return 'unknown';
+    }
   }
 
   Future<String?> getOrCreateVaultKek() async {
@@ -1557,6 +1575,10 @@ class RelayChatStore extends ChangeNotifier {
   String _offlineAsrModel =
       CohereTranscribeNanoService.recommendedDefaultModelId;
   String get offlineAsrModel => _offlineAsrModel;
+  String _glitchtipDsn = '';
+  String get glitchtipDsn => _glitchtipDsn;
+  bool _crashReportingOptIn = false;
+  bool get crashReportingOptIn => _crashReportingOptIn;
 
   // Cached offline ASR runtime readiness + Store-hosted background download
   // state (#37, #38) so navigating across tabs never loses download progress
@@ -2244,6 +2266,31 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Issue #47: Persists optional self-hosted GlitchTip/Sentry DSN and opt-in
+  /// native crash reporting preference (strictly disabled by default).
+  Future<bool> setCrashReportingConfig({
+    required bool optIn,
+    required String dsn,
+  }) async {
+    final cleanDsn = dsn.trim();
+    final validOptIn =
+        optIn && RelayChatDiagnosticsLog.parseSelfHostedDsn(cleanDsn) != null;
+    _glitchtipDsn = cleanDsn;
+    _crashReportingOptIn = validOptIn;
+    await controller.saveLocalSetting('ui_glitchtip_dsn', cleanDsn);
+    await controller.saveLocalSetting(
+      'ui_crash_reporting_opt_in',
+      validOptIn ? '1' : '0',
+    );
+    final active = await RelayChatDiagnosticsLog.configureNativeCrashCapture(
+      enabled: validOptIn,
+      dsn: cleanDsn,
+    );
+    _statusNotifier.value++;
+    notifyListeners();
+    return active;
+  }
+
   void setLocalePreference(String pref) {
     if (_localePreference == pref) return;
     _localePreference = pref;
@@ -2302,6 +2349,8 @@ class RelayChatStore extends ChangeNotifier {
       controller.loadLocalSetting('ui_auto_transcribe'),
       controller.loadLocalSetting('ui_offline_asr_model'),
       controller.loadLocalSetting('ui_font_scale'),
+      controller.loadLocalSetting('ui_glitchtip_dsn'),
+      controller.loadLocalSetting('ui_crash_reporting_opt_in'),
     ]);
     final themeRaw = results[0];
     final localeRaw = results[1];
@@ -2314,12 +2363,31 @@ class RelayChatStore extends ChangeNotifier {
     final trayRaw = results[8];
     final asrModelRaw = results[10];
     final fontScaleRaw = results[11];
+    final glitchtipRaw = results[12];
+    final crashOptInRaw = results[13];
     if (controller.activeAccount?.accountId != accountId ||
         controller.isAccountLocked) {
       return;
     }
     var changed = _autoTranscribe != (results[9] == '1');
     _autoTranscribe = results[9] == '1';
+    final nextDsn = (glitchtipRaw ?? '').trim();
+    final nextCrashOptIn =
+        crashOptInRaw == '1' &&
+        RelayChatDiagnosticsLog.parseSelfHostedDsn(nextDsn) != null;
+    if (nextDsn != _glitchtipDsn || nextCrashOptIn != _crashReportingOptIn) {
+      _glitchtipDsn = nextDsn;
+      _crashReportingOptIn = nextCrashOptIn;
+      changed = true;
+      if (nextCrashOptIn) {
+        unawaited(
+          RelayChatDiagnosticsLog.configureNativeCrashCapture(
+            enabled: true,
+            dsn: nextDsn,
+          ),
+        );
+      }
+    }
     if (fontScaleRaw != null && fontScaleRaw.isNotEmpty) {
       final parsedScale = double.tryParse(fontScaleRaw.trim());
       if (parsedScale != null) {

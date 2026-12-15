@@ -72,8 +72,11 @@ class _ContactsViewState extends State<ContactsView> {
                     TextField(
                       key: const Key('contact-alias-edit-input'),
                       controller: aliasCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '本地备注名（仅保存在本机加密库，不上传中继）',
+                      decoration: InputDecoration(
+                        labelText: widget.store.strings.t(
+                          '本地备注名（仅保存在本机加密库，不上传中继）',
+                          'Private Alias (stored locally only, never uploaded)',
+                        ),
                         isDense: true,
                       ),
                     ),
@@ -81,8 +84,11 @@ class _ContactsViewState extends State<ContactsView> {
                     TextField(
                       key: const Key('contact-tags-edit-input'),
                       controller: tagsCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '标签（逗号分隔，如：户外队, 核心）',
+                      decoration: InputDecoration(
+                        labelText: widget.store.strings.t(
+                          '标签（逗号分隔，如：户外队, 核心）',
+                          'Tags (comma-separated, e.g. Trail, Team)',
+                        ),
                         isDense: true,
                       ),
                     ),
@@ -153,9 +159,15 @@ class _ContactsViewState extends State<ContactsView> {
                         controller: idCtrl,
                         decoration: InputDecoration(
                           labelText: plane == 'nostr' ? '对方微联号' : '附近好友识别码',
-                          hintText: '粘贴好友发来的微联号或扫码填入',
+                          hintText: widget.store.strings.t(
+                            '粘贴好友发来的微联号或扫码填入',
+                            'Paste friend ID or scan QR',
+                          ),
                           suffixIcon: IconButton(
-                            tooltip: '扫一扫名片',
+                            tooltip: widget.store.strings.t(
+                              '扫一扫名片',
+                              'Scan Contact QR',
+                            ),
                             icon: const Icon(Icons.qr_code_scanner, size: 20),
                             onPressed: () async {
                               final raw = await showQrScannerOrPasteDialog(
@@ -176,9 +188,15 @@ class _ContactsViewState extends State<ContactsView> {
                       TextField(
                         key: const Key('contact-alias'),
                         controller: nameCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '设置备注名（选填）',
-                          hintText: '例如：张伟 / 同事小李',
+                        decoration: InputDecoration(
+                          labelText: widget.store.strings.t(
+                            '设置备注名（选填）',
+                            'Contact Remark (optional)',
+                          ),
+                          hintText: widget.store.strings.t(
+                            '例如：张伟 / 同事小李',
+                            'e.g. Alex / Sam',
+                          ),
                         ),
                       ),
                       const SizedBox(height: 8),
@@ -1016,8 +1034,11 @@ class _ContactsViewState extends State<ContactsView> {
                               child: TextField(
                                 key: const Key('nip05-input'),
                                 controller: _nip05Ctrl,
-                                decoration: const InputDecoration(
-                                  labelText: '输入认证账号（如 alice@relaychat.io）',
+                                decoration: InputDecoration(
+                                  labelText: widget.store.strings.t(
+                                    '输入认证账号（如 alice@relaychat.io）',
+                                    'Enter Handle (e.g. alice@relaychat.io)',
+                                  ),
                                   prefixIcon: Icon(Icons.alternate_email),
                                   isDense: true,
                                 ),
@@ -1320,7 +1341,10 @@ class _ContactsViewState extends State<ContactsView> {
                                     else ...[
                                       if (!wide)
                                         IconButton(
-                                          tooltip: '发消息',
+                                          tooltip: widget.store.strings.t(
+                                            '发消息',
+                                            'Message',
+                                          ),
                                           visualDensity: VisualDensity.compact,
                                           icon: const Icon(
                                             Icons.chat_bubble_outline_rounded,
@@ -1332,7 +1356,10 @@ class _ContactsViewState extends State<ContactsView> {
                                         ),
                                       WeChatPopupMenu<String>(
                                         key: Key('peer-more-menu-${p.peerId}'),
-                                        tooltip: '好友设置',
+                                        tooltip: widget.store.strings.t(
+                                          '好友设置',
+                                          'Contact Info',
+                                        ),
                                         icon: const Icon(
                                           Icons.more_horiz,
                                           color: WeChatColors.textSecondary,

@@ -21,5 +21,9 @@
 -dontwarn org.webrtc.**
 -dontwarn io.livekit.**
 -dontwarn javax.annotation.**
+        # Keep Sentry native crash reporting classes when opted in (#47)
+-keep class io.sentry.** { *; }
+-dontwarn io.sentry.**
+
 # Google-free build: Flutter's optional Play Store deferred component hooks are unused.
 -dontwarn com.google.android.play.core.**

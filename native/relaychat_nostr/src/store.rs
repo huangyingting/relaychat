@@ -1609,6 +1609,14 @@ impl ClientStore {
         }
         let acct_cache = self.data_dir.join("attachments").join(account_id);
         let _ = fs::remove_dir_all(acct_cache);
+        // Issue #46: Purge local diagnostic/crash logs whenever an account is
+        // wiped (including Duress PIN wipe) so zero timeline traces remain.
+        for name in ["diagnostics.log", "diagnostics.log.1", "last_crash.json"] {
+            let p = self.data_dir.join(name);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
         Ok(())
     }
 

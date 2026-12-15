@@ -4126,6 +4126,160 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  test('Issues #46-#48: diagnostics purgeAll & export, and zero hardcoded Chinese Text/tooltip/hintText/labelText in UI views', () async {
+    // #46 & #47: purgeAll removes on-disk logs & crash marker; export writes scrubbed bundle
+    final tmp = Directory.systemTemp.createTempSync('rc_v19_diag_');
+    addTearDown(() {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    final log = RelayChatDiagnosticsLog();
+    log.attachStorageDir(tmp.path);
+    log.record('INFO', 'net', 'Connected for alice@example.com');
+    log.recordCrash('test', StateError('crash nsec1qqqqqqqqqqqqqqqqqqqqqqqqq'));
+    final exported = await log.exportSanitizedBundle(
+      summary: 'Export for bob@example.com',
+    );
+    expect(exported, isNotNull);
+    final content = File(exported!).readAsStringSync();
+    expect(content, isNot(contains('alice@example.com')));
+    expect(content, isNot(contains('bob@example.com')));
+    expect(content, isNot(contains('nsec1')));
+
+    log.purgeAll();
+    expect(log.entries, isEmpty);
+    expect(File('${tmp.path}/diagnostics.log').existsSync(), isFalse);
+    expect(File('${tmp.path}/last_crash.json').existsSync(), isFalse);
+
+    // #48: Static bilingual guard across all view files in lib/src
+    final srcDir = Directory('lib/src');
+    final hardTextRe = RegExp(r"\bText\('[^']*[\u4e00-\u9fff]");
+    final hardAttrRe = RegExp(
+      r"\b(?:tooltip|hintText|labelText):\s*'[^']*[\u4e00-\u9fff]",
+    );
+    final offenders = <String>[];
+    for (final ent in srcDir.listSync().whereType<File>()) {
+      if (!ent.path.endsWith('.dart')) continue;
+      final name = ent.path.split(Platform.pathSeparator).last;
+      if (name == 'l10n.dart' || name == 'wechat_theme.dart') continue;
+      final text = ent.readAsStringSync();
+      if (hardTextRe.hasMatch(text) || hardAttrRe.hasMatch(text)) {
+        offenders.add(name);
+      }
+    }
+    expect(
+      offenders,
+      isEmpty,
+      reason: 'Hardcoded CJK literals found in $offenders',
+    );
+  });
+
+  testWidgets(
+    'Issues #47 & #49 UI: Ctrl+K quick chat switcher, image drop preview dialog, and persistent GlitchTip DSN controls',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final gw = InMemoryMultiPlaneGateway();
+      addTearDown(gw.close);
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gw));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        'DesktopAlice',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      final chatsView = tester.widget<ChatsView>(find.byType(ChatsView));
+      final store = chatsView.store;
+      final ctrl = store.controller;
+      final bob = 'b' * 64;
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: bob,
+        name: 'SummitBob',
+      );
+      final dm = (await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'SummitBob',
+        invitees: [bob],
+      ))!;
+      await ctrl.openSavedMessages();
+      await tester.pumpAndSettle();
+
+      // #49: Press Ctrl+K -> Quick Switcher opens -> filter & jump to SummitBob
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('quick-switcher-dialog')), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const Key('quick-switcher-input')),
+        'Summit',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(Key('quick-switch-item-${dm.conversationId}')),
+      );
+      await tester.pumpAndSettle();
+      expect(ctrl.selectedConversationId, dm.conversationId);
+
+      // #49: Drag-and-drop an image opens Image Send Preview dialog with caption
+      final imgDir = Directory.systemTemp.createTempSync('rc_drop49_');
+      addTearDown(() {
+        if (imgDir.existsSync()) imgDir.deleteSync(recursive: true);
+      });
+      final imgFile = File('${imgDir.path}/ridge.jpg')
+        ..writeAsBytesSync(Uint8List(32));
+      store.mediaBridge.emitDroppedFile(imgFile.path);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('image-send-preview-dialog')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const Key('image-preview-caption-input')),
+        'Camp sunset',
+      );
+      await tester.tap(find.byKey(const Key('image-preview-send-btn')));
+      await tester.pumpAndSettle();
+      expect(
+        ctrl
+            .effectiveTimelineFor(dm.conversationId)
+            .any((m) => m.displayText == 'Camp sunset'),
+        isTrue,
+      );
+
+      // #47: Persistent GlitchTip DSN save + export button in Me -> Network & Relays
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('me-advanced-network-cell')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('settings-save-sentry-dsn-btn')),
+        220,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings-sentry-dsn-input')),
+        'https://abc123@glitchtip.example.org/9',
+      );
+      await tester.tap(find.byKey(const Key('settings-save-sentry-dsn-btn')));
+      await tester.pumpAndSettle();
+      expect(store.glitchtipDsn, 'https://abc123@glitchtip.example.org/9');
+      expect(find.byKey(const Key('settings-export-diag-btn')), findsOneWidget);
+      expect(find.byKey(const Key('settings-test-sentry-btn')), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _GatedAsrService extends CohereTranscribeNanoService {

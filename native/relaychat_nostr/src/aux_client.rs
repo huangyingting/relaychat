@@ -657,6 +657,32 @@ pub async fn aux_submit_diagnostics(
     };
     let counters_src = metrics.get("counters").unwrap_or(metrics);
     let u64_field = |name: &str| counters_src.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+    // Issue #47: Derive strictly allowlisted zero-PII error_code and SHA-256
+    // crash_fingerprint so server diagnostics aggregate crashes without PII.
+    let lower_summary = summary.to_ascii_lowercase();
+    let error_code = if lower_summary.contains("flutter_error") {
+        "flutter_error"
+    } else if lower_summary.contains("platform_dispatcher") {
+        "platform_dispatcher"
+    } else if lower_summary.contains("run_zoned") {
+        "run_zoned"
+    } else if lower_summary.contains("rust_panic") {
+        "rust_panic"
+    } else if lower_summary.contains("crash") {
+        "client_crash"
+    } else {
+        "health_check"
+    };
+    let fp_hex = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(error_code.as_bytes());
+        h.update(b"|");
+        h.update(summary.as_bytes());
+        h.update(b"|");
+        h.update(metrics_str.as_bytes());
+        hex::encode(&h.finalize()[..16])
+    };
     let base = service_base(store, account_id)?;
     let client = http_client_for_account(store, account_id, &base).await?;
     let (mut bearer, _) = bearer_access_token(store, account_id).await?;
@@ -666,6 +692,8 @@ pub async fn aux_submit_diagnostics(
         "consented_at": rfc3339_now(),
         "platform": norm_platform,
         "app_version": client_version.trim(),
+        "error_code": error_code,
+        "crash_fingerprint": fp_hex,
         "counters": {
             "sync_failures": u64_field("sync_failures"),
             "mesh_disconnects": u64_field("mesh_disconnects"),
