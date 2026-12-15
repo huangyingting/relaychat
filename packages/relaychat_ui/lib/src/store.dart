@@ -34,9 +34,19 @@ class RelayMeshBleHostBridge {
   Timer? _outboundPump;
   bool _active = false;
   bool _draining = false;
+  bool _backgrounded = false;
   int _idleMs = 120;
   int _radioSession = 0;
   bool _wakePending = false;
+
+  int get idleDrainCeilingMs => _backgrounded ? 60000 : 15000;
+
+  void setBackgrounded(bool backgrounded) {
+    _backgrounded = backgrounded;
+    if (!backgrounded && _active && _idleMs > 15000) {
+      _idleMs = 15000;
+    }
+  }
 
   void wakeOutbound() {
     if (!_active) return;
@@ -57,7 +67,9 @@ class RelayMeshBleHostBridge {
     try {
       final frames = await controller.gateway.drainGattFrames();
       if (!_active || session != _radioSession) return;
-      _idleMs = frames.isEmpty ? (_idleMs * 2).clamp(120, 15000) : 120;
+      _idleMs = frames.isEmpty
+          ? (_idleMs * 2).clamp(120, idleDrainCeilingMs)
+          : 120;
       for (final frame in frames) {
         if (!_active || session != _radioSession) break;
         await _control.invokeMethod<void>('broadcastFrame', {
@@ -241,6 +253,10 @@ class RelayChatMediaHostBridge {
       StreamController<String>.broadcast();
   final StreamController<void> _wakeSyncController =
       StreamController<void>.broadcast();
+  final StreamController<
+    ({bool powerSave, bool? charging, String thermalState})
+  >
+  _powerStateController = StreamController.broadcast();
   Process? _linuxCallRecProcess;
   Process? _linuxCallPlayProcess;
   StreamSubscription<List<int>>? _linuxCallRecSub;
@@ -257,6 +273,22 @@ class RelayChatMediaHostBridge {
   Stream<String> get unifiedPushEndpoints =>
       _unifiedPushEndpointController.stream;
   Stream<void> get wakeSyncRequests => _wakeSyncController.stream;
+  Stream<({bool powerSave, bool? charging, String thermalState})>
+  get powerStateChanges => _powerStateController.stream;
+
+  @visibleForTesting
+  void emitPowerStateChanged({
+    required bool powerSave,
+    bool? charging,
+    String thermalState = 'nominal',
+  }) {
+    if (_powerStateController.isClosed) return;
+    _powerStateController.add((
+      powerSave: powerSave,
+      charging: charging,
+      thermalState: thermalState,
+    ));
+  }
 
   @visibleForTesting
   void emitDroppedFile(String path) {
@@ -328,6 +360,22 @@ class RelayChatMediaHostBridge {
       } else if (call.method == 'wakeSyncRequested') {
         if (!_wakeSyncController.isClosed) {
           _wakeSyncController.add(null);
+        }
+      } else if (call.method == 'powerStateChanged') {
+        final args = call.arguments;
+        if (args is Map && !_powerStateController.isClosed) {
+          final powerSave = args['power_save'] == true;
+          final rawCharging = args['charging'];
+          final charging = rawCharging is bool ? rawCharging : null;
+          final thermal = (args['thermal_state'] ?? 'nominal')
+              .toString()
+              .trim()
+              .toLowerCase();
+          _powerStateController.add((
+            powerSave: powerSave,
+            charging: charging,
+            thermalState: thermal.isEmpty ? 'nominal' : thermal,
+          ));
         }
       }
       return null;
@@ -455,6 +503,28 @@ class RelayChatMediaHostBridge {
     if (!_hasMobileHostPlugin) return null;
     try {
       return await _media.invokeMethod<bool>('isCharging');
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<String> getThermalState() async {
+    if (!_hasMobileHostPlugin) return 'nominal';
+    try {
+      final raw = await _media.invokeMethod<String>('getThermalState');
+      final clean = (raw ?? 'nominal').trim().toLowerCase();
+      return clean.isEmpty ? 'nominal' : clean;
+    } on Exception {
+      return 'nominal';
+    }
+  }
+
+  Future<Map<String, dynamic>?> getEnergyMetricsSummary() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      return await _media.invokeMapMethod<String, dynamic>(
+        'getEnergyMetricsSummary',
+      );
     } on Exception {
       return null;
     }
@@ -714,6 +784,9 @@ class RelayChatMediaHostBridge {
     }
     if (!_wakeSyncController.isClosed) {
       unawaited(_wakeSyncController.close());
+    }
+    if (!_powerStateController.isClosed) {
+      unawaited(_powerStateController.close());
     }
     unawaited(_linuxCallRecSub?.cancel() ?? Future<void>.value());
     _linuxCallRecProcess?.kill();
@@ -1482,6 +1555,9 @@ class RelayChatStore extends ChangeNotifier {
         unawaited(controller.refreshAll());
       }
     });
+    _powerStateSub = this.mediaBridge.powerStateChanges.listen(
+      _onHostPowerStateChanged,
+    );
   }
 
   final RelayChatController controller;
@@ -1505,6 +1581,7 @@ class RelayChatStore extends ChangeNotifier {
   final ValueNotifier<int> _meshPeersNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _transfersNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _statusNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _accountBusyNotifier = ValueNotifier<bool>(false);
 
   int _lastAccountRev = 0;
   int _lastConversationsRev = 0;
@@ -1528,6 +1605,7 @@ class RelayChatStore extends ChangeNotifier {
   ValueListenable<int> get meshPeersListenable => _meshPeersNotifier;
   ValueListenable<int> get transfersListenable => _transfersNotifier;
   ValueListenable<int> get statusListenable => _statusNotifier;
+  ValueListenable<bool> get accountBusyListenable => _accountBusyNotifier;
 
   RelayChatShellSlice _computeShellSlice() {
     final acct = controller.activeAccount;
@@ -1562,6 +1640,8 @@ class RelayChatStore extends ChangeNotifier {
   StreamSubscription<String>? _nsdSub;
   StreamSubscription<String>? _upSub;
   StreamSubscription<void>? _wakeSub;
+  StreamSubscription<({bool powerSave, bool? charging, String thermalState})>?
+  _powerStateSub;
   late final StreamSubscription<String> _reminderSub;
   final Set<String> _discoveredNsdPeers = <String>{};
   String? _lastRegisteredUpKey;
@@ -1579,6 +1659,7 @@ class RelayChatStore extends ChangeNotifier {
   String _lastSyncedBleMode = 'off';
   bool _nsdActive = false;
   bool _lowBatteryMode = false;
+  String _thermalState = 'nominal';
   Timer? _nostrSuspendTimer;
   bool _nostrSuspendedForBackground = false;
   Duration nostrBackgroundSuspendGrace = const Duration(seconds: 20);
@@ -1589,6 +1670,9 @@ class RelayChatStore extends ChangeNotifier {
       _appBackgroundedNotifier;
   bool get isAppBackgrounded => _appBackgroundedNotifier.value;
   bool get isLowBatteryMode => _lowBatteryMode;
+  String get thermalState => _thermalState;
+  bool get isThermalThrottled =>
+      _thermalState == 'severe' || _thermalState == 'critical';
   bool get isNostrSuspendedForBackground => _nostrSuspendedForBackground;
   String? _prefsLoadedForAccountId;
   int _lastUnreadCount = 0;
@@ -1745,22 +1829,23 @@ class RelayChatStore extends ChangeNotifier {
     _asrDownloadFeedback = null;
     _statusNotifier.value++;
     notifyListeners();
+    var lastReportedPct = -1;
+    void handleProgress(double p) {
+      _asrDownloadProgress = p;
+      final pct = (p * 100).floor();
+      if (pct != lastReportedPct || p >= 1.0) {
+        lastReportedPct = pct;
+        _statusNotifier.value++;
+        notifyListeners();
+      }
+    }
+
     try {
       final res = target == SenseVoiceSmallSpec.modelId
           ? await cohereNanoService.downloadSenseVoiceModel(
-              onProgress: (p) {
-                _asrDownloadProgress = p;
-                _statusNotifier.value++;
-                notifyListeners();
-              },
+              onProgress: handleProgress,
             )
-          : await cohereNanoService.downloadModel(
-              onProgress: (p) {
-                _asrDownloadProgress = p;
-                _statusNotifier.value++;
-                notifyListeners();
-              },
-            );
+          : await cohereNanoService.downloadModel(onProgress: handleProgress);
       await refreshAsrStatus(force: true);
       final s = strings;
       _asrDownloadFeedback = res.ok
@@ -1837,6 +1922,9 @@ class RelayChatStore extends ChangeNotifier {
     if (!Platform.isLinux ||
         !_autoTranscribe ||
         _autoBusy ||
+        _appBackgroundedNotifier.value ||
+        _lowBatteryMode ||
+        isThermalThrottled ||
         controller.activeCall != null) {
       return;
     }
@@ -2741,6 +2829,7 @@ class RelayChatStore extends ChangeNotifier {
       _lastStatusRev = controller.statusRev;
       _statusNotifier.value++;
     }
+    _accountBusyNotifier.value = controller.busy;
     _syncShellSlice();
     notifyListeners();
   }
@@ -2783,6 +2872,31 @@ class RelayChatStore extends ChangeNotifier {
     }
   }
 
+  void _onHostPowerStateChanged(
+    ({bool powerSave, bool? charging, String thermalState}) event,
+  ) {
+    final prevLow = _lowBatteryMode;
+    final prevThermal = _thermalState;
+    _thermalState = event.thermalState;
+    _lowBatteryMode = event.powerSave || isThermalThrottled;
+    if (isThermalThrottled) {
+      cohereNanoService.releaseIdleModels();
+      if (_nsdActive) {
+        _nsdActive = false;
+        unawaited(mediaBridge.stopNsdDiscovery());
+      }
+    }
+    final effectiveMode = _computeEffectiveBleMode();
+    if (effectiveMode != _lastSyncedBleMode) {
+      _lastSyncedBleMode = effectiveMode;
+      unawaited(bleBridge.syncWithMode(effectiveMode));
+    }
+    if (prevLow != _lowBatteryMode || prevThermal != _thermalState) {
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+  }
+
   String _computeEffectiveBleMode() {
     if (controller.activeAccount == null ||
         controller.isAccountLocked ||
@@ -2790,10 +2904,12 @@ class RelayChatStore extends ChangeNotifier {
       return 'off';
     }
     final raw = controller.mesh.mode;
-    // Issue #56: Automatically step normal foreground BLE down to low-power
-    // background duty cycle when app is backgrounded or battery <= 20%,
-    // while never throttling explicit emergency SOS broadcasts.
-    if ((_appBackgroundedNotifier.value || _lowBatteryMode) &&
+    // Automatically step normal foreground BLE down to low-power background
+    // duty cycle when backgrounded, <=20% battery, OS Battery Saver, or severe
+    // thermal pressure — while never throttling explicit emergency SOS mode.
+    if ((_appBackgroundedNotifier.value ||
+            _lowBatteryMode ||
+            isThermalThrottled) &&
         raw == 'foreground') {
       return 'background';
     }
@@ -2803,16 +2919,19 @@ class RelayChatStore extends ChangeNotifier {
   /// Coordinates mobile battery & RAM savings on app pause/resume (#56):
   /// - Elongates FFI event-pump sleep (5s -> 25s, 100x fewer idle wakeups)
   /// - Steps active foreground BLE down to low-power background duty cycle
+  /// - Raises idle BLE GATT drain ceiling from 15s -> 60s in background
   /// - Pauses NSD LAN discovery while backgrounded
-  /// - Unloads idle 228-339 MB native ASR model weights on background
-  /// - Refreshes mobile battery level on resume to auto-throttle <=20% battery
+  /// - Unloads idle 228-339 MB native ASR model weights + inactive timelines
+  /// - Refreshes mobile battery/power-save/thermal state on resume
   Future<void> setAppBackgrounded(bool backgrounded) async {
     if (_appBackgroundedNotifier.value == backgrounded) return;
     _appBackgroundedNotifier.value = backgrounded;
     controller.gateway.setAppBackgrounded(backgrounded);
+    bleBridge.setBackgrounded(backgrounded);
 
     if (backgrounded) {
       cohereNanoService.releaseIdleModels();
+      controller.evictInactiveTimelines(keepMax: 4);
       if (_nsdActive) {
         _nsdActive = false;
         unawaited(mediaBridge.stopNsdDiscovery());
@@ -2850,7 +2969,9 @@ class RelayChatStore extends ChangeNotifier {
       }
       final pct = await mediaBridge.batteryPercent();
       final powerSave = await mediaBridge.isPowerSaveMode();
-      _lowBatteryMode = powerSave || (pct != null && pct <= 20);
+      _thermalState = await mediaBridge.getThermalState();
+      _lowBatteryMode =
+          powerSave || isThermalThrottled || (pct != null && pct <= 20);
     }
 
     final effectiveMode = _computeEffectiveBleMode();
@@ -2873,6 +2994,7 @@ class RelayChatStore extends ChangeNotifier {
   /// by reclaiming decoded thumbnails, GPU image textures, and idle ASR RAM.
   void handleMemoryPressure() {
     UiAssetCache.shared.clear();
+    controller.evictInactiveTimelines(keepMax: 1);
     final imageCache = PaintingBinding.instance.imageCache;
     imageCache.clear();
     imageCache.clearLiveImages();
@@ -2918,6 +3040,7 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(_nsdSub?.cancel() ?? Future<void>.value());
     unawaited(_upSub?.cancel() ?? Future<void>.value());
     unawaited(_wakeSub?.cancel() ?? Future<void>.value());
+    unawaited(_powerStateSub?.cancel() ?? Future<void>.value());
     unawaited(mediaBridge.stopNsdDiscovery());
     unawaited(bleBridge.stop());
     _themeModeNotifier.dispose();
@@ -2931,6 +3054,7 @@ class RelayChatStore extends ChangeNotifier {
     _meshPeersNotifier.dispose();
     _transfersNotifier.dispose();
     _statusNotifier.dispose();
+    _accountBusyNotifier.dispose();
     super.dispose();
   }
 }

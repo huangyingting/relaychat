@@ -241,6 +241,8 @@ pub struct RelayChatEngine {
     sos_last_sent_ms: std::sync::Mutex<HashMap<String, u64>>,
     pending_marmot_frames:
         std::sync::Mutex<HashMap<(String, String), std::collections::VecDeque<Event>>>,
+    giftwrap_sync_cursor_secs: std::sync::Mutex<HashMap<String, (u64, u64)>>,
+    published_relay_list_digest: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl RelayChatEngine {
@@ -278,7 +280,57 @@ impl RelayChatEngine {
             pin_unlock_failures: std::sync::Mutex::new(HashMap::new()),
             sos_last_sent_ms: std::sync::Mutex::new(HashMap::new()),
             pending_marmot_frames: std::sync::Mutex::new(HashMap::new()),
+            giftwrap_sync_cursor_secs: std::sync::Mutex::new(HashMap::new()),
+            published_relay_list_digest: std::sync::Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn flush_giftwrap_sync_cursors(&self) {
+        let pending: Vec<(String, u64)> = {
+            let Ok(mut map) = self.giftwrap_sync_cursor_secs.lock() else {
+                return;
+            };
+            let mut out = Vec::new();
+            for (aid, (latest, persisted)) in map.iter_mut() {
+                if *latest > *persisted {
+                    *persisted = *latest;
+                    out.push((aid.clone(), *latest));
+                }
+            }
+            out
+        };
+        for (aid, ts) in pending {
+            let _ = self
+                .store
+                .put_setting(&aid, "nostr_giftwrap_sync_secs", &ts.to_string());
+        }
+    }
+
+    fn record_giftwrap_sync_cursor(&self, account_id: &str, now_secs: u64) {
+        // Coalesce cursor persistence to at most once every 30s per account so
+        // burst reconnect syncs don't trigger hundreds of redundant SQLite writes.
+        let should_persist = {
+            let Ok(mut map) = self.giftwrap_sync_cursor_secs.lock() else {
+                return;
+            };
+            let entry = map.entry(account_id.to_owned()).or_insert((now_secs, 0));
+            if now_secs > entry.0 {
+                entry.0 = now_secs;
+            }
+            if now_secs.saturating_sub(entry.1) >= 30 {
+                entry.1 = now_secs;
+                true
+            } else {
+                false
+            }
+        };
+        if should_persist {
+            let _ = self.store.put_setting(
+                account_id,
+                "nostr_giftwrap_sync_secs",
+                &now_secs.to_string(),
+            );
+        }
     }
 
     pub fn cancel_upload(&self, account: &str, generation: u64, client: &str) -> bool {
@@ -293,6 +345,7 @@ impl RelayChatEngine {
 
     pub async fn shutdown(&self) {
         self.events.close();
+        self.flush_giftwrap_sync_cursors();
         if let Ok(mut suspended) = self.suspended_nostr_accounts.lock() {
             suspended.clear();
         }
@@ -341,6 +394,8 @@ impl RelayChatEngine {
                 rt.sweeper_task.abort();
                 rt.client.disconnect().await;
             }
+            self.flush_giftwrap_sync_cursors();
+            let _ = self.store.compact_for_background();
             count
         } else {
             let to_resume: Vec<String> = {
@@ -384,6 +439,12 @@ impl RelayChatEngine {
         crate::clear_active_socks5_proxy_for(account_id);
         if let Ok(mut pending) = self.pending_marmot_frames.lock() {
             pending.retain(|(aid, _), _| aid != account_id);
+        }
+        if let Ok(mut cursors) = self.giftwrap_sync_cursor_secs.lock() {
+            cursors.remove(account_id);
+        }
+        if let Ok(mut digests) = self.published_relay_list_digest.lock() {
+            digests.remove(account_id);
         }
         let _ = self.stop_mesh(account_id).await;
         self.mesh.purge_account_state(account_id);
@@ -849,54 +910,74 @@ impl RelayChatEngine {
         .await;
 
         // Publish NIP-17 DM relay list (`kind 10050`) + NIP-65 relay list (`kind 10002`)
-        // asynchronously so onboarding and account activation never block on slow/offline relays.
-        let publish_client = client.clone();
-        let publish_signer = signer.clone();
-        let publish_dm_relays = endpoints.dm_relays.clone();
-        let publish_relays = endpoints.relays.clone();
-        tokio::spawn(async move {
-            if !publish_dm_relays.is_empty() {
-                let mut tags = Vec::new();
-                for r in &publish_dm_relays {
-                    if let Ok(t) = Tag::parse(["relay", r]) {
-                        tags.push(t);
+        // asynchronously ONLY when endpoints changed since last publish so mobile
+        // background/foreground resumes skip redundant Schnorr signs & relay TX frames.
+        let relay_digest = format!(
+            "{}|{}",
+            endpoints.dm_relays.join(","),
+            endpoints.relays.join(",")
+        );
+        let should_publish_relay_lists = self
+            .published_relay_list_digest
+            .lock()
+            .map(|mut map| {
+                if map.get(account_id).map(String::as_str) == Some(relay_digest.as_str()) {
+                    false
+                } else {
+                    map.insert(account_id.to_owned(), relay_digest);
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if should_publish_relay_lists {
+            let publish_client = client.clone();
+            let publish_signer = signer.clone();
+            let publish_dm_relays = endpoints.dm_relays.clone();
+            let publish_relays = endpoints.relays.clone();
+            tokio::spawn(async move {
+                if !publish_dm_relays.is_empty() {
+                    let mut tags = Vec::new();
+                    for r in &publish_dm_relays {
+                        if let Ok(t) = Tag::parse(["relay", r]) {
+                            tags.push(t);
+                        }
                     }
-                }
-                if !tags.is_empty()
-                    && let Ok(ev) = publish_signer
-                        .sign_builder(EventBuilder::new(Kind::InboxRelays, "").tags(tags))
-                        .await
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        publish_client.send_event(&ev),
-                    )
-                    .await;
-                }
-            }
-            if !publish_relays.is_empty() {
-                let mut r_tags = Vec::new();
-                for r in &publish_relays {
-                    let u = r.trim();
-                    if !u.is_empty()
-                        && let Ok(t) = Tag::parse(["r", u])
+                    if !tags.is_empty()
+                        && let Ok(ev) = publish_signer
+                            .sign_builder(EventBuilder::new(Kind::InboxRelays, "").tags(tags))
+                            .await
                     {
-                        r_tags.push(t);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            publish_client.send_event(&ev),
+                        )
+                        .await;
                     }
                 }
-                if !r_tags.is_empty()
-                    && let Ok(ev) = publish_signer
-                        .sign_builder(EventBuilder::new(Kind::Custom(10002), "").tags(r_tags))
-                        .await
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        publish_client.send_event(&ev),
-                    )
-                    .await;
+                if !publish_relays.is_empty() {
+                    let mut r_tags = Vec::new();
+                    for r in &publish_relays {
+                        let u = r.trim();
+                        if !u.is_empty()
+                            && let Ok(t) = Tag::parse(["r", u])
+                        {
+                            r_tags.push(t);
+                        }
+                    }
+                    if !r_tags.is_empty()
+                        && let Ok(ev) = publish_signer
+                            .sign_builder(EventBuilder::new(Kind::Custom(10002), "").tags(r_tags))
+                            .await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            publish_client.send_event(&ev),
+                        )
+                        .await;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         let engine_weak = Arc::downgrade(self);
         let aid = account_id.to_owned();
@@ -1051,12 +1132,9 @@ impl RelayChatEngine {
             }
             let rumor_id = rumor.id().to_hex();
 
-            // Advance NIP-59 sync cursor incrementally as new GiftWraps arrive (#9).
-            let _ = self.store.put_setting(
-                account_id,
-                "nostr_giftwrap_sync_secs",
-                &Timestamp::now().as_secs().to_string(),
-            );
+            // Advance NIP-59 sync cursor with 30s write coalescing so burst syncs
+            // don't execute redundant SQLite commits on every GiftWrap (#9, #56).
+            self.record_giftwrap_sync_cursor(account_id, Timestamp::now().as_secs());
 
             // NIP-13 Proof-of-Work anti-spam check for unknown senders (#4).
             if sender_hex != my_pubkey_hex

@@ -858,6 +858,8 @@ class _ContactsViewState extends State<ContactsView> {
         final directoryPane = Stack(
           children: [
             ListView(
+              addAutomaticKeepAlives: false,
+              scrollCacheExtent: const ScrollCacheExtent.pixels(240),
               padding: EdgeInsets.only(
                 top: 6,
                 bottom: 20,

@@ -1001,6 +1001,8 @@ async fn mobile_power_event_bus_close_wakes_immediately_and_adaptive_expiry_quer
     assert_eq!(engine.active_nostr_runtime_count().await, 1);
     assert_eq!(engine.set_power_state(true).await, 1);
     assert_eq!(engine.active_nostr_runtime_count().await, 0);
+    // Background SQLite WAL compaction & memory shrink must succeed cleanly.
+    engine.store.compact_for_background().unwrap();
     assert_eq!(engine.set_power_state(false).await, 1);
     assert_eq!(engine.active_nostr_runtime_count().await, 1);
 

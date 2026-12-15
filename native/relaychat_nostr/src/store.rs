@@ -706,9 +706,19 @@ impl ClientStore {
         vault_master_key: Zeroizing<[u8; 32]>,
         data_dir: PathBuf,
     ) -> Result<Self, EngineError> {
+        // Mobile-optimal WAL PRAGMAs:
+        // - synchronous = NORMAL is crash-safe in WAL mode and eliminates 2x fdatasync()
+        //   NAND flash writes per transaction.
+        // - journal_size_limit caps -wal growth at 4 MiB; cache_size bounds RAM to 4 MiB.
+        // - mmap_size = 0 avoids inflating Android/iOS PSS with memory-mapped DB pages.
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA wal_autocheckpoint = 500;
+             PRAGMA journal_size_limit = 4194304;
+             PRAGMA cache_size = -4096;
+             PRAGMA mmap_size = 0;
              PRAGMA busy_timeout = 5000;
              PRAGMA secure_delete = ON;
              PRAGMA temp_store = MEMORY;
@@ -4840,6 +4850,19 @@ impl ClientStore {
         )
         .unwrap_or(0)
         .max(0) as usize
+    }
+
+    /// Reclaims transient SQLite page cache and checkpoints WAL frames cleanly
+    /// when the mobile app enters background or receives OS memory pressure.
+    pub fn compact_for_background(&self) -> Result<(), EngineError> {
+        let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+        conn.execute_batch(
+            "PRAGMA wal_checkpoint(PASSIVE);
+             PRAGMA shrink_memory;
+             PRAGMA optimize;",
+        )
+        .map_err(|_| EngineError::CryptoFailure)?;
+        Ok(())
     }
 
     /// Returns the earliest pending expiry timestamp (epoch ms) across messages,

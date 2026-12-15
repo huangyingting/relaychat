@@ -7,10 +7,12 @@ import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -116,6 +118,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
             }
             RelayChatBackgroundSyncService.schedulePeriodic(activity.applicationContext)
+            plugin.registerPowerAndThermalObservers()
             MethodChannel(messenger, SCANNER_CHANNEL).setMethodCallHandler(plugin::onScannerCall)
             MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler(plugin::onBiometricCall)
             MethodChannel(messenger, CALLKIT_CHANNEL).setMethodCallHandler(plugin::onCallKitCall)
@@ -151,6 +154,80 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private var nsdManager: NsdManager? = null
     private var nsdRegListener: NsdManager.RegistrationListener? = null
     private var nsdDiscListener: NsdManager.DiscoveryListener? = null
+    private var powerStateReceiver: BroadcastReceiver? = null
+    private var thermalListener: Any? = null
+
+    private fun readThermalStateLabel(): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return "nominal"
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return "nominal"
+        return when (pm.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE, PowerManager.THERMAL_STATUS_LIGHT -> "nominal"
+            PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
+            PowerManager.THERMAL_STATUS_SEVERE -> "severe"
+            else -> "critical"
+        }
+    }
+
+    private fun emitPowerStateChanged() {
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+        val payload = mapOf(
+            "power_save" to (pm?.isPowerSaveMode == true),
+            "charging" to (bm?.isCharging == true),
+            "thermal_state" to readThermalStateLabel()
+        )
+        activity.runOnUiThread {
+            mediaChannel?.invokeMethod("powerStateChanged", payload)
+        }
+    }
+
+    private fun registerPowerAndThermalObservers() {
+        if (powerStateReceiver == null) {
+            val rx = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context, intent: Intent?) {
+                    if (intent?.action == PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) {
+                        emitPowerStateChanged()
+                    }
+                }
+            }
+            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    activity.registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    activity.registerReceiver(rx, filter)
+                }
+                powerStateReceiver = rx
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && thermalListener == null) {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null) {
+                val listener = PowerManager.OnThermalStatusChangedListener {
+                    emitPowerStateChanged()
+                }
+                runCatching {
+                    pm.addThermalStatusListener(activity.mainExecutor, listener)
+                    thermalListener = listener
+                }
+            }
+        }
+    }
+
+    private fun unregisterPowerAndThermalObservers() {
+        powerStateReceiver?.let { rx ->
+            runCatching { activity.unregisterReceiver(rx) }
+        }
+        powerStateReceiver = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener
+            if (listener != null) {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                runCatching { pm?.removeThermalStatusListener(listener) }
+            }
+        }
+        thermalListener = null
+    }
 
     fun isWalkieTalkiePttEnabled(): Boolean = walkieTalkiePttEnabled
 
@@ -576,6 +653,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
             "isCharging" -> {
                 val battery = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
                 result.success(battery?.isCharging == true)
+            }
+            "getThermalState" -> {
+                result.success(readThermalStateLabel())
             }
             "setWalkieTalkiePtt" -> {
                 walkieTalkiePttEnabled = call.argument<Boolean>("enabled") ?: false
@@ -1849,6 +1929,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
     }
 
     fun dispose() {
+        unregisterPowerAndThermalObservers()
         stopNsdLanDiscovery()
         RelayChatUnifiedPushReceiver.onEndpointChanged = null
         RelayChatUnifiedPushReceiver.onWakeMessage = null

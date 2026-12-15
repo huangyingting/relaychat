@@ -48,16 +48,32 @@ sleep 1
 echo "=== 1. FOREGROUND UI RENDERING (dumpsys gfxinfo) ==="
 "${ADB[@]}" shell dumpsys gfxinfo "${PKG}" | grep -E "Total frames rendered|Janky frames|50th percentile|90th percentile|95th percentile|99th percentile" || true
 
-echo "=== 2. FOREGROUND MEMORY FOOTPRINT (dumpsys meminfo) ==="
+echo "=== 2. FOREGROUND MEMORY & THREAD FOOTPRINT (dumpsys meminfo + /proc) ==="
 "${ADB[@]}" shell dumpsys meminfo "${PKG}" | grep -E "TOTAL PSS:|TOTAL RSS:|Native Heap|Dalvik Heap|Graphics" | head -n 8 || true
+APP_PID=$("${ADB[@]}" shell pidof -s "${PKG}" | tr -d '\r\n' || true)
+if [[ -n "${APP_PID}" ]]; then
+  FG_THREADS=$("${ADB[@]}" shell "grep '^Threads:' /proc/${APP_PID}/status 2>/dev/null" | tr -d '\r' || true)
+  echo "Foreground PID=${APP_PID} ${FG_THREADS}"
+fi
 
 # 3. Send app to background and measure standby wakeups & CPU drain
 echo "--- Backgrounding ${PKG} and observing ${IDLE_SECS}s standby ---"
 "${ADB[@]}" shell dumpsys batterystats --reset >/dev/null
 "${ADB[@]}" shell input keyevent KEYCODE_HOME
+sleep 2
+BG_CPU_BEFORE=""
+if [[ -n "${APP_PID}" ]]; then
+  BG_CPU_BEFORE=$("${ADB[@]}" shell "awk '{print \$14+\$15}' /proc/${APP_PID}/stat 2>/dev/null" | tr -d '\r\n' || true)
+fi
 sleep "${IDLE_SECS}"
+BG_CPU_AFTER=""
+if [[ -n "${APP_PID}" ]]; then
+  BG_CPU_AFTER=$("${ADB[@]}" shell "awk '{print \$14+\$15}' /proc/${APP_PID}/stat 2>/dev/null" | tr -d '\r\n' || true)
+  BG_THREADS=$("${ADB[@]}" shell "grep '^Threads:' /proc/${APP_PID}/status 2>/dev/null" | tr -d '\r' || true)
+  echo "Background PID=${APP_PID} ${BG_THREADS} | CPU jiffies delta (${IDLE_SECS}s): $(( ${BG_CPU_AFTER:-0} - ${BG_CPU_BEFORE:-0} ))"
+fi
 
-echo "=== 3. BACKGROUND STANDBY MEMORY (AFTER ASR/CACHE RECLAIM) ==="
+echo "=== 3. BACKGROUND STANDBY MEMORY (AFTER ASR/TIMELINE/CACHE RECLAIM) ==="
 "${ADB[@]}" shell dumpsys meminfo "${PKG}" | grep -E "TOTAL PSS:|TOTAL RSS:|Native Heap|Graphics" | head -n 6 || true
 
 echo "=== 4. BACKGROUND BATTERYSTATS (${IDLE_SECS}s STANDBY) ==="

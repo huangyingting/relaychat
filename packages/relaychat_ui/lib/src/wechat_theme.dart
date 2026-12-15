@@ -1055,44 +1055,52 @@ class WeChatAvatar extends StatelessWidget {
             ),
           );
 
-    final decodePx = (size * MediaQuery.devicePixelRatioOf(context))
-        .round()
-        .clamp(48, 256);
-
-    Widget buildBox(bool hasPhoto) => Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(color: fillColor, borderRadius: radius),
-      clipBehavior: Clip.antiAlias,
-      child: hasPhoto
-          ? Image.file(
-              File(rawPath!),
-              width: size,
-              height: size,
-              cacheWidth: decodePx,
-              filterQuality: FilterQuality.low,
-              gaplessPlayback: true,
-              fit: BoxFit.cover,
-              errorBuilder: (_, _, _) {
-                UiAssetCache.shared.markFileMissing(rawPath);
-                return buildFallback();
-              },
-            )
-          : buildFallback(),
-    );
+    Widget buildBox(BuildContext ctx, bool hasPhoto) {
+      // Only subscribe to MediaQuery DPR and enable GPU Clip.antiAlias when
+      // actually rasterizing a photo; text/icon initials need zero stencil clip.
+      final decodePx = hasPhoto
+          ? (size * MediaQuery.devicePixelRatioOf(ctx)).round().clamp(48, 256)
+          : 0;
+      return Container(
+        width: size,
+        height: size,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(color: fillColor, borderRadius: radius),
+        clipBehavior: hasPhoto ? Clip.antiAlias : Clip.none,
+        child: hasPhoto
+            ? Image(
+                image: ResizeImage(
+                  FileImage(File(rawPath!)),
+                  width: decodePx,
+                  height: decodePx,
+                  policy: ResizeImagePolicy.fit,
+                ),
+                width: size,
+                height: size,
+                filterQuality: FilterQuality.low,
+                gaplessPlayback: true,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) {
+                  UiAssetCache.shared.markFileMissing(rawPath);
+                  return buildFallback();
+                },
+              )
+            : buildFallback(),
+      );
+    }
 
     final box = hasPath
         ? ValueListenableBuilder<int>(
             valueListenable: UiAssetCache.shared.fileAvailabilityListenable,
-            builder: (context, _, _) => buildBox(
+            builder: (ctx, _, _) => buildBox(
+              ctx,
               UiAssetCache.shared.isFilePresent(
                 rawPath,
                 assumePresentUntilVerified: true,
               ),
             ),
           )
-        : buildBox(false);
+        : buildBox(context, false);
 
     if (unreadCount <= 0) return box;
 

@@ -3,10 +3,53 @@ import CallKit
 import CoreLocation
 import Flutter
 import LocalAuthentication
+#if canImport(MetricKit)
+import MetricKit
+#endif
 import Security
 import Speech
 import UIKit
 import UniformTypeIdentifiers
+
+#if canImport(MetricKit)
+@available(iOS 13.0, *)
+private final class RelayChatMetricKitObserver: NSObject, MXMetricManagerSubscriber {
+    private let lock = NSLock()
+    private var payloadCount: Int = 0
+    private var cumulativeCpuSeconds: Double = 0.0
+    private var peakMemoryMb: Double = 0.0
+    private var latestSummaryTimeMs: Int64 = 0
+
+    func didReceive(_ payloads: [MXMetricPayload]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for payload in payloads {
+            payloadCount += 1
+            if let cpu = payload.cpuMetrics {
+                cumulativeCpuSeconds += cpu.cumulativeCPUTime.converted(to: .seconds).value
+            }
+            if let mem = payload.memoryMetrics {
+                let mb = mem.peakMemoryUsage.converted(to: .megabytes).value
+                if mb > peakMemoryMb {
+                    peakMemoryMb = mb
+                }
+            }
+            latestSummaryTimeMs = Int64(payload.timeStampEnd.timeIntervalSince1970 * 1000.0)
+        }
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return [
+            "payload_count": payloadCount,
+            "cumulative_cpu_seconds": cumulativeCpuSeconds,
+            "peak_memory_mb": peakMemoryMb,
+            "latest_timestamp_ms": latestSummaryTimeMs,
+        ]
+    }
+}
+#endif
 
 private final class ScannerPreviewViewController: UIViewController {
     var previewLayer: AVCaptureVideoPreviewLayer?
@@ -32,6 +75,7 @@ private final class ScannerPreviewViewController: UIViewController {
 /// - `io.relaychat.rtc/callkit` (`reportIncomingCall`, `dismissIncomingCall`)
 final class RelayChatHostPlugin: NSObject,
     FlutterStreamHandler,
+    AVAudioPlayerDelegate,
     UIDocumentPickerDelegate,
     AVCaptureMetadataOutputObjectsDelegate,
     CXProviderDelegate
@@ -53,9 +97,21 @@ final class RelayChatHostPlugin: NSObject,
     private var scannerController: UIViewController?
     private var captureSession: AVCaptureSession?
     private var callEventSink: FlutterEventSink?
+    private var powerObservers: [NSObjectProtocol] = []
+    private var metricObserver: AnyObject?
     private(set) var screenPrivacyEnabled: Bool = true
 
     func dispose() {
+        for obs in powerObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        powerObservers.removeAll()
+        #if canImport(MetricKit)
+        if #available(iOS 13.0, *), let obs = metricObserver as? RelayChatMetricKitObserver {
+            MXMetricManager.shared.remove(obs)
+        }
+        #endif
+        metricObserver = nil
         captureSession?.stopRunning()
         captureSession = nil
         scannerController?.dismiss(animated: false)
@@ -76,6 +132,81 @@ final class RelayChatHostPlugin: NSObject,
         audioPlayer?.stop()
         audioPlayer = nil
         stopIosCallAudioEngine()
+        deactivateAudioSessionIfIdle()
+    }
+
+    private func deactivateAudioSessionIfIdle() {
+        guard callAudioEngine == nil, !isRecordingVoice, audioPlayer?.isPlaying != true else {
+            return
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        if audioPlayer === player {
+            audioPlayer = nil
+        }
+        deactivateAudioSessionIfIdle()
+    }
+
+    private static func readThermalStateLabel() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal, .fair:
+            return "nominal"
+        case .serious:
+            return "severe"
+        case .critical:
+            return "critical"
+        @unknown default:
+            return "nominal"
+        }
+    }
+
+    private static func readIsCharging() -> Bool {
+        let device = UIDevice.current
+        let prev = device.isBatteryMonitoringEnabled
+        device.isBatteryMonitoringEnabled = true
+        let state = device.batteryState
+        device.isBatteryMonitoringEnabled = prev
+        return state == .charging || state == .full
+    }
+
+    private func registerPowerAndMetricObservers() {
+        let nc = NotificationCenter.default
+        let pushState: (Notification) -> Void = { [weak self] _ in
+            guard let self = self else { return }
+            let payload: [String: Any] = [
+                "power_save": ProcessInfo.processInfo.isLowPowerModeEnabled,
+                "charging": Self.readIsCharging(),
+                "thermal_state": Self.readThermalStateLabel(),
+            ]
+            DispatchQueue.main.async {
+                self.mediaChannel?.invokeMethod("powerStateChanged", arguments: payload)
+            }
+        }
+        powerObservers.append(
+            nc.addObserver(
+                forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main,
+                using: pushState
+            )
+        )
+        powerObservers.append(
+            nc.addObserver(
+                forName: ProcessInfo.thermalStateDidChangeNotification,
+                object: nil,
+                queue: .main,
+                using: pushState
+            )
+        )
+        #if canImport(MetricKit)
+        if #available(iOS 13.0, *) {
+            let obs = RelayChatMetricKitObserver()
+            MXMetricManager.shared.add(obs)
+            metricObserver = obs
+        }
+        #endif
     }
 
     private static func secureRemoveFile(at url: URL) {
@@ -127,6 +258,7 @@ final class RelayChatHostPlugin: NSObject,
             .setMethodCallHandler(instance.handleCallKit)
         FlutterEventChannel(name: "io.relaychat.rtc/callkit_events", binaryMessenger: messenger)
             .setStreamHandler(instance)
+        instance.registerPowerAndMetricObservers()
         return instance
     }
 
@@ -245,6 +377,7 @@ final class RelayChatHostPlugin: NSObject,
                 try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
                 let player = try AVAudioPlayer(contentsOf: fileUrl)
+                player.delegate = self
                 player.enableRate = true
                 player.play()
                 audioPlayer = player
@@ -256,6 +389,7 @@ final class RelayChatHostPlugin: NSObject,
         case "stopAudio":
             audioPlayer?.stop()
             audioPlayer = nil
+            deactivateAudioSessionIfIdle()
             result(true)
 
         case "setPlaybackSpeed":
@@ -278,6 +412,7 @@ final class RelayChatHostPlugin: NSObject,
             if route == "reset" {
                 try? session.overrideOutputAudioPort(.none)
                 try? session.setCategory(.ambient, mode: .default)
+                deactivateAudioSessionIfIdle()
             } else if route == "speaker" {
                 try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
                 try? session.overrideOutputAudioPort(.speaker)
@@ -306,6 +441,24 @@ final class RelayChatHostPlugin: NSObject,
             let level = device.batteryLevel
             device.isBatteryMonitoringEnabled = monitoring
             if level >= 0 { result(Int((level * 100).rounded())) } else { result(nil) }
+
+        case "isPowerSaveMode":
+            result(ProcessInfo.processInfo.isLowPowerModeEnabled)
+
+        case "isCharging":
+            result(Self.readIsCharging())
+
+        case "getThermalState":
+            result(Self.readThermalStateLabel())
+
+        case "getEnergyMetricsSummary":
+            #if canImport(MetricKit)
+            if #available(iOS 13.0, *), let obs = metricObserver as? RelayChatMetricKitObserver {
+                result(obs.snapshot())
+                return
+            }
+            #endif
+            result(nil)
 
         case "startCallAudioStream":
             let callId = (args?["call_id"] as? String) ?? ""
@@ -435,6 +588,7 @@ final class RelayChatHostPlugin: NSObject,
                         self.isRecordingVoice = false
                         self.audioRecorder = nil
                         self.activeVoiceTempUrl = nil
+                        self.deactivateAudioSessionIfIdle()
                         defer { Self.secureRemoveFile(at: tempUrl) }
                         if let wavData = try? Data(contentsOf: tempUrl) {
                             let rawPcm = Self.extractWavDataChunk(from: wavData)
@@ -798,6 +952,7 @@ final class RelayChatHostPlugin: NSObject,
             "event": "end",
             "call_id": endedId,
         ])
+        deactivateAudioSessionIfIdle()
         action.fulfill()
     }
 
@@ -983,5 +1138,6 @@ final class RelayChatHostPlugin: NSObject,
         callAudioEngine?.stop()
         callPlayerNode = nil
         callAudioEngine = nil
+        deactivateAudioSessionIfIdle()
     }
 }

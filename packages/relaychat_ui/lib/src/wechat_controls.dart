@@ -440,6 +440,13 @@ class WeChatSwitch extends StatelessWidget {
   Widget build(BuildContext context) {
     final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
+    final rawTrack = value
+        ? pal.accent
+        : (pal.isDark ? const Color(0xFF3A3A3A) : const Color(0xFFD8D8D8));
+    final trackColor = enabled ? rawTrack : rawTrack.withValues(alpha: 0.48);
+    final thumbColor = enabled
+        ? Colors.white
+        : Colors.white.withValues(alpha: 0.72);
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
       child: Semantics(
@@ -453,34 +460,26 @@ class WeChatSwitch extends StatelessWidget {
                   onChanged!(!value);
                 }
               : null,
-          child: Opacity(
-            opacity: enabled ? 1.0 : 0.48,
-            child: AnimatedContainer(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 210),
+            curve: Curves.easeOutCubic,
+            width: 46,
+            height: 26,
+            padding: const EdgeInsets.all(2.5),
+            decoration: BoxDecoration(
+              color: trackColor,
+              borderRadius: BorderRadius.circular(13),
+            ),
+            child: AnimatedAlign(
               duration: const Duration(milliseconds: 210),
               curve: Curves.easeOutCubic,
-              width: 46,
-              height: 26,
-              padding: const EdgeInsets.all(2.5),
-              decoration: BoxDecoration(
-                color: value
-                    ? pal.accent
-                    : (pal.isDark
-                          ? const Color(0xFF3A3A3A)
-                          : const Color(0xFFD8D8D8)),
-                borderRadius: BorderRadius.circular(13),
-              ),
-              child: AnimatedAlign(
-                duration: const Duration(milliseconds: 210),
-                curve: Curves.easeOutCubic,
-                alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-                child: Container(
-                  width: 21,
-                  height: 21,
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
-                    shape: BoxShape.circle,
-                  ),
+              alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: thumbColor,
+                  shape: BoxShape.circle,
                 ),
+                child: const SizedBox(width: 21, height: 21),
               ),
             ),
           ),
@@ -579,6 +578,10 @@ class WeChatCheckbox extends StatelessWidget {
   Widget build(BuildContext context) {
     final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
+    final rawFill = value ? pal.accent : pal.surface;
+    final rawBorder = value
+        ? pal.accent
+        : (pal.isDark ? const Color(0xFF4D4D4D) : const Color(0xFFC7C7C7));
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
       child: Semantics(
@@ -592,40 +595,28 @@ class WeChatCheckbox extends StatelessWidget {
                   onChanged!(!value);
                 }
               : null,
-          child: Opacity(
-            opacity: enabled ? 1.0 : 0.48,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              curve: Curves.easeOutCubic,
-              width: 20,
-              height: 20,
-              decoration: BoxDecoration(
-                color: value ? pal.accent : pal.surface,
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(
-                  color: value
-                      ? pal.accent
-                      : (pal.isDark
-                            ? const Color(0xFF4D4D4D)
-                            : const Color(0xFFC7C7C7)),
-                  width: 1.2,
-                ),
-              ),
-              child: AnimatedScale(
-                scale: value ? 1.0 : 0.4,
-                duration: const Duration(milliseconds: 150),
-                curve: Curves.easeOutBack,
-                child: AnimatedOpacity(
-                  opacity: value ? 1.0 : 0.0,
-                  duration: const Duration(milliseconds: 120),
-                  child: const Icon(
-                    Icons.check_rounded,
-                    size: 14,
-                    color: Colors.white,
-                  ),
-                ),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            width: 20,
+            height: 20,
+            decoration: BoxDecoration(
+              color: enabled ? rawFill : rawFill.withValues(alpha: 0.48),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(
+                color: enabled ? rawBorder : rawBorder.withValues(alpha: 0.48),
+                width: 1.2,
               ),
             ),
+            child: value
+                ? Icon(
+                    Icons.check_rounded,
+                    size: 14,
+                    color: enabled
+                        ? Colors.white
+                        : Colors.white.withValues(alpha: 0.72),
+                  )
+                : null,
           ),
         ),
       ),
@@ -752,32 +743,35 @@ class WeChatSegmentedControl<T> extends StatelessWidget {
   Widget build(BuildContext context) {
     final pal = WeChatColors.of(context);
     final enabled = onChanged != null;
-    return Opacity(
-      opacity: enabled ? 1.0 : 0.55,
-      child: Container(
-        padding: const EdgeInsets.all(3.5),
-        decoration: BoxDecoration(
-          color: pal.isDark ? const Color(0xFF10151C) : const Color(0xFFECEFF4),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: pal.cardBorder, width: 0.7),
+    final bg = pal.isDark ? const Color(0xFF10151C) : const Color(0xFFECEFF4);
+    return Container(
+      padding: const EdgeInsets.all(3.5),
+      decoration: BoxDecoration(
+        color: enabled ? bg : bg.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: enabled
+              ? pal.cardBorder
+              : pal.cardBorder.withValues(alpha: 0.55),
+          width: 0.7,
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final opt in options)
-              _WeChatSegmentPill<T>(
-                option: opt,
-                selected: opt.value == selected,
-                enabled: enabled,
-                onTap: enabled
-                    ? () {
-                        WeChatPlatform.selectionHaptic();
-                        onChanged!(opt.value);
-                      }
-                    : null,
-              ),
-          ],
-        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final opt in options)
+            _WeChatSegmentPill<T>(
+              option: opt,
+              selected: opt.value == selected,
+              enabled: enabled,
+              onTap: enabled
+                  ? () {
+                      WeChatPlatform.selectionHaptic();
+                      onChanged!(opt.value);
+                    }
+                  : null,
+            ),
+        ],
       ),
     );
   }
@@ -822,7 +816,9 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
                 Icon(
                   option.icon,
                   size: 14.5,
-                  color: selected ? pal.accent : pal.textSecondary,
+                  color: (selected ? pal.accent : pal.textSecondary).withValues(
+                    alpha: enabled ? 1.0 : 0.55,
+                  ),
                 ),
                 const SizedBox(width: 5),
               ],
@@ -831,7 +827,8 @@ class _WeChatSegmentPill<T> extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                  color: selected ? pal.textPrimary : pal.textSecondary,
+                  color: (selected ? pal.textPrimary : pal.textSecondary)
+                      .withValues(alpha: enabled ? 1.0 : 0.55),
                   height: 1.25,
                   leadingDistribution: TextLeadingDistribution.even,
                 ),
@@ -887,58 +884,58 @@ class _WeChatChoicePillState extends State<WeChatChoicePill> {
                   widget.onTap!();
                 }
               : null,
-          child: Opacity(
-            opacity: enabled ? 1.0 : 0.52,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              curve: Curves.easeOutCubic,
-              padding: const EdgeInsets.symmetric(
-                horizontal: 12.5,
-                vertical: 7,
-              ),
-              decoration: BoxDecoration(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(horizontal: 12.5, vertical: 7),
+            decoration: BoxDecoration(
+              color:
+                  (widget.selected
+                          ? pal.chipSelectedBg
+                          : _hovered
+                          ? pal.surfaceElevated
+                          : pal.chipBg)
+                      .withValues(alpha: enabled ? 1.0 : 0.52),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
                 color: widget.selected
-                    ? pal.chipSelectedBg
-                    : _hovered
-                    ? pal.surfaceElevated
-                    : pal.chipBg,
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(
-                  color: widget.selected
-                      ? pal.accent.withValues(alpha: 0.55)
-                      : pal.cardBorder,
-                  width: 0.8,
-                ),
+                    ? pal.accent.withValues(alpha: enabled ? 0.55 : 0.28)
+                    : pal.cardBorder.withValues(alpha: enabled ? 1.0 : 0.52),
+                width: 0.8,
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (widget.icon != null) ...[
-                    Icon(
-                      widget.icon,
-                      size: 15,
-                      color: widget.selected
-                          ? pal.chipSelectedText
-                          : pal.textSecondary,
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  Text(
-                    widget.label,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: widget.selected
-                          ? FontWeight.w600
-                          : FontWeight.w500,
-                      color: widget.selected
-                          ? pal.chipSelectedText
-                          : pal.textPrimary,
-                      height: 1.25,
-                      leadingDistribution: TextLeadingDistribution.even,
-                    ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.icon != null) ...[
+                  Icon(
+                    widget.icon,
+                    size: 15,
+                    color:
+                        (widget.selected
+                                ? pal.chipSelectedText
+                                : pal.textSecondary)
+                            .withValues(alpha: enabled ? 1.0 : 0.52),
                   ),
+                  const SizedBox(width: 6),
                 ],
-              ),
+                Text(
+                  widget.label,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: widget.selected
+                        ? FontWeight.w600
+                        : FontWeight.w500,
+                    color:
+                        (widget.selected
+                                ? pal.chipSelectedText
+                                : pal.textPrimary)
+                            .withValues(alpha: enabled ? 1.0 : 0.52),
+                    height: 1.25,
+                    leadingDistribution: TextLeadingDistribution.even,
+                  ),
+                ),
+              ],
             ),
           ),
         ),

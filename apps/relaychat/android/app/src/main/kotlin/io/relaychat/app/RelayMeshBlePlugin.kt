@@ -55,8 +55,14 @@ class RelayMeshBlePlugin(
         fun onAdaptivePowerProfileChanged(profile: String) {
             val inst = activeInstance ?: return
             inst.mainHandler.post {
-                if (inst.requestedMode == "foreground" && (inst.scanning || inst.advertising)) {
+                if (inst.requestedMode == "foreground" && (inst.scanning || inst.advertising || inst.scanDutyRunnable != null)) {
                     if (inst.hasBleRuntimePermissions()) {
+                        // Pause idle Wi-Fi Direct P2P discovery when stepping down to
+                        // background/power-save so the ~120 mW Wi-Fi P2P radio sleeps.
+                        if (profile != "foreground" && inst.wifiDirect.active && !inst.wifiDirect.connected) {
+                            inst.wifiGeneration++
+                            inst.wifiDirect.stop()
+                        }
                         inst.applyPowerMode(profile)
                     } else {
                         inst.stopAll()
@@ -500,6 +506,9 @@ class RelayMeshBlePlugin(
                 if (scanCallback !== this || !hasBleRuntimePermissions()) return
                 val device = result.device ?: return
                 val addr = device.address ?: return
+                if (deviceRssiMap.size >= 256 && !deviceRssiMap.containsKey(addr)) {
+                    deviceRssiMap.keys.firstOrNull()?.let { deviceRssiMap.remove(it) }
+                }
                 if (clientGatts.containsKey(addr)) {
                     deviceRssiMap[addr] = result.rssi
                     return

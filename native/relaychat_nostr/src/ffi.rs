@@ -46,8 +46,17 @@ fn runtime() -> &'static Runtime {
     install_sanitized_panic_hook();
     crate::ensure_crypto_provider();
     RUNTIME.get_or_init(|| {
+        // Mobile phones benefit from fewer idle Tokio workers & shorter blocking-pool
+        // keepalive to cut kernel thread stacks, scheduler wakeups, and PSS RAM.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let workers = 2usize;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let workers = 4usize;
+
         Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(workers)
+            .max_blocking_threads(4)
+            .thread_keep_alive(std::time::Duration::from_secs(15))
             .thread_name("relaychat-core")
             .enable_all()
             .build()

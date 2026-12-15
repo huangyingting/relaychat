@@ -114,30 +114,36 @@ class _QrMatrixPainter extends CustomPainter {
   final QrCodeMatrix matrix;
   final int quietZone;
 
+  static final Paint _bgPaint = Paint()..color = const Color(0xFFFFFFFF);
+  static final Paint _fgPaint = Paint()
+    ..color = const Color(0xFF000000)
+    ..style = PaintingStyle.fill;
+
   @override
   void paint(Canvas canvas, Size size) {
     final total = matrix.size + quietZone * 2;
     final cell = size.shortestSide / total;
-    final bgPaint = Paint()..color = const Color(0xFFFFFFFF);
-    final fgPaint = Paint()
-      ..color = const Color(0xFF000000)
-      ..style = PaintingStyle.fill;
+    canvas.drawRect(Offset.zero & size, _bgPaint);
 
-    canvas.drawRect(Offset.zero & size, bgPaint);
-
+    // Batch all dark QR modules into a single Path draw call instead of up to
+    // ~5,000 individual canvas.drawRect GPU commands per paint.
+    final path = Path();
     for (var r = 0; r < matrix.size; r++) {
+      final top = (r + quietZone) * cell;
       for (var c = 0; c < matrix.size; c++) {
         if (matrix.isDark(r, c)) {
-          final rect = Rect.fromLTWH(
-            (c + quietZone) * cell,
-            (r + quietZone) * cell,
-            cell + 0.35,
-            cell + 0.35,
+          path.addRect(
+            Rect.fromLTWH(
+              (c + quietZone) * cell,
+              top,
+              cell + 0.35,
+              cell + 0.35,
+            ),
           );
-          canvas.drawRect(rect, fgPaint);
         }
       }
     }
+    canvas.drawPath(path, _fgPaint);
   }
 
   @override

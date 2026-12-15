@@ -742,4 +742,36 @@ void main() {
     sw.stop();
     expect(sw.elapsedMilliseconds, lessThan(1500));
   });
+
+  test(
+      'WorkerIsolateEngineGateway lazily spawns media lane on mobile and reclaims it on background',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('rc_worker_lazy_');
+    addTearDown(() async {
+      await dir.delete(recursive: true).catchError((Object _) => dir);
+    });
+    final gw = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dir.path,
+      lazyMediaLane: true,
+    );
+    addTearDown(gw.close);
+
+    // Starts with 4 isolates (command + sync + realtime + event-pump); media lane deferred.
+    expect(gw.activeIsolateCount, 4);
+
+    // Invoking a media-lane command spawns the 5th isolate cleanly.
+    final acct = await gw.createLocalMeshAccount(displayName: 'LazyMedia');
+    final backup = await gw.exportBackup(
+      accountId: acct.accountId,
+      sessionGeneration: acct.sessionGeneration,
+      passphrase: 'strong-passphrase-123',
+    );
+    expect(backup.encryptedBundle, isNotEmpty);
+    expect(gw.activeIsolateCount, 5);
+
+    // Backgrounding when idle reclaims the media isolate back to 4 isolates.
+    gw.setAppBackgrounded(true);
+    expect(gw.activeIsolateCount, 4);
+  });
 }

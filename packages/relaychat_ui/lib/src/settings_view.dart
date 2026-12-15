@@ -3760,6 +3760,8 @@ class _SettingsViewState extends State<SettingsView> {
         return ColoredBox(
           color: pal.canvasBg,
           child: ListView(
+            addAutomaticKeepAlives: false,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(240),
             padding: const EdgeInsets.only(top: 10, bottom: 28),
             children: [
               buildHeroProfileCard(wide: false),

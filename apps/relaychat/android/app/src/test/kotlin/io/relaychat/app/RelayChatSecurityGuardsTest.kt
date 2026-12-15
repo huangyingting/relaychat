@@ -191,4 +191,58 @@ class RelayChatSecurityGuardsTest {
                 RelayChatUnifiedPushReceiver.isSafeUnifiedPushEndpoint(url))
         }
     }
+
+    @Test
+    fun meshServiceAdaptiveBleModeNeverEscalatesToEmergencyOnLockScreen() {
+        // Screen locked must step down to low-power background duty cycle (never emergency SOS!).
+        assertEquals(
+            "background",
+            RelayChatMeshService.resolveAdaptiveBleMode(
+                screenInteractive = false,
+                batteryPercent = 90,
+                charging = false,
+                powerSaveMode = false
+            )
+        )
+        // OS Battery Saver forces background duty cycle even with screen on and charging.
+        assertEquals(
+            "background",
+            RelayChatMeshService.resolveAdaptiveBleMode(
+                screenInteractive = true,
+                batteryPercent = 85,
+                charging = true,
+                powerSaveMode = true
+            )
+        )
+        // Low unplugged battery (<= 20%) forces background duty cycle.
+        assertEquals(
+            "background",
+            RelayChatMeshService.resolveAdaptiveBleMode(
+                screenInteractive = true,
+                batteryPercent = 20,
+                charging = false,
+                powerSaveMode = false
+            )
+        )
+        // Charging at 15% with screen on and Battery Saver off allows balanced foreground.
+        assertEquals(
+            "foreground",
+            RelayChatMeshService.resolveAdaptiveBleMode(
+                screenInteractive = true,
+                batteryPercent = 15,
+                charging = true,
+                powerSaveMode = false
+            )
+        )
+        // Active screen + healthy battery uses balanced foreground.
+        assertEquals(
+            "foreground",
+            RelayChatMeshService.resolveAdaptiveBleMode(
+                screenInteractive = true,
+                batteryPercent = 65,
+                charging = false,
+                powerSaveMode = false
+            )
+        )
+    }
 }

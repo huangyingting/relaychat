@@ -28,6 +28,8 @@ final class RelayMeshBlePlugin: NSObject,
     private var rxCharacteristics: [UUID: CBCharacteristic] = [:]
     private var lastRssi: [UUID: NSNumber] = [:]
     private var lastRssiTime: [UUID: TimeInterval] = [:]
+    private var scanDutyTimer: DispatchSourceTimer?
+    private var isDutyScanning: Bool = false
     private var desiredMode: String = "off"
     private let sessionSalt: Data = {
         var bytes = [UInt8](repeating: 0, count: 16)
@@ -72,10 +74,13 @@ final class RelayMeshBlePlugin: NSObject,
             result("off")
         case "getStatus":
             let connectedCount = discoveredPeripherals.values.filter { $0.state == .connected }.count
+            let isScanningNow = (desiredMode == "background" || desiredMode == "low_power")
+                ? isDutyScanning
+                : (desiredMode != "off" && centralManager?.state == .poweredOn)
             result([
                 "state": mapState(centralManager?.state ?? .unknown),
                 "advertising": peripheralManager?.isAdvertising ?? false,
-                "scanning": desiredMode != "off" && centralManager?.state == .poweredOn,
+                "scanning": isScanningNow,
                 "connected_peers": connectedCount,
             ])
         case "broadcastFrame":
@@ -120,16 +125,56 @@ final class RelayMeshBlePlugin: NSObject,
         return mapState(centralManager?.state ?? .unknown)
     }
 
+    private func cancelScanDutyTimer() {
+        scanDutyTimer?.cancel()
+        scanDutyTimer = nil
+        isDutyScanning = false
+    }
+
+    private func scheduleDutyPhase(scanning: Bool, delaySeconds: Int) {
+        cancelScanDutyTimer()
+        isDutyScanning = scanning
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        // 2-second leeway lets iOS coalesce wakeups with neighboring system timers.
+        timer.schedule(deadline: .now() + .seconds(delaySeconds), leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            guard self.desiredMode == "background" || self.desiredMode == "low_power",
+                  self.centralManager?.state == .poweredOn
+            else {
+                self.cancelScanDutyTimer()
+                return
+            }
+            if scanning {
+                self.centralManager?.stopScan()
+                self.scheduleDutyPhase(scanning: false, delaySeconds: 26)
+            } else {
+                self.centralManager?.scanForPeripherals(
+                    withServices: [Self.serviceUUID, Self.bitchatServiceUUID],
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+                )
+                self.scheduleDutyPhase(scanning: true, delaySeconds: 4)
+            }
+        }
+        scanDutyTimer = timer
+        timer.resume()
+    }
+
     private func syncRadioIfPoweredOn() {
         guard desiredMode != "off" else { return }
+        cancelScanDutyTimer()
         if centralManager?.state == .poweredOn {
-            // Issue #56: Only allow duplicate BLE scan callbacks in emergency SOS mode;
+            // Only allow duplicate BLE scan callbacks in emergency SOS mode;
             // hardware deduplication avoids continuous main-thread wakeups on iOS.
             let allowDuplicates = desiredMode == "emergency"
             centralManager?.scanForPeripherals(
                 withServices: [Self.serviceUUID, Self.bitchatServiceUUID],
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
             )
+            // True 4s scan / 26s sleep (13% duty cycle) in background/low_power modes.
+            if desiredMode == "background" || desiredMode == "low_power" {
+                scheduleDutyPhase(scanning: true, delaySeconds: 4)
+            }
         }
         if peripheralManager?.state == .poweredOn {
             if txCharacteristic == nil {
@@ -175,6 +220,7 @@ final class RelayMeshBlePlugin: NSObject,
     }
 
     private func stopRadio() {
+        cancelScanDutyTimer()
         centralManager?.stopScan()
         for p in discoveredPeripherals.values {
             centralManager?.cancelPeripheralConnection(p)
@@ -263,6 +309,11 @@ final class RelayMeshBlePlugin: NSObject,
         rssi RSSI: NSNumber
     ) {
         let now = ProcessInfo.processInfo.systemUptime
+        if lastRssi.count >= 256, lastRssi[peripheral.identifier] == nil,
+           let oldestKey = lastRssiTime.min(by: { $0.value < $1.value })?.key {
+            lastRssi.removeValue(forKey: oldestKey)
+            lastRssiTime.removeValue(forKey: oldestKey)
+        }
         if (now - (lastRssiTime[peripheral.identifier] ?? 0)) >= 1.5 {
             lastRssi[peripheral.identifier] = RSSI
             lastRssiTime[peripheral.identifier] = now

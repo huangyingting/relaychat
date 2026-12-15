@@ -40,6 +40,16 @@ class _OfflineMapState extends State<_OfflineMap> {
   late Offset _anchor;
   late double _startZoom;
   late _Projection _projection = _fit();
+  final Map<String, TextPainter> _labelCache = <String, TextPainter>{};
+
+  @override
+  void dispose() {
+    for (final tp in _labelCache.values) {
+      tp.dispose();
+    }
+    _labelCache.clear();
+    super.dispose();
+  }
 
   _Projection _fit() =>
       _Projection([...?_map?.vertices, ...?_track?.points, ?_gps, ?_target]);
@@ -150,9 +160,18 @@ class _OfflineMapState extends State<_OfflineMap> {
           },
           onScaleUpdate: (d) =>
               zoom(_startZoom * d.scale, _anchor, d.localFocalPoint),
-          child: ClipRect(
-            child: CustomPaint(
-              painter: _MapPainter(view, _map, _track, _gps, _target),
+          child: RepaintBoundary(
+            child: ClipRect(
+              child: CustomPaint(
+                painter: _MapPainter(
+                  view,
+                  _map,
+                  _track,
+                  _gps,
+                  _target,
+                  _labelCache,
+                ),
+              ),
             ),
           ),
         ),
@@ -349,66 +368,114 @@ class _Viewport {
 }
 
 class _MapPainter extends CustomPainter {
-  _MapPainter(this.view, this.map, this.track, this.gps, this.target);
+  _MapPainter(
+    this.view,
+    this.map,
+    this.track,
+    this.gps,
+    this.target,
+    this.labelCache,
+  );
   final _Viewport view;
   final OfflineGeoJson? map;
   final OfflineGpx? track;
   final OfflineLocationCard? gps;
   final OfflineLocationCard? target;
+  final Map<String, TextPainter> labelCache;
+
+  static final Paint _polyFill = Paint()..color = const Color(0xffc2dabe);
+  static final Paint _mapStroke = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.5
+    ..color = const Color(0xff627468);
+  static final Paint _trackStroke = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 3
+    ..color = Colors.deepOrange;
+  static final Paint _markerHalo = Paint()..color = Colors.white;
+  static final Paint _markerFill = Paint();
+  static const TextStyle _labelStyle = TextStyle(
+    color: Colors.black,
+    backgroundColor: Colors.white70,
+    fontSize: 12,
+  );
+
+  bool _intersectsViewport(List<Offset> pts, Rect bounds) {
+    if (pts.isEmpty) return false;
+    var minX = pts.first.dx;
+    var maxX = minX;
+    var minY = pts.first.dy;
+    var maxY = minY;
+    for (var i = 1; i < pts.length; i++) {
+      final p = pts[i];
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+      if (p.dy < minY) minY = p.dy;
+      if (p.dy > maxY) maxY = p.dy;
+    }
+    return !(maxX < bounds.left ||
+        minX > bounds.right ||
+        maxY < bounds.top ||
+        minY > bounds.bottom);
+  }
+
+  TextPainter _cachedLabel(String label) {
+    final cached = labelCache[label];
+    if (cached != null) return cached;
+    if (labelCache.length >= 128) {
+      final firstKey = labelCache.keys.first;
+      labelCache.remove(firstKey)?.dispose();
+    }
+    final tp = TextPainter(
+      text: TextSpan(text: label, style: _labelStyle),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout(maxWidth: 150);
+    labelCache[label] = tp;
+    return tp;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
     canvas.drawColor(const Color(0xfff3f1e8), BlendMode.src);
-    final fill = Paint()..color = const Color(0xffc2dabe);
-    final stroke = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5
-      ..color = const Color(0xff627468);
+    final viewportBounds = (Offset.zero & size).inflate(16);
     for (final polygon in map?.polygons ?? const <List<MapLine>>[]) {
       final path = Path()..fillType = PathFillType.evenOdd;
+      var visible = false;
       for (final ring in polygon) {
-        path.addPolygon(ring.map(view.screen).toList(), true);
+        final pts = [for (final p in ring) view.screen(p)];
+        if (_intersectsViewport(pts, viewportBounds)) {
+          visible = true;
+          path.addPolygon(pts, true);
+        }
       }
-      canvas.drawPath(path, fill);
-      canvas.drawPath(path, stroke);
+      if (visible) {
+        canvas.drawPath(path, _polyFill);
+        canvas.drawPath(path, _mapStroke);
+      }
     }
     for (final line in map?.lines ?? const <MapLine>[]) {
-      canvas.drawPath(
-        Path()..addPolygon(line.map(view.screen).toList(), false),
-        stroke,
-      );
+      final pts = [for (final p in line) view.screen(p)];
+      if (_intersectsViewport(pts, viewportBounds)) {
+        canvas.drawPath(Path()..addPolygon(pts, false), _mapStroke);
+      }
     }
-    stroke
-      ..strokeWidth = 3
-      ..color = Colors.deepOrange;
     for (final segment in track?.segments ?? const <MapLine>[]) {
-      canvas.drawPath(
-        Path()..addPolygon(segment.map(view.screen).toList(), false),
-        stroke,
-      );
-      canvas.drawCircle(view.screen(segment.first), 2, stroke);
+      final pts = [for (final p in segment) view.screen(p)];
+      if (_intersectsViewport(pts, viewportBounds)) {
+        canvas.drawPath(Path()..addPolygon(pts, false), _trackStroke);
+        canvas.drawCircle(pts.first, 2, _trackStroke);
+      }
     }
     var labels = 0;
     void marker(OfflineLocationCard point, Color color, double radius) {
       final position = view.screen(point);
       if (!(Offset.zero & size).inflate(radius).contains(position)) return;
-      canvas.drawCircle(position, radius + 1, fill..color = Colors.white);
-      canvas.drawCircle(position, radius, fill..color = color);
+      canvas.drawCircle(position, radius + 1, _markerHalo);
+      canvas.drawCircle(position, radius, _markerFill..color = color);
       if (point.label.isNotEmpty && labels++ < 60) {
-        final text = TextPainter(
-          text: TextSpan(
-            text: point.label,
-            style: const TextStyle(
-              color: Colors.black,
-              backgroundColor: Colors.white70,
-              fontSize: 12,
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-          maxLines: 1,
-        )..layout(maxWidth: 150);
-        text.paint(canvas, position + Offset(radius + 2, -8));
-        text.dispose();
+        _cachedLabel(point.label)
+            .paint(canvas, position + Offset(radius + 2, -8));
       }
     }
 
@@ -423,5 +490,11 @@ class _MapPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_MapPainter oldDelegate) => true;
+  bool shouldRepaint(_MapPainter oldDelegate) =>
+      oldDelegate.view.center != view.center ||
+      oldDelegate.view.scale != view.scale ||
+      !identical(oldDelegate.map, map) ||
+      !identical(oldDelegate.track, track) ||
+      oldDelegate.gps != gps ||
+      oldDelegate.target != target;
 }

@@ -1508,6 +1508,8 @@ class _NearbyViewState extends State<NearbyView> {
         return ColoredBox(
           color: pal.canvasBg,
           child: ListView(
+            addAutomaticKeepAlives: false,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(240),
             padding: const EdgeInsets.symmetric(vertical: 10),
             children: [
               ?quarantineBanner,
