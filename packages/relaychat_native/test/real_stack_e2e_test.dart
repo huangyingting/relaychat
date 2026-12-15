@@ -208,7 +208,12 @@ void main() {
           await deniedRes.drain<void>();
           expect(deniedRes.statusCode, 403);
 
-          // Authenticated summary request returns 200 with exact crate version v0.2.1.
+          // Authenticated summary request returns 200 with exact Cargo.toml crate version.
+          final cargoToml = File(
+            '$repositoryRoot/native/relaychat_nostr/Cargo.toml',
+          ).readAsStringSync();
+          final expectedVersion =
+              'v${RegExp(r'^version\s*=\s*"([^"]+)"', multiLine: true).firstMatch(cargoToml)!.group(1)!}';
           final okReq = await http
               .getUrl(Uri.parse('${daemon.baseUrl}/v1/diagnostics/summary'));
           okReq.headers.set('X-Forwarded-For', '203.0.113.42');
@@ -219,7 +224,7 @@ void main() {
           final parsed = jsonDecode(body) as Map<String, dynamic>;
           expect(parsed['total'], 1);
           final byVersion = parsed['by_version'] as Map<String, dynamic>;
-          expect(byVersion['v0.2.1'], 1);
+          expect(byVersion[expectedVersion], 1);
         } finally {
           http.close(force: true);
         }
