@@ -306,7 +306,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                     borderRadius: BorderRadius.circular(8),
                                   ),
                                   child: Text(
-                                    ctrl.errorMessage!,
+                                    widget.store.strings.friendlyError(
+                                      ctrl.errorMessage!,
+                                    ),
                                     style: const TextStyle(
                                       color: WeChatColors.unreadRed,
                                       fontSize: 13,

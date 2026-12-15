@@ -932,6 +932,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
         _ => SettingsView(
           store: widget.store,
           onAddAnotherAccount: () => setState(() => _addingAccount = true),
+          onJumpToChats: () => setState(() => _tabIndex = 0),
         ),
       };
 
@@ -1064,7 +1065,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            bannerText,
+                            s.friendlyError(bannerText),
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(

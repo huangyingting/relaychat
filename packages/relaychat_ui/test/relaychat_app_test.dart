@@ -3589,6 +3589,201 @@ void main() {
       contains('339 MB'),
     );
   });
+
+  testWidgets(
+    'Issues #33-#35 UI: friendly errors, mobile long-press quick reactions & inbox menu, unread filter, Favorites/Reminders hub, and Storage manager',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      // #33: Consumer-friendly error translation (never raw "Engine error:")
+      final zh = RelayChatStrings.forPreference('zh');
+      final en = RelayChatStrings.forPreference('en');
+      expect(
+        zh.friendlyError('Engine error: relay_rejected: offline'),
+        isNot(contains('Engine error')),
+      );
+      expect(
+        zh.friendlyError('Engine error: relay_rejected'),
+        contains('已保存在本机队列'),
+      );
+      expect(
+        en.friendlyError('Engine error: relay_rejected'),
+        contains('saved locally'),
+      );
+      expect(
+        en.friendlyError('Engine error: network_unavailable'),
+        contains('retry automatically'),
+      );
+
+      final gw = InMemoryMultiPlaneGateway();
+      addTearDown(gw.close);
+
+      await tester.pumpWidget(RelayChatRootApp(gatewayOverride: gw));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-display-name')),
+        '林小薇',
+      );
+      await tester.tap(find.byKey(const Key('onboarding-submit-button')));
+      await tester.pumpAndSettle();
+
+      final chatsView = tester.widget<ChatsView>(find.byType(ChatsView));
+      final ctrl = chatsView.store.controller;
+      final bob = 'b' * 64;
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: bob,
+        name: 'Bob',
+      );
+      final dm = (await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Bob',
+        invitees: [bob],
+      ))!;
+      await ctrl.selectConversation(null);
+      await gw.simulateIncomingMessage(
+        accountId: ctrl.activeAccount!.accountId,
+        conversationId: dm.conversationId,
+        senderExternalId: bob,
+        text: 'Hello from Ridge Camp',
+      );
+      await ctrl.refreshAll();
+      await tester.pumpAndSettle();
+
+      // #34: Unread inbox filter + long-press conversation context sheet + Mark All Read
+      expect(find.byKey(const Key('filter-unread-chip')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('filter-unread-chip')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(Key('conv-tile-${dm.conversationId}')), findsOneWidget);
+
+      await tester.longPress(find.byKey(Key('conv-tile-${dm.conversationId}')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(Key('conv-action-sheet-${dm.conversationId}')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(Key('conv-ctx-pin-${dm.conversationId}')));
+      await tester.pumpAndSettle();
+      expect(
+        ctrl.allConversations
+            .firstWhere((c) => c.conversationId == dm.conversationId)
+            .pinned,
+        isTrue,
+      );
+
+      expect(find.byKey(const Key('inbox-mark-all-read-btn')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('inbox-mark-all-read-btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.unreadConversationCount, 0);
+
+      await tester.tap(find.text('全部'));
+      await tester.pumpAndSettle();
+
+      // #34: Open chat -> mobile long-press message opens action sheet with 6 quick reactions
+      await tester.tap(find.byKey(Key('conv-tile-${dm.conversationId}')));
+      await tester.pumpAndSettle();
+      final targetMsg = ctrl
+          .effectiveTimelineFor(dm.conversationId)
+          .firstWhere((m) => m.displayText == 'Hello from Ridge Camp');
+      final msgFinder = find.text('Hello from Ridge Camp').first;
+      await tester.longPress(msgFinder);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(Key('msg-action-sheet-${targetMsg.messageId}')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(Key('quick-react-${targetMsg.messageId}-❤️')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(Key('quick-react-${targetMsg.messageId}-❤️')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('❤️ 1'), findsOneWidget);
+
+      // Long-press again to star the message for #35 Favorites hub
+      await tester.longPress(msgFinder);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('收藏'));
+      await tester.pumpAndSettle();
+
+      // Schedule a reminder and attach a cached image for #35 Storage manager
+      await ctrl.setReminder(
+        targetMsg,
+        DateTime.now().add(const Duration(minutes: 30)),
+      );
+      final tempDir = Directory.systemTemp.createTempSync('rc_ui35_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      final doc = File('${tempDir.path}/trail.pdf')
+        ..writeAsBytesSync(Uint8List(4096));
+      await ctrl.sendEncryptedAttachment(
+        filePath: doc.path,
+        mimeType: 'application/pdf',
+      );
+      await tester.pumpAndSettle();
+
+      // Return to root shell and open Me -> Favorites & Reminders + Storage & Cache
+      await tester.tap(find.byKey(const Key('conv-back-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav-tab-3')));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('me-favorites-cell')),
+        220,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.byKey(const Key('me-favorites-cell')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('me-favorites-panel')), findsOneWidget);
+      expect(
+        find.byKey(Key('global-star-item-${targetMsg.messageId}')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(Key('cancel-reminder-${targetMsg.messageId}')),
+        findsOneWidget,
+      );
+      await tester.drag(find.byType(Scrollable).first, const Offset(0, -220));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(Key('cancel-reminder-${targetMsg.messageId}')),
+      );
+      await tester.pumpAndSettle();
+      expect(ctrl.scheduledReminders, isEmpty);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('me-storage-cell')),
+        220,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.byKey(const Key('me-storage-cell')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('me-storage-panel')), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('storage-clean-all-btn')),
+        180,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.byKey(const Key('storage-clean-all-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('confirm-clear-cache-btn')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('confirm-clear-cache-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('storage-feedback-text')), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _FakeCohereTranscribeNanoService extends CohereTranscribeNanoService {

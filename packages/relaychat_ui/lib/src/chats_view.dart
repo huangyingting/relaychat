@@ -2986,10 +2986,17 @@ class _ChatsViewState extends State<ChatsView> {
   }) {
     final matches = _richTokenRe.allMatches(text);
     if (matches.isEmpty) {
-      return SelectableText(
-        text,
-        style: TextStyle(fontSize: 15, height: 1.4, color: textColor),
-      );
+      final platform = Theme.of(context).platform;
+      final isWideDesktop =
+          MediaQuery.sizeOf(context).width >=
+              WeChatLayout.desktopSplitBreakpoint &&
+          platform != TargetPlatform.android &&
+          platform != TargetPlatform.iOS;
+      final style = TextStyle(fontSize: 15, height: 1.4, color: textColor);
+      if (isWideDesktop) {
+        return SelectableText(text, style: style);
+      }
+      return Text(text, style: style);
     }
     final pal = WeChatColors.of(context);
     final spans = <InlineSpan>[];
@@ -3088,81 +3095,570 @@ class _ChatsViewState extends State<ChatsView> {
     }
   }
 
-  Future<void> _openImageLightbox(AttachmentSummary att) async {
-    final path = att.localCachePath;
-    if (path == null) return;
-    await showDialog<void>(
+  static const List<String> _quickReactionEmojis = <String>[
+    '👍',
+    '❤️',
+    '😂',
+    '🔥',
+    '🙏',
+    '✅',
+  ];
+
+  Future<void> _openMessageActionSheet(
+    BuildContext context,
+    ConversationSummary conv,
+    MessageItem msg, {
+    required bool outgoing,
+  }) async {
+    if (msg.isRedacted) return;
+    final ctrl = widget.store.controller;
+    final s = widget.store.strings;
+    final pal = WeChatColors.of(context);
+    WeChatPlatform.selectionHaptic();
+    final action = await showModalBottomSheet<String>(
       context: context,
-      barrierColor: const Color(0xE8000000),
-      builder: (ctx) => Dialog.fullscreen(
-        backgroundColor: Colors.black,
-        child: Stack(
-          key: const Key('image-lightbox-dialog'),
-          children: [
-            Center(
-              child: InteractiveViewer(
-                minScale: 0.8,
-                maxScale: 4.5,
-                child: Image.file(
-                  File(path),
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) => const Icon(
-                    Icons.broken_image_outlined,
-                    size: 48,
-                    color: Colors.white54,
-                  ),
-                ),
-              ),
-            ),
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 10,
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            att.fileName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          Text(
-                            WeChatFormatters.formatBytes(att.bytes),
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
+      backgroundColor: pal.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          key: Key('msg-action-sheet-${msg.messageId}'),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  for (final emoji in _quickReactionEmojis)
+                    InkWell(
+                      key: Key('quick-react-${msg.messageId}-$emoji'),
+                      borderRadius: BorderRadius.circular(20),
+                      onTap: () => Navigator.pop(ctx, 'react:$emoji'),
+                      child: Container(
+                        width: 42,
+                        height: 42,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: pal.surfaceSubtle,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Text(
+                          emoji,
+                          style: const TextStyle(fontSize: 20),
+                        ),
                       ),
                     ),
-                    IconButton(
-                      key: const Key('image-lightbox-close-btn'),
-                      tooltip: '关闭',
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        color: Colors.white,
-                        size: 26,
-                      ),
-                      onPressed: () => Navigator.of(ctx).pop(),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Divider(height: 1, thickness: 0.6, color: pal.divider),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  _buildSheetActionChip(
+                    ctx,
+                    pal,
+                    key: Key('sheet-reply-${msg.messageId}'),
+                    icon: Icons.reply_rounded,
+                    label: s.t('引用', 'Reply'),
+                    value: 'reply',
+                  ),
+                  if (msg.displayText.isNotEmpty)
+                    _buildSheetActionChip(
+                      ctx,
+                      pal,
+                      key: Key('sheet-copy-${msg.messageId}'),
+                      icon: Icons.copy_rounded,
+                      label: s.t('复制', 'Copy'),
+                      value: 'copy',
+                    ),
+                  _buildSheetActionChip(
+                    ctx,
+                    pal,
+                    key: Key('sheet-share-${msg.messageId}'),
+                    icon: Icons.forward_to_inbox_outlined,
+                    label: s.t('转发', 'Forward'),
+                    value: 'share',
+                  ),
+                  _buildSheetActionChip(
+                    ctx,
+                    pal,
+                    key: Key('sheet-star-${msg.messageId}'),
+                    icon: ctrl.isMessageStarred(msg.messageId)
+                        ? Icons.star_rounded
+                        : Icons.star_outline_rounded,
+                    label: ctrl.isMessageStarred(msg.messageId)
+                        ? s.t('取消收藏', 'Unstar')
+                        : s.t('收藏', 'Star'),
+                    value: 'star_message',
+                  ),
+                  _buildSheetActionChip(
+                    ctx,
+                    pal,
+                    key: Key('sheet-pin-${msg.messageId}'),
+                    icon: Icons.push_pin_outlined,
+                    label: s.t('置顶', 'Pin'),
+                    value: 'pin_message',
+                  ),
+                  _buildSheetActionChip(
+                    ctx,
+                    pal,
+                    key: Key('sheet-remind-${msg.messageId}'),
+                    icon: ctrl.hasReminder(msg.messageId)
+                        ? Icons.alarm_on
+                        : Icons.alarm_add,
+                    label: s.t('提醒', 'Remind'),
+                    value: 'remind',
+                  ),
+                  _buildSheetActionChip(
+                    ctx,
+                    pal,
+                    key: Key('sheet-select-${msg.messageId}'),
+                    icon: Icons.checklist_rounded,
+                    label: s.t('多选', 'Select'),
+                    value: 'multi_select',
+                  ),
+                  if (outgoing) ...[
+                    _buildSheetActionChip(
+                      ctx,
+                      pal,
+                      key: Key('sheet-edit-${msg.messageId}'),
+                      icon: Icons.edit_outlined,
+                      label: s.t('编辑', 'Edit'),
+                      value: 'edit',
+                    ),
+                    _buildSheetActionChip(
+                      ctx,
+                      pal,
+                      key: Key('sheet-redact-${msg.messageId}'),
+                      icon: Icons.undo_rounded,
+                      label: s.t('撤回', 'Recall'),
+                      value: 'redact',
+                      destructive: true,
                     ),
                   ],
-                ),
+                ],
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    _dispatchMessageAction(conv, msg, action);
+  }
+
+  Widget _buildSheetActionChip(
+    BuildContext ctx,
+    WeChatSurfaceColors pal, {
+    Key? key,
+    required IconData icon,
+    required String label,
+    required String value,
+    bool destructive = false,
+  }) {
+    final fg = destructive ? WeChatColors.unreadRed : pal.textPrimary;
+    return InkWell(
+      key: key,
+      borderRadius: BorderRadius.circular(8),
+      onTap: () => Navigator.pop(ctx, value),
+      child: Container(
+        width: 72,
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+        decoration: BoxDecoration(
+          color: pal.surfaceSubtle,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 20, color: fg),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11.5, color: fg),
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  void _dispatchMessageAction(
+    ConversationSummary conv,
+    MessageItem msg,
+    String action,
+  ) {
+    final ctrl = widget.store.controller;
+    if (action.startsWith('react:')) {
+      ctrl.toggleReaction(msg.messageId, action.substring(6));
+      return;
+    }
+    switch (action) {
+      case 'reply':
+        ctrl.setReplyingTo(msg);
+        _composerFocus.requestFocus();
+      case 'copy':
+        Clipboard.setData(ClipboardData(text: msg.displayText));
+      case 'react_fire':
+        ctrl.toggleReaction(msg.messageId, '🔥');
+      case 'react_like':
+        ctrl.toggleReaction(msg.messageId, '👍');
+      case 'pin_message':
+        unawaited(ctrl.setPinnedMessage(conv.conversationId, msg.messageId));
+      case 'star_message':
+        unawaited(ctrl.toggleStarMessage(conv.conversationId, msg.messageId));
+      case 'remind':
+        unawaited(_remind(msg));
+      case 'multi_select':
+        setState(() {
+          _multiSelectMode = true;
+          _selectedMessageIds.add(msg.messageId);
+        });
+      case 'edit':
+        ctrl.setEditingMessage(msg);
+        final body = msg.decryptedBody ?? '';
+        _composerEditingMessageBody = body;
+        _composerCtrl.text = body;
+      case 'share':
+        unawaited(_openShareCrossPlaneDialog(msg));
+      case 'redact':
+        ctrl.redactMessage(msg.messageId);
+    }
+  }
+
+  Future<void> _openConversationContextMenu(
+    BuildContext context,
+    ConversationSummary conv, {
+    required int unifiedUnread,
+    Offset? globalPos,
+  }) async {
+    final ctrl = widget.store.controller;
+    final s = widget.store.strings;
+    WeChatPlatform.selectionHaptic();
+    String? action;
+    if (globalPos != null) {
+      action = await showMenu<String>(
+        context: context,
+        position: RelativeRect.fromLTRB(
+          globalPos.dx,
+          globalPos.dy,
+          globalPos.dx,
+          globalPos.dy,
+        ),
+        items: [
+          if (unifiedUnread > 0)
+            PopupMenuItem(
+              key: Key('conv-ctx-mark-read-${conv.conversationId}'),
+              value: 'mark_read',
+              child: Text(s.t('标记为已读', 'Mark as Read')),
+            ),
+          PopupMenuItem(
+            key: Key('conv-ctx-pin-${conv.conversationId}'),
+            value: 'pin',
+            child: Text(
+              conv.pinned ? s.t('取消置顶', 'Unpin') : s.t('置顶聊天', 'Pin Chat'),
+            ),
+          ),
+          PopupMenuItem(
+            key: Key('conv-ctx-mute-${conv.conversationId}'),
+            value: 'mute',
+            child: Text(
+              conv.muted ? s.t('关闭免打扰', 'Unmute') : s.t('消息免打扰', 'Mute'),
+            ),
+          ),
+          PopupMenuItem(
+            key: Key('conv-ctx-archive-${conv.conversationId}'),
+            value: 'archive',
+            child: Text(
+              conv.archived
+                  ? s.t('移出折叠聊天', 'Unarchive')
+                  : s.t('折叠该聊天', 'Archive Chat'),
+            ),
+          ),
+          PopupMenuItem(
+            key: Key('conv-ctx-delete-${conv.conversationId}'),
+            value: 'delete',
+            child: Text(
+              s.t('删除该聊天', 'Delete Chat'),
+              style: const TextStyle(color: WeChatColors.unreadRed),
+            ),
+          ),
+        ],
+      );
+    } else {
+      final pal = WeChatColors.of(context);
+      action = await showModalBottomSheet<String>(
+        context: context,
+        backgroundColor: pal.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+        ),
+        builder: (ctx) => SafeArea(
+          child: Column(
+            key: Key('conv-action-sheet-${conv.conversationId}'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                child: Text(
+                  ctrl.displayTitleForConversation(conv),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: pal.textSecondary,
+                  ),
+                ),
+              ),
+              if (unifiedUnread > 0)
+                ListTile(
+                  key: Key('conv-ctx-mark-read-${conv.conversationId}'),
+                  leading: const Icon(Icons.mark_chat_read_outlined),
+                  title: Text(s.t('标记为已读', 'Mark as Read')),
+                  onTap: () => Navigator.pop(ctx, 'mark_read'),
+                ),
+              ListTile(
+                key: Key('conv-ctx-pin-${conv.conversationId}'),
+                leading: const Icon(Icons.push_pin_outlined),
+                title: Text(
+                  conv.pinned ? s.t('取消置顶', 'Unpin') : s.t('置顶聊天', 'Pin Chat'),
+                ),
+                onTap: () => Navigator.pop(ctx, 'pin'),
+              ),
+              ListTile(
+                key: Key('conv-ctx-mute-${conv.conversationId}'),
+                leading: Icon(
+                  conv.muted
+                      ? Icons.notifications_active_outlined
+                      : Icons.notifications_off_outlined,
+                ),
+                title: Text(
+                  conv.muted ? s.t('关闭免打扰', 'Unmute') : s.t('消息免打扰', 'Mute'),
+                ),
+                onTap: () => Navigator.pop(ctx, 'mute'),
+              ),
+              ListTile(
+                key: Key('conv-ctx-archive-${conv.conversationId}'),
+                leading: const Icon(Icons.inventory_2_outlined),
+                title: Text(
+                  conv.archived
+                      ? s.t('移出折叠聊天', 'Unarchive')
+                      : s.t('折叠该聊天', 'Archive Chat'),
+                ),
+                onTap: () => Navigator.pop(ctx, 'archive'),
+              ),
+              ListTile(
+                key: Key('conv-ctx-delete-${conv.conversationId}'),
+                leading: const Icon(
+                  Icons.delete_outline_rounded,
+                  color: WeChatColors.unreadRed,
+                ),
+                title: Text(
+                  s.t('删除该聊天', 'Delete Chat'),
+                  style: const TextStyle(color: WeChatColors.unreadRed),
+                ),
+                onTap: () => Navigator.pop(ctx, 'delete'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'mark_read':
+        await ctrl.markConversationRead(conv.conversationId);
+      case 'pin':
+        await ctrl.pinConversation(conv.conversationId, pinned: !conv.pinned);
+      case 'mute':
+        await ctrl.muteConversation(conv.conversationId, muted: !conv.muted);
+      case 'archive':
+        await ctrl.archiveConversation(
+          conv.conversationId,
+          archived: !conv.archived,
+        );
+      case 'delete':
+        await ctrl.deleteConversation(conv.conversationId);
+    }
+  }
+
+  Future<void> _openImageLightbox(AttachmentSummary att) async {
+    final path = att.localCachePath;
+    if (path == null) return;
+    final ctrl = widget.store.controller;
+    final s = widget.store.strings;
+    final convId = ctrl.selectedConversationId;
+    final gallery = <AttachmentSummary>[];
+    if (convId != null) {
+      for (final m in ctrl.effectiveTimelineFor(convId)) {
+        if (m.isRedacted) continue;
+        for (final a in m.attachments) {
+          if (a.isImage && a.isDownloaded && a.localCachePath != null) {
+            gallery.add(a);
+          }
+        }
+      }
+    }
+    if (!gallery.any((a) => a.attachmentId == att.attachmentId)) {
+      gallery.add(att);
+    }
+    var currentIndex = gallery.indexWhere(
+      (a) => a.attachmentId == att.attachmentId,
+    );
+    if (currentIndex < 0) currentIndex = 0;
+
+    await showDialog<void>(
+      context: context,
+      barrierColor: const Color(0xE8000000),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final current = gallery[currentIndex];
+          final currentPath = current.localCachePath!;
+          return Dialog.fullscreen(
+            backgroundColor: Colors.black,
+            child: Stack(
+              key: const Key('image-lightbox-dialog'),
+              children: [
+                Center(
+                  child: InteractiveViewer(
+                    minScale: 0.8,
+                    maxScale: 4.5,
+                    child: Image.file(
+                      File(currentPath),
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, _, _) => const Icon(
+                        Icons.broken_image_outlined,
+                        size: 48,
+                        color: Colors.white54,
+                      ),
+                    ),
+                  ),
+                ),
+                if (gallery.length > 1 && currentIndex > 0)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 12),
+                      child: IconButton.filled(
+                        key: const Key('lightbox-prev-btn'),
+                        style: IconButton.styleFrom(
+                          backgroundColor: Colors.black54,
+                        ),
+                        tooltip: s.t('上一张', 'Previous'),
+                        icon: const Icon(
+                          Icons.chevron_left_rounded,
+                          color: Colors.white,
+                          size: 28,
+                        ),
+                        onPressed: () => setModalState(() => currentIndex--),
+                      ),
+                    ),
+                  ),
+                if (gallery.length > 1 && currentIndex < gallery.length - 1)
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: IconButton.filled(
+                        key: const Key('lightbox-next-btn'),
+                        style: IconButton.styleFrom(
+                          backgroundColor: Colors.black54,
+                        ),
+                        tooltip: s.t('下一张', 'Next'),
+                        icon: const Icon(
+                          Icons.chevron_right_rounded,
+                          color: Colors.white,
+                          size: 28,
+                        ),
+                        onPressed: () => setModalState(() => currentIndex++),
+                      ),
+                    ),
+                  ),
+                SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                current.fileName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              Text(
+                                '${WeChatFormatters.formatBytes(current.bytes)}${gallery.length > 1 ? " · ${currentIndex + 1}/${gallery.length}" : ""}',
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          key: const Key('lightbox-save-btn'),
+                          tooltip: s.t('保存到下载', 'Save to Downloads'),
+                          icon: const Icon(
+                            Icons.save_alt_rounded,
+                            color: Colors.white,
+                            size: 22,
+                          ),
+                          onPressed: () async {
+                            final out = await widget.store.mediaBridge
+                                .exportFileToDownloads(
+                                  currentPath,
+                                  current.fileName,
+                                );
+                            if (ctx.mounted && out != null) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    s.t('已保存到：$out', 'Saved to: $out'),
+                                  ),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                        IconButton(
+                          key: const Key('image-lightbox-close-btn'),
+                          tooltip: s.t('关闭', 'Close'),
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            color: Colors.white,
+                            size: 26,
+                          ),
+                          onPressed: () => Navigator.of(ctx).pop(),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
@@ -4250,7 +4746,8 @@ class _ChatsViewState extends State<ChatsView> {
     if (ctrl.errorMessage == null) {
       _composerEditingMessageBody = null;
       _scheduleScrollToBottom();
-    } else if (ctrl.activeAccount?.accountId == targetAccountId &&
+    } else if (ctrl.lastSendRemovedOptimistic &&
+        ctrl.activeAccount?.accountId == targetAccountId &&
         ctrl.selectedConversationId == targetConvId &&
         _composerCtrl.text.isEmpty) {
       _composerCtrl.text = text;
@@ -4492,6 +4989,19 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                   ),
                 ),
+                if (ctrl.unreadConversationCount > 0) ...[
+                  const SizedBox(width: 4),
+                  IconButton(
+                    key: const Key('inbox-mark-all-read-btn'),
+                    tooltip: s.t('全部标为已读', 'Mark All Read'),
+                    onPressed: ctrl.busy ? null : ctrl.markAllConversationsRead,
+                    icon: Icon(
+                      Icons.done_all_rounded,
+                      color: pal.accent,
+                      size: 20,
+                    ),
+                  ),
+                ],
                 if (ctrl.pendingOutboxCount > 0) ...[
                   const SizedBox(width: 6),
                   IconButton(
@@ -4541,6 +5051,23 @@ class _ChatsViewState extends State<ChatsView> {
                       label: label,
                       selected: ctrl.planeFilter == id,
                       onTap: () => ctrl.setPlaneFilter(id),
+                    ),
+                    const SizedBox(width: 3),
+                  ],
+                  if (ctrl.unreadConversationCount > 0 ||
+                      ctrl.planeFilter == 'unread') ...[
+                    WeChatFilterPill(
+                      key: const Key('filter-unread-chip'),
+                      label: ctrl.unreadConversationCount > 0
+                          ? s.t(
+                              '未读 (${ctrl.unreadConversationCount})',
+                              'Unread (${ctrl.unreadConversationCount})',
+                            )
+                          : s.t('未读', 'Unread'),
+                      selected: ctrl.planeFilter == 'unread',
+                      onTap: () => ctrl.setPlaneFilter(
+                        ctrl.planeFilter == 'unread' ? 'all' : 'unread',
+                      ),
                     ),
                     const SizedBox(width: 3),
                   ],
@@ -4762,188 +5289,207 @@ class _ChatsViewState extends State<ChatsView> {
                             ),
                             child: Material(
                               color: Colors.transparent,
-                              child: InkWell(
-                                key: Key('conv-tile-${c.conversationId}'),
-                                onTap: () {
-                                  WeChatPlatform.selectionHaptic();
-                                  ctrl.selectConversation(c.conversationId);
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 11,
+                              child: GestureDetector(
+                                onSecondaryTapUp: (details) => unawaited(
+                                  _openConversationContextMenu(
+                                    context,
+                                    c,
+                                    unifiedUnread: unifiedUnread,
+                                    globalPos: details.globalPosition,
                                   ),
-                                  child: Row(
-                                    children: [
-                                      c.kind == 'group' &&
-                                              memberLabels.length >= 2
-                                          ? WeChatGroupMosaicAvatar(
-                                              memberLabels: memberLabels,
-                                              memberSeeds: memberSeeds,
-                                              fallbackLabel: c.displayTitle,
-                                              fallbackSeed: c.conversationId,
-                                              size: 46,
-                                              unreadCount: unifiedUnread,
-                                              showMutedRedDot: c.muted,
-                                              badgeKey: Key(
-                                                'conv-unread-badge-${c.conversationId}',
+                                ),
+                                child: InkWell(
+                                  key: Key('conv-tile-${c.conversationId}'),
+                                  onTap: () {
+                                    WeChatPlatform.selectionHaptic();
+                                    ctrl.selectConversation(c.conversationId);
+                                  },
+                                  onLongPress: () => unawaited(
+                                    _openConversationContextMenu(
+                                      context,
+                                      c,
+                                      unifiedUnread: unifiedUnread,
+                                    ),
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 11,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        c.kind == 'group' &&
+                                                memberLabels.length >= 2
+                                            ? WeChatGroupMosaicAvatar(
+                                                memberLabels: memberLabels,
+                                                memberSeeds: memberSeeds,
+                                                fallbackLabel: c.displayTitle,
+                                                fallbackSeed: c.conversationId,
+                                                size: 46,
+                                                unreadCount: unifiedUnread,
+                                                showMutedRedDot: c.muted,
+                                                badgeKey: Key(
+                                                  'conv-unread-badge-${c.conversationId}',
+                                                ),
+                                              )
+                                            : WeChatAvatar(
+                                                label: c.displayTitle,
+                                                seed: c.conversationId,
+                                                icon: avatarIcon,
+                                                size: 46,
+                                                unreadCount: unifiedUnread,
+                                                showMutedRedDot: c.muted,
+                                                badgeKey: Key(
+                                                  'conv-unread-badge-${c.conversationId}',
+                                                ),
                                               ),
-                                            )
-                                          : WeChatAvatar(
-                                              label: c.displayTitle,
-                                              seed: c.conversationId,
-                                              icon: avatarIcon,
-                                              size: 46,
-                                              unreadCount: unifiedUnread,
-                                              showMutedRedDot: c.muted,
-                                              badgeKey: Key(
-                                                'conv-unread-badge-${c.conversationId}',
-                                              ),
-                                            ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Row(
-                                              children: [
-                                                if (c.pinned) ...[
-                                                  Icon(
-                                                    Icons.push_pin,
-                                                    key: Key(
-                                                      'conv-pinned-icon-${c.conversationId}',
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  if (c.pinned) ...[
+                                                    Icon(
+                                                      Icons.push_pin,
+                                                      key: Key(
+                                                        'conv-pinned-icon-${c.conversationId}',
+                                                      ),
+                                                      size: 13,
+                                                      color: pal.accent,
                                                     ),
-                                                    size: 13,
-                                                    color: pal.accent,
-                                                  ),
-                                                  const SizedBox(width: 3),
-                                                ],
-                                                if (c.plane == 'relaymesh' ||
-                                                    c.plane == 'bitchat') ...[
-                                                  Container(
-                                                    width: 6,
-                                                    height: 6,
-                                                    decoration: BoxDecoration(
-                                                      color: pal.meshAmber,
-                                                      shape: BoxShape.circle,
+                                                    const SizedBox(width: 3),
+                                                  ],
+                                                  if (c.plane == 'relaymesh' ||
+                                                      c.plane == 'bitchat') ...[
+                                                    Container(
+                                                      width: 6,
+                                                      height: 6,
+                                                      decoration: BoxDecoration(
+                                                        color: pal.meshAmber,
+                                                        shape: BoxShape.circle,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                  ],
+                                                  Expanded(
+                                                    child: Text(
+                                                      c.archived
+                                                          ? '[已折叠] ${ctrl.displayTitleForConversation(c)}'
+                                                          : ctrl.displayTitleForConversation(
+                                                              c,
+                                                            ),
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 15.5,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                        color: pal.textPrimary,
+                                                      ),
                                                     ),
                                                   ),
-                                                  const SizedBox(width: 4),
-                                                ],
-                                                Expanded(
-                                                  child: Text(
-                                                    c.archived
-                                                        ? '[已折叠] ${ctrl.displayTitleForConversation(c)}'
-                                                        : ctrl.displayTitleForConversation(
-                                                            c,
-                                                          ),
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    WeChatFormatters.formatTimeShort(
+                                                      ctrl.unifiedLastActivityMsFor(
+                                                        c,
+                                                      ),
+                                                      isEnglish: s.isEnglish,
+                                                    ),
                                                     style: TextStyle(
-                                                      fontSize: 15.5,
-                                                      fontWeight:
-                                                          FontWeight.w500,
-                                                      color: pal.textPrimary,
+                                                      fontSize: 11.5,
+                                                      color: pal.textHint,
                                                     ),
                                                   ),
-                                                ),
-                                                const SizedBox(width: 6),
-                                                Text(
-                                                  WeChatFormatters.formatTimeShort(
-                                                    ctrl.unifiedLastActivityMsFor(
-                                                      c,
+                                                ],
+                                              ),
+                                              const SizedBox(height: 4),
+                                              Row(
+                                                children: [
+                                                  if (!selected &&
+                                                      ctrl
+                                                          .draftFor(
+                                                            c.conversationId,
+                                                          )
+                                                          .trim()
+                                                          .isNotEmpty)
+                                                    Text(
+                                                      s.draftPrefix,
+                                                      style: const TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: WeChatColors
+                                                            .unreadRed,
+                                                      ),
+                                                    )
+                                                  else if (ctrl
+                                                      .hasUnreadMention(
+                                                        c.conversationId,
+                                                      ))
+                                                    Text(
+                                                      s.mentionBadge,
+                                                      style: const TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: WeChatColors
+                                                            .unreadRed,
+                                                      ),
                                                     ),
-                                                    isEnglish: s.isEnglish,
-                                                  ),
-                                                  style: TextStyle(
-                                                    fontSize: 11.5,
-                                                    color: pal.textHint,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                            const SizedBox(height: 4),
-                                            Row(
-                                              children: [
-                                                if (!selected &&
-                                                    ctrl
-                                                        .draftFor(
-                                                          c.conversationId,
-                                                        )
-                                                        .trim()
-                                                        .isNotEmpty)
-                                                  Text(
-                                                    s.draftPrefix,
-                                                    style: const TextStyle(
-                                                      fontSize: 13,
-                                                      fontWeight:
-                                                          FontWeight.w600,
-                                                      color: WeChatColors
-                                                          .unreadRed,
-                                                    ),
-                                                  )
-                                                else if (ctrl.hasUnreadMention(
-                                                  c.conversationId,
-                                                ))
-                                                  Text(
-                                                    s.mentionBadge,
-                                                    style: const TextStyle(
-                                                      fontSize: 13,
-                                                      fontWeight:
-                                                          FontWeight.w600,
-                                                      color: WeChatColors
-                                                          .unreadRed,
-                                                    ),
-                                                  ),
-                                                Expanded(
-                                                  child: Text(
-                                                    (!selected &&
-                                                            ctrl
+                                                  Expanded(
+                                                    child: Text(
+                                                      (!selected &&
+                                                              ctrl
+                                                                  .draftFor(
+                                                                    c.conversationId,
+                                                                  )
+                                                                  .trim()
+                                                                  .isNotEmpty)
+                                                          ? ctrl
                                                                 .draftFor(
                                                                   c.conversationId,
                                                                 )
                                                                 .trim()
-                                                                .isNotEmpty)
-                                                        ? ctrl
-                                                              .draftFor(
-                                                                c.conversationId,
-                                                              )
-                                                              .trim()
-                                                        : WeChatFormatters.conversationSubtitle(
-                                                            c,
-                                                            timeline,
-                                                            isEnglish:
-                                                                s.isEnglish,
-                                                          ),
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: TextStyle(
-                                                      fontSize: 13,
-                                                      color: pal.textSecondary,
+                                                          : WeChatFormatters.conversationSubtitle(
+                                                              c,
+                                                              timeline,
+                                                              isEnglish:
+                                                                  s.isEnglish,
+                                                            ),
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 13,
+                                                        color:
+                                                            pal.textSecondary,
+                                                      ),
                                                     ),
                                                   ),
-                                                ),
-                                                if (c.muted) ...[
-                                                  const SizedBox(width: 4),
-                                                  Icon(
-                                                    Icons
-                                                        .notifications_off_outlined,
-                                                    key: Key(
-                                                      'conv-muted-icon-${c.conversationId}',
+                                                  if (c.muted) ...[
+                                                    const SizedBox(width: 4),
+                                                    Icon(
+                                                      Icons
+                                                          .notifications_off_outlined,
+                                                      key: Key(
+                                                        'conv-muted-icon-${c.conversationId}',
+                                                      ),
+                                                      size: 14,
+                                                      color: pal.textHint,
                                                     ),
-                                                    size: 14,
-                                                    color: pal.textHint,
-                                                  ),
+                                                  ],
                                                 ],
-                                              ],
-                                            ),
-                                          ],
+                                              ),
+                                            ],
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
@@ -7807,6 +8353,11 @@ class _ChatsViewState extends State<ChatsView> {
                 _composerFocus.requestFocus();
               }
             },
+      onLongPress: msg.isRedacted
+          ? null
+          : () => unawaited(
+              _openMessageActionSheet(context, conv, msg, outgoing: outgoing),
+            ),
       onSecondaryTapUp: msg.isRedacted
           ? null
           : (details) async {
@@ -7818,8 +8369,21 @@ class _ChatsViewState extends State<ChatsView> {
                   const PopupMenuItem(value: 'reply', child: Text('引用')),
                   if (msg.displayText.isNotEmpty)
                     const PopupMenuItem(value: 'copy', child: Text('复制文本')),
-                  const PopupMenuItem(value: 'react_like', child: Text('赞 👍')),
+                  const PopupMenuItem(value: 'react:👍', child: Text('赞 👍')),
+                  const PopupMenuItem(value: 'react:❤️', child: Text('爱 ❤️')),
+                  const PopupMenuItem(value: 'react:🔥', child: Text('火 🔥')),
                   const PopupMenuItem(value: 'share', child: Text('转发给朋友…')),
+                  PopupMenuItem(
+                    value: 'star_message',
+                    child: Text(
+                      ctrl.isMessageStarred(msg.messageId) ? '取消收藏' : '收藏',
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'pin_message',
+                    child: Text('置顶消息'),
+                  ),
+                  const PopupMenuItem(value: 'remind', child: Text('稍后提醒')),
                   const PopupMenuItem(value: 'multi_select', child: Text('多选')),
                   if (outgoing) ...const [
                     PopupMenuItem(value: 'edit', child: Text('重新编辑')),
@@ -7828,28 +8392,7 @@ class _ChatsViewState extends State<ChatsView> {
                 ],
               );
               if (!mounted || action == null) return;
-              switch (action) {
-                case 'reply':
-                  ctrl.setReplyingTo(msg);
-                case 'copy':
-                  Clipboard.setData(ClipboardData(text: msg.displayText));
-                case 'react_like':
-                  ctrl.toggleReaction(msg.messageId, '👍');
-                case 'share':
-                  unawaited(_openShareCrossPlaneDialog(msg));
-                case 'multi_select':
-                  setState(() {
-                    _multiSelectMode = true;
-                    _selectedMessageIds.add(msg.messageId);
-                  });
-                case 'edit':
-                  ctrl.setEditingMessage(msg);
-                  final body = msg.decryptedBody ?? '';
-                  _composerEditingMessageBody = body;
-                  _composerCtrl.text = body;
-                case 'redact':
-                  ctrl.redactMessage(msg.messageId);
-              }
+              _dispatchMessageAction(conv, msg, action);
             },
       child: rowContent,
     );

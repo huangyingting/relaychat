@@ -19,10 +19,12 @@ class SettingsView extends StatefulWidget {
     super.key,
     required this.store,
     required this.onAddAnotherAccount,
+    this.onJumpToChats,
   });
 
   final RelayChatStore store;
   final VoidCallback onAddAnotherAccount;
+  final VoidCallback? onJumpToChats;
 
   @override
   State<SettingsView> createState() => _SettingsViewState();
@@ -44,12 +46,15 @@ class _SettingsViewState extends State<SettingsView> {
   final _profileAboutCtrl = TextEditingController();
   final _pairAcceptCtrl = TextEditingController();
   final _pushTokenCtrl = TextEditingController();
+  final _favoritesSearchCtrl = TextEditingController();
 
   bool _showProfileEdit = false;
   bool _showSecuritySection = false;
   bool _showDevicesSection = false;
   bool _showBackupSection = false;
   bool _showAdvancedNetwork = false;
+  bool _showFavoritesSection = false;
+  bool _showStorageSection = false;
   String _desktopSection = 'overview';
   String? _exportedProvisionUri;
   String? _loadedForAccountId;
@@ -59,6 +64,20 @@ class _SettingsViewState extends State<SettingsView> {
   bool _cohereDownloading = false;
   double _cohereDownloadProgress = 0.0;
   String? _cohereFeedback;
+  bool _loadingFavorites = false;
+  List<MessageItem> _allStarred = const [];
+  bool _loadingStorage = false;
+  bool _cleaningStorage = false;
+  String? _storageFeedback;
+  List<
+    ({
+      ConversationSummary conversation,
+      int cachedBytes,
+      int cachedCount,
+      List<AttachmentSummary> attachments,
+    })
+  >
+  _storageRows = const [];
 
   @override
   void initState() {
@@ -131,7 +150,114 @@ class _SettingsViewState extends State<SettingsView> {
     _profileAboutCtrl.dispose();
     _pairAcceptCtrl.dispose();
     _pushTokenCtrl.dispose();
+    _favoritesSearchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshFavorites() async {
+    if (_loadingFavorites) return;
+    final ctrl = widget.store.controller;
+    final acctId = ctrl.activeAccount?.accountId;
+    if (acctId == null || ctrl.isAccountLocked) return;
+    setState(() => _loadingFavorites = true);
+    try {
+      final items = await ctrl.loadAllStarredMessages();
+      if (mounted &&
+          ctrl.activeAccount?.accountId == acctId &&
+          !ctrl.isAccountLocked) {
+        setState(() => _allStarred = items);
+      }
+    } finally {
+      if (mounted) setState(() => _loadingFavorites = false);
+    }
+  }
+
+  Future<void> _refreshStorageBreakdown() async {
+    if (_loadingStorage) return;
+    final ctrl = widget.store.controller;
+    final acctId = ctrl.activeAccount?.accountId;
+    if (acctId == null || ctrl.isAccountLocked) return;
+    setState(() {
+      _loadingStorage = true;
+      _storageFeedback = null;
+    });
+    try {
+      final rows = await ctrl.computeStorageBreakdown(
+        cancelled: () =>
+            !mounted ||
+            ctrl.activeAccount?.accountId != acctId ||
+            ctrl.isAccountLocked,
+      );
+      if (mounted &&
+          ctrl.activeAccount?.accountId == acctId &&
+          !ctrl.isAccountLocked) {
+        setState(() => _storageRows = rows);
+      }
+    } finally {
+      if (mounted) setState(() => _loadingStorage = false);
+    }
+  }
+
+  Future<void> _cleanMediaCache({String? conversationId}) async {
+    if (_cleaningStorage) return;
+    final s = widget.store.strings;
+    final ctrl = widget.store.controller;
+    final acctId = ctrl.activeAccount?.accountId;
+    if (acctId == null || ctrl.isAccountLocked) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => WeChatDialog(
+        key: const Key('confirm-clear-cache-dialog'),
+        title: s.t('清理本地媒体缓存？', 'Clear Local Media Cache?'),
+        icon: Icons.cleaning_services_outlined,
+        content: Text(
+          s.t(
+            '仅移除已下载且可从服务器重新拉取的图片/语音/文件本地副本，不会删除文字聊天记录或纯无网文件。',
+            'Removes local copies of re-downloadable media only. Keeps chat history and offline-only files.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(s.t('取消', 'Cancel')),
+          ),
+          FilledButton(
+            key: const Key('confirm-clear-cache-btn'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(s.t('确认清理', 'Clear Cache')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _cleaningStorage = true);
+    try {
+      final evicted = await ctrl.clearEvictableMediaCache(
+        conversationId: conversationId,
+        cancelled: () =>
+            !mounted ||
+            ctrl.activeAccount?.accountId != acctId ||
+            ctrl.isAccountLocked,
+      );
+      if (mounted) {
+        await _refreshStorageBreakdown();
+        if (mounted) {
+          setState(() {
+            _storageFeedback = evicted > 0
+                ? s.t(
+                    '已安全清理 $evicted 个本地缓存文件',
+                    'Safely removed $evicted cached file(s)',
+                  )
+                : s.t(
+                    '暂无可安全清理的远端媒体缓存',
+                    'No re-downloadable media cache to clear',
+                  );
+          });
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _cleaningStorage = false);
+    }
   }
 
   void _syncFieldsFromStore() {
@@ -160,6 +286,12 @@ class _SettingsViewState extends State<SettingsView> {
     _showDevicesSection = false;
     _showBackupSection = false;
     _showAdvancedNetwork = false;
+    _showFavoritesSection = false;
+    _showStorageSection = false;
+    _allStarred = const [];
+    _storageRows = const [];
+    _storageFeedback = null;
+    _favoritesSearchCtrl.clear();
     final ep = ctrl.endpoints;
     _relaysCtrl.text = ep.relays.join(', ');
     _dmRelaysCtrl.text = ep.dmRelays.join(', ');
@@ -1302,6 +1434,417 @@ class _SettingsViewState extends State<SettingsView> {
           }),
         ),
       ],
+    );
+
+    Widget buildUtilityCells({required bool wide}) => WeChatCellGroup(
+      children: [
+        WeChatCell(
+          key: const Key('me-favorites-cell'),
+          icon: Icons.star_rounded,
+          iconColor: pal.meshAmber,
+          title: s.t('收藏与提醒', 'Favorites & Reminders'),
+          subtitle: s.t(
+            '${ctrl.starredMessageIds.length} 条收藏 · ${ctrl.scheduledReminders.length + ctrl.dueReminders.length} 个提醒',
+            '${ctrl.starredMessageIds.length} starred · ${ctrl.scheduledReminders.length + ctrl.dueReminders.length} reminder(s)',
+          ),
+          selected: wide && _desktopSection == 'favorites',
+          expanded: !wide && _showFavoritesSection,
+          onTap: () {
+            setState(() {
+              if (wide) {
+                _desktopSection = 'favorites';
+                _showFavoritesSection = true;
+              } else {
+                _showFavoritesSection = !_showFavoritesSection;
+              }
+            });
+            if (wide || _showFavoritesSection) {
+              unawaited(_refreshFavorites());
+            }
+          },
+        ),
+        WeChatCell(
+          key: const Key('me-storage-cell'),
+          icon: Icons.storage_rounded,
+          iconColor: pal.accent,
+          title: s.t('存储空间与缓存', 'Storage & Cache'),
+          subtitle: s.t(
+            '查看各会话媒体占用并一键清理缓存',
+            'Inspect per-chat media cache and reclaim space',
+          ),
+          selected: wide && _desktopSection == 'storage',
+          expanded: !wide && _showStorageSection,
+          onTap: () {
+            setState(() {
+              if (wide) {
+                _desktopSection = 'storage';
+                _showStorageSection = true;
+              } else {
+                _showStorageSection = !_showStorageSection;
+              }
+            });
+            if (wide || _showStorageSection) {
+              unawaited(_refreshStorageBreakdown());
+            }
+          },
+        ),
+      ],
+    );
+
+    final favQuery = _favoritesSearchCtrl.text.trim().toLowerCase();
+    final visibleStarred = favQuery.isEmpty
+        ? _allStarred
+        : _allStarred
+              .where((m) {
+                final convTitle =
+                    ctrl.allConversations
+                        .where((c) => c.conversationId == m.conversationId)
+                        .map(ctrl.displayTitleForConversation)
+                        .firstOrNull ??
+                    '';
+                return m.displayText.toLowerCase().contains(favQuery) ||
+                    convTitle.toLowerCase().contains(favQuery);
+              })
+              .toList(growable: false);
+    final upcomingReminders = ctrl.scheduledReminders;
+
+    final favoritesPanel = WeChatPanel(
+      key: const Key('me-favorites-panel'),
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.star_rounded, size: 18, color: pal.meshAmber),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '全部收藏消息 (${_allStarred.length})',
+                    'All Starred Messages (${_allStarred.length})',
+                  ),
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                    color: pal.textPrimary,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: _loadingFavorites ? null : _refreshFavorites,
+                child: Text(s.t('刷新', 'Refresh')),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('favorites-search-input'),
+            controller: _favoritesSearchCtrl,
+            onChanged: (_) => setState(() {}),
+            decoration: InputDecoration(
+              hintText: s.t('搜索收藏内容或会话名…', 'Search starred messages…'),
+              prefixIcon: const Icon(Icons.search_rounded, size: 18),
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 10),
+          if (_loadingFavorites)
+            const LinearProgressIndicator()
+          else if (visibleStarred.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Text(
+                s.t(
+                  '暂无收藏消息，在聊天中长按或右键消息点击「收藏」即可集中保存。',
+                  'No starred messages yet. Long-press any message in a chat to star it.',
+                ),
+                style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+              ),
+            )
+          else
+            for (final m in visibleStarred.take(30))
+              InkWell(
+                key: Key('global-star-item-${m.messageId}'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () async {
+                  await ctrl.selectConversation(m.conversationId);
+                  widget.onJumpToChats?.call();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 8,
+                    horizontal: 6,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              m.displayText,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                color: pal.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${ctrl.allConversations.where((c) => c.conversationId == m.conversationId).map(ctrl.displayTitleForConversation).firstOrNull ?? m.conversationId} · ${WeChatFormatters.formatChatTimestamp(m.createdAtMs, isEnglish: s.isEnglish)}',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: pal.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: pal.textHint,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          const SizedBox(height: 12),
+          Divider(height: 1, thickness: 0.6, color: pal.divider),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Icon(Icons.alarm_rounded, size: 18, color: pal.accent),
+              const SizedBox(width: 8),
+              Text(
+                s.t(
+                  '定时消息提醒 (${upcomingReminders.length})',
+                  'Scheduled Reminders (${upcomingReminders.length})',
+                ),
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                  color: pal.textPrimary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (upcomingReminders.isEmpty)
+            Text(
+              s.t(
+                '当前没有待触发的提醒，长按任意消息可设置稍后提醒。',
+                'No scheduled reminders. Long-press a message to schedule one.',
+              ),
+              style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+            )
+          else
+            for (final r in upcomingReminders)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        onTap: () async {
+                          await ctrl.selectConversation(r.conversationId);
+                          widget.onJumpToChats?.call();
+                        },
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              ctrl.allConversations
+                                      .where(
+                                        (c) =>
+                                            c.conversationId ==
+                                            r.conversationId,
+                                      )
+                                      .map(ctrl.displayTitleForConversation)
+                                      .firstOrNull ??
+                                  r.conversationId,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                                color: pal.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              '${s.t("提醒时间：", "Due: ")}${DateTime.fromMillisecondsSinceEpoch(r.dueMs).toString().substring(0, 16)}',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: pal.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      key: Key('cancel-reminder-${r.messageId}'),
+                      onPressed: () =>
+                          unawaited(ctrl.cancelReminderById(r.messageId)),
+                      child: Text(s.t('取消', 'Cancel')),
+                    ),
+                  ],
+                ),
+              ),
+        ],
+      ),
+    );
+
+    final totalCachedBytes = _storageRows.fold<int>(
+      0,
+      (sum, r) => sum + r.cachedBytes,
+    );
+    final storagePanel = WeChatPanel(
+      key: const Key('me-storage-panel'),
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.storage_rounded, size: 18, color: pal.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.t('本地已下载媒体缓存', 'Local Media Cache'),
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: pal.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      WeChatFormatters.formatBytes(totalCachedBytes),
+                      key: const Key('storage-total-bytes'),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: pal.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              TextButton(
+                onPressed: _loadingStorage ? null : _refreshStorageBreakdown,
+                child: Text(s.t('重新计算', 'Recalculate')),
+              ),
+              FilledButton.tonalIcon(
+                key: const Key('storage-clean-all-btn'),
+                onPressed: _cleaningStorage || totalCachedBytes == 0
+                    ? null
+                    : () => unawaited(_cleanMediaCache()),
+                icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                label: Text(s.t('一键清理', 'Clean All')),
+              ),
+            ],
+          ),
+          if (_loadingStorage || _cleaningStorage) ...[
+            const SizedBox(height: 8),
+            const LinearProgressIndicator(),
+          ],
+          if (_storageFeedback != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _storageFeedback!,
+              key: const Key('storage-feedback-text'),
+              style: TextStyle(fontSize: 12, color: pal.accent),
+            ),
+          ],
+          const SizedBox(height: 10),
+          if (!_loadingStorage && _storageRows.isEmpty)
+            Text(
+              s.t(
+                '当前没有已缓存的加密图片、语音或文件副本。',
+                'No downloaded media cache files stored locally.',
+              ),
+              style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+            )
+          else
+            for (final row in _storageRows)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            ctrl.displayTitleForConversation(row.conversation),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w500,
+                              color: pal.textPrimary,
+                            ),
+                          ),
+                          Text(
+                            '${row.cachedCount} ${s.t("个文件", "file(s)")} · ${WeChatFormatters.formatBytes(row.cachedBytes)}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: pal.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    OutlinedButton(
+                      key: Key(
+                        'storage-clean-conv-${row.conversation.conversationId}',
+                      ),
+                      onPressed: _cleaningStorage
+                          ? null
+                          : () => unawaited(
+                              _cleanMediaCache(
+                                conversationId: row.conversation.conversationId,
+                              ),
+                            ),
+                      child: Text(s.t('清理', 'Clean')),
+                    ),
+                  ],
+                ),
+              ),
+          const SizedBox(height: 10),
+          Divider(height: 1, thickness: 0.6, color: pal.divider),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Icon(Icons.graphic_eq_rounded, size: 17, color: pal.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  (_cohereStatus?.hasModel ?? false)
+                      ? s.t(
+                          '离线转写模型已安装 (${CohereTranscribeNanoSpec.sizeLabel})',
+                          'Offline ASR Model Installed (${CohereTranscribeNanoSpec.sizeLabel})',
+                        )
+                      : s.t(
+                          '离线转写模型未下载 (0 B)',
+                          'Offline ASR Model Not Installed (0 B)',
+                        ),
+                  style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+                ),
+              ),
+              if (_cohereStatus?.hasModel ?? false)
+                TextButton(
+                  onPressed: _deleteCohereModel,
+                  child: Text(s.t('移除模型', 'Remove')),
+                ),
+            ],
+          ),
+        ],
+      ),
     );
 
     final advancedNetworkPanel = WeChatPanel(
@@ -2563,6 +3106,8 @@ class _SettingsViewState extends State<SettingsView> {
       'devices' => s.t('登录设备管理', 'Linked Devices'),
       'backup' => s.t('聊天与账号备份', 'Account & Vault Backup'),
       'network' => s.t('网络与服务器设置（高级）', 'Network, Relays & Proxy'),
+      'favorites' => s.t('收藏与提醒', 'Favorites & Reminders'),
+      'storage' => s.t('存储空间与缓存', 'Storage & Cache'),
       _ => s.t('个人资料与账号安全', 'Profile & Security'),
     };
 
@@ -2615,6 +3160,7 @@ class _SettingsViewState extends State<SettingsView> {
                             ?accountSwitcher,
                             buildGroup1Cells(wide: true),
                             buildGroup2Cells(wide: true),
+                            buildUtilityCells(wide: true),
                             logoutCard,
                             wipeCard,
                           ],
@@ -2671,6 +3217,10 @@ class _SettingsViewState extends State<SettingsView> {
                                   backupPanel
                                 else if (_desktopSection == 'network')
                                   advancedNetworkPanel
+                                else if (_desktopSection == 'favorites')
+                                  favoritesPanel
+                                else if (_desktopSection == 'storage')
+                                  storagePanel
                                 else ...[
                                   desktopOverviewCard,
                                   themeCard,
@@ -2763,6 +3313,54 @@ class _SettingsViewState extends State<SettingsView> {
               if (_showBackupSection || ctrl.lastBackup != null) backupPanel,
               buildGroup2Cells(wide: false),
               if (_showAdvancedNetwork) advancedNetworkPanel,
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-favorites-cell'),
+                    icon: Icons.star_rounded,
+                    iconColor: pal.meshAmber,
+                    title: s.t('收藏与提醒', 'Favorites & Reminders'),
+                    subtitle: s.t(
+                      '${ctrl.starredMessageIds.length} 条收藏 · ${ctrl.scheduledReminders.length + ctrl.dueReminders.length} 个提醒',
+                      '${ctrl.starredMessageIds.length} starred · ${ctrl.scheduledReminders.length + ctrl.dueReminders.length} reminder(s)',
+                    ),
+                    expanded: _showFavoritesSection,
+                    onTap: () {
+                      setState(
+                        () => _showFavoritesSection = !_showFavoritesSection,
+                      );
+                      if (_showFavoritesSection) {
+                        unawaited(_refreshFavorites());
+                      }
+                    },
+                  ),
+                ],
+              ),
+              if (_showFavoritesSection) favoritesPanel,
+              WeChatCellGroup(
+                children: [
+                  WeChatCell(
+                    key: const Key('me-storage-cell'),
+                    icon: Icons.storage_rounded,
+                    iconColor: pal.accent,
+                    title: s.t('存储空间与缓存', 'Storage & Cache'),
+                    subtitle: s.t(
+                      '查看各会话媒体占用并一键清理缓存',
+                      'Inspect per-chat media cache and reclaim space',
+                    ),
+                    expanded: _showStorageSection,
+                    onTap: () {
+                      setState(
+                        () => _showStorageSection = !_showStorageSection,
+                      );
+                      if (_showStorageSection) {
+                        unawaited(_refreshStorageBreakdown());
+                      }
+                    },
+                  ),
+                ],
+              ),
+              if (_showStorageSection) storagePanel,
               logoutCard,
               wipeCard,
             ],

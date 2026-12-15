@@ -2782,6 +2782,14 @@ impl RelayChatEngine {
                         Some(&rumor_id),
                         Some("relay_rejected"),
                     )?;
+                    if let Ok(updated) = self.store.get_message(account_id, &msg.message_id) {
+                        self.events.emit(
+                            account_id,
+                            acct.session_generation,
+                            "timelineChanged",
+                            json!({"conversation_id": conversation_id, "message": updated}),
+                        );
+                    }
                     Err(EngineError::RelayRejected)
                 }
             }
@@ -2950,6 +2958,14 @@ impl RelayChatEngine {
                             None,
                             Some("relay_rejected"),
                         )?;
+                        if let Ok(updated) = self.store.get_message(account_id, &msg.message_id) {
+                            self.events.emit(
+                                account_id,
+                                acct.session_generation,
+                                "timelineChanged",
+                                json!({"conversation_id": conversation_id, "message": updated}),
+                            );
+                        }
                         Err(err)
                     }
                 }
@@ -3112,6 +3128,14 @@ impl RelayChatEngine {
                             None,
                             Some("relay_rejected"),
                         )?;
+                        if let Ok(updated) = self.store.get_message(account_id, &msg.message_id) {
+                            self.events.emit(
+                                account_id,
+                                acct.session_generation,
+                                "timelineChanged",
+                                json!({"conversation_id": conversation_id, "message": updated}),
+                            );
+                        }
                         Err(err)
                     }
                 }

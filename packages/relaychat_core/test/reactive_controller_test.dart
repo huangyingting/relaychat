@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:relaychat_core/relaychat_core.dart';
 import 'package:test/test.dart';
@@ -1755,6 +1757,183 @@ void main() {
       await gw.close();
     },
   );
+
+  test(
+    'Issues #33-#35: offline send draft semantics, auto-outbox flush on reconnect, unread inbox controls, global starred/reminders, and storage breakdown',
+    () async {
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+
+      final bob = 'b' * 64;
+      final carol = 'c' * 64;
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: bob,
+        name: 'Bob',
+      );
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: carol,
+        name: 'Carol',
+      );
+      final bobPeer = ctrl.peers.firstWhere((p) => p.externalId == bob);
+      final dmBob = (await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Bob',
+        invitees: [bob],
+      ))!;
+      final dmCarol = (await ctrl.createConversation(
+        plane: 'nostr',
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        title: 'Carol',
+        invitees: [carol],
+      ))!;
+
+      // #33: Permanent rejection removes optimistic bubble and flags draft restore
+      await ctrl.selectConversation(dmBob.conversationId);
+      await ctrl.updatePeerTrust(bobPeer.peerId, 'blocked');
+      await ctrl.sendComposerText('Blocked draft must restore');
+      expect(ctrl.lastSendRemovedOptimistic, isTrue);
+      await ctrl.updatePeerTrust(bobPeer.peerId, 'verified');
+
+      // #33: Transient offline failure keeps message in timeline and does NOT flag draft restore
+      gw.simulateOfflineQueue = true;
+      await ctrl.refreshAll();
+      expect(ctrl.relayHealth.isConnected, isFalse);
+      await ctrl.sendComposerText('Queued while offline');
+      expect(ctrl.lastSendRemovedOptimistic, isFalse);
+      expect(ctrl.pendingOutboxCount, greaterThanOrEqualTo(1));
+
+      // #33: Reconnecting relay auto-flushes queued outbox messages
+      gw.simulateOfflineQueue = false;
+      await ctrl.refreshAll();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(ctrl.pendingOutboxCount, 0);
+
+      // #34: Unread filter, markConversationRead, and markAllConversationsRead
+      await ctrl.selectConversation(null);
+      await gw.simulateIncomingMessage(
+        accountId: ctrl.activeAccount!.accountId,
+        conversationId: dmBob.conversationId,
+        senderExternalId: bob,
+        text: 'Unread ping from Bob',
+      );
+      await gw.simulateIncomingMessage(
+        accountId: ctrl.activeAccount!.accountId,
+        conversationId: dmCarol.conversationId,
+        senderExternalId: carol,
+        text: 'Unread ping from Carol',
+      );
+      await ctrl.refreshAll();
+      expect(ctrl.unreadConversationCount, greaterThanOrEqualTo(2));
+      ctrl.setPlaneFilter('unread');
+      expect(
+        ctrl.filteredConversations.every((c) => c.unreadCount > 0),
+        isTrue,
+      );
+      await ctrl.markConversationRead(dmBob.conversationId);
+      expect(
+        ctrl.allConversations
+            .firstWhere((c) => c.conversationId == dmBob.conversationId)
+            .unreadCount,
+        0,
+      );
+      await ctrl.markAllConversationsRead();
+      expect(ctrl.unreadConversationCount, 0);
+      ctrl.setPlaneFilter('all');
+
+      // #35: Cross-conversation starred messages + scheduled reminders + cancelReminderById
+      await ctrl.selectConversation(dmCarol.conversationId);
+      await ctrl.sendComposerText('Important summit waypoint');
+      final carolMsg = ctrl
+          .effectiveTimelineFor(dmCarol.conversationId)
+          .firstWhere((m) => m.displayText == 'Important summit waypoint');
+      await ctrl.toggleStarMessage(dmCarol.conversationId, carolMsg.messageId);
+      await ctrl.setReminder(
+        carolMsg,
+        DateTime.now().add(const Duration(hours: 1)),
+      );
+      expect(
+        ctrl.scheduledReminders.any((r) => r.messageId == carolMsg.messageId),
+        isTrue,
+      );
+      await ctrl.cancelReminderById(carolMsg.messageId);
+      expect(
+        ctrl.scheduledReminders.any((r) => r.messageId == carolMsg.messageId),
+        isFalse,
+      );
+
+      final allStarred = await ctrl.loadAllStarredMessages();
+      expect(allStarred.any((m) => m.messageId == carolMsg.messageId), isTrue);
+
+      // #35: Storage breakdown & safe cache eviction
+      final tempDir = await Directory.systemTemp.createTemp('rc_store35_');
+      addTearDown(() async {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      final imgFile = File('${tempDir.path}/camp.jpg')
+        ..writeAsBytesSync(Uint8List(2048));
+      await ctrl.sendEncryptedAttachment(
+        filePath: imgFile.path,
+        mimeType: 'image/jpeg',
+      );
+      final breakdown = await ctrl.computeStorageBreakdown(
+        cancelled: () => false,
+      );
+      expect(breakdown, isNotEmpty);
+      expect(breakdown.first.cachedBytes, greaterThanOrEqualTo(1024));
+      // InMemoryMultiPlaneGateway refuses to delete original non-disposable paths
+      final safeRefusal = await ctrl.clearEvictableMediaCache(
+        conversationId: dmCarol.conversationId,
+        cancelled: () => false,
+      );
+      expect(safeRefusal, 0);
+
+      // With an evictable cache gateway (like Rust vault media_cache), eviction clears cache & reports count
+      final evictGw = _EvictableCacheGateway();
+      final evictCtrl = RelayChatController(evictGw);
+      await evictCtrl.initialize();
+      await evictCtrl.createNostrAccount(displayName: 'CacheUser');
+      await evictCtrl.openSavedMessages();
+      await evictCtrl.sendEncryptedAttachment(
+        filePath: imgFile.path,
+        mimeType: 'image/jpeg',
+      );
+      final evictBreakdown = await evictCtrl.computeStorageBreakdown(
+        cancelled: () => false,
+      );
+      expect(evictBreakdown, isNotEmpty);
+      final evicted = await evictCtrl.clearEvictableMediaCache(
+        cancelled: () => false,
+      );
+      expect(evicted, 1);
+      expect(evictGw.evictedIds, hasLength(1));
+      await evictCtrl.dispose();
+      await evictGw.close();
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
+}
+
+class _EvictableCacheGateway extends InMemoryMultiPlaneGateway {
+  final List<String> evictedIds = <String>[];
+
+  @override
+  Future<bool> evictAttachmentCache({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    evictedIds.add(attachmentId);
+    return true;
+  }
 }
 
 class _DeltaAndOptimisticGateway extends InMemoryMultiPlaneGateway {

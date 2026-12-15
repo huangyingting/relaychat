@@ -262,6 +262,31 @@ class RelayChatController {
   final _reminderEvents = StreamController<String>.broadcast();
   final _due = <String, String>{};
   Map<String, String> get dueReminders => Map.unmodifiable(_due);
+  List<({String messageId, String conversationId, int dueMs, int? expiresAtMs})>
+      get scheduledReminders {
+    final items = [
+      for (final e in _reminders.entries)
+        (
+          messageId: e.key,
+          conversationId: e.value.conversation,
+          dueMs: e.value.due,
+          expiresAtMs: e.value.expiry,
+        ),
+    ]..sort((a, b) => a.dueMs.compareTo(b.dueMs));
+    return List.unmodifiable(items);
+  }
+
+  Future<void> cancelReminderById(String messageId) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final removed = _reminders.remove(messageId) != null;
+    final removedDue = _due.remove(messageId) != null;
+    if (!removed && !removedDue) return;
+    _armReminders();
+    _notify(ControllerChangeTopics.status | ControllerChangeTopics.timeline);
+    await _saveReminders();
+  }
+
   void dismissReminder(String id) {
     _due.remove(id);
     _notify(ControllerChangeTopics.status);
@@ -396,6 +421,8 @@ class RelayChatController {
 
   String? _statusMessage;
   String? _errorMessage;
+  bool _lastSendRemovedOptimistic = false;
+  int _lastAutoFlushMs = 0;
 
   static const int _maxCachedTimelines = 32;
 
@@ -857,10 +884,16 @@ class RelayChatController {
   bool get deviceSessionRegistered => _deviceSessionRegistered;
   String? get statusMessage => _statusMessage;
   String? get errorMessage => _errorMessage;
+  bool get lastSendRemovedOptimistic => _lastSendRemovedOptimistic;
+
+  int get unreadConversationCount => _conversations
+      .where((c) => !c.archived && unifiedUnreadCountFor(c) > 0)
+      .length;
 
   List<ConversationSummary> get filteredConversations {
     final hiddenSecondaryMeshIds = <String>{};
-    if (_unifiedDualPlaneEnabled && _planeFilter == 'all') {
+    if (_unifiedDualPlaneEnabled &&
+        (_planeFilter == 'all' || _planeFilter == 'unread')) {
       for (final c in _conversations) {
         if (c.plane == 'nostr' && c.kind == 'direct' && !c.archived) {
           final linked = linkedCounterpartConversation(c);
@@ -878,6 +911,9 @@ class RelayChatController {
       }
       if (_dmPolicy == 'contacts_only' && isConversationMessageRequest(c)) {
         return false;
+      }
+      if (_planeFilter == 'unread') {
+        return unifiedUnreadCountFor(c) > 0;
       }
       if (_planeFilter != 'all' && c.plane != _planeFilter) return false;
       return true;
@@ -1113,6 +1149,8 @@ class RelayChatController {
     _lastDevicePairingToken = null;
     _syncedPreferences = null;
     _lastOutboxFlush = null;
+    _lastSendRemovedOptimistic = false;
+    _lastAutoFlushMs = 0;
   }
 
   Future<void> switchAccount(String accountId) async {
@@ -1443,6 +1481,225 @@ class RelayChatController {
       topics:
           ControllerChangeTopics.conversations | ControllerChangeTopics.status,
     );
+  }
+
+  /// Issue #34: Marks a conversation (and its bound dual-plane counterpart) as read
+  /// without needing to open it first.
+  Future<void> markConversationRead(String conversationId) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    _indexConversations();
+    final conv = _byConversationId[conversationId];
+    if (conv == null) return;
+    final linked =
+        _unifiedDualPlaneEnabled ? linkedCounterpartConversation(conv) : null;
+    final targets = [conv, if (linked != null) linked];
+    var changed = false;
+    for (final c in targets) {
+      if (c.unreadCount > 0) {
+        _patchConversation(c.conversationId, (x) => x.copyWith(unreadCount: 0));
+        changed = true;
+      }
+      final list = _timelines[c.conversationId];
+      final latestPeer = list
+          ?.where((m) =>
+              !acct.ownsExternalId(m.senderExternalId) &&
+              !m.messageId.startsWith('optimistic-'))
+          .lastOrNull;
+      if (latestPeer != null &&
+          _lastMarkedReadMessageId[c.conversationId] != latestPeer.messageId) {
+        _lastMarkedReadMessageId[c.conversationId] = latestPeer.messageId;
+        unawaited(
+          gateway
+              .markRead(
+                accountId: acct.accountId,
+                sessionGeneration: acct.sessionGeneration,
+                conversationId: c.conversationId,
+                messageId: latestPeer.messageId,
+              )
+              .catchError((Object _) {}),
+        );
+      } else if (c.unreadCount > 0) {
+        try {
+          final page = await gateway.loadTimeline(
+            accountId: acct.accountId,
+            sessionGeneration: acct.sessionGeneration,
+            conversationId: c.conversationId,
+            limit: 20,
+          );
+          if (!_isCurrentSession(acct)) return;
+          final hit = page.items
+              .where((m) => !acct.ownsExternalId(m.senderExternalId))
+              .firstOrNull;
+          if (hit != null) {
+            _lastMarkedReadMessageId[c.conversationId] = hit.messageId;
+            await gateway.markRead(
+              accountId: acct.accountId,
+              sessionGeneration: acct.sessionGeneration,
+              conversationId: c.conversationId,
+              messageId: hit.messageId,
+            );
+          }
+        } catch (_) {}
+      }
+    }
+    if (changed) {
+      _notify(ControllerChangeTopics.conversations);
+    }
+  }
+
+  /// Issue #34: Marks all visible unread conversations as read in one tap.
+  Future<void> markAllConversationsRead() async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return;
+    final unreadIds = _conversations
+        .where((c) => !c.archived && c.unreadCount > 0)
+        .map((c) => c.conversationId)
+        .toList(growable: false);
+    if (unreadIds.isEmpty) return;
+    for (final cid in unreadIds) {
+      if (!_isCurrentSession(acct) || isAccountLocked) return;
+      await markConversationRead(cid);
+    }
+    if (_isCurrentSession(acct)) {
+      _statusMessage = '已将全部未读消息标记为已读';
+      _notify(
+        ControllerChangeTopics.conversations | ControllerChangeTopics.status,
+      );
+    }
+  }
+
+  /// Issue #35: Loads all starred messages across every conversation, including
+  /// conversations whose timelines have not yet been opened after restart.
+  Future<List<MessageItem>> loadAllStarredMessages() async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked || _starredByConversation.isEmpty) {
+      return const [];
+    }
+    final hits = <MessageItem>[];
+    final seen = <String>{};
+    for (final entry in _starredByConversation.entries.toList()) {
+      if (!_isCurrentSession(acct) || isAccountLocked) return const [];
+      final cid = entry.key;
+      final ids = entry.value;
+      if (ids.isEmpty) continue;
+      final cached = _timelines[cid];
+      if (cached != null &&
+          ids.every((id) => cached.any((m) => m.messageId == id))) {
+        for (final m in cached) {
+          if (ids.contains(m.messageId) &&
+              !m.isRedacted &&
+              seen.add(m.messageId)) {
+            hits.add(m);
+          }
+        }
+        continue;
+      }
+      try {
+        final full = await readHistory(
+          cid,
+          cancelled: () => !_isCurrentSession(acct) || isAccountLocked,
+        );
+        for (final m in full) {
+          if (ids.contains(m.messageId) &&
+              !m.isRedacted &&
+              seen.add(m.messageId)) {
+            hits.add(m);
+          }
+        }
+      } catch (_) {}
+    }
+    hits.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+    return List.unmodifiable(hits);
+  }
+
+  /// Issue #35: Asynchronously computes downloaded media cache usage per conversation
+  /// without blocking the UI isolate.
+  Future<
+      List<
+          ({
+            ConversationSummary conversation,
+            int cachedBytes,
+            int cachedCount,
+            List<AttachmentSummary> attachments,
+          })>> computeStorageBreakdown({
+    required bool Function() cancelled,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return const [];
+    final convs = List<ConversationSummary>.of(_conversations);
+    final rows = <({
+      ConversationSummary conversation,
+      int cachedBytes,
+      int cachedCount,
+      List<AttachmentSummary> attachments,
+    })>[];
+    for (final conv in convs) {
+      if (cancelled() || !_isCurrentSession(acct) || isAccountLocked) {
+        return const [];
+      }
+      try {
+        final msgs = await readHistory(
+          conv.conversationId,
+          attachmentsOnly: true,
+          cancelled: cancelled,
+        );
+        final byPath = <String, int>{};
+        final downloaded = <AttachmentSummary>[];
+        for (final m in msgs) {
+          for (final a in m.attachments) {
+            if (a.isDownloaded && a.localCachePath != null) {
+              byPath[a.localCachePath!] = a.bytes;
+              downloaded.add(a);
+            }
+          }
+        }
+        if (downloaded.isNotEmpty) {
+          final bytes = byPath.values.fold<int>(0, (a, b) => a + b);
+          rows.add((
+            conversation: conv,
+            cachedBytes: bytes,
+            cachedCount: downloaded.length,
+            attachments: List.unmodifiable(downloaded),
+          ));
+        }
+      } catch (_) {}
+    }
+    rows.sort((a, b) => b.cachedBytes.compareTo(a.cachedBytes));
+    return List.unmodifiable(rows);
+  }
+
+  /// Issue #35: Safely evicts all re-downloadable HTTP/HTTPS media cache files
+  /// (either for a single [conversationId] or across all conversations).
+  Future<int> clearEvictableMediaCache({
+    String? conversationId,
+    required bool Function() cancelled,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return 0;
+    final breakdown = await computeStorageBreakdown(cancelled: cancelled);
+    var evictedCount = 0;
+    for (final row in breakdown) {
+      if (cancelled() || !_isCurrentSession(acct) || isAccountLocked) break;
+      if (conversationId != null &&
+          row.conversation.conversationId != conversationId) {
+        continue;
+      }
+      for (final att in row.attachments) {
+        if (cancelled() || !_isCurrentSession(acct) || isAccountLocked) break;
+        final isHttp =
+            att.url.startsWith('https://') || att.url.startsWith('http://');
+        if (!isHttp) continue;
+        if (await evictLocalAttachment(att)) {
+          evictedCount++;
+        }
+      }
+    }
+    if (_isCurrentSession(acct) && evictedCount > 0) {
+      _statusMessage = '已安全清理 $evictedCount 个本地媒体缓存';
+      _notify(ControllerChangeTopics.status | ControllerChangeTopics.timeline);
+    }
+    return evictedCount;
   }
 
   Future<void> renameConversation(
@@ -2772,6 +3029,7 @@ class RelayChatController {
     final editing = _editingMessage;
     final replying = _replyingTo;
     final ttl = _disappearingTtlMs;
+    _lastSendRemovedOptimistic = false;
 
     if (editing != null) {
       // Optimistically apply the edited body immediately without locking UI.
@@ -2924,12 +3182,18 @@ class RelayChatController {
                 error.failure == MessagingFailure.identityChanged ||
                 error.failure == MessagingFailure.invalidRequest;
         if (permanentReject) {
+          _lastSendRemovedOptimistic = true;
           _removeMessageByClientId(effectiveConvId, clientId);
         } else {
+          // If Rust already emitted `timelineChanged` with the canonical
+          // persisted `uncertain`/`queued` message, preserve that state
+          // instead of overwriting it with an optimistic `'failed'` badge.
           _patchMessageByClientId(
             effectiveConvId,
             clientId,
-            (m) => m.copyWith(deliveryState: 'failed'),
+            (m) => m.messageId.startsWith('optimistic-')
+                ? m.copyWith(deliveryState: 'failed')
+                : m,
           );
         }
       }
@@ -2939,7 +3203,9 @@ class RelayChatController {
         _patchMessageByClientId(
           effectiveConvId,
           clientId,
-          (m) => m.copyWith(deliveryState: 'failed'),
+          (m) => m.messageId.startsWith('optimistic-')
+              ? m.copyWith(deliveryState: 'failed')
+              : m,
         );
       }
       _errorMessage = error.toString();
@@ -4321,6 +4587,7 @@ class RelayChatController {
     final savedUnified = results[11] as String?;
 
     if (!_isCurrentSession(acct)) return;
+    final wasConnected = _relayHealth.isConnected;
     final allConvs = archivedConvs ?? snap.conversations;
     _activeAccount = snap.account;
     _endpoints = snap.endpoints;
@@ -4331,6 +4598,15 @@ class RelayChatController {
     _relayHealth = snap.relayHealth;
     _calls = snap.calls;
     _identityBindings = bindings;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!wasConnected &&
+        _relayHealth.isConnected &&
+        pendingOutboxCount > 0 &&
+        !isOperationActive('outbox') &&
+        nowMs - _lastAutoFlushMs > 5000) {
+      _lastAutoFlushMs = nowMs;
+      unawaited(flushPendingOutbox());
+    }
     if (savedProxy != null) {
       _proxyUrl = savedProxy.trim();
     }
@@ -5936,6 +6212,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       decryptedBody: text,
     );
     list.add(msg);
+    final convs = _conversations[accountId];
+    if (convs != null) {
+      final idx = convs.indexWhere((c) => c.conversationId == conversationId);
+      if (idx != -1) {
+        convs[idx] = convs[idx].copyWith(
+          unreadCount: convs[idx].unreadCount + 1,
+          lastActivityMs: now,
+        );
+      }
+    }
     _emit(acct, 'timelineChanged', {
       'conversation_id': conversationId,
       'message_id': msg.messageId,

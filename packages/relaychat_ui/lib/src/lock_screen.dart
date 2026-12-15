@@ -244,7 +244,9 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
                                 Padding(
                                   padding: const EdgeInsets.only(bottom: 12),
                                   child: Text(
-                                    ctrl.errorMessage!,
+                                    widget.store.strings.friendlyError(
+                                      ctrl.errorMessage!,
+                                    ),
                                     textAlign: TextAlign.center,
                                     style: const TextStyle(
                                       color: WeChatColors.unreadRed,

@@ -18,6 +18,7 @@ import android.graphics.Matrix
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -511,7 +512,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 result.success(true)
             }
             "getOfflineLocation" -> {
-                result.success(readOfflineLastKnownLocation())
+                fetchOfflineLocationAsync(result)
             }
             "batteryPercent" -> {
                 val battery = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
@@ -1537,19 +1538,126 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
+    private fun locationToMap(loc: Location): Map<String, Any> {
+        val ageSecs = ((System.currentTimeMillis() - loc.time).coerceAtLeast(0L) / 1000L)
+        return mapOf(
+            "lat" to loc.latitude,
+            "lon" to loc.longitude,
+            "altitude" to loc.altitude,
+            "accuracy_m" to loc.accuracy.toDouble(),
+            "age_s" to ageSecs
+        )
+    }
+
+    /**
+     * Issue #36: Returns a fresh cached GPS/network fix (<= 5 min) immediately when
+     * available; otherwise triggers a bounded single-shot live location fix via
+     * `LocationManager.getCurrentLocation` (API 30+) or `requestSingleUpdate` (API < 30)
+     * so cold devices, field reboots, and emulators acquire coordinates reliably.
+     */
     @SuppressLint("MissingPermission")
-    private fun readOfflineLastKnownLocation(): Map<String, Any>? {
+    private fun fetchOfflineLocationAsync(result: MethodChannel.Result) {
+        val fine = activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) {
+            result.success(null)
+            return
+        }
+        val freshCached = readOfflineLastKnownLocation(maxAgeMs = 5L * 60L * 1000L)
+        if (freshCached != null) {
+            result.success(freshCached)
+            return
+        }
+        val lm = activity.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (lm == null) {
+            result.success(null)
+            return
+        }
+        val candidates = buildList {
+            if (fine && runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.GPS_PROVIDER)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+            ) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.NETWORK_PROVIDER)
+            }
+        }
+        val provider = candidates.firstOrNull()
+        if (provider == null) {
+            result.success(readOfflineLastKnownLocation(maxAgeMs = 10L * 60L * 1000L))
+            return
+        }
+
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finish(payload: Map<String, Any>?) {
+            if (replied.compareAndSet(false, true)) {
+                mainHandler.post { result.success(payload) }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val cancelSignal = CancellationSignal()
+            val timeoutRunnable = Runnable {
+                runCatching { cancelSignal.cancel() }
+                finish(readOfflineLastKnownLocation(maxAgeMs = 10L * 60L * 1000L))
+            }
+            mainHandler.postDelayed(timeoutRunnable, 4500L)
+            try {
+                lm.getCurrentLocation(provider, cancelSignal, activity.mainExecutor) { loc ->
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    finish(loc?.let { locationToMap(it) } ?: readOfflineLastKnownLocation(maxAgeMs = 10L * 60L * 1000L))
+                }
+            } catch (_: Exception) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                finish(readOfflineLastKnownLocation(maxAgeMs = 10L * 60L * 1000L))
+            }
+        } else {
+            var timeoutRunnable: Runnable? = null
+            val listener = object : LocationListener {
+                override fun onLocationChanged(loc: Location) {
+                    timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    runCatching { lm.removeUpdates(this) }
+                    finish(locationToMap(loc))
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onStatusChanged(p: String?, status: Int, extras: Bundle?) {}
+                override fun onProviderEnabled(p: String) {}
+                override fun onProviderDisabled(p: String) {}
+            }
+            timeoutRunnable = Runnable {
+                runCatching { lm.removeUpdates(listener) }
+                finish(readOfflineLastKnownLocation(maxAgeMs = 10L * 60L * 1000L))
+            }
+            mainHandler.postDelayed(timeoutRunnable, 4500L)
+            try {
+                @Suppress("DEPRECATION")
+                lm.requestSingleUpdate(provider, listener, android.os.Looper.getMainLooper())
+            } catch (_: Exception) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                runCatching { lm.removeUpdates(listener) }
+                finish(readOfflineLastKnownLocation(maxAgeMs = 10L * 60L * 1000L))
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readOfflineLastKnownLocation(maxAgeMs: Long = 10L * 60L * 1000L): Map<String, Any>? {
         val fine = activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val coarse = activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!fine && !coarse) return null
         val lm = activity.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
         val providers = listOfNotNull(
             if (fine) LocationManager.GPS_PROVIDER else null,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) LocationManager.FUSED_PROVIDER else null,
             LocationManager.NETWORK_PROVIDER,
             LocationManager.PASSIVE_PROVIDER
         )
         val nowMs = System.currentTimeMillis()
-        val maxAgeMs = 10L * 60L * 1000L // Reject cached fixes older than 10 minutes for SOS safety.
         var best: Location? = null
         for (p in providers) {
             val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
@@ -1566,14 +1674,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
             }
         }
         val chosen = best ?: return null
-        val chosenAgeSecs = ((nowMs - chosen.time).coerceAtLeast(0L) / 1000L)
-        return mapOf(
-            "lat" to chosen.latitude,
-            "lon" to chosen.longitude,
-            "altitude" to chosen.altitude,
-            "accuracy_m" to chosen.accuracy.toDouble(),
-            "age_s" to chosenAgeSecs
-        )
+        return locationToMap(chosen)
     }
 
     private fun startNsdLanDiscovery(udpPort: Int) {
