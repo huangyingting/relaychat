@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -141,6 +142,17 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
   @override
   void initState() {
     super.initState();
+    // Issue #56: Cap Flutter GPU image texture cache on mobile (48 MiB / 120 images)
+    // to reduce memory pressure, GC pauses, and Android LMK / iOS Jetsam kills.
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+      final cache = PaintingBinding.instance.imageCache;
+      if (cache.maximumSizeBytes > (48 << 20)) {
+        cache.maximumSizeBytes = 48 << 20;
+      }
+      if (cache.maximumSize > 120) {
+        cache.maximumSize = 120;
+      }
+    }
     unawaited(_boot());
   }
 
@@ -632,6 +644,12 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
   }
 
   @override
+  void didHaveMemoryPressure() {
+    super.didHaveMemoryPressure();
+    widget.store.handleMemoryPressure();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) widget.store.holdMeshPtt(false);
     final shouldShield =
@@ -639,15 +657,20 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     if (shouldShield != _privacyCurtainActive && mounted) {
       setState(() => _privacyCurtainActive = shouldShield);
     }
-    if (state == AppLifecycleState.paused ||
+    final isBackgrounded =
+        state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.detached) {
+        state == AppLifecycleState.detached;
+    if (isBackgrounded) {
       final acct = widget.store.controller.activeAccount;
       if (_addingAccount && acct != null && acct.hasPin && mounted) {
         setState(() => _addingAccount = false);
       }
       unawaited(widget.store.mediaBridge.stopAudioPlayback());
+      unawaited(widget.store.setAppBackgrounded(true));
       unawaited(widget.store.controller.handleAppBackgroundedAutoLock());
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(widget.store.setAppBackgrounded(false));
     }
   }
 

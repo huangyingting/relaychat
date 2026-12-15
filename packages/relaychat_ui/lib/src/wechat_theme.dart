@@ -1055,6 +1055,10 @@ class WeChatAvatar extends StatelessWidget {
             ),
           );
 
+    final decodePx = (size * MediaQuery.devicePixelRatioOf(context))
+        .round()
+        .clamp(48, 256);
+
     Widget buildBox(bool hasPhoto) => Container(
       width: size,
       height: size,
@@ -1066,6 +1070,9 @@ class WeChatAvatar extends StatelessWidget {
               File(rawPath!),
               width: size,
               height: size,
+              cacheWidth: decodePx,
+              filterQuality: FilterQuality.low,
+              gaplessPlayback: true,
               fit: BoxFit.cover,
               errorBuilder: (_, _, _) {
                 UiAssetCache.shared.markFileMissing(rawPath);

@@ -80,6 +80,10 @@ enum Request {
     EngineClose {
         engine_handle: u64,
     },
+    EngineSetPowerState {
+        engine_handle: u64,
+        backgrounded: bool,
+    },
     AccountsList {
         engine_handle: u64,
     },
@@ -986,6 +990,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 inst.shutdown().await;
             }
             Ok(json!({}))
+        }
+        Request::EngineSetPowerState {
+            engine_handle,
+            backgrounded,
+        } => {
+            let inst = engine(engine_handle)?;
+            let affected = inst.set_power_state(backgrounded).await;
+            Ok(json!({
+                "backgrounded": backgrounded,
+                "affected_runtimes": affected,
+            }))
         }
         Request::AccountsList { engine_handle } => {
             Ok(json!(engine(engine_handle)?.store.list_accounts()?))

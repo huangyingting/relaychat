@@ -57,7 +57,7 @@ class RelayMeshBleHostBridge {
     try {
       final frames = await controller.gateway.drainGattFrames();
       if (!_active || session != _radioSession) return;
-      _idleMs = frames.isEmpty ? (_idleMs * 2).clamp(120, 3000) : 120;
+      _idleMs = frames.isEmpty ? (_idleMs * 2).clamp(120, 15000) : 120;
       for (final frame in frames) {
         if (!_active || session != _radioSession) break;
         await _control.invokeMethod<void>('broadcastFrame', {
@@ -437,6 +437,24 @@ class RelayChatMediaHostBridge {
     try {
       final value = await _media.invokeMethod<int>('batteryPercent');
       return value != null && value >= 0 && value <= 100 ? value : null;
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<bool> isPowerSaveMode() async {
+    if (!_hasMobileHostPlugin) return false;
+    try {
+      return (await _media.invokeMethod<bool>('isPowerSaveMode')) ?? false;
+    } on Exception {
+      return false;
+    }
+  }
+
+  Future<bool?> isCharging() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      return await _media.invokeMethod<bool>('isCharging');
     } on Exception {
       return null;
     }
@@ -1559,6 +1577,19 @@ class RelayChatStore extends ChangeNotifier {
   int _outstandingAudio = 0;
   int _callSframeTxCount = 0;
   String _lastSyncedBleMode = 'off';
+  bool _nsdActive = false;
+  bool _lowBatteryMode = false;
+  Timer? _nostrSuspendTimer;
+  bool _nostrSuspendedForBackground = false;
+  Duration nostrBackgroundSuspendGrace = const Duration(seconds: 20);
+  final ValueNotifier<bool> _appBackgroundedNotifier = ValueNotifier<bool>(
+    false,
+  );
+  ValueListenable<bool> get appBackgroundedListenable =>
+      _appBackgroundedNotifier;
+  bool get isAppBackgrounded => _appBackgroundedNotifier.value;
+  bool get isLowBatteryMode => _lowBatteryMode;
+  bool get isNostrSuspendedForBackground => _nostrSuspendedForBackground;
   String? _prefsLoadedForAccountId;
   int _lastUnreadCount = 0;
 
@@ -1837,13 +1868,20 @@ class RelayChatStore extends ChangeNotifier {
     final session = _hostSession;
     _autoBusy = true;
     try {
-      await for (final device in Directory('/sys/class/power_supply').list()) {
-        final type = await File('${device.path}/type').readAsString();
-        if (type.trim() != 'Battery') continue;
-        final state = (await File(
-          '${device.path}/status',
-        ).readAsString()).trim();
-        if (state != 'Charging' && state != 'Full') return;
+      if (Platform.isAndroid || Platform.isIOS) {
+        final charging = await mediaBridge.isCharging();
+        if (charging != true) return;
+      } else {
+        await for (final device in Directory(
+          '/sys/class/power_supply',
+        ).list()) {
+          final type = await File('${device.path}/type').readAsString();
+          if (type.trim() != 'Battery') continue;
+          final state = (await File(
+            '${device.path}/status',
+          ).readAsString()).trim();
+          if (state != 'Charging' && state != 'Full') return;
+        }
       }
       if (_autoTranscribe &&
           session == _hostSession &&
@@ -2650,20 +2688,17 @@ class RelayChatStore extends ChangeNotifier {
     final proxyActive = controller.proxyUrl.trim().isNotEmpty;
     unawaited(livekitBridge.syncCall(activeCall, proxyActive: proxyActive));
     _syncCallAudioFallback(activeCall);
-    final desiredBleMode =
-        (controller.activeAccount != null &&
-            !controller.isAccountLocked &&
-            controller.mesh.enabled)
-        ? controller.mesh.mode
-        : 'off';
+    final desiredBleMode = _computeEffectiveBleMode();
     if (desiredBleMode != _lastSyncedBleMode) {
       _lastSyncedBleMode = desiredBleMode;
       unawaited(bleBridge.syncWithMode(desiredBleMode));
       if (desiredBleMode == 'off') {
         _wifiDirectEnabled = false;
         _discoveredNsdPeers.clear();
+        _nsdActive = false;
         unawaited(mediaBridge.stopNsdDiscovery());
-      } else {
+      } else if (!_appBackgroundedNotifier.value && !_nsdActive) {
+        _nsdActive = true;
         final udpAddr = controller.mesh.localUdpAddr ?? '';
         final colonIdx = udpAddr.lastIndexOf(':');
         final boundPort = colonIdx != -1
@@ -2748,6 +2783,102 @@ class RelayChatStore extends ChangeNotifier {
     }
   }
 
+  String _computeEffectiveBleMode() {
+    if (controller.activeAccount == null ||
+        controller.isAccountLocked ||
+        !controller.mesh.enabled) {
+      return 'off';
+    }
+    final raw = controller.mesh.mode;
+    // Issue #56: Automatically step normal foreground BLE down to low-power
+    // background duty cycle when app is backgrounded or battery <= 20%,
+    // while never throttling explicit emergency SOS broadcasts.
+    if ((_appBackgroundedNotifier.value || _lowBatteryMode) &&
+        raw == 'foreground') {
+      return 'background';
+    }
+    return raw;
+  }
+
+  /// Coordinates mobile battery & RAM savings on app pause/resume (#56):
+  /// - Elongates FFI event-pump sleep (5s -> 25s, 100x fewer idle wakeups)
+  /// - Steps active foreground BLE down to low-power background duty cycle
+  /// - Pauses NSD LAN discovery while backgrounded
+  /// - Unloads idle 228-339 MB native ASR model weights on background
+  /// - Refreshes mobile battery level on resume to auto-throttle <=20% battery
+  Future<void> setAppBackgrounded(bool backgrounded) async {
+    if (_appBackgroundedNotifier.value == backgrounded) return;
+    _appBackgroundedNotifier.value = backgrounded;
+    controller.gateway.setAppBackgrounded(backgrounded);
+
+    if (backgrounded) {
+      cohereNanoService.releaseIdleModels();
+      if (_nsdActive) {
+        _nsdActive = false;
+        unawaited(mediaBridge.stopNsdDiscovery());
+      }
+      // Signal/WhatsApp mobile pattern (#56): suspend persistent Nostr relay
+      // WebSockets after a short grace period so cellular modems enter deep
+      // sleep (push / JobScheduler handles background wakeups). Never suspend
+      // while an active E2EE voice/video call is running.
+      _nostrSuspendTimer?.cancel();
+      if (bleBridge.isSupportedMobilePlatform) {
+        _nostrSuspendTimer = Timer(nostrBackgroundSuspendGrace, () {
+          if (_appBackgroundedNotifier.value && controller.activeCall == null) {
+            _nostrSuspendedForBackground = true;
+            unawaited(
+              controller.gateway
+                  .setEnginePowerState(backgrounded: true)
+                  .catchError((Object _) {}),
+            );
+          }
+        });
+      }
+    } else {
+      _nostrSuspendTimer?.cancel();
+      _nostrSuspendTimer = null;
+      if (_nostrSuspendedForBackground) {
+        _nostrSuspendedForBackground = false;
+        unawaited(
+          controller.gateway
+              .setEnginePowerState(backgrounded: false)
+              .then<void>((_) async {
+                await controller.flushPendingOutbox();
+              })
+              .catchError((Object _) {}),
+        );
+      }
+      final pct = await mediaBridge.batteryPercent();
+      final powerSave = await mediaBridge.isPowerSaveMode();
+      _lowBatteryMode = powerSave || (pct != null && pct <= 20);
+    }
+
+    final effectiveMode = _computeEffectiveBleMode();
+    if (effectiveMode != _lastSyncedBleMode) {
+      _lastSyncedBleMode = effectiveMode;
+      await bleBridge.syncWithMode(effectiveMode);
+    }
+    if (!backgrounded && effectiveMode != 'off' && !_nsdActive) {
+      _nsdActive = true;
+      final udpAddr = controller.mesh.localUdpAddr ?? '';
+      final colonIdx = udpAddr.lastIndexOf(':');
+      final boundPort = colonIdx != -1
+          ? int.tryParse(udpAddr.substring(colonIdx + 1))
+          : null;
+      unawaited(mediaBridge.startNsdDiscovery(port: boundPort));
+    }
+  }
+
+  /// Responds to OS memory-pressure notifications (`didHaveMemoryPressure`, #56)
+  /// by reclaiming decoded thumbnails, GPU image textures, and idle ASR RAM.
+  void handleMemoryPressure() {
+    UiAssetCache.shared.clear();
+    final imageCache = PaintingBinding.instance.imageCache;
+    imageCache.clear();
+    imageCache.clearLiveImages();
+    cohereNanoService.releaseIdleModels();
+  }
+
   Future<void> setMeshMode(
     String mode, {
     List<String> peerUdpAddrs = const [],
@@ -2757,12 +2888,7 @@ class RelayChatStore extends ChangeNotifier {
       if (!granted) return;
     }
     await controller.configureMesh(mode: mode, peerUdpAddrs: peerUdpAddrs);
-    final effectiveMode =
-        (controller.activeAccount != null &&
-            !controller.isAccountLocked &&
-            controller.mesh.enabled)
-        ? controller.mesh.mode
-        : 'off';
+    final effectiveMode = _computeEffectiveBleMode();
     if (effectiveMode != _lastSyncedBleMode) {
       _lastSyncedBleMode = effectiveMode;
       await bleBridge.syncWithMode(effectiveMode);
@@ -2771,6 +2897,9 @@ class RelayChatStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    _nostrSuspendTimer?.cancel();
+    _nostrSuspendTimer = null;
+    _appBackgroundedNotifier.dispose();
     controller.removeListener(_onControllerChanged);
     _speakerTimeout?.cancel();
     _hostSession = null;

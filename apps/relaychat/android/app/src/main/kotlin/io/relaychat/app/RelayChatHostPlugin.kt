@@ -569,6 +569,14 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val battery = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
                 result.success(battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 })
             }
+            "isPowerSaveMode" -> {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                result.success(pm?.isPowerSaveMode == true)
+            }
+            "isCharging" -> {
+                val battery = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+                result.success(battery?.isCharging == true)
+            }
             "setWalkieTalkiePtt" -> {
                 walkieTalkiePttEnabled = call.argument<Boolean>("enabled") ?: false
                 result.success(true)

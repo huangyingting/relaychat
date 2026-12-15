@@ -7982,6 +7982,17 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     return item;
   }
 
+  bool _engineBackgroundSuspended = false;
+  bool get isEngineBackgroundSuspended => _engineBackgroundSuspended;
+
+  @override
+  void setAppBackgrounded(bool backgrounded) {}
+
+  @override
+  Future<void> setEnginePowerState({required bool backgrounded}) async {
+    _engineBackgroundSuspended = backgrounded;
+  }
+
   @override
   Future<void> close() async {
     await _events.close();

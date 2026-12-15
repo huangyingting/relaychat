@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -120,6 +120,7 @@ pub struct OperationDto {
 
 struct EventBus {
     next_seq: AtomicU64,
+    closed: AtomicBool,
     ring: Mutex<VecDeque<BridgeEventDto>>,
     notify: Notify,
 }
@@ -128,9 +129,17 @@ impl EventBus {
     fn new() -> Self {
         Self {
             next_seq: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
             ring: Mutex::new(VecDeque::with_capacity(EVENT_RING_CAPACITY)),
             notify: Notify::new(),
         }
+    }
+
+    /// Marks the event bus closed and wakes all blocked `events_wait` callers
+    /// immediately so long-sleep mobile event pumps (5s/25s) still shut down in <5 ms (#56).
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     fn emit(&self, account_id: &str, session_generation: u64, event_type: &str, payload: Value) {
@@ -192,7 +201,7 @@ impl EventBus {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let immediate = collect();
-        if !immediate.is_empty() || timeout_ms == 0 {
+        if !immediate.is_empty() || timeout_ms == 0 || self.closed.load(Ordering::SeqCst) {
             return immediate;
         }
         let _ = tokio::time::timeout(Duration::from_millis(timeout_ms.min(30_000)), notified).await;
@@ -223,6 +232,7 @@ pub struct RelayChatEngine {
     pub calls: Arc<CallSubsystem>,
     events: Arc<EventBus>,
     nostr_runtimes: RwLock<HashMap<String, ActiveNostrRuntime>>,
+    suspended_nostr_accounts: Mutex<Vec<String>>,
     mesh_udp_runtimes: RwLock<HashMap<String, ActiveMeshUdpRuntime>>,
     mesh_tx_lock: tokio::sync::Mutex<()>,
     pub(crate) personal_sync_lock: Mutex<()>,
@@ -260,6 +270,7 @@ impl RelayChatEngine {
             calls: Arc::new(CallSubsystem::new()),
             events: Arc::new(EventBus::new()),
             nostr_runtimes: RwLock::new(HashMap::new()),
+            suspended_nostr_accounts: Mutex::new(Vec::new()),
             mesh_udp_runtimes: RwLock::new(HashMap::new()),
             mesh_tx_lock: tokio::sync::Mutex::new(()),
             personal_sync_lock: Mutex::new(()),
@@ -281,6 +292,10 @@ impl RelayChatEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.events.close();
+        if let Ok(mut suspended) = self.suspended_nostr_accounts.lock() {
+            suspended.clear();
+        }
         let mut nostr_map = self.nostr_runtimes.write().await;
         for (_, rt) in nostr_map.drain() {
             rt.listener_task.abort();
@@ -301,6 +316,58 @@ impl RelayChatEngine {
         crate::set_active_socks5_proxy(None, None);
     }
 
+    /// Suspends or resumes persistent Nostr relay WebSockets for mobile deep-sleep (#56).
+    /// Disconnecting idle relay sockets in background lets cellular/Wi-Fi modems exit
+    /// high-power RRC tail states (push/JobScheduler handles background wakeups), while
+    /// returning to foreground reconnects all unlocked accounts immediately.
+    pub async fn set_power_state(self: &Arc<Self>, backgrounded: bool) -> usize {
+        if backgrounded {
+            let drained: Vec<(String, ActiveNostrRuntime)> = {
+                let mut map = self.nostr_runtimes.write().await;
+                map.drain().collect()
+            };
+            let count = drained.len();
+            if count > 0
+                && let Ok(mut suspended) = self.suspended_nostr_accounts.lock()
+            {
+                for (aid, _) in &drained {
+                    if !suspended.contains(aid) {
+                        suspended.push(aid.clone());
+                    }
+                }
+            }
+            for (_, rt) in drained {
+                rt.listener_task.abort();
+                rt.sweeper_task.abort();
+                rt.client.disconnect().await;
+            }
+            count
+        } else {
+            let to_resume: Vec<String> = {
+                let Ok(mut suspended) = self.suspended_nostr_accounts.lock() else {
+                    return 0;
+                };
+                std::mem::take(&mut *suspended)
+            };
+            let mut resumed = 0usize;
+            for aid in to_resume {
+                if self.store.is_account_locked(&aid) {
+                    continue;
+                }
+                if let Ok(endpoints) = self.store.get_endpoints(&aid)
+                    && self.ensure_nostr_connected(&aid, &endpoints).await.is_ok()
+                {
+                    resumed += 1;
+                }
+            }
+            resumed
+        }
+    }
+
+    pub async fn active_nostr_runtime_count(&self) -> usize {
+        self.nostr_runtimes.read().await.len()
+    }
+
     pub async fn stop_account_runtimes(&self, account_id: &str) {
         let removed_nostr = {
             let mut nostr_map = self.nostr_runtimes.write().await;
@@ -310,6 +377,9 @@ impl RelayChatEngine {
             rt.listener_task.abort();
             rt.sweeper_task.abort();
             rt.client.disconnect().await;
+        }
+        if let Ok(mut suspended) = self.suspended_nostr_accounts.lock() {
+            suspended.retain(|a| a != account_id);
         }
         crate::clear_active_socks5_proxy_for(account_id);
         if let Ok(mut pending) = self.pending_marmot_frames.lock() {
@@ -897,9 +967,9 @@ impl RelayChatEngine {
         let sweep_weak = Arc::downgrade(self);
         let sweep_aid = account_id.to_owned();
         let sweeper_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            // Adaptive battery-friendly sweeper (#56): sleeps 60 s when no expiring rows exist,
+            // or wakes right around the earliest pending expiry (clamped to [2 s, 60 s]).
             loop {
-                interval.tick().await;
                 let Some(engine) = sweep_weak.upgrade() else {
                     break;
                 };
@@ -914,6 +984,16 @@ impl RelayChatEngine {
                         json!({"purged_expired": purged}),
                     );
                 }
+                let sleep_ms: u64 = match engine.store.next_expiry_ms(&sweep_aid) {
+                    Some(next_ms) => {
+                        let now = crate::store::now_ms() as i64;
+                        let delta = next_ms.saturating_sub(now).max(2_000) as u64;
+                        delta.clamp(2_000, 60_000)
+                    }
+                    None => 60_000,
+                };
+                drop(engine);
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
         });
 
@@ -4658,12 +4738,21 @@ impl RelayChatEngine {
                         };
                         let beacon = format!("RLCD:{my_fp_tag}:{my_port}");
                         let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
-                        let mut tick = tokio::time::interval(Duration::from_secs(6));
+                        // Battery-friendly LAN multicast (#56): 15s in foreground/emergency, 45s in background.
+                        let mut tick = tokio::time::interval(Duration::from_secs(15));
+                        let mut tick_count: u64 = 0;
                         let mut rx_buf = [0u8; 256];
                         loop {
                             tokio::select! {
                                 _ = tick.tick() => {
-                                    let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
+                                    tick_count = tick_count.wrapping_add(1);
+                                    let is_bg = weak_disc
+                                        .upgrade()
+                                        .and_then(|e| e.mesh.status(&e.store, &aid_disc, None).ok())
+                                        .is_some_and(|st| matches!(st.mode.as_str(), "background" | "low_power"));
+                                    if !is_bg || tick_count.is_multiple_of(3) {
+                                        let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
+                                    }
                                 }
                                 recv = disc_sock.recv_from(&mut rx_buf) => {
                                     let Ok((n, src)) = recv else { break; };

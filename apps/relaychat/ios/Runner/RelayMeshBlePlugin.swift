@@ -27,6 +27,7 @@ final class RelayMeshBlePlugin: NSObject,
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
     private var rxCharacteristics: [UUID: CBCharacteristic] = [:]
     private var lastRssi: [UUID: NSNumber] = [:]
+    private var lastRssiTime: [UUID: TimeInterval] = [:]
     private var desiredMode: String = "off"
     private let sessionSalt: Data = {
         var bytes = [UInt8](repeating: 0, count: 16)
@@ -122,7 +123,9 @@ final class RelayMeshBlePlugin: NSObject,
     private func syncRadioIfPoweredOn() {
         guard desiredMode != "off" else { return }
         if centralManager?.state == .poweredOn {
-            let allowDuplicates = desiredMode == "foreground"
+            // Issue #56: Only allow duplicate BLE scan callbacks in emergency SOS mode;
+            // hardware deduplication avoids continuous main-thread wakeups on iOS.
+            let allowDuplicates = desiredMode == "emergency"
             centralManager?.scanForPeripherals(
                 withServices: [Self.serviceUUID, Self.bitchatServiceUUID],
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
@@ -179,6 +182,7 @@ final class RelayMeshBlePlugin: NSObject,
         discoveredPeripherals.removeAll()
         rxCharacteristics.removeAll()
         lastRssi.removeAll()
+        lastRssiTime.removeAll()
         peripheralManager?.stopAdvertising()
     }
 
@@ -258,7 +262,11 @@ final class RelayMeshBlePlugin: NSObject,
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        lastRssi[peripheral.identifier] = RSSI
+        let now = ProcessInfo.processInfo.systemUptime
+        if (now - (lastRssiTime[peripheral.identifier] ?? 0)) >= 1.5 {
+            lastRssi[peripheral.identifier] = RSSI
+            lastRssiTime[peripheral.identifier] = now
+        }
         if discoveredPeripherals[peripheral.identifier] == nil, discoveredPeripherals.count < 8 {
             peripheral.delegate = self
             discoveredPeripherals[peripheral.identifier] = peripheral

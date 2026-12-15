@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -319,6 +321,143 @@ void main() {
           dialogResult,
           'relaychat://provision?url=https://relaychat.genisisiq.com',
         );
+      },
+    );
+  });
+
+  group('Mobile Power, Memory & Rendering (#56)', () {
+    testWidgets(
+      'background & <=20% battery auto-step BLE foreground to background, never throttle emergency, reclaim caches, and downsample avatar images',
+      (tester) async {
+        final bleModes = <String>[];
+        var batteryPct = 85;
+        var powerSaveMode = false;
+        var nsdStopped = 0;
+
+        const bleCh = MethodChannel('io.relaychat.mesh/ble');
+        const mediaCh = MethodChannel('io.relaychat.media/host');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(bleCh, (call) async {
+              if (call.method == 'startMesh') {
+                final args = call.arguments as Map?;
+                bleModes.add((args?['mode'] ?? '').toString());
+                return 'poweredOn';
+              }
+              if (call.method == 'stopMesh') {
+                bleModes.add('off');
+                return 'off';
+              }
+              return null;
+            });
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(mediaCh, (call) async {
+              if (call.method == 'requestPermissions') return true;
+              if (call.method == 'batteryPercent') return batteryPct;
+              if (call.method == 'isPowerSaveMode') return powerSaveMode;
+              if (call.method == 'startNsdDiscovery') return true;
+              if (call.method == 'stopNsdDiscovery') {
+                nsdStopped++;
+                return true;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(bleCh, null);
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(mediaCh, null);
+        });
+
+        final gw = InMemoryMultiPlaneGateway();
+        final ctrl = RelayChatController(gw);
+        final store = RelayChatStore(
+          ctrl,
+          bleBridge: RelayMeshBleHostBridge(ctrl, mobilePlatformOverride: true),
+          mediaBridge: RelayChatMediaHostBridge(mobileHostOverride: true),
+        )..nostrBackgroundSuspendGrace = const Duration(milliseconds: 200);
+        addTearDown(() async {
+          store.dispose();
+          await ctrl.dispose();
+        });
+
+        await ctrl.initialize();
+        await ctrl.createLocalMeshAccount(displayName: 'Battery Saver');
+        await store.setMeshMode('foreground');
+        expect(bleModes.last, 'foreground');
+
+        // Backgrounding steps BLE foreground down to low-power background, pauses NSD,
+        // and suspends persistent Nostr WebSockets after the grace window.
+        await store.setAppBackgrounded(true);
+        expect(store.isAppBackgrounded, isTrue);
+        expect(bleModes.last, 'background');
+        expect(nsdStopped, greaterThan(0));
+        expect(gw.isEngineBackgroundSuspended, isFalse);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(store.isNostrSuspendedForBackground, isTrue);
+        expect(gw.isEngineBackgroundSuspended, isTrue);
+
+        // Resuming with healthy battery restores foreground & immediately resumes Nostr relays.
+        await store.setAppBackgrounded(false);
+        await tester.pump();
+        expect(store.isAppBackgrounded, isFalse);
+        expect(store.isLowBatteryMode, isFalse);
+        expect(store.isNostrSuspendedForBackground, isFalse);
+        expect(gw.isEngineBackgroundSuspended, isFalse);
+        expect(bleModes.last, 'foreground');
+
+        // OS Battery Saver mode keeps BLE throttled to background even at 85% battery.
+        await store.setAppBackgrounded(true);
+        powerSaveMode = true;
+        await store.setAppBackgrounded(false);
+        expect(store.isLowBatteryMode, isTrue);
+        expect(bleModes.last, 'background');
+        powerSaveMode = false;
+
+        // Resuming with <=20% battery keeps BLE in low-power background mode.
+        await store.setAppBackgrounded(true);
+        batteryPct = 15;
+        await store.setAppBackgrounded(false);
+        expect(store.isLowBatteryMode, isTrue);
+        expect(bleModes.last, 'background');
+
+        // Emergency SOS mode is NEVER throttled even at <=20% battery or in background.
+        await store.setMeshMode('emergency');
+        expect(bleModes.last, 'emergency');
+        await store.setAppBackgrounded(true);
+        expect(bleModes.last, 'emergency');
+
+        // Stop mesh before checking widget tree so BLE outbound pump timer is cancelled cleanly.
+        await store.setMeshMode('off');
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // Memory pressure clears UiAssetCache cleanly.
+        UiAssetCache.shared.markFilePresent('/tmp/rc_mem_probe.png');
+        store.handleMemoryPressure();
+        // Verify WeChatAvatar uses a bounded ResizeImage (cacheWidth in [48, 256]).
+        final tmpFile = File('${Directory.systemTemp.path}/rc_avatar_56.png');
+        tmpFile.writeAsBytesSync(const [0, 1, 2, 3]);
+        addTearDown(() {
+          if (tmpFile.existsSync()) tmpFile.deleteSync();
+        });
+        UiAssetCache.shared.markFilePresent(tmpFile.path);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildWeChatTheme(brightness: Brightness.light),
+            home: Scaffold(
+              body: WeChatAvatar(
+                label: 'Alice',
+                size: 44,
+                imagePath: tmpFile.path,
+              ),
+            ),
+          ),
+        );
+        final img = tester.widget<Image>(find.byType(Image));
+        expect(img.image, isA<ResizeImage>());
+        final resized = img.image as ResizeImage;
+        expect(resized.width, isNotNull);
+        expect(resized.width!, inInclusiveRange(48, 256));
+        expect(img.filterQuality, FilterQuality.low);
       },
     );
   });

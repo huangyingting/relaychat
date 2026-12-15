@@ -721,4 +721,25 @@ void main() {
       'command',
     );
   });
+
+  test(
+      'WorkerIsolateEngineGateway (#56) toggles 25s background sleep mode and closes instantaneously',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('rc_worker_power_');
+    addTearDown(() async {
+      await dir.delete(recursive: true).catchError((Object _) => dir);
+    });
+    final gw = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dir.path,
+    );
+    expect(gw.isAppBackgrounded, isFalse);
+    gw.setAppBackgrounded(true);
+    expect(gw.isAppBackgrounded, isTrue);
+
+    final sw = Stopwatch()..start();
+    await gw.close();
+    sw.stop();
+    expect(sw.elapsedMilliseconds, lessThan(1500));
+  });
 }

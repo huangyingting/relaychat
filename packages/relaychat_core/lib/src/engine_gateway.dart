@@ -642,5 +642,13 @@ abstract interface class RelayChatEngineGateway {
     double? accuracyM,
   });
 
+  /// Hints whether the host app is currently backgrounded so native event
+  /// pumps can elongate idle sleep intervals for mobile battery savings (#56).
+  void setAppBackgrounded(bool backgrounded);
+
+  /// Suspends or resumes persistent Nostr relay WebSockets so mobile cellular
+  /// modems can enter deep sleep in background (Signal/WhatsApp architecture, #56).
+  Future<void> setEnginePowerState({required bool backgrounded});
+
   Future<void> close();
 }

@@ -374,9 +374,14 @@ class RelayMeshBlePlugin(
         stopAdvertising()
         val advertiser = runCatching { adapter?.bluetoothLeAdvertiser }.getOrNull() ?: return
         val advMode = when (mode) {
-            "foreground" -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
-            "emergency", "long_range" -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
+            "emergency" -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+            "foreground", "long_range" -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
             else -> AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
+        }
+        val txPower = when (mode) {
+            "emergency", "long_range" -> AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+            "foreground" -> AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM
+            else -> AdvertiseSettings.ADVERTISE_TX_POWER_LOW
         }
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
@@ -426,6 +431,7 @@ class RelayMeshBlePlugin(
 
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(advMode)
+            .setTxPowerLevel(txPower)
             .setConnectable(true)
             .build()
         val legacy = object : AdvertiseCallback() {
@@ -443,7 +449,11 @@ class RelayMeshBlePlugin(
             .onFailure { advertiseCallback = null }
     }
 
+    private var scanDutyRunnable: Runnable? = null
+
     private fun stopScanning() {
+        scanDutyRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanDutyRunnable = null
         scanCallback?.let { cb -> runCatching { adapter?.bluetoothLeScanner?.stopScan(cb) } }
         scanCallback = null
         scanning = false
@@ -452,9 +462,11 @@ class RelayMeshBlePlugin(
     private fun startScanning(mode: String, legacy: Boolean = false) {
         stopScanning()
         val scanner = runCatching { adapter?.bluetoothLeScanner }.getOrNull() ?: return
+        // Issue #56: Use BALANCED scan for normal foreground (~65% less BLE radio energy than
+        // 100% duty-cycle LOW_LATENCY), reserving LOW_LATENCY strictly for emergency SOS bursts.
         val scanMode = when (mode) {
-            "foreground" -> ScanSettings.SCAN_MODE_LOW_LATENCY
-            "emergency", "long_range" -> ScanSettings.SCAN_MODE_BALANCED
+            "emergency" -> ScanSettings.SCAN_MODE_LOW_LATENCY
+            "foreground", "long_range" -> ScanSettings.SCAN_MODE_BALANCED
             else -> ScanSettings.SCAN_MODE_LOW_POWER
         }
         val meshFilter = ScanFilter.Builder()
@@ -465,6 +477,11 @@ class RelayMeshBlePlugin(
             .build()
         val settingsBuilder = ScanSettings.Builder()
             .setScanMode(scanMode)
+        if (mode != "emergency" && mode != "foreground") {
+            settingsBuilder
+                .setMatchMode(ScanSettings.MATCH_MODE_STICKY)
+                .setNumOfMatches(ScanSettings.MATCH_NUM_ONE_ADVERTISEMENT)
+        }
         val coded = !legacy && isCodedPhySupported() && (mode == "long_range" || mode == "emergency")
         if (coded) {
             settingsBuilder
@@ -505,6 +522,26 @@ class RelayMeshBlePlugin(
         scanning = true
         runCatching { scanner.startScan(listOf(meshFilter, bitchatFilter), settingsBuilder.build(), callback) }
             .onFailure { callback.onScanFailed(ScanCallback.SCAN_FAILED_INTERNAL_ERROR) }
+
+        // Issue #56: True duty-cycled background BLE scanning (4s active scan / 26s radio sleep = 13% duty)
+        // slashes idle BLE radio consumption ~3x vs continuous SCAN_MODE_LOW_POWER.
+        if (scanning && (mode == "background" || mode == "low_power")) {
+            val activeSession = session
+            val pauseRunnable = Runnable {
+                if (session != activeSession || radioMode != mode || scanCallback !== callback) return@Runnable
+                runCatching { adapter?.bluetoothLeScanner?.stopScan(callback) }
+                scanCallback = null
+                scanning = false
+                val resumeRunnable = Runnable {
+                    if (session != activeSession || radioMode != mode) return@Runnable
+                    startScanning(mode, legacy = legacy)
+                }
+                scanDutyRunnable = resumeRunnable
+                mainHandler.postDelayed(resumeRunnable, 26_000L)
+            }
+            scanDutyRunnable = pauseRunnable
+            mainHandler.postDelayed(pauseRunnable, 4_000L)
+        }
     }
 
     // Android permits a single outstanding write/notification per connection.

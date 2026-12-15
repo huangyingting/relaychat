@@ -4842,6 +4842,40 @@ impl ClientStore {
         .max(0) as usize
     }
 
+    /// Returns the earliest pending expiry timestamp (epoch ms) across messages,
+    /// outbox entries, and mesh couriers for [account_id], allowing the background
+    /// sweeper to sleep up to 60 s instead of polling SQLite every 5 s (#56).
+    pub fn next_expiry_ms(&self, account_id: &str) -> Option<i64> {
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
+        let min_msg: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(expires_at_ms) FROM messages WHERE account_id = ?1 AND expires_at_ms IS NOT NULL",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let min_out: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(expires_at_ms) FROM outbox WHERE account_id = ?1 AND expires_at_ms IS NOT NULL",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let min_courier: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(expires_at_ms) FROM mesh_couriers WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        [min_msg, min_out, min_courier].into_iter().flatten().min()
+    }
+
     /// Sweeps expired disappearing messages (and unlinks their decrypted attachment cache files
     /// from disk before cascading SQLite row deletion, even when the account is locked!),
     /// expired outbox entries, mesh_seen, and mesh_couriers.

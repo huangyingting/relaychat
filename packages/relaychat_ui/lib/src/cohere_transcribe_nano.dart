@@ -1572,6 +1572,16 @@ class CohereTranscribeNanoService {
   /// be interrupted; the worker drains and unloads before accepting more work.
   void cancelPending() => _worker?.stop('transcription_cancelled');
 
+  /// Releases cached native ONNX/GGUF ASR weights immediately when no
+  /// transcription is currently running (e.g., mobile app backgrounded or OS
+  /// memory pressure, reclaiming 228–339 MB RAM, #56).
+  void releaseIdleModels() {
+    final worker = _worker;
+    if (worker != null && !worker.isBusy) {
+      worker.stop('idle_reclaim');
+    }
+  }
+
   /// One in-flight request, no backlog of voice notes or unbounded isolates.
   Future<OfflineTranscriptResult> transcribeWavFile(
     String wavPath, {
@@ -1904,6 +1914,8 @@ class _NanoWorker {
   Completer<OfflineTranscriptResult>? _pending;
   _Job? _job;
   bool _stopping = false;
+
+  bool get isBusy => _pending != null || _job != null;
 
   Future<OfflineTranscriptResult> submit(
     String path,

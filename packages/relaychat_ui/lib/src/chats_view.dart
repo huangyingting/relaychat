@@ -59,6 +59,7 @@ class _ChatsViewState extends State<ChatsView> {
   Timer? _holdRecordTimer;
   Timer? _voicePlaybackTimer;
   Timer? _ttlCountdownTimer;
+  bool _hasExpiringMessages = false;
   final _ttlTick = ValueNotifier(0);
   final _recordTick = ValueNotifier(0);
   final _playbackTick = ValueNotifier(0);
@@ -143,6 +144,9 @@ class _ChatsViewState extends State<ChatsView> {
       );
     }
     widget.store.addListener(_onStoreChanged);
+    widget.store.appBackgroundedListenable.addListener(
+      _onAppBackgroundedChanged,
+    );
     _droppedFilesSub = widget.store.mediaBridge.droppedFiles.listen(
       _handleDroppedFile,
     );
@@ -965,6 +969,9 @@ class _ChatsViewState extends State<ChatsView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.store != widget.store) {
       oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.appBackgroundedListenable.removeListener(
+        _onAppBackgroundedChanged,
+      );
       unawaited(_droppedFilesSub?.cancel() ?? Future<void>.value());
       unawaited(_pttSub?.cancel() ?? Future<void>.value());
       _lastAccountId = widget.store.controller.activeAccount?.accountId;
@@ -1841,8 +1848,27 @@ class _ChatsViewState extends State<ChatsView> {
     );
   }
 
+  void _onAppBackgroundedChanged() {
+    if (!mounted) return;
+    if (widget.store.isAppBackgrounded) {
+      // Issue #56: Halt periodic UI timers immediately while backgrounded so
+      // mobile CPUs stay in deep sleep instead of waking every 80ms / 1s.
+      _ttlCountdownTimer?.cancel();
+      _ttlCountdownTimer = null;
+      if (_voicePlaybackTimer != null) {
+        _voicePlaybackTimer?.cancel();
+        _voicePlaybackTimer = null;
+        _playingAttachmentId = null;
+        _playbackTick.value++;
+      }
+    } else if (_hasExpiringMessages) {
+      _syncTtlCountdownTimer(true);
+    }
+  }
+
   void _syncTtlCountdownTimer(bool hasExpiringMessages) {
-    if (hasExpiringMessages) {
+    _hasExpiringMessages = hasExpiringMessages;
+    if (hasExpiringMessages && !widget.store.isAppBackgrounded) {
       _ttlCountdownTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
         if (mounted) _ttlTick.value++;
       });
@@ -3864,6 +3890,13 @@ class _ChatsViewState extends State<ChatsView> {
                     maxScale: 4.5,
                     child: Image.file(
                       File(currentPath),
+                      cacheWidth:
+                          (MediaQuery.sizeOf(context).width *
+                                  MediaQuery.devicePixelRatioOf(context) *
+                                  1.5)
+                              .round()
+                              .clamp(720, 2048),
+                      gaplessPlayback: true,
                       fit: BoxFit.contain,
                       errorBuilder: (_, _, _) => const Icon(
                         Icons.broken_image_outlined,
@@ -5697,6 +5730,8 @@ class _ChatsViewState extends State<ChatsView> {
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.symmetric(vertical: 6),
+                      addAutomaticKeepAlives: false,
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(280),
                       itemCount: convs.length,
                       itemBuilder: (ctx, idx) {
                         final c = convs[idx];
@@ -7036,12 +7071,16 @@ class _ChatsViewState extends State<ChatsView> {
                             padding: const EdgeInsets.symmetric(horizontal: 14),
                             child: CustomScrollView(
                               controller: _timelineScrollCtrl,
+                              scrollCacheExtent: const ScrollCacheExtent.pixels(
+                                360,
+                              ),
                               keyboardDismissBehavior:
                                   ScrollViewKeyboardDismissBehavior.onDrag,
                               center: center,
                               slivers: [
                                 if (pivot > 0)
                                   SliverList.builder(
+                                    addAutomaticKeepAlives: false,
                                     itemCount: pivot,
                                     itemBuilder: (ctx, i) =>
                                         row(ctx, pivot - 1 - i),
@@ -7052,6 +7091,7 @@ class _ChatsViewState extends State<ChatsView> {
                                     vertical: 12,
                                   ),
                                   sliver: SliverList.builder(
+                                    addAutomaticKeepAlives: false,
                                     itemCount: messages.length + older - pivot,
                                     itemBuilder: (ctx, i) =>
                                         row(ctx, pivot + i),
@@ -9137,6 +9177,11 @@ class _ChatsViewState extends State<ChatsView> {
                     child: Image.file(
                       File(att.localCachePath!),
                       key: Key('inline-image-${att.attachmentId}'),
+                      cacheWidth: (280 * MediaQuery.devicePixelRatioOf(context))
+                          .round()
+                          .clamp(240, 840),
+                      filterQuality: FilterQuality.low,
+                      gaplessPlayback: true,
                       fit: BoxFit.cover,
                       errorBuilder: (_, _, _) {
                         cache.markFileMissing(att.localCachePath);
@@ -9705,6 +9750,11 @@ class _ChatsViewState extends State<ChatsView> {
                     child: Image.file(
                       File(att.localCachePath!),
                       key: Key('inline-image-${att.attachmentId}'),
+                      cacheWidth: (280 * MediaQuery.devicePixelRatioOf(context))
+                          .round()
+                          .clamp(240, 840),
+                      filterQuality: FilterQuality.low,
+                      gaplessPlayback: true,
                       fit: BoxFit.cover,
                       errorBuilder: (_, _, _) =>
                           const Icon(Icons.broken_image_outlined),
@@ -9843,6 +9893,11 @@ class _ImageSendPreviewDialogState extends State<_ImageSendPreviewDialog> {
               alignment: Alignment.center,
               child: Image.file(
                 File(widget.filePath),
+                cacheWidth: (360 * MediaQuery.devicePixelRatioOf(context))
+                    .round()
+                    .clamp(320, 960),
+                filterQuality: FilterQuality.low,
+                gaplessPlayback: true,
                 fit: BoxFit.contain,
                 errorBuilder: (_, _, _) =>
                     Icon(Icons.image_outlined, size: 48, color: pal.textHint),

@@ -88,6 +88,9 @@ void _commandWorkerEntry(List<Object?> args) {
   });
 }
 
+const int _kForegroundEventWaitMs = 5000;
+const int _kBackgroundEventWaitMs = 25000;
+
 void _eventPumpEntry(List<Object?> args) {
   final eventOutPort = args[0] as SendPort;
   final controlInitPort = args[1] as SendPort;
@@ -96,10 +99,16 @@ void _eventPumpEntry(List<Object?> args) {
 
   final controlPort = ReceivePort();
   var running = true;
+  var waitTimeoutMs = _kForegroundEventWaitMs;
   controlPort.listen((Object? msg) {
     if (msg == 'stop') {
       running = false;
       controlPort.close();
+    } else if (msg is List<Object?> &&
+        msg.length == 2 &&
+        msg[0] == 'background') {
+      waitTimeoutMs =
+          msg[1] == true ? _kBackgroundEventWaitMs : _kForegroundEventWaitMs;
     }
   });
   controlInitPort.send(controlPort.sendPort);
@@ -120,7 +129,7 @@ void _eventPumpEntry(List<Object?> args) {
         'command': 'events_wait',
         'engine_handle': engineHandle,
         'after_sequence': afterSequence,
-        'timeout_ms': 250,
+        'timeout_ms': waitTimeoutMs,
       });
       final raw = bindings.invoke(req);
       if (!running) break;
@@ -366,6 +375,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     'services_put_preferences',
     'services_submit_diagnostics',
     'services_wake_push',
+    'engine_set_power_state',
   };
 
   /// Returns the dedicated worker lane name (`realtime`, `media`, `sync`, or `command`)
@@ -2288,6 +2298,28 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       if (accuracyM != null) 'accuracy_m': accuracyM,
     }) as Map<String, dynamic>;
     return MessageItem.fromJson(map);
+  }
+
+  bool _appBackgrounded = false;
+
+  /// Whether the FFI event-pump isolate is currently in low-wakeup background
+  /// sleep mode (25s idle timeout vs 5s foreground timeout; zero added event
+  /// latency via Rust `tokio::sync::Notify`, #56).
+  bool get isAppBackgrounded => _appBackgrounded;
+
+  @override
+  void setAppBackgrounded(bool backgrounded) {
+    if (_closing != null || _appBackgrounded == backgrounded) return;
+    _appBackgrounded = backgrounded;
+    _eventStopPort.send(['background', backgrounded]);
+  }
+
+  @override
+  Future<void> setEnginePowerState({required bool backgrounded}) async {
+    if (_closing != null || _engineHandle == null) return;
+    await _invoke('engine_set_power_state', {
+      'backgrounded': backgrounded,
+    });
   }
 
   @override

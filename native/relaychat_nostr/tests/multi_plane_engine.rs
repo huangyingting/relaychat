@@ -940,3 +940,82 @@ async fn relaymesh_v1_multihop_noise_xx_dm_qr_verification_couriers_and_bitchat(
     node_b.shutdown().await;
     node_c.shutdown().await;
 }
+
+#[tokio::test]
+async fn mobile_power_event_bus_close_wakes_immediately_and_adaptive_expiry_query() {
+    let engine = RelayChatEngine::open(None).unwrap();
+    let acct = engine
+        .store
+        .create_local_account(Some("PowerNode"))
+        .unwrap();
+
+    // No expiring items -> adaptive sweeper can sleep the full 60s interval.
+    assert_eq!(engine.store.next_expiry_ms(&acct.account_id), None);
+
+    let conv = engine
+        .create_conversation(
+            &acct.account_id,
+            "relaymesh",
+            "public",
+            "channel",
+            "#power-ttl",
+            &[],
+        )
+        .await
+        .unwrap();
+    engine
+        .send_text_in_conversation(
+            &acct.account_id,
+            &conv.conversation_id,
+            "ttl-probe-1",
+            "Disappearing message",
+            None,
+            Some(30_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        engine.store.next_expiry_ms(&acct.account_id).is_some(),
+        "Adaptive sweeper must detect pending disappearing message expiry"
+    );
+
+    // Verify Nostr runtime background suspend & resume (#56).
+    let relay = Relay::start().await;
+    let nostr_acct = engine
+        .store
+        .create_nostr_account(
+            Some("PowerNostr"),
+            EndpointConfig {
+                relays: vec![relay.url.clone()],
+                dm_relays: vec![relay.url.clone()],
+                blossom_url: String::new(),
+                service_url: String::new(),
+                call_url: String::new(),
+            },
+        )
+        .unwrap();
+    engine
+        .activate_account(&nostr_acct.account_id)
+        .await
+        .unwrap();
+    assert_eq!(engine.active_nostr_runtime_count().await, 1);
+    assert_eq!(engine.set_power_state(true).await, 1);
+    assert_eq!(engine.active_nostr_runtime_count().await, 0);
+    assert_eq!(engine.set_power_state(false).await, 1);
+    assert_eq!(engine.active_nostr_runtime_count().await, 1);
+
+    // A 25s background wait_events call must wake immediately (<500ms) on shutdown().
+    let waiter_engine = engine.clone();
+    let aid = acct.account_id.clone();
+    let start = std::time::Instant::now();
+    let waiter =
+        tokio::spawn(async move { waiter_engine.wait_events(Some(&aid), 999_999, 25_000).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    engine.shutdown().await;
+    let _ = waiter.await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "shutdown() must wake long-sleeping event waiters immediately, took {:?}",
+        start.elapsed()
+    );
+}
