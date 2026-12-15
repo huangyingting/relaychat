@@ -3,7 +3,7 @@
   "method": "Official specifications and pinned public source; no mobile radio execution",
   "recommended": {
     "internet": "User-selected Nostr main protocol, NIP-17 DM and Marmot/MLS groups",
-    "client": "Own Flutter UI, transition 0xchat adapter, native MarmotKit/MDK runtime",
+    "client": "First-party Flutter UI with native Rust multi-plane engine (NIP-17, OpenMLS, RelayMesh)",
     "offline": "Separate native BLE/Noise plane",
     "matrix": "Comparison only, not an implementation dependency",
     "bitchat": "Reference implementation and separately gated compatibility adapter"
@@ -17,7 +17,7 @@
     {"name":"BitChat iOS/macOS","url":"https://github.com/permissionlesstech/bitchat/tree/b763f1baa6793409009494fcddb4187fb2a4b25c","commit":"b763f1baa6793409009494fcddb4187fb2a4b25c","license":"Unlicense; inspect dependencies separately"},
     {"name":"BitChat Android","url":"https://github.com/permissionlesstech/bitchat-android/tree/cd9828afd6676a5e4f64e5d178f8624d7aac8eb9","commit":"cd9828afd6676a5e4f64e5d178f8624d7aac8eb9","license":"LICENSE.md GPL-3.0 conflicts with README public-domain wording; do not assume permissive reuse"},
     {"name":"MatrixRTC authorization","url":"https://github.com/element-hq/lk-jwt-service/tree/13b6d9c9f21f40025389f457f5f1e792b62efb91","commit":"13b6d9c9f21f40025389f457f5f1e792b62efb91","license":"AGPL-3.0 or commercial terms; independent service"},
-    {"name":"Element X native call reference","url":"https://github.com/element-hq/element-x-ios/blob/0d44399dc25d469677b5a495eba693430efa0e78/ElementX/Sources/Services/NativeCall/Matrix/SDKMatrixBackend.swift","commit":"0d44399dc25d469677b5a495eba693430efa0e78","license":"AGPL-3.0 or commercial terms; do not copy into MIT app"},
+    {"name":"Element X native call reference","url":"https://github.com/element-hq/element-x-ios/blob/0d44399dc25d469677b5a495eba693430efa0e78/ElementX/Sources/Services/NativeCall/Matrix/SDKMatrixBackend.swift","commit":"0d44399dc25d469677b5a495eba693430efa0e78","license":"AGPL-3.0 or commercial terms; do not copy into proprietary app"},
     {"name":"LiveKit Flutter SDK","url":"https://github.com/livekit/client-sdk-flutter","license":"Apache-2.0"},
     {"name":"Marmot SDK selected engine","url":"https://github.com/marmot-protocol/mdk/tree/v0.19.0","commit":"3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e","license":"MIT"},
     {"name":"Marmot canonical spec","url":"https://github.com/marmot-protocol/marmot/tree/0622f6663e2171eea730c4af354af36864ee6650","commit":"0622f6663e2171eea730c4af354af36864ee6650","warning":"Old MIP documents are deprecated; pin compatible implementation fixtures"},

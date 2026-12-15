@@ -92,5 +92,6 @@ Automated releases are built by [`.github/workflows/release.yml`](.github/workfl
 
 ## License
 
-Licensed under the terms in [`LICENSE`](LICENSE).
+**Proprietary — All Rights Reserved.** Copyright © 2026 huangyingting.
+This software is not open-source software. See [`LICENSE`](LICENSE) for full terms.
 
