@@ -2840,6 +2840,14 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('action-card-approve-deploy-7')));
       await tester.pumpAndSettle();
+      // Round-3 #1: ApprovalActionCard requires an explicit confirmation dialog displaying exact command
+      expect(
+        find.byKey(const Key('action-card-confirm-dialog')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('APPROVE:deploy-7'), findsWidgets);
+      await tester.tap(find.byKey(const Key('action-card-confirm-send-btn')));
+      await tester.pumpAndSettle();
       expect(find.textContaining('APPROVE:deploy-7'), findsWidgets);
 
       // 4. Settings: Security -> DM Policy & Duress PIN; Network -> Proxy Self-Test & Redacted Diagnostics
@@ -3431,7 +3439,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('deeplink-confirm-dialog')), findsOneWidget);
-      expect(find.text('接受微联邀请'), findsOneWidget);
+      // Round-3 #3: invite deep link embedding server endpoints shows high-risk server overwrite warning
+      expect(find.text('高风险：邀请链接包含服务器覆盖'), findsOneWidget);
       await tester.tap(find.byKey(const Key('deeplink-confirm-btn')));
       await tester.pumpAndSettle();
       expect(ctrl.peers.any((p) => p.externalId == carolPk), isTrue);

@@ -786,6 +786,46 @@ impl Server {
         Ok(cnt > 0)
     }
 
+    /// Returns `true` ONLY when `pubkey` is an active, registered, non-disabled user
+    /// in `service_users` (prevents anonymous throwaway keypairs from enumerating or
+    /// wake-spamming private `relaychatd` instances, Round-3 #9).
+    fn is_active_registered_user(&self, pubkey: &str) -> Result<bool, String> {
+        let conn = self.store.lock()?;
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM service_users WHERE nostr_public_key = ?1 AND disabled_at IS NULL",
+                params![pubkey.trim().to_ascii_lowercase()],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(cnt > 0)
+    }
+
+    fn allow_wake_push_caller(&self, pubkey: &str) -> bool {
+        let now_f = self.now() as f64;
+        let Ok(mut map) = self.rl_buckets.lock() else {
+            return false;
+        };
+        let key = format!("wake:{}", pubkey.trim().to_ascii_lowercase());
+        if !map.contains_key(&key) && map.len() >= MAX_IP_BUCKETS {
+            map.retain(|_, b| now_f - b.last_seen_secs < 600.0);
+        }
+        const WAKE_BURST: f64 = 12.0;
+        const WAKE_RPS: f64 = 0.5;
+        let bucket = map.entry(key).or_insert(IpBucket {
+            tokens: WAKE_BURST,
+            last_seen_secs: now_f,
+        });
+        let elapsed = (now_f - bucket.last_seen_secs).max(0.0);
+        bucket.tokens = (bucket.tokens + elapsed * WAKE_RPS).min(WAKE_BURST);
+        bucket.last_seen_secs = now_f;
+        if bucket.tokens < 1.0 {
+            return false;
+        }
+        bucket.tokens -= 1.0;
+        true
+    }
+
     fn check_service_idempotency(
         &self,
         user_id: &str,
@@ -3650,12 +3690,22 @@ async fn handle_wake_push(State(srv): State<Arc<Server>>, req: Request<Body>) ->
             false,
         );
     }
-    if srv.is_user_disabled(&ev.pubkey).unwrap_or(true) {
+    // Require an active registered user (not arbitrary throwaway pubkeys) and enforce
+    // per-caller wake quota + constant response to prevent account/device enumeration (Round-3 #9).
+    if !srv.is_active_registered_user(&ev.pubkey).unwrap_or(false) {
         return api_error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "account is disabled",
+            "active registered account required",
             false,
+        );
+    }
+    if !srv.allow_wake_push_caller(&ev.pubkey) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "wake push rate limit exceeded",
+            true,
         );
     }
     let payload = match serde_json::from_slice::<WakePushReq>(&raw) {
@@ -3676,10 +3726,10 @@ async fn handle_wake_push(State(srv): State<Arc<Server>>, req: Request<Body>) ->
             );
         }
     };
-    let n = srv
+    let _ = srv
         .dispatch_wake_push_for_pubkeys(&payload.recipients, payload.reason.trim())
         .await;
-    let mut r = json_response(StatusCode::ACCEPTED, json!({"dispatched": n}));
+    let mut r = json_response(StatusCode::ACCEPTED, json!({"accepted": true}));
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r

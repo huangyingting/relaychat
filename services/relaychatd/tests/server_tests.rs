@@ -339,7 +339,29 @@ async fn auxiliary_sessions_devices_prefs_unifiedpush_and_replay_revocation() {
         .unwrap();
     assert_eq!(wake_resp.status().as_u16(), 202);
     let wake_json: Value = wake_resp.json().await.unwrap();
-    assert_eq!(wake_json["dispatched"], 1);
+    assert_eq!(wake_json["accepted"], true);
+    assert!(
+        wake_json.get("dispatched").is_none(),
+        "wake push response must not leak device dispatch count"
+    );
+    assert_eq!(up_hits.load(Ordering::SeqCst), 1);
+
+    // Unregistered throwaway Nostr pubkeys must be rejected from /v1/push/wake (Round-3 #9)
+    let stranger = Keys::generate();
+    let stranger_body =
+        serde_json::to_vec(&json!({"recipients": [alice_pk], "reason": "sync"})).unwrap();
+    let stranger_resp = client
+        .post(&wake_url)
+        .header(
+            "Authorization",
+            make_nip98(&stranger, &wake_url, "POST", &stranger_body),
+        )
+        .header("Content-Type", "application/json")
+        .body(stranger_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stranger_resp.status().as_u16(), 403);
     assert_eq!(up_hits.load(Ordering::SeqCst), 1);
 
     // 5. Refresh rotation + replay revokes entire session family!

@@ -1042,6 +1042,12 @@ class WeChatAvatar extends StatelessWidget {
     final radius = BorderRadius.circular((size * 0.14).clamp(4.0, 8.0));
     final rawPath = imagePath;
     final hasPath = rawPath != null && rawPath.isNotEmpty;
+    final vaultB64 = (rawPath != null && rawPath.startsWith('vault-b64:'))
+        ? rawPath.substring('vault-b64:'.length)
+        : null;
+    final memoryPhoto = vaultB64 != null
+        ? UiAssetCache.shared.thumbnailImage('vault-avatar', vaultB64)
+        : null;
 
     Widget buildFallback() => icon != null
         ? Icon(icon, color: Colors.white, size: size * 0.50)
@@ -1056,9 +1062,13 @@ class WeChatAvatar extends StatelessWidget {
           );
 
     Widget buildBox(BuildContext ctx, bool hasPhoto) {
+      final ImageProvider? provider =
+          memoryPhoto ??
+          (hasPhoto && rawPath != null ? FileImage(File(rawPath)) : null);
+      final showPhoto = provider != null;
       // Only subscribe to MediaQuery DPR and enable GPU Clip.antiAlias when
       // actually rasterizing a photo; text/icon initials need zero stencil clip.
-      final decodePx = hasPhoto
+      final decodePx = showPhoto
           ? (size * MediaQuery.devicePixelRatioOf(ctx)).round().clamp(48, 256)
           : 0;
       return Container(
@@ -1066,11 +1076,11 @@ class WeChatAvatar extends StatelessWidget {
         height: size,
         alignment: Alignment.center,
         decoration: BoxDecoration(color: fillColor, borderRadius: radius),
-        clipBehavior: hasPhoto ? Clip.antiAlias : Clip.none,
-        child: hasPhoto
+        clipBehavior: showPhoto ? Clip.antiAlias : Clip.none,
+        child: showPhoto
             ? Image(
                 image: ResizeImage(
-                  FileImage(File(rawPath!)),
+                  provider,
                   width: decodePx,
                   height: decodePx,
                   policy: ResizeImagePolicy.fit,
@@ -1081,7 +1091,9 @@ class WeChatAvatar extends StatelessWidget {
                 gaplessPlayback: true,
                 fit: BoxFit.cover,
                 errorBuilder: (_, _, _) {
-                  UiAssetCache.shared.markFileMissing(rawPath);
+                  if (vaultB64 == null && rawPath != null) {
+                    UiAssetCache.shared.markFileMissing(rawPath);
+                  }
                   return buildFallback();
                 },
               )
@@ -1089,7 +1101,9 @@ class WeChatAvatar extends StatelessWidget {
       );
     }
 
-    final box = hasPath
+    final box = memoryPhoto != null
+        ? buildBox(context, true)
+        : hasPath
         ? ValueListenableBuilder<int>(
             valueListenable: UiAssetCache.shared.fileAvailabilityListenable,
             builder: (ctx, _, _) => buildBox(

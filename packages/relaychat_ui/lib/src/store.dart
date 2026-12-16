@@ -846,6 +846,29 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  /// Zero-overwrites and deletes every staged picked/temp file across the host
+  /// sandbox (called on Account Wipe and Duress Wipe, Round-3 #8).
+  Future<void> scrubAllPickedTempFiles() async {
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<void>('scrubAllPickedTempFiles');
+      } catch (_) {}
+    }
+    final privDir = _privateLinuxTempDirPath;
+    if (privDir != null) {
+      try {
+        final dir = Directory(privDir);
+        if (await dir.exists()) {
+          await for (final entity in dir.list(followLinks: false)) {
+            if (entity is File) {
+              await _secureScrubLocalFile(entity.path);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
   Future<Map<String, dynamic>> getDeviceSecurityPosture() async {
     if (!_hasMobileHostPlugin) {
       return const <String, dynamic>{
@@ -2754,13 +2777,49 @@ class RelayChatStore extends ChangeNotifier {
         unawaited(mediaBridge.scrubTempFile(prev));
       }
     }
-    if (_avatarPath != null) {
+    if (_avatarPath != null && !_avatarPath!.startsWith('vault-b64:')) {
       assetCache.invalidateFile(_avatarPath);
     }
     unawaited(controller.saveLocalSetting('ui_avatar_path', _avatarPath ?? ''));
     _syncShellSlice();
     _statusNotifier.value++;
     notifyListeners();
+  }
+
+  /// Imports a picked avatar image into encrypted vault `settings` (`vault-b64:...`)
+  /// and immediately zero-overwrites & deletes the plaintext temp copy so zero
+  /// unencrypted avatar files persist on disk or survive wipe (Round-3 #8).
+  Future<bool> setAvatarFromPickedFile(String pickedPath) async {
+    final trimmed = pickedPath.trim();
+    if (trimmed.isEmpty) return false;
+    String? compressedPath;
+    try {
+      compressedPath = await mediaBridge.compressImageIfNeeded(
+        trimmed,
+        maxDim: 256,
+        quality: 78,
+      );
+      final sourcePath = compressedPath ?? trimmed;
+      final f = File(sourcePath);
+      if (await f.exists()) {
+        final len = await f.length();
+        if (len > 0 && len <= 96 * 1024) {
+          final bytes = await f.readAsBytes();
+          setAvatarPath('vault-b64:${base64Encode(bytes)}');
+          return true;
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      if (compressedPath != null && compressedPath != trimmed) {
+        await mediaBridge.scrubTempFile(compressedPath);
+      }
+      if (trimmed.contains('relaychat_pick_')) {
+        await mediaBridge.scrubTempFile(trimmed);
+      }
+    }
   }
 
   Future<void> _loadPersistedPreferences(String accountId) async {
@@ -3088,8 +3147,10 @@ class RelayChatStore extends ChangeNotifier {
     if (proxyActive != _lastProxyActive) {
       _lastProxyActive = proxyActive;
       if (proxyActive) {
-        // Immediately close any already-initialized Sentry SDK when Tor/SOCKS5
-        // proxy is enabled at runtime so zero direct WAN traffic leaks (Round-2 #4).
+        // Immediately close any already-initialized Sentry SDK AND cancel any
+        // in-flight direct HuggingFace ASR model download when Tor/SOCKS5 proxy
+        // is enabled at runtime so zero direct WAN traffic leaks (Round-2 #4 / Round-3 #10).
+        cancelAsrModelDownload();
         unawaited(
           RelayChatDiagnosticsLog.configureNativeCrashCapture(
             enabled: false,

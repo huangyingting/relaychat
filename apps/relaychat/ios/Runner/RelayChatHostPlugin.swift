@@ -480,6 +480,16 @@ final class RelayChatHostPlugin: NSObject,
             }
             result(true)
 
+        case "scrubAllPickedTempFiles":
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory
+            if let items = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                for url in items where url.lastPathComponent.hasPrefix("relaychat_pick_") {
+                    Self.secureRemoveFile(at: url)
+                }
+            }
+            result(true)
+
         case "getDeviceSecurityPosture":
             result(Self.collectDeviceSecurityPosture())
 

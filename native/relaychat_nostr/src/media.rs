@@ -2252,7 +2252,9 @@ pub fn parse_attachment_descriptor_from_tags(
     let thumbnail_b64 = find_tag("thumb").filter(|s| {
         !s.is_empty()
             && s.len() <= 6144
-            && base64::engine::general_purpose::STANDARD.decode(s).is_ok()
+            && base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .is_ok_and(|raw| is_valid_thumbnail_image_bytes(&raw))
     });
     Some(AttachmentDescriptor {
         url,
@@ -2268,6 +2270,19 @@ pub fn parse_attachment_descriptor_from_tags(
         waveform,
         thumbnail_b64,
     })
+}
+
+/// Validates that decoded inline thumbnail bytes have a safe raster image magic header
+/// (JPEG, PNG, WebP, or GIF) before allowing Skia/OS image decoders to touch them (Round-3 #4).
+pub(crate) fn is_valid_thumbnail_image_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || bytes.len() > 4096 {
+        return false;
+    }
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let is_webp = bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP";
+    let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+    is_jpeg || is_png || is_webp || is_gif
 }
 
 /// Parses an incoming NIP-17 `kind 15` rumor into an `AttachmentDescriptor`.

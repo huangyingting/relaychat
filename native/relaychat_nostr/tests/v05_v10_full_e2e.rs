@@ -576,9 +576,23 @@ async fn e2e_multi_device_continuous_self_sync_and_openmls_auto_welcome_resync()
     let alice = ffi_ok(json!({"command": "accounts_create_nostr", "engine_handle": h_a, "display_name": "Alice", "endpoints": ep})).await;
     let bob = ffi_ok(json!({"command": "accounts_create_nostr", "engine_handle": h_b, "display_name": "Bob", "endpoints": ep})).await;
     let a_id = alice["account_id"].as_str().unwrap().to_owned();
+    let a_pk = alice["nostr_public_key"].as_str().unwrap().to_owned();
     let b_id = bob["account_id"].as_str().unwrap().to_owned();
     let b_pk = bob["nostr_public_key"].as_str().unwrap().to_owned();
     tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Bob explicitly accepts Alice as a contact so Alice's MLS Welcome is trusted (Round-3 #2).
+    ffi_ok(json!({
+        "command": "conversations_create",
+        "engine_handle": h_b,
+        "account_id": b_id,
+        "plane": "nostr",
+        "crypto_suite": "nip17",
+        "kind": "direct",
+        "title": "Alice",
+        "invitees": [a_pk],
+    }))
+    .await;
 
     // Bob publishes KeyPackage -> Alice creates Marmot OpenMLS group with Bob!
     ffi_ok(json!({

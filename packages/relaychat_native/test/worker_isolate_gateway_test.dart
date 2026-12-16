@@ -90,6 +90,11 @@ void main() {
       ctrlBob.timelineFor(bobDm.conversationId).single.decryptedBody,
       'Reactive push from Persistent Worker Isolate!',
     );
+    // Round-3 #1/#2: Bob's unsolicited DM starts as a Message Request; accepting Alice
+    // allows Alice's subsequent OpenMLS group Welcome to join automatically.
+    expect(ctrlBob.isConversationMessageRequest(bobDm), isTrue);
+    await ctrlBob.acceptMessageRequest(bobDm);
+    expect(ctrlBob.isConversationMessageRequest(bobDm), isFalse);
 
     // 2. Marmot OpenMLS encrypted group: Bob publishes KeyPackage (kind 443), Alice creates MLS group
     final kpRef = await ctrlBob.publishMlsKeyPackage();

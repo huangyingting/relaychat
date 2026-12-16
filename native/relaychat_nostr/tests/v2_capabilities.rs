@@ -248,6 +248,19 @@ async fn relaymesh_v1_binary_header_512_chunk_media_voice_read_courier_and_quara
         .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
 
+    // Node B accepts Node A as a contact so offline inline attachments auto-cache (Round-3 #1)
+    node_b
+        .store
+        .upsert_peer(
+            &acct_b.account_id,
+            "relaymesh",
+            &acct_a.mesh_fingerprint,
+            Some(&acct_a.mesh_fingerprint),
+            Some("AliceOff"),
+            Some("pinned"),
+        )
+        .unwrap();
+
     let dm_ab = node_a
         .create_conversation(
             &acct_a.account_id,
@@ -920,6 +933,19 @@ async fn encrypted_call_signaling_rekey_voice_note_delete_and_aux_services() {
         .get_attachment_descriptor(&alice.account_id, &vn_att.attachment_id)
         .unwrap();
     assert_eq!(deleted_state, "deleted");
+
+    // Bob accepts Alice as a contact so Alice's encrypted call invite rings Bob (Round-3 #4)
+    eng_b
+        .store
+        .upsert_peer(
+            &bob.account_id,
+            "nostr",
+            alice.nostr_public_key.as_deref().unwrap(),
+            None,
+            Some("Alice"),
+            Some("pinned"),
+        )
+        .unwrap();
 
     // 3. Encrypted NIP-17 Call Signaling (`invite` -> `ringing` -> `accept` -> `rekey` -> `hangup`)
     let started = eng_a

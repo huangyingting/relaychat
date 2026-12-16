@@ -9,6 +9,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'lora_serial_panel.dart';
 import 'offline_map.dart';
 import 'qr_code_view.dart';
+import 'security_dialogs.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -285,20 +286,24 @@ class _NearbyViewState extends State<NearbyView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Row(
+                Row(
                   children: [
-                    Icon(
-                      Icons.shield_outlined,
-                      color: WeChatColors.orangeAccent,
+                    const Icon(
+                      Icons.gpp_maybe_rounded,
+                      color: WeChatColors.unreadRed,
                       size: 20,
                     ),
-                    SizedBox(width: 8),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '安全提醒：以下身边好友更换了登录设备，请当面确认是本人',
-                        style: TextStyle(
+                        s.t(
+                          '安全警报：以下节点加密密钥发生突变（可能存在中间人冒充攻击或设备重装），请核对指纹后再决定',
+                          'Security Alert: Peer identity keys changed (possible MITM or reinstall). Verify fingerprints first.',
+                        ),
+                        style: const TextStyle(
                           fontWeight: FontWeight.w600,
-                          fontSize: 14,
+                          fontSize: 13.5,
+                          color: WeChatColors.unreadRed,
                         ),
                       ),
                     ),
@@ -312,9 +317,33 @@ class _NearbyViewState extends State<NearbyView> {
                       children: [
                         WeChatAvatar(label: qp.displayName, size: 36),
                         const SizedBox(width: 10),
-                        Expanded(child: Text(qp.displayName)),
-                        OutlinedButton(
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                qp.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              Text(
+                                WeChatFormatters.shortId(
+                                  qp.fingerprint ?? qp.externalId,
+                                ),
+                                style: WeChatTypography.mono(
+                                  fontSize: 11,
+                                  color: pal.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        FilledButton(
                           key: Key('quarantine-block-${qp.peerId}'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: WeChatColors.unreadRed,
+                            foregroundColor: Colors.white,
+                          ),
                           onPressed: ctrl.busy
                               ? null
                               : () => ctrl.resolveQuarantinedPeer(
@@ -324,14 +353,23 @@ class _NearbyViewState extends State<NearbyView> {
                           child: Text(widget.store.strings.t('拉黑', 'Block')),
                         ),
                         const SizedBox(width: 6),
-                        FilledButton(
+                        OutlinedButton(
                           key: Key('quarantine-trust-${qp.peerId}'),
                           onPressed: ctrl.busy
                               ? null
-                              : () => ctrl.resolveQuarantinedPeer(
-                                  peerId: qp.peerId,
-                                  reverifyAndTrust: true,
-                                ),
+                              : () async {
+                                  final ok = await showQuarantineReverifyDialog(
+                                    context: context,
+                                    store: widget.store,
+                                    peer: qp,
+                                  );
+                                  if (ok && mounted) {
+                                    await ctrl.resolveQuarantinedPeer(
+                                      peerId: qp.peerId,
+                                      reverifyAndTrust: true,
+                                    );
+                                  }
+                                },
                           child: Text(
                             widget.store.strings.t('确认是本人', 'Verify Identity'),
                           ),

@@ -533,6 +533,13 @@ enum Request {
         session_generation: Option<u64>,
         current_pin: String,
     },
+    AccountsVerifyPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        pin: String,
+    },
     AccountsLock {
         engine_handle: u64,
         account_id: String,
@@ -1914,6 +1921,19 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             Ok(json!(inst.clear_account_pin(&account_id, &current_pin)?))
+        }
+        Request::AccountsVerifyPin {
+            engine_handle,
+            account_id,
+            session_generation,
+            pin,
+        } => {
+            let pin = Zeroizing::new(pin);
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.store
+                .verify_pin_for_sensitive_action(&account_id, Some(&pin))?;
+            Ok(json!({"verified": true}))
         }
         Request::AccountsLock {
             engine_handle,

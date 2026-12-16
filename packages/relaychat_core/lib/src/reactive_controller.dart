@@ -559,7 +559,7 @@ class RelayChatController {
   String? _lastDevicePairingCode;
   SyncedPreferences? _syncedPreferences;
   OutboxFlushResult? _lastOutboxFlush;
-  final Set<String> _publicBroadcastConsentedAccounts = <String>{};
+  final Set<String> _publicBroadcastConsentedConversations = <String>{};
   bool _eventRefreshRunning = false;
   bool _eventRefreshPending = false;
 
@@ -655,6 +655,7 @@ class RelayChatController {
 
   /// Returns `true` when [conv] is a direct conversation from an unknown/unaccepted
   /// sender (excluding Saved Messages / self-conversations) under `requests` or `contacts_only`.
+  /// Fails closed (`true`) when no peer record exists yet (Round-3 #1).
   bool isConversationMessageRequest(ConversationSummary conv) {
     final acct = _activeAccount;
     if (acct == null || _dmPolicy == 'everyone') return false;
@@ -662,13 +663,30 @@ class RelayChatController {
       return false;
     }
     final matchingPeer = _peerByAddress(conv.externalId);
-    if (matchingPeer == null) return false;
+    if (matchingPeer == null) return true;
     return matchingPeer.trust == 'unknown';
   }
 
-  /// Returns `true` when [senderExternalId] is a verified or pinned contact (or self),
-  /// gating interactive Approval Action Cards against phishing from unknown senders.
+  /// Returns `true` ONLY when [senderExternalId] is cryptographically verified (`verified`)
+  /// or self — never treats TOFU `pinned` or accepted strangers as verified (Round-3 #1).
   bool isTrustedSender(String senderExternalId) {
+    final acct = _activeAccount;
+    if (acct == null) return false;
+    if (acct.ownsExternalId(senderExternalId)) return true;
+    final norm = senderExternalId.trim().toLowerCase();
+    return _peers.any(
+      (p) =>
+          (p.externalId.toLowerCase() == norm ||
+              (p.fingerprint != null &&
+                  p.fingerprint!.toLowerCase() == norm)) &&
+          p.trust == 'verified',
+    );
+  }
+
+  /// Returns `true` when [senderExternalId] is self or an explicitly accepted (`pinned`)
+  /// or verified (`verified`) contact — used to gate media/audio conveniences like
+  /// Walkie-Talkie auto-play without weakening `isTrustedSender` (Round-3 #1).
+  bool isAcceptedOrVerifiedSender(String senderExternalId) {
     final acct = _activeAccount;
     if (acct == null) return false;
     if (acct.ownsExternalId(senderExternalId)) return true;
@@ -1033,9 +1051,14 @@ class RelayChatController {
     return count;
   }
 
-  bool get hasAcceptedPublicBroadcastConsent =>
+  bool hasAcceptedPublicBroadcastConsentFor(String conversationId) =>
       _activeAccount != null &&
-      _publicBroadcastConsentedAccounts.contains(_activeAccount!.accountId);
+      conversationId.isNotEmpty &&
+      _publicBroadcastConsentedConversations
+          .contains('${_activeAccount!.accountId}:$conversationId');
+
+  bool get hasAcceptedPublicBroadcastConsent =>
+      hasAcceptedPublicBroadcastConsentFor(_selectedConversationId ?? '');
 
   String get planeFilter => _planeFilter;
   bool get showArchived => _showArchived;
@@ -1406,7 +1429,9 @@ class RelayChatController {
         eraseLocalData: eraseLocalData,
       );
       if (eraseLocalData) {
-        _publicBroadcastConsentedAccounts.remove(acct.accountId);
+        final prefix = '${acct.accountId}:';
+        _publicBroadcastConsentedConversations
+            .removeWhere((k) => k.startsWith(prefix));
       }
       _purgeSensitiveSessionState();
       _accounts = await gateway.listAccounts();
@@ -2407,12 +2432,34 @@ class RelayChatController {
     }
   }
 
-  Future<bool> applyProvisioningUri(String rawUri) async {
+  Future<bool> applyProvisioningUri(
+    String rawUri, {
+    String? currentPin,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return false;
     final bundle = ProvisioningBundle.tryParse(rawUri);
     if (bundle == null) {
       _errorMessage = '无效的配置二维码或链接';
       _notify();
       return false;
+    }
+    if (acct.hasPin) {
+      final cleanPin = currentPin?.trim() ?? '';
+      if (cleanPin.isEmpty) {
+        _errorMessage = '更改服务器配置前需要验证当前锁屏密码';
+        _notify();
+        return false;
+      }
+      var verified = false;
+      await _runGuarded(() async {
+        verified = await gateway.verifyAccountPin(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          pin: cleanPin,
+        );
+      });
+      if (!verified || _errorMessage != null) return false;
     }
     await updateEndpoints(bundle.toEndpointConfig());
     if (_errorMessage == null) {
@@ -3959,11 +4006,16 @@ class RelayChatController {
 
   // === v2 Reactive Controller Actions ===
 
-  void acceptPublicBroadcastConsent() {
+  void acceptPublicBroadcastConsentFor(String conversationId) {
     final acct = _activeAccount;
-    if (acct == null) return;
-    _publicBroadcastConsentedAccounts.add(acct.accountId);
+    if (acct == null || conversationId.isEmpty) return;
+    _publicBroadcastConsentedConversations
+        .add('${acct.accountId}:$conversationId');
     _notify();
+  }
+
+  void acceptPublicBroadcastConsent() {
+    acceptPublicBroadcastConsentFor(_selectedConversationId ?? '');
   }
 
   void dismissIncomingCall() {
@@ -6199,6 +6251,37 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       mlsEpoch: plane == 'marmot' ? 1 : null,
     );
     list.insert(0, conv);
+    // Mark user-initiated direct chat counterparties as accepted (`pinned`) when no peer
+    // row exists yet so fail-closed Message Request checks only sandbox unsolicited strangers.
+    if (kind == 'direct' && invitees.isNotEmpty) {
+      final peerId = invitees.first;
+      final peerList = _peers.putIfAbsent(accountId, () => []);
+      final idx = peerList.indexWhere(
+        (p) => p.plane == plane && p.externalId == peerId,
+      );
+      if (idx == -1) {
+        peerList.add(
+          PeerSummary(
+            peerId: 'peer-$peerId',
+            plane: plane,
+            externalId: peerId,
+            name: title.isEmpty ? null : title,
+            trust: 'pinned',
+          ),
+        );
+      } else if (peerList[idx].trust == 'unknown') {
+        final cur = peerList[idx];
+        peerList[idx] = PeerSummary(
+          peerId: cur.peerId,
+          plane: cur.plane,
+          externalId: cur.externalId,
+          fingerprint: cur.fingerprint,
+          name: cur.name,
+          trust: 'pinned',
+          lastSeenMs: cur.lastSeenMs,
+        );
+      }
+    }
     _members[conv.conversationId] = [
       ParticipantSummary(
         peerId: 'self',
@@ -7293,6 +7376,23 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final updated = old.copyWith(locked: false, hasPin: false);
     _accounts[accountId] = updated;
     return updated;
+  }
+
+  @override
+  Future<bool> verifyAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final configured = _pins[accountId];
+    if (configured != null && configured != pin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Engine error: invalid_pin',
+      );
+    }
+    return true;
   }
 
   @override

@@ -495,7 +495,7 @@ mod tls_tests {
             bytes: 1234,
             duration_ms: None,
             waveform: Vec::new(),
-            thumbnail_b64: Some("AQIDBA==".into()),
+            thumbnail_b64: Some("iVBORw0KGgoAAAANSUhEUg==".into()),
         };
         let tags = crate::media::build_nip17_kind15_tags(dummy_pk, &desc, None, None).unwrap();
         let rumor = nostr_sdk::prelude::EventBuilder::new(
@@ -505,7 +505,23 @@ mod tls_tests {
         .tags(tags)
         .finalize_unsigned(dummy_pk);
         let parsed = crate::media::parse_nip17_kind15_rumor(&rumor).expect("parse kind 15");
-        assert_eq!(parsed.thumbnail_b64.as_deref(), Some("AQIDBA=="));
+        assert_eq!(
+            parsed.thumbnail_b64.as_deref(),
+            Some("iVBORw0KGgoAAAANSUhEUg==")
+        );
+        // Non-image garbage bytes in `thumb` tag must be rejected by magic-byte validation (Round-3 #4)
+        let mut bad_desc = desc.clone();
+        bad_desc.thumbnail_b64 = Some("AQIDBA==".into());
+        let bad_tags =
+            crate::media::build_nip17_kind15_tags(dummy_pk, &bad_desc, None, None).unwrap();
+        let bad_rumor = nostr_sdk::prelude::EventBuilder::new(
+            nostr_sdk::prelude::Kind::Custom(15),
+            bad_desc.url.clone(),
+        )
+        .tags(bad_tags)
+        .finalize_unsigned(dummy_pk);
+        let bad_parsed = crate::media::parse_nip17_kind15_rumor(&bad_rumor).unwrap();
+        assert!(bad_parsed.thumbnail_b64.is_none());
     }
 
     #[tokio::test]
@@ -515,6 +531,18 @@ mod tls_tests {
         let eng_b = RelayChatEngine::open(None).expect("open B");
         let a = eng_a.store.create_local_account(Some("Alice")).unwrap();
         let b = eng_b.store.create_local_account(Some("Bob")).unwrap();
+        // Bob explicitly accepts Alice as a contact so Alice's call invite is permitted (Round-3 #4).
+        eng_b
+            .store
+            .upsert_peer(
+                &b.account_id,
+                "relaymesh",
+                &a.mesh_fingerprint,
+                Some(&a.mesh_fingerprint),
+                Some("Alice"),
+                Some("pinned"),
+            )
+            .unwrap();
         let st_b = eng_b
             .start_mesh(&b.account_id, "balanced", &[])
             .await
@@ -1124,5 +1152,134 @@ mod tls_tests {
         assert_eq!(visible_after[0].account_id, decoy.account_id);
         eng2.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round3_anti_social_engineering_and_zero_click_containment() {
+        let dir_normal = std::env::temp_dir().join(format!("rc_r3_norm_{}", uuid::Uuid::new_v4()));
+        let dir_decoy = std::env::temp_dir().join(format!("rc_r3_decoy_{}", uuid::Uuid::new_v4()));
+        let kek = [0x77u8; 32];
+
+        // 1. Round-3 #7: Normal vault and duress-decoy vault both store neutral `vault_state_v1`
+        //    with identical row count & ciphertext length, and zero telltale `duress_decoy_account_id`.
+        let eng_norm =
+            RelayChatEngine::open_with_kek_policy(Some(&dir_normal), Some(kek), true).unwrap();
+        let norm_acct = eng_norm
+            .store
+            .create_local_account(Some("NormalUser"))
+            .unwrap();
+        eng_norm
+            .store
+            .set_account_pin(&norm_acct.account_id, "123456")
+            .unwrap();
+        eng_norm.shutdown().await;
+
+        let eng_decoy =
+            RelayChatEngine::open_with_kek_policy(Some(&dir_decoy), Some(kek), true).unwrap();
+        let real_acct = eng_decoy
+            .store
+            .create_local_account(Some("RealUser"))
+            .unwrap();
+        eng_decoy
+            .store
+            .set_account_pin(&real_acct.account_id, "123456")
+            .unwrap();
+        eng_decoy
+            .store
+            .set_account_duress_pin(&real_acct.account_id, "123456", "999999", "decoy")
+            .unwrap();
+        eng_decoy.lock_account(&real_acct.account_id).await.unwrap();
+        let _ = eng_decoy
+            .unlock_account(&real_acct.account_id, "999999")
+            .await
+            .unwrap();
+        eng_decoy.shutdown().await;
+
+        let read_meta = |d: &std::path::Path| -> Vec<(String, i64)> {
+            let conn = rusqlite::Connection::open(d.join("relaychat_client.sqlite3")).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT key, length(value_cipher) FROM engine_vault_meta ORDER BY key")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let norm_meta = read_meta(&dir_normal);
+        let decoy_meta = read_meta(&dir_decoy);
+        assert_eq!(norm_meta.len(), 1);
+        assert_eq!(norm_meta[0].0, "vault_state_v1");
+        assert_eq!(
+            norm_meta, decoy_meta,
+            "normal and duress-decoy vaults must have identical engine_vault_meta key & ciphertext size"
+        );
+        let raw_decoy_db =
+            std::fs::read(dir_decoy.join("relaychat_client.sqlite3")).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&raw_decoy_db).contains("duress_decoy_account_id"),
+            "telltale duress_decoy_account_id key must never appear in SQLite"
+        );
+        let _ = std::fs::remove_dir_all(&dir_normal);
+        let _ = std::fs::remove_dir_all(&dir_decoy);
+
+        // 2. Round-3 #1: Unsolicited discovered mesh peer defaults to `unknown` (NOT `pinned`)
+        let eng_a = RelayChatEngine::open(None).unwrap();
+        let eng_b = RelayChatEngine::open(None).unwrap();
+        let a = eng_a.store.create_local_account(Some("Stranger")).unwrap();
+        let b = eng_b.store.create_local_account(Some("Victim")).unwrap();
+        let (peer_view, changed) = eng_b
+            .store
+            .upsert_mesh_peer_checked(
+                &b.account_id,
+                "relaymesh",
+                &a.mesh_fingerprint,
+                &a.mesh_fingerprint,
+                Some("Stranger"),
+            )
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(peer_view.trust, "unknown");
+        assert!(!eng_b.store.is_peer_accepted_contact(
+            &b.account_id,
+            "relaymesh",
+            &a.mesh_fingerprint
+        ));
+
+        // 3. Round-3 #4: Unverified nearby stranger cannot trigger CallKit / Telecom ringing!
+        let st_b = eng_b
+            .start_mesh(&b.account_id, "balanced", &[])
+            .await
+            .unwrap();
+        let b_udp = st_b.local_udp_addr.clone().unwrap();
+        let _ = eng_a
+            .start_mesh(&a.account_id, "balanced", std::slice::from_ref(&b_udp))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let conv_a = eng_a
+            .create_conversation(
+                &a.account_id,
+                "relaymesh",
+                "noise",
+                "direct",
+                "Victim",
+                std::slice::from_ref(&b.mesh_fingerprint),
+            )
+            .await
+            .unwrap();
+        let _ = eng_a
+            .start_call(&a.account_id, &conv_a.conversation_id, false)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        assert!(
+            eng_b
+                .calls
+                .list_active_calls_for_account(&b.account_id)
+                .is_empty(),
+            "unverified stranger must never trigger incoming call ringing"
+        );
+        eng_a.shutdown().await;
+        eng_b.shutdown().await;
     }
 }

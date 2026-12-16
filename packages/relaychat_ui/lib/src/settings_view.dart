@@ -9,6 +9,7 @@ import 'package:relaychat_core/personal_sync.dart';
 import 'cohere_transcribe_nano.dart';
 import 'crash_diagnostics.dart';
 import 'qr_code_view.dart';
+import 'security_dialogs.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -694,8 +695,12 @@ class _SettingsViewState extends State<SettingsView> {
                       .pickAttachmentFile();
                   if (picked != null && picked.isNotEmpty) {
                     if (mounted && !ctrl.isAccountLocked) {
-                      widget.store.setAvatarPath(picked);
-                      showCopiedToast('已更新本地头像');
+                      final saved = await widget.store.setAvatarFromPickedFile(
+                        picked,
+                      );
+                      if (mounted && saved) {
+                        showCopiedToast('已加密保存本地头像');
+                      }
                     } else if (picked.contains('relaychat_pick_')) {
                       unawaited(widget.store.mediaBridge.scrubTempFile(picked));
                     }
@@ -2872,8 +2877,28 @@ class _SettingsViewState extends State<SettingsView> {
                           title: widget.store.strings.scanProvisionBtn,
                           hintText: 'relaychat://provision?relays=wss://…&service=https://…',
                         );
-                        if (!mounted || raw == null) return;
-                        final ok = await ctrl.applyProvisioningUri(raw);
+                        if (!mounted || !context.mounted || raw == null) {
+                          return;
+                        }
+                        final bundle = ProvisioningBundle.tryParse(raw);
+                        if (bundle == null) {
+                          showCopiedToast(
+                            s.t('无效的服务器配置二维码', 'Invalid provisioning QR'),
+                          );
+                          return;
+                        }
+                        if (!context.mounted) return;
+                        final review = await showProvisioningReviewDialog(
+                          context: context,
+                          store: widget.store,
+                          bundle: bundle,
+                          currentEndpoints: ctrl.endpoints,
+                        );
+                        if (!mounted || !review.confirmed) return;
+                        final ok = await ctrl.applyProvisioningUri(
+                          raw,
+                          currentPin: review.currentPin,
+                        );
                         if (mounted && ok) {
                           final ep = ctrl.endpoints;
                           _relaysCtrl.text = ep.relays.join(', ');
@@ -3557,6 +3582,7 @@ class _SettingsViewState extends State<SettingsView> {
                       accountId: targetAccountId,
                     ),
                   );
+                  unawaited(widget.store.mediaBridge.scrubAllPickedTempFiles());
                   RelayChatDiagnosticsLog.shared.purgeAll();
                   await ctrl.logoutCurrentAccount(eraseLocalData: true);
                 },

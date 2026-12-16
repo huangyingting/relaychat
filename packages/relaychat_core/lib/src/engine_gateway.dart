@@ -354,6 +354,12 @@ abstract interface class RelayChatEngineGateway {
     required String currentPin,
   });
 
+  Future<bool> verifyAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  });
+
   Future<AccountSummary> lockAccount(String accountId);
 
   Future<AccountSummary> unlockAccount({

@@ -1786,6 +1786,20 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   @override
+  Future<bool> verifyAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  }) async {
+    final map = await _invoke('accounts_verify_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'pin': pin,
+    }) as Map<String, dynamic>;
+    return map['verified'] == true;
+  }
+
+  @override
   Future<AccountSummary> lockAccount(String accountId) async {
     final map = await _invoke('accounts_lock', {
       'account_id': accountId,

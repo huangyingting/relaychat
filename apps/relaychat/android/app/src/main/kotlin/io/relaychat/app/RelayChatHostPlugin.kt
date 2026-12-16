@@ -626,9 +626,19 @@ class RelayChatHostPlugin(private val activity: Activity) {
             "scrubTempFile" -> {
                 val path = call.argument<String>("path")?.trim()
                 if (!path.isNullOrEmpty() && !path.contains("..")) {
-                    ioExecutor.execute { secureScrubCacheFile(path) }
+                    ioExecutor.execute {
+                        secureScrubCacheFile(path)
+                        activity.runOnUiThread { result.success(true) }
+                    }
+                } else {
+                    result.success(true)
                 }
-                result.success(true)
+            }
+            "scrubAllPickedTempFiles" -> {
+                ioExecutor.execute {
+                    sweepStalePickedFiles(0L)
+                    activity.runOnUiThread { result.success(true) }
+                }
             }
             "copySensitiveClipboard" -> {
                 val text = call.argument<String>("text") ?: ""
@@ -1403,7 +1413,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 .setCategory(android.app.Notification.CATEGORY_CALL)
                 .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
                 .setContentTitle(if (video) "RelayChat 加密视频来电" else "RelayChat 加密语音来电")
-                .setContentText("来自 ${caller.take(16)}…")
+                .setContentText("端到端加密通话请求")
                 .setOngoing(true)
                 .build()
             nm.notify(CALL_NOTIF_ID, notif)
@@ -1452,8 +1462,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private fun sweepStalePickedFiles(maxAgeMs: Long = 15L * 60L * 1000L) {
         val cutoff = System.currentTimeMillis() - maxAgeMs
         activity.cacheDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.startsWith("relaychat_pick_") && f.lastModified() <= cutoff) {
-                f.delete()
+            if (f.isFile && f.name.startsWith("relaychat_pick_") && (maxAgeMs <= 0L || f.lastModified() <= cutoff)) {
+                secureScrubCacheFile(f.absolutePath)
             }
         }
     }
@@ -1818,7 +1828,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
             val outPath = compressImageFile(path, 64, 55) ?: return null
             val f = File(outPath)
             val bytes = if (f.isFile && f.length() in 1..4096) f.readBytes() else null
-            runCatching { f.delete() }
+            secureScrubCacheFile(outPath)
             bytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
         } catch (_: Exception) {
             null

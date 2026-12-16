@@ -585,6 +585,41 @@ pub type CourierPayloadRecord = (String, Vec<u8>, Vec<u8>);
 
 const PIN_WRAPPED_MAGIC: &[u8; 4] = b"PIN1";
 pub const ATTACHMENT_CACHE_MAGIC: &[u8; 5] = b"RCAT1";
+const VAULT_STATE_KEY: &str = "vault_state_v1";
+const VAULT_STATE_PLAIN_LEN: usize = 80;
+
+fn encode_vault_state_slot(
+    decoy_account_id: Option<&str>,
+) -> Zeroizing<[u8; VAULT_STATE_PLAIN_LEN]> {
+    // Constant 80-byte padded payload so normal and duress-decoy vaults have
+    // identical key name, row count, and ciphertext length (Round-3 #7).
+    let mut slot = Zeroizing::new(random_bytes::<VAULT_STATE_PLAIN_LEN>());
+    if let Some(id) = decoy_account_id {
+        let bytes = id.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 64 {
+            slot[0] = 1;
+            slot[1] = bytes.len() as u8;
+            slot[2..2 + bytes.len()].copy_from_slice(bytes);
+            return slot;
+        }
+    }
+    slot[0] = 0;
+    slot[1] = 0;
+    slot
+}
+
+fn decode_vault_state_slot(plain: &[u8]) -> Option<String> {
+    if plain.len() != VAULT_STATE_PLAIN_LEN || plain[0] != 1 {
+        return None;
+    }
+    let len = plain[1] as usize;
+    if len == 0 || len > 64 {
+        return None;
+    }
+    String::from_utf8(plain[2..2 + len].to_vec())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
 
 pub struct ClientStore {
     conn: Mutex<Connection>,
@@ -815,21 +850,50 @@ impl ClientStore {
                 initial_locked.insert(id);
             }
         }
-        // Restore persisted encrypted duress decoy account concealment across restarts (Round-2 #8).
-        let persisted_decoy: Option<String> = derive_subkey(&vault_master_key, b"vault-metadata-v1")
-            .ok()
-            .and_then(|mk| {
-                let blob: Vec<u8> = conn
-                    .query_row(
-                        "SELECT value_cipher FROM engine_vault_meta WHERE key = 'duress_decoy_account_id'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .ok()??;
-                let plain = decrypt_field(&mk, "vault", "engine_vault_meta", "duress_decoy_account_id", &blob).ok()?;
-                String::from_utf8(plain).ok().filter(|s| !s.is_empty())
-            });
+        // Restore or initialize constant-size neutral `vault_state_v1` row so normal and
+        // duress-decoy vaults have identical schema, key name, row count, and ciphertext size (Round-3 #7).
+        let persisted_decoy: Option<String> =
+            derive_subkey(&vault_master_key, b"vault-metadata-v1")
+                .ok()
+                .and_then(|mk| {
+                    let existing: Option<Vec<u8>> = conn
+                        .query_row(
+                            "SELECT value_cipher FROM engine_vault_meta WHERE key = ?1",
+                            params![VAULT_STATE_KEY],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()?;
+                    match existing {
+                        Some(blob) => {
+                            let plain = decrypt_field(
+                                &mk,
+                                "vault",
+                                "engine_vault_meta",
+                                VAULT_STATE_KEY,
+                                &blob,
+                            )
+                            .ok()?;
+                            decode_vault_state_slot(&plain)
+                        }
+                        None => {
+                            let slot = encode_vault_state_slot(None);
+                            if let Ok(cipher) = encrypt_field(
+                                &mk,
+                                "vault",
+                                "engine_vault_meta",
+                                VAULT_STATE_KEY,
+                                slot.as_ref(),
+                            ) {
+                                let _ = conn.execute(
+                                    "INSERT OR REPLACE INTO engine_vault_meta(key, value_cipher) VALUES (?1, ?2)",
+                                    params![VAULT_STATE_KEY, cipher],
+                                );
+                            }
+                            None
+                        }
+                    }
+                });
         Ok(Self {
             conn: Mutex::new(conn),
             vault_master_key: Mutex::new(vault_master_key),
@@ -922,46 +986,50 @@ impl ClientStore {
             .map_err(|_| EngineError::SessionClosed)?;
         *mk = fresh;
         drop(mk);
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute("DELETE FROM engine_vault_meta", []);
-        }
         if let Ok(mut decoy) = self.decoy_visible_account_id.lock() {
             *decoy = None;
+        }
+        // Rewrite neutral constant-size `vault_state_v1` under the rotated master key (Round-3 #7).
+        if let Ok(meta_key) = self.metadata_subkey() {
+            let slot = encode_vault_state_slot(None);
+            if let Ok(cipher) = encrypt_field(
+                &meta_key,
+                "vault",
+                "engine_vault_meta",
+                VAULT_STATE_KEY,
+                slot.as_ref(),
+            ) && let Ok(conn) = self.conn.lock()
+            {
+                let _ = conn.execute("DELETE FROM engine_vault_meta", []);
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO engine_vault_meta(key, value_cipher) VALUES (?1, ?2)",
+                    params![VAULT_STATE_KEY, cipher],
+                );
+            }
         }
         Ok(())
     }
 
-    /// Persists the duress `"decoy"` visibility filter encrypted in `engine_vault_meta`
-    /// so force-closing and restarting the app never reveals hidden real accounts (Round-2 #8).
+    /// Persists the duress `"decoy"` visibility filter inside the constant-size neutral
+    /// `vault_state_v1` slot so normal and decoy vaults are forensically indistinguishable (Round-3 #7).
     pub fn set_decoy_visible_account(&self, decoy_account_id: Option<String>) {
         if let Ok(mut guard) = self.decoy_visible_account_id.lock() {
             *guard = decoy_account_id.clone();
         }
-        match decoy_account_id {
-            Some(ref id) if !id.is_empty() => {
-                if let Ok(mk) = self.metadata_subkey()
-                    && let Ok(cipher) = encrypt_field(
-                        &mk,
-                        "vault",
-                        "engine_vault_meta",
-                        "duress_decoy_account_id",
-                        id.as_bytes(),
-                    )
-                    && let Ok(conn) = self.conn.lock()
-                {
-                    let _ = conn.execute(
-                        "INSERT OR REPLACE INTO engine_vault_meta(key, value_cipher) VALUES ('duress_decoy_account_id', ?1)",
-                        params![cipher],
-                    );
-                }
-            }
-            _ => {
-                if let Ok(conn) = self.conn.lock() {
-                    let _ = conn.execute(
-                        "DELETE FROM engine_vault_meta WHERE key = 'duress_decoy_account_id'",
-                        [],
-                    );
-                }
+        if let Ok(mk) = self.metadata_subkey() {
+            let slot = encode_vault_state_slot(decoy_account_id.as_deref());
+            if let Ok(cipher) = encrypt_field(
+                &mk,
+                "vault",
+                "engine_vault_meta",
+                VAULT_STATE_KEY,
+                slot.as_ref(),
+            ) && let Ok(conn) = self.conn.lock()
+            {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO engine_vault_meta(key, value_cipher) VALUES (?1, ?2)",
+                    params![VAULT_STATE_KEY, cipher],
+                );
             }
         }
     }
@@ -2473,13 +2541,9 @@ impl ClientStore {
             None => {
                 let pid = Uuid::new_v4().to_string();
                 let fp = fingerprint.map(str::to_owned);
-                let initial_trust = trust.map(str::to_owned).unwrap_or_else(|| {
-                    if fp.is_some() {
-                        "pinned".into()
-                    } else {
-                        "unknown".into()
-                    }
-                });
+                // Always start unsolicited discovered peers as `unknown` (never auto-`pinned`)
+                // so nearby BLE/LAN/BitChat strangers stay in the Message Request sandbox (Round-3 #1).
+                let initial_trust = trust.unwrap_or("unknown").to_owned();
                 let nc = match name.map(str::trim).filter(|s| !s.is_empty()) {
                     Some(n) => Some(encrypt_field(&pk, account_id, "peers", &pid, n.as_bytes())?),
                     None => None,
@@ -2556,6 +2620,64 @@ impl ClientStore {
             |r| r.get::<_, bool>(0),
         )
         .unwrap_or(true)
+    }
+
+    /// Returns `true` ONLY when `external_id` (or its fingerprint) is an explicitly
+    /// accepted (`pinned`) or cryptographically verified (`verified`) contact (Round-3 #1/#2/#4).
+    pub fn is_peer_accepted_contact(
+        &self,
+        account_id: &str,
+        plane: &str,
+        external_id: &str,
+    ) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM peers
+                 WHERE account_id = ?1 AND plane = ?2
+                   AND (lower(external_id) = lower(?3) OR lower(COALESCE(fingerprint, '')) = lower(?3))
+                   AND trust IN ('pinned', 'verified')
+             )",
+            params![account_id, plane, external_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    /// Marks a peer as user-accepted (`pinned`) when the local user explicitly initiates a
+    /// direct chat, while preserving existing `verified`, `changed`, or `blocked` states.
+    pub fn mark_peer_accepted_if_untrusted(
+        &self,
+        account_id: &str,
+        plane: &str,
+        external_id: &str,
+        fingerprint: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<PeerView, EngineError> {
+        let existing_trust: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
+            conn.query_row(
+                "SELECT trust FROM peers WHERE account_id = ?1 AND plane = ?2 AND external_id = ?3",
+                params![account_id, plane, external_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?
+        };
+        let next_trust = match existing_trust.as_deref() {
+            None | Some("unknown") => Some("pinned"),
+            _ => None,
+        };
+        self.upsert_peer(
+            account_id,
+            plane,
+            external_id,
+            fingerprint,
+            name,
+            next_trust,
+        )
     }
 
     pub fn is_peer_identity_changed(

@@ -936,20 +936,32 @@ impl RelayChatEngine {
                 let _ = tokio::time::timeout(Duration::from_secs(2), client.subscribe(hf)).await;
             }
         }
-        let nip28_filter = Filter::new()
-            .kinds([
-                Kind::ChannelCreation,
-                Kind::ChannelMetadata,
-                Kind::ChannelMessage,
-                Kind::Reaction,
-                Kind::EventDeletion,
-            ])
-            .limit(150);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.subscribe(nip28_filter.clone()),
-        )
-        .await;
+        // Scope NIP-28 relay subscriptions strictly to public channels explicitly joined by
+        // this account — never ingest arbitrary global kind 40/42 relay traffic (Round-3 #2).
+        let joined_nip28_ids: Vec<EventId> = self
+            .store
+            .list_conversations(account_id, true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.plane == "nostr" && c.kind == "channel")
+            .filter_map(|c| EventId::from_hex(&c.external_id).ok())
+            .take(64)
+            .collect();
+        let nip28_filter = if joined_nip28_ids.is_empty() {
+            None
+        } else {
+            let f = Filter::new()
+                .kinds([
+                    Kind::ChannelMetadata,
+                    Kind::ChannelMessage,
+                    Kind::Reaction,
+                    Kind::EventDeletion,
+                ])
+                .events(joined_nip28_ids.clone())
+                .limit(150);
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.subscribe(f.clone())).await;
+            Some(f)
+        };
 
         // Publish NIP-17 DM relay list (`kind 10050`) + NIP-65 relay list (`kind 10002`)
         // asynchronously ONLY when endpoints changed since last publish so mobile
@@ -1025,7 +1037,10 @@ impl RelayChatEngine {
         let aid = account_id.to_owned();
         let listener_signer = signer.clone();
         let resub_client = client.clone();
-        let mut resub_filters = vec![giftwrap_filter.clone(), marmot_global_filter, nip28_filter];
+        let mut resub_filters = vec![giftwrap_filter.clone(), marmot_global_filter];
+        if let Some(nf) = nip28_filter {
+            resub_filters.push(nf);
+        }
         if let Some(hf) = marmot_h_filter {
             resub_filters.push(hf);
         }
@@ -1240,8 +1255,30 @@ impl RelayChatEngine {
                 return Ok(());
             }
 
-            // Marmot OpenMLS Welcome (`kind 444`)
+            // Marmot OpenMLS Welcome (`kind 444`): prevent zero-click forced group joins
+            // from unverified strangers by requiring self, an accepted/verified contact,
+            // or explicit `privacy.dm_policy == "everyone"` (Round-3 #2).
             if rumor.kind == Kind::Custom(KIND_MLS_WELCOME_RUMOR) {
+                let dm_policy = self
+                    .store
+                    .get_setting(account_id, "privacy.dm_policy")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "requests".to_owned());
+                let sender_allowed = sender_hex == my_pubkey_hex
+                    || dm_policy == "everyone"
+                    || self
+                        .store
+                        .is_peer_accepted_contact(account_id, "nostr", &sender_hex);
+                if !sender_allowed {
+                    self.events.emit(
+                        account_id,
+                        acct.session_generation,
+                        "mlsWelcomeQuarantined",
+                        json!({"sender": &sender_hex, "reason": "unverified_sender"}),
+                    );
+                    return Ok(());
+                }
                 let env: MarmotWelcomeEnvelope = serde_json::from_str(&rumor.content)
                     .map_err(|_| EngineError::InvalidRequest)?;
                 let conv = self.mls.join_from_welcome_verified(
@@ -1342,6 +1379,22 @@ impl RelayChatEngine {
                 let Some(peer_pk) = resolve_dm_counterparty(&rumor, &my_pubkey_hex) else {
                     return Ok(());
                 };
+                // Enforce `privacy.dm_policy == "contacts_only"` directly in the Rust engine (Round-3 #2).
+                if sender_hex != my_pubkey_hex {
+                    let dm_policy = self
+                        .store
+                        .get_setting(account_id, "privacy.dm_policy")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "requests".to_owned());
+                    if dm_policy == "contacts_only"
+                        && !self
+                            .store
+                            .is_peer_accepted_contact(account_id, "nostr", &sender_hex)
+                    {
+                        return Ok(());
+                    }
+                }
                 let _ = self
                     .store
                     .upsert_peer(account_id, "nostr", &peer_pk, None, None, None)?;
@@ -1601,7 +1654,8 @@ impl RelayChatEngine {
             return Ok(());
         }
 
-        // NIP-28 Public Channel creation (`kind 40`)
+        // NIP-28 Public Channel creation (`kind 40`): only ingest channels authored by self
+        // or already explicitly joined by this account (never pollute main Inbox, Round-3 #2).
         if event.kind == Kind::ChannelCreation {
             let creator_hex = event.pubkey.to_hex();
             if self
@@ -1611,6 +1665,14 @@ impl RelayChatEngine {
                 return Ok(());
             }
             let chan_id = event.id.to_hex();
+            let already_joined = self
+                .store
+                .list_conversations(account_id, true)?
+                .iter()
+                .any(|c| c.plane == "nostr" && c.external_id == chan_id);
+            if Some(creator_hex.as_str()) != acct.nostr_public_key.as_deref() && !already_joined {
+                return Ok(());
+            }
             let title = serde_json::from_str::<Value>(&event.content)
                 .ok()
                 .and_then(|v| {
@@ -1793,17 +1855,9 @@ impl RelayChatEngine {
                 .list_conversations(account_id, true)?
                 .into_iter()
                 .find(|c| c.plane == "nostr" && c.external_id == channel_root);
-            let conv = match existing {
-                Some(c) => c,
-                None => self.store.upsert_conversation(
-                    account_id,
-                    "nostr",
-                    &channel_root,
-                    "public",
-                    "channel",
-                    "public",
-                    &format!("#channel-{}", &channel_root[..channel_root.len().min(8)]),
-                )?,
+            // Ignore messages for NIP-28 public channels not explicitly joined by the user (Round-3 #2).
+            let Some(conv) = existing else {
+                return Ok(());
             };
             let client_id = find_tag_val(&event.tags, "client-id");
             let expires_at_ms = find_tag_val(&event.tags, "expiration")
@@ -1888,13 +1942,12 @@ impl RelayChatEngine {
                     .first()
                     .ok_or(EngineError::InvalidRecipient)?;
                 let peer_pk = parse_peer(target)?.to_hex();
-                let _ = self.store.upsert_peer(
+                let _ = self.store.mark_peer_accepted_if_untrusted(
                     account_id,
                     "nostr",
                     &peer_pk,
                     None,
                     Some(title),
-                    None,
                 )?;
                 let conv = self.store.upsert_conversation(
                     account_id, "nostr", &peer_pk, "nip17", "direct", "private", title,
@@ -1943,7 +1996,7 @@ impl RelayChatEngine {
                         hex::encode(crate::crypto::random_bytes::<32>())
                     }
                 };
-                self.store.upsert_conversation(
+                let conv = self.store.upsert_conversation(
                     account_id,
                     "nostr",
                     &channel_id,
@@ -1951,7 +2004,42 @@ impl RelayChatEngine {
                     "channel",
                     "public",
                     title,
-                )
+                )?;
+                // Subscribe active Nostr runtime to this explicitly joined/created NIP-28 channel (Round-3 #2).
+                if let Ok(chan_ev_id) = EventId::from_hex(&channel_id) {
+                    let endpoints = self.store.get_endpoints(account_id)?;
+                    if !endpoints.relays.is_empty()
+                        && let Ok((client, _)) =
+                            self.ensure_nostr_connected(account_id, &endpoints).await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            client.subscribe(
+                                Filter::new()
+                                    .kind(Kind::ChannelCreation)
+                                    .id(chan_ev_id)
+                                    .limit(1),
+                            ),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            client.subscribe(
+                                Filter::new()
+                                    .kinds([
+                                        Kind::ChannelMetadata,
+                                        Kind::ChannelMessage,
+                                        Kind::Reaction,
+                                        Kind::EventDeletion,
+                                    ])
+                                    .event(chan_ev_id)
+                                    .limit(150),
+                            ),
+                        )
+                        .await;
+                    }
+                }
+                Ok(conv)
             }
             ("marmot", "marmot", "group") => {
                 let my_pk = acct
@@ -2022,6 +2110,13 @@ impl RelayChatEngine {
                     .first()
                     .ok_or(EngineError::InvalidRecipient)?;
                 let target_fp = normalize_relaymesh_target_fp(&self.store, account_id, raw_target)?;
+                let _ = self.store.mark_peer_accepted_if_untrusted(
+                    account_id,
+                    "relaymesh",
+                    &target_fp,
+                    Some(&target_fp),
+                    Some(title),
+                )?;
                 self.store.upsert_conversation(
                     account_id,
                     "relaymesh",
@@ -4172,7 +4267,9 @@ impl RelayChatEngine {
             && let Some(raw_thumb) = thumbnail_b64.map(str::trim)
             && !raw_thumb.is_empty()
             && raw_thumb.len() <= 6144
-            && BASE64_STD.decode(raw_thumb).is_ok()
+            && BASE64_STD
+                .decode(raw_thumb)
+                .is_ok_and(|bytes| crate::media::is_valid_thumbnail_image_bytes(&bytes))
         {
             prepared.descriptor.thumbnail_b64 = Some(raw_thumb.to_owned());
         }
@@ -5591,6 +5688,32 @@ impl RelayChatEngine {
             .store
             .get_conversation(account_id, conversation_id)
             .ok();
+        // Block unsolicited CallKit / Telecom ringing from unverified strangers in direct chats (Round-3 #4).
+        if signal.action == "invite"
+            && let Some(ref conv) = conv_opt
+            && conv.kind == "direct"
+        {
+            let is_self = acct
+                .nostr_public_key
+                .as_deref()
+                .is_some_and(|pk| pk.eq_ignore_ascii_case(sender))
+                || acct.mesh_fingerprint.eq_ignore_ascii_case(sender);
+            if !is_self {
+                let dm_policy = self
+                    .store
+                    .get_setting(account_id, "privacy.dm_policy")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "requests".to_owned());
+                if dm_policy != "everyone"
+                    && !self
+                        .store
+                        .is_peer_accepted_contact(account_id, &conv.plane, sender)
+                {
+                    return;
+                }
+            }
+        }
         if let Some(ref conv) = conv_opt
             && let Ok(participants) = self.store.list_participants(account_id, conversation_id)
         {

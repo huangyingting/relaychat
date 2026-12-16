@@ -3092,14 +3092,22 @@ impl MeshSubsystem {
                     if sha256_hex(&raw_bytes) != inline.sha256_hex.to_ascii_lowercase() {
                         return Err(EngineError::CryptoFailure);
                     }
-                    persist_mesh_inline_attachment(
-                        store,
+                    // Gate automatic inline attachment caching to accepted/verified peers
+                    // so unverified nearby strangers cannot auto-trigger Skia/speaker playback (Round-3 #1).
+                    if store.is_peer_accepted_contact(
                         account_id,
-                        &msg.message_id,
-                        inline,
-                        &raw_bytes,
-                    )?;
-                    msg = store.get_message(account_id, &msg.message_id)?;
+                        "relaymesh",
+                        &env.sender_fingerprint,
+                    ) {
+                        persist_mesh_inline_attachment(
+                            store,
+                            account_id,
+                            &msg.message_id,
+                            inline,
+                            &raw_bytes,
+                        )?;
+                        msg = store.get_message(account_id, &msg.message_id)?;
+                    }
                 }
 
                 // Emit authenticated Noise delivery receipt back to sender!
@@ -3357,14 +3365,20 @@ impl MeshSubsystem {
                     if sha256_hex(&raw_bytes) != inline.sha256_hex.to_ascii_lowercase() {
                         return Err(EngineError::CryptoFailure);
                     }
-                    persist_mesh_inline_attachment(
-                        store,
+                    if store.is_peer_accepted_contact(
                         account_id,
-                        &msg.message_id,
-                        inline,
-                        &raw_bytes,
-                    )?;
-                    msg = store.get_message(account_id, &msg.message_id)?;
+                        "relaymesh",
+                        &env.sender_fingerprint,
+                    ) {
+                        persist_mesh_inline_attachment(
+                            store,
+                            account_id,
+                            &msg.message_id,
+                            inline,
+                            &raw_bytes,
+                        )?;
+                        msg = store.get_message(account_id, &msg.message_id)?;
+                    }
                 }
                 Ok(MeshIngestOutcome::MessageReceived {
                     message: msg,

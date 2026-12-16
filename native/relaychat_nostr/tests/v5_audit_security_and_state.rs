@@ -529,6 +529,19 @@ async fn v5_call_signal_isolation_rekey_replay_and_mls_removal_auto_kick() {
         .await
         .unwrap();
 
+    // Bob accepts Alice as a contact before receiving MLS Welcome (Round-3 #2)
+    bob_engine
+        .store
+        .upsert_peer(
+            &bob.account_id,
+            "nostr",
+            alice.nostr_public_key.as_deref().unwrap(),
+            None,
+            Some("Alice"),
+            Some("pinned"),
+        )
+        .unwrap();
+
     // Alice creates Marmot OpenMLS group with Bob
     let group_conv = alice_engine
         .create_conversation(

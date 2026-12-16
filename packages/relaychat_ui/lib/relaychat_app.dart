@@ -14,6 +14,7 @@ import 'src/crash_diagnostics.dart';
 import 'src/lock_screen.dart';
 import 'src/nearby_view.dart';
 import 'src/onboarding_screen.dart';
+import 'src/security_dialogs.dart';
 import 'src/settings_view.dart';
 import 'src/store.dart';
 import 'src/wechat_controls.dart';
@@ -517,18 +518,12 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     if (parsed == null || !mounted) return;
     // Block loopback destinations (including localhost., *.localhost, expanded IPv6
     // [0:0:0:0:0:0:0:1], and IPv4-mapped [::ffff:127.0.0.1]) in external mobile
-    // provisioning/invite deep links (Round-2 #6).
+    // provisioning/invite deep links (Round-2 #6 / Round-3 #3).
     if (!kIsWeb &&
         (Platform.isAndroid || Platform.isIOS) &&
-        parsed.provisioning != null) {
-      final p = parsed.provisioning!;
-      final hasLoopback =
-          p.relays.any(ProvisioningBundle.isLoopbackUrl) ||
-          p.dmRelays.any(ProvisioningBundle.isLoopbackUrl) ||
-          ProvisioningBundle.isLoopbackUrl(p.blossomUrl) ||
-          ProvisioningBundle.isLoopbackUrl(p.serviceUrl) ||
-          ProvisioningBundle.isLoopbackUrl(p.callUrl);
-      if (hasLoopback) return;
+        parsed.provisioning != null &&
+        provisioningHasMobileLoopback(parsed.provisioning!)) {
+      return;
     }
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
@@ -538,94 +533,113 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
       return;
     }
     final s = widget.store.strings;
-    // Display EVERY provisioning endpoint without truncation (relays, dmRelays,
-    // serviceUrl, blossomUrl, callUrl) so no attacker endpoint can be hidden (Round-2 #6).
-    final provSummary = parsed.provisioning == null
-        ? ''
-        : [
-            for (final r in parsed.provisioning!.relays)
-              '${s.t("消息节点", "Relay")}: $r',
-            for (final d in parsed.provisioning!.dmRelays)
-              '${s.t("私聊节点", "DM Relay")}: $d',
-            if (parsed.provisioning!.serviceUrl.isNotEmpty)
-              '${s.t("服务地址", "Service")}: ${parsed.provisioning!.serviceUrl}',
-            if (parsed.provisioning!.blossomUrl.isNotEmpty)
-              '${s.t("媒体服务", "Media")}: ${parsed.provisioning!.blossomUrl}',
-            if (parsed.provisioning!.callUrl.isNotEmpty)
-              '${s.t("通话服务", "Call")}: ${parsed.provisioning!.callUrl}',
-          ].join('\n• ');
     _deepLinkDialogOpen = true;
-    bool? confirmed;
+    var confirmed = false;
+    String? provPin;
     try {
-      confirmed = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => WeChatDialog(
-          key: const Key('deeplink-confirm-dialog'),
-          title: switch (parsed.kind) {
-            DeepLinkKind.provision => s.t(
-              '应用服务器配置',
-              'Apply Server Configuration',
-            ),
-            DeepLinkKind.addContact => s.t('添加链接中的好友', 'Add Contact from Link'),
-            DeepLinkKind.joinChannel => s.t('加入公开频道', 'Join Public Channel'),
-            DeepLinkKind.invite => s.t('接受微联邀请', 'Accept RelayChat Invite'),
-          },
-          icon: Icons.link_rounded,
-          iconColor: WeChatColors.of(ctx).accent,
-          content: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 280),
-            child: SingleChildScrollView(
-              child: Text(
-                switch (parsed.kind) {
+      if (parsed.provisioning != null) {
+        final inviteActionSummary = parsed.kind == DeepLinkKind.invite
+            ? (parsed.targetId.isNotEmpty
+                  ? s.t(
+                      '附加动作：添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」',
+                      'Also adds contact "${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}"',
+                    )
+                  : parsed.channelId.isNotEmpty
+                  ? s.t(
+                      '附加动作：加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」',
+                      'Also joins channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"',
+                    )
+                  : null)
+            : null;
+        final review = await showProvisioningReviewDialog(
+          context: context,
+          store: widget.store,
+          bundle: parsed.provisioning!,
+          currentEndpoints: ctrl.endpoints,
+          isEmbeddedInInvite: parsed.kind == DeepLinkKind.invite,
+          extraInviteSummary: inviteActionSummary,
+        );
+        confirmed = review.confirmed;
+        provPin = review.currentPin;
+      } else {
+        confirmed =
+            (await showDialog<bool>(
+              context: context,
+              builder: (ctx) => WeChatDialog(
+                key: const Key('deeplink-confirm-dialog'),
+                title: switch (parsed.kind) {
                   DeepLinkKind.provision => s.t(
-                    '检测到一键服务器配置链接（${parsed.provisioning!.relays.length} 个消息节点），请完整核对所有目标地址后再确认：\n• $provSummary',
-                    'Apply server configuration (${parsed.provisioning!.relays.length} relays)? Verify ALL targets:\n• $provSummary',
+                    '应用服务器配置',
+                    'Apply Server Configuration',
                   ),
                   DeepLinkKind.addContact => s.t(
-                    '添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」到通讯录？',
-                    'Add contact "${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}"?',
+                    '添加链接中的好友',
+                    'Add Contact from Link',
                   ),
                   DeepLinkKind.joinChannel => s.t(
-                    '加入公开讨论频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}」？',
-                    'Join public channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}"?',
+                    '加入公开频道',
+                    'Join Public Channel',
                   ),
-                  DeepLinkKind.invite
-                      when parsed.groupTitle.isNotEmpty &&
-                          parsed.targetId.isEmpty =>
-                    s.t(
-                      '「${parsed.groupTitle}」仅提供群名，不能用于入群。请向管理员索取限时群邀请码。',
-                      'A name alone cannot grant admission to ${parsed.groupTitle}. Ask an admin for a timed invite code.',
-                    ),
                   DeepLinkKind.invite => s.t(
-                    '应用邀请链接：${parsed.provisioning != null ? "配置专属服务器（$provSummary）+ " : ""}${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
-                    'Accept invite: ${parsed.provisioning != null ? "configure server ($provSummary) + " : ""}${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
+                    '接受微联邀请',
+                    'Accept RelayChat Invite',
                   ),
                 },
-                style: TextStyle(
-                  fontSize: 14,
-                  height: 1.5,
-                  color: WeChatColors.of(ctx).textSecondary,
+                icon: Icons.link_rounded,
+                iconColor: WeChatColors.of(ctx).accent,
+                content: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 280),
+                  child: SingleChildScrollView(
+                    child: Text(
+                      switch (parsed.kind) {
+                        DeepLinkKind.provision => '',
+                        DeepLinkKind.addContact => s.t(
+                          '添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」到通讯录？',
+                          'Add contact "${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}"?',
+                        ),
+                        DeepLinkKind.joinChannel => s.t(
+                          '加入公开讨论频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}」？',
+                          'Join public channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}"?',
+                        ),
+                        DeepLinkKind.invite
+                            when parsed.groupTitle.isNotEmpty &&
+                                parsed.targetId.isEmpty =>
+                          s.t(
+                            '「${parsed.groupTitle}」仅提供群名，不能用于入群。请向管理员索取限时群邀请码。',
+                            'A name alone cannot grant admission to ${parsed.groupTitle}. Ask an admin for a timed invite code.',
+                          ),
+                        DeepLinkKind.invite => s.t(
+                          '应用邀请链接：${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
+                          'Accept invite: ${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
+                        ),
+                      },
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 1.5,
+                        color: WeChatColors.of(ctx).textSecondary,
+                      ),
+                    ),
+                  ),
                 ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: Text(s.t('取消', 'Cancel')),
+                  ),
+                  FilledButton(
+                    key: const Key('deeplink-confirm-btn'),
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: Text(s.t('确认', 'Confirm')),
+                  ),
+                ],
               ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(s.t('取消', 'Cancel')),
-            ),
-            FilledButton(
-              key: const Key('deeplink-confirm-btn'),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(s.t('确认', 'Confirm')),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true || !mounted || ctrl.isAccountLocked) return;
+            )) ==
+            true;
+      }
+      if (!confirmed || !mounted || ctrl.isAccountLocked) return;
       switch (parsed.kind) {
         case DeepLinkKind.provision:
-          await ctrl.applyProvisioningUri(rawUri);
+          await ctrl.applyProvisioningUri(rawUri, currentPin: provPin);
         case DeepLinkKind.addContact:
           await ctrl.addOrUpdateContact(
             plane: parsed.plane,
@@ -647,6 +661,7 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
           if (parsed.provisioning != null) {
             if (!await ctrl.applyProvisioningUri(
               parsed.provisioning!.toUri(),
+              currentPin: provPin,
             )) {
               return;
             }

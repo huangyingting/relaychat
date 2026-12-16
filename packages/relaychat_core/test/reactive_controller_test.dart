@@ -1993,6 +1993,90 @@ void main() {
       await gw.close();
     },
   );
+
+  test(
+    'Round-3 anti-social-engineering: strict verified isTrustedSender, fail-closed Message Request, provisioning PIN gate, and per-channel broadcast consent',
+    () async {
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+
+      final strangerPk = 'a' * 64;
+      final acceptedPk = 'b' * 64;
+      final verifiedPk = 'c' * 64;
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: strangerPk,
+        name: 'Stranger',
+      );
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: acceptedPk,
+        name: 'AcceptedOnly',
+      );
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: verifiedPk,
+        name: 'VerifiedFriend',
+      );
+      final strangerPeer =
+          ctrl.peers.firstWhere((p) => p.externalId == strangerPk);
+      final acceptedPeer =
+          ctrl.peers.firstWhere((p) => p.externalId == acceptedPk);
+      final verifiedPeer =
+          ctrl.peers.firstWhere((p) => p.externalId == verifiedPk);
+      await ctrl.updatePeerTrust(strangerPeer.peerId, 'unknown');
+      await ctrl.updatePeerTrust(acceptedPeer.peerId, 'pinned');
+      await ctrl.updatePeerTrust(verifiedPeer.peerId, 'verified');
+
+      // #1: Only cryptographically `verified` peers (or self) pass `isTrustedSender`
+      expect(ctrl.isTrustedSender(strangerPk), isFalse);
+      expect(ctrl.isTrustedSender(acceptedPk), isFalse);
+      expect(ctrl.isTrustedSender(verifiedPk), isTrue);
+      expect(ctrl.isAcceptedOrVerifiedSender(strangerPk), isFalse);
+      expect(ctrl.isAcceptedOrVerifiedSender(acceptedPk), isTrue);
+      expect(ctrl.isAcceptedOrVerifiedSender(verifiedPk), isTrue);
+
+      // #1: Fail-closed Message Request when no peer row exists yet
+      final missingPeerConv = ConversationSummary(
+        conversationId: 'conv-missing-peer',
+        plane: 'nostr',
+        externalId: 'd' * 64,
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        privacy: 'private',
+        encryptionEnabled: true,
+        title: 'Unknown',
+        archived: false,
+        lastActivityMs: 1,
+      );
+      expect(ctrl.isConversationMessageRequest(missingPeerConv), isTrue);
+
+      // #3: applyProvisioningUri enforces PIN verification when Vault PIN is set
+      await ctrl.setPinCode('654321');
+      const uri =
+          'relaychat://provision?relays=wss://relay.example.org&service=https://relay.example.org';
+      expect(await ctrl.applyProvisioningUri(uri), isFalse);
+      expect(
+        await ctrl.applyProvisioningUri(uri, currentPin: '000000'),
+        isFalse,
+      );
+      expect(
+        await ctrl.applyProvisioningUri(uri, currentPin: '654321'),
+        isTrue,
+      );
+
+      // #6: Public broadcast consent is scoped per conversation, not once per account
+      expect(ctrl.hasAcceptedPublicBroadcastConsentFor('chan-a'), isFalse);
+      ctrl.acceptPublicBroadcastConsentFor('chan-a');
+      expect(ctrl.hasAcceptedPublicBroadcastConsentFor('chan-a'), isTrue);
+      expect(ctrl.hasAcceptedPublicBroadcastConsentFor('chan-b'), isFalse);
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
 }
 
 class _EvictableCacheGateway extends InMemoryMultiPlaneGateway {

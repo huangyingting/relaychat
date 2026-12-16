@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
+import 'security_dialogs.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -677,20 +678,35 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                           if (!mounted || raw == null) return;
                                           final bundle =
                                               ProvisioningBundle.tryParse(raw);
-                                          if (bundle != null) {
-                                            setState(() {
-                                              if (bundle.relays.isNotEmpty) {
-                                                _relaysCtrl.text = bundle.relays
-                                                    .join(', ');
-                                              }
-                                              if (bundle
-                                                  .serviceUrl
-                                                  .isNotEmpty) {
-                                                _serviceUrlCtrl.text =
-                                                    bundle.serviceUrl;
-                                              }
-                                            });
+                                          if (bundle == null ||
+                                              !mounted ||
+                                              !context.mounted) {
+                                            return;
                                           }
+                                          final review =
+                                              await showProvisioningReviewDialog(
+                                                context: context,
+                                                store: widget.store,
+                                                bundle: bundle,
+                                                requirePinIfConfigured: false,
+                                              );
+                                          if (!mounted || !review.confirmed) {
+                                            return;
+                                          }
+                                          final resolved = bundle
+                                              .toEndpointConfig();
+                                          setState(() {
+                                            if (resolved.relays.isNotEmpty) {
+                                              _relaysCtrl.text = resolved.relays
+                                                  .join(', ');
+                                            }
+                                            if (resolved
+                                                .serviceUrl
+                                                .isNotEmpty) {
+                                              _serviceUrlCtrl.text =
+                                                  resolved.serviceUrl;
+                                            }
+                                          });
                                         },
                                   icon: const Icon(
                                     Icons.qr_code_scanner_rounded,

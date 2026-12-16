@@ -470,6 +470,19 @@ async fn nostr_nip17_dm_reactions_edit_redact_attachments_and_nip28_channels() {
         .await
         .unwrap();
 
+    // Bob explicitly joins Alice's NIP-28 public channel (unjoined channels never auto-pollute Inbox, Round-3 #2)
+    bob_engine
+        .create_conversation(
+            &bob.account_id,
+            "nostr",
+            "public",
+            "channel",
+            "#nostr-dev",
+            std::slice::from_ref(&chan.external_id),
+        )
+        .await
+        .unwrap();
+
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let convs = bob_engine
@@ -542,6 +555,31 @@ async fn marmot_openmls_three_party_group_chat_and_eviction_forward_secrecy() {
     let (_, charlie_kp) = charlie_eng
         .publish_mls_key_package(&charlie.account_id)
         .await
+        .unwrap();
+
+    // Bob and Charlie explicitly accept Alice as a contact before receiving MLS Welcomes (Round-3 #2)
+    let alice_pk = alice.nostr_public_key.as_deref().unwrap();
+    bob_eng
+        .store
+        .upsert_peer(
+            &bob.account_id,
+            "nostr",
+            alice_pk,
+            None,
+            Some("Alice"),
+            Some("pinned"),
+        )
+        .unwrap();
+    charlie_eng
+        .store
+        .upsert_peer(
+            &charlie.account_id,
+            "nostr",
+            alice_pk,
+            None,
+            Some("Alice"),
+            Some("pinned"),
+        )
         .unwrap();
 
     // Alice creates a 3-party Marmot OpenMLS group inviting Bob and Charlie!

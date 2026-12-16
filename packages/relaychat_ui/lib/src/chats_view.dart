@@ -1239,15 +1239,16 @@ class _ChatsViewState extends State<ChatsView> {
       );
     } finally {
       if (tempCompressedPath != null) {
-        unawaited(widget.store.mediaBridge.scrubTempFile(tempCompressedPath));
+        // Await zero-overwrite scrub BEFORE fallback delete to avoid unlink race (Round-3 #8).
+        await widget.store.mediaBridge.scrubTempFile(tempCompressedPath);
         try {
           final f = File(tempCompressedPath);
           if (await f.exists()) await f.delete();
         } catch (_) {}
       }
-      // Immediately zero-overwrite & unlink Android `cacheDir/relaychat_pick_*` plaintext originals (Alert #4).
+      // Immediately zero-overwrite & unlink Android/iOS `relaychat_pick_*` plaintext originals.
       if (filePath.contains('relaychat_pick_')) {
-        unawaited(widget.store.mediaBridge.scrubTempFile(filePath));
+        await widget.store.mediaBridge.scrubTempFile(filePath);
       }
     }
   }
@@ -1375,16 +1376,24 @@ class _ChatsViewState extends State<ChatsView> {
         } else {
           _scheduleScrollToBottom();
         }
-        // Walkie-Talkie Auto-Play (#3): automatically play new incoming voice notes on speaker
+        // Walkie-Talkie Auto-Play (#3): only auto-play incoming voice notes from
+        // accepted/verified contacts — never auto-play unverified stranger audio (Round-3 #1).
         if (widget.store.walkieTalkieEnabled && timeline.isNotEmpty) {
           final latest = timeline.last;
-          final acct = widget.store.controller.activeAccount;
+          final ctrl = widget.store.controller;
+          final conv = ctrl.selectedConversation;
+          final acct = ctrl.activeAccount;
           final incoming =
               acct != null && !acct.ownsExternalId(latest.senderExternalId);
+          final allowedSender =
+              conv != null &&
+              !ctrl.isConversationMessageRequest(conv) &&
+              ctrl.isAcceptedOrVerifiedSender(latest.senderExternalId);
           final audioAtt = latest.attachments
               .where((a) => a.isAudio && a.isDownloaded)
               .firstOrNull;
           if (incoming &&
+              allowedSender &&
               audioAtt != null &&
               _playingAttachmentId != audioAtt.attachmentId) {
             unawaited(widget.store.mediaBridge.setAudioRoute('speaker'));
@@ -2391,69 +2400,148 @@ class _ChatsViewState extends State<ChatsView> {
 
   Future<void> _confirmExternalLink(String url) async {
     final s = widget.store.strings;
+    final cleanUrl = url.replaceAll(_bidiRunesRe, '').trim();
+    final parsed = Uri.tryParse(cleanUrl);
+    if (parsed == null ||
+        parsed.scheme != 'https' ||
+        parsed.host.isEmpty ||
+        parsed.userInfo.isNotEmpty) {
+      return;
+    }
+    final host = parsed.host;
+    final hasIdnOrConfusable =
+        host.toLowerCase().contains('xn--') ||
+        host.codeUnits.any((c) => c > 127);
     await showDialog<void>(
       context: context,
-      builder: (ctx) => WeChatDialog(
-        key: const Key('external-link-dialog'),
-        title: s.t('外部链接安全提示', 'External Link Safety Check'),
-        icon: Icons.open_in_new_rounded,
-        iconColor: WeChatColors.orangeAccent,
-        maxWidth: 420,
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              s.t(
-                '为防止钓鱼风险，微联不会自动跳转外部网址。确认安全后可复制链接在浏览器中打开：',
-                'For phishing safety, RelayChat does not auto-open links. Copy the URL below if you trust it:',
-              ),
-              style: TextStyle(
-                fontSize: 13,
-                color: WeChatColors.of(ctx).textSecondary,
-                height: 1.45,
-              ),
-            ),
-            const SizedBox(height: 10),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: WeChatColors.of(ctx).surfaceSubtle,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: SelectableText(
-                url,
-                style: const TextStyle(
+      builder: (ctx) {
+        final pal = WeChatColors.of(ctx);
+        return WeChatDialog(
+          key: const Key('external-link-dialog'),
+          title: s.t('外部链接安全提示', 'External Link Safety Check'),
+          icon: hasIdnOrConfusable
+              ? Icons.warning_amber_rounded
+              : Icons.open_in_new_rounded,
+          iconColor: hasIdnOrConfusable
+              ? WeChatColors.unreadRed
+              : WeChatColors.orangeAccent,
+          maxWidth: 440,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.t(
+                  '为防止钓鱼风险，微联不会自动跳转外部网址。请先核对下方真实目标域名：',
+                  'For phishing safety, RelayChat does not auto-open links. Verify the actual destination domain below:',
+                ),
+                style: TextStyle(
                   fontSize: 13,
-                  color: WeChatColors.linkBlue,
+                  color: pal.textSecondary,
+                  height: 1.45,
                 ),
               ),
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: hasIdnOrConfusable
+                      ? pal.bannerWarnBg
+                      : pal.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: hasIdnOrConfusable
+                        ? WeChatColors.unreadRed
+                        : pal.cardBorder,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.t('真实目标域名（ASCII/Punycode）：', 'Destination Host:'),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: pal.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    SelectableText(
+                      host,
+                      key: const Key('external-link-host'),
+                      style: WeChatTypography.mono(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: hasIdnOrConfusable
+                            ? WeChatColors.unreadRed
+                            : pal.textPrimary,
+                      ),
+                    ),
+                    if (hasIdnOrConfusable) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        s.t(
+                          '⚠️ 警告：该域名包含非 ASCII 或 Punycode (xn--) 字符，可能是视觉同形异义钓鱼仿冒域名！',
+                          '⚠️ WARNING: Non-ASCII / Punycode (xn--) domain detected — possible visual homoglyph phishing!',
+                        ),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: WeChatColors.unreadRed,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: pal.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: SelectableText(
+                  cleanUrl,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: WeChatColors.linkBlue,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                unawaited(
+                  widget.store.mediaBridge.copySensitiveToClipboard(cleanUrl),
+                );
+                Navigator.pop(ctx);
+              },
+              icon: const Icon(Icons.copy_rounded, size: 15),
+              label: Text(s.t('复制链接', 'Copy URL')),
             ),
           ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(s.t('取消', 'Cancel')),
-          ),
-          FilledButton.icon(
-            onPressed: () {
-              unawaited(widget.store.mediaBridge.copySensitiveToClipboard(url));
-              Navigator.pop(ctx);
-            },
-            icon: const Icon(Icons.copy_rounded, size: 15),
-            label: Text(s.t('复制链接', 'Copy URL')),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 
   static final RegExp _richTokenRe = RegExp(
     r'(https://[^\s<>\u0000-\u001F]+|`[^`\n]+`|\*\*[^*\n]+\*\*)',
   );
-  static final RegExp _bidiRunesRe = RegExp(r'[\u202A-\u202E\u2066-\u2069]');
+  // Strip BiDi overrides, isolates, marks (LRM/RLM/ALM), and zero-width spoofing chars (Round-3 #4).
+  static final RegExp _bidiRunesRe = RegExp(
+    r'[\u200B-\u200F\u061C\u202A-\u202E\u2066-\u2069\uFEFF]',
+  );
   static final RegExp _trailingUrlPunctRe = RegExp(r'''[.,)!?;:'"》）】]+$''');
 
   Future<OfflineLocationCard?> _pickGpx() async {
@@ -3231,9 +3319,15 @@ class _ChatsViewState extends State<ChatsView> {
                       onPressed: ctrl.busy
                           ? null
                           : () => unawaited(
-                              ctrl.respondToActionCard(card, approved: true),
+                              _confirmActionCardResponse(card, approved: true),
                             ),
-                      child: Text(card.approveLabel),
+                      // Prefix fixed semantic verb so remote labels cannot disguise APPROVE as Cancel (Round-3 #1).
+                      child: Text(
+                        s.t(
+                          '批准 (${card.approveLabel})',
+                          'APPROVE (${card.approveLabel})',
+                        ),
+                      ),
                     ),
                     OutlinedButton(
                       key: Key('action-card-reject-${card.requestId}'),
@@ -3245,17 +3339,22 @@ class _ChatsViewState extends State<ChatsView> {
                       onPressed: ctrl.busy
                           ? null
                           : () => unawaited(
-                              ctrl.respondToActionCard(card, approved: false),
+                              _confirmActionCardResponse(card, approved: false),
                             ),
-                      child: Text(card.rejectLabel),
+                      child: Text(
+                        s.t(
+                          '拒绝 (${card.rejectLabel})',
+                          'REJECT (${card.rejectLabel})',
+                        ),
+                      ),
                     ),
                   ],
                 )
               else
                 Text(
                   s.t(
-                    '（未验证发送方：已禁用交互按钮防钓鱼）',
-                    '(Unverified sender: interactive buttons disabled for safety)',
+                    '（仅当面扫码/安全码验真联系人可启用审批按钮，当前已禁用防钓鱼）',
+                    '(Only cryptographically verified contacts can trigger approval actions — disabled)',
                   ),
                   style: TextStyle(fontSize: 11.5, color: pal.textSecondary),
                 ),
@@ -3273,12 +3372,91 @@ class _ChatsViewState extends State<ChatsView> {
     );
   }
 
+  Future<void> _confirmActionCardResponse(
+    ApprovalActionCard card, {
+    required bool approved,
+  }) async {
+    final s = widget.store.strings;
+    final ctrl = widget.store.controller;
+    final exactPayload =
+        '${approved ? "APPROVE" : "REJECT"}:${card.requestId} (${card.title})';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final pal = WeChatColors.of(ctx);
+        return WeChatDialog(
+          key: const Key('action-card-confirm-dialog'),
+          title: approved
+              ? s.t('二次确认：发送批准指令', 'Confirm Approval Command')
+              : s.t('二次确认：发送拒绝指令', 'Confirm Rejection Command'),
+          icon: approved ? Icons.verified_outlined : Icons.block_outlined,
+          iconColor: approved
+              ? WeChatColors.orangeAccent
+              : WeChatColors.unreadRed,
+          maxWidth: 420,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.t(
+                  '请核对即将以您的身份签名发送的精确指令原文：',
+                  'Verify the exact signed command that will be sent:',
+                ),
+                style: TextStyle(fontSize: 13, color: pal.textSecondary),
+              ),
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: pal.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SelectableText(
+                  exactPayload,
+                  style: WeChatTypography.mono(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: pal.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              key: const Key('action-card-confirm-send-btn'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(
+                approved
+                    ? s.t('确认发送批准', 'Confirm APPROVE')
+                    : s.t('确认发送拒绝', 'Confirm REJECT'),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed == true && mounted && !ctrl.isAccountLocked) {
+      await ctrl.respondToActionCard(card, approved: approved);
+    }
+  }
+
   Widget _buildRichMessageText(
     BuildContext context,
     String text, {
     required Color textColor,
     required bool outgoing,
   }) {
+    final ctrl = widget.store.controller;
+    final conv = ctrl.selectedConversation;
+    final disableLinks =
+        conv != null && ctrl.isConversationMessageRequest(conv);
     final matches = _richTokenRe.allMatches(text);
     if (matches.isEmpty) {
       final platform = Theme.of(context).platform;
@@ -3309,9 +3487,12 @@ class _ChatsViewState extends State<ChatsView> {
         final trailingPunct = trailingMatch?.group(0) ?? '';
         final safeUrl = rawUrl.replaceAll(_bidiRunesRe, '');
         final parsedUri = Uri.tryParse(safeUrl);
-        if (parsedUri != null &&
+        // Never make URLs clickable in unaccepted Message Requests or when userInfo@ spoofing is present (Round-3 #4).
+        if (!disableLinks &&
+            parsedUri != null &&
             parsedUri.scheme == 'https' &&
-            parsedUri.host.isNotEmpty) {
+            parsedUri.host.isNotEmpty &&
+            parsedUri.userInfo.isEmpty) {
           spans.add(
             WidgetSpan(
               alignment: PlaceholderAlignment.baseline,
@@ -4269,20 +4450,33 @@ class _ChatsViewState extends State<ChatsView> {
 
   Future<bool> _ensurePublicBroadcastConsent(ConversationSummary conv) async {
     final ctrl = widget.store.controller;
-    if (!conv.isPublicBroadcast || ctrl.hasAcceptedPublicBroadcastConsent) {
+    if (!conv.isPublicBroadcast ||
+        ctrl.hasAcceptedPublicBroadcastConsentFor(conv.conversationId)) {
       return true;
     }
+    final s = widget.store.strings;
+    final isNearbyRadio = conv.plane == 'relaymesh' || conv.plane == 'bitchat';
     final agreed = await showDialog<bool>(
       context: context,
       builder: (ctx) => WeChatDialog(
         key: const Key('public-broadcast-consent-dialog'),
-        title: '公开频道发言提醒',
+        title: isNearbyRadio
+            ? s.t('未加密近场公开广播提醒', 'Unencrypted Nearby Broadcast Warning')
+            : s.t('公开频道发言提醒', 'Unencrypted Public Channel Warning'),
         icon: Icons.campaign_rounded,
-        iconColor: WeChatColors.orangeAccent,
-        maxWidth: 400,
-        content: const Text(
-          '当前是公开频道，你在频道里发送的内容所有人都可以看到，请注意保护个人隐私。确定继续发送吗？',
-          style: TextStyle(
+        iconColor: WeChatColors.unreadRed,
+        maxWidth: 410,
+        content: Text(
+          isNearbyRadio
+              ? s.t(
+                  '当前是未加密近场无线广播频道（BLE/局域网明文发送），附近任何设备都可被动截获你发送的内容，切勿泄露真实身份或隐私！确定继续发送吗？',
+                  'This is an UNENCRYPTED nearby radio broadcast (cleartext BLE/LAN). Anyone nearby can passively intercept messages. Do not share secrets. Send anyway?',
+                )
+              : s.t(
+                  '当前是未加密公开频道，你在频道里发送的内容所有人都可以看到，请注意保护个人隐私。确定继续发送吗？',
+                  'This is an UNENCRYPTED public channel. Everyone on the relay can read your message. Send anyway?',
+                ),
+          style: const TextStyle(
             fontSize: 14,
             height: 1.5,
             color: WeChatColors.textSecondary,
@@ -4291,18 +4485,18 @@ class _ChatsViewState extends State<ChatsView> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: Text(widget.store.strings.t('取消', 'Cancel')),
+            child: Text(s.t('取消', 'Cancel')),
           ),
           FilledButton(
             key: const Key('confirm-public-broadcast-btn'),
             onPressed: () => Navigator.pop(ctx, true),
-            child: Text(widget.store.strings.t('继续发送', 'Send Anyway')),
+            child: Text(s.t('继续发送', 'Send Anyway')),
           ),
         ],
       ),
     );
     if (agreed == true) {
-      ctrl.acceptPublicBroadcastConsent();
+      ctrl.acceptPublicBroadcastConsentFor(conv.conversationId);
       return true;
     }
     return false;
@@ -6461,12 +6655,16 @@ class _ChatsViewState extends State<ChatsView> {
       (86400000, s.t('24小时后自动销毁', 'Expire in 24h')),
     ];
 
-    final headerSubtitle = (dualBinding != null && ctrl.unifiedDualPlaneEnabled)
+    // Evaluate `conv.isPublicBroadcast` FIRST so plaintext RelayMesh/BitChat broadcast
+    // channels can NEVER be mistaken for E2EE Noise XX direct chats (Round-3 #6).
+    final headerSubtitle = conv.isPublicBroadcast
+        ? ((conv.plane == 'relaymesh' || conv.plane == 'bitchat')
+              ? s.t('未加密近场公开广播（明文）', 'Unencrypted Nearby Broadcast')
+              : s.t('未加密公开频道（所有人可见）', 'Unencrypted Public Channel'))
+        : (dualBinding != null && ctrl.unifiedDualPlaneEnabled)
         ? s.t('在线 + 附近直连（断网自动切换）', 'Online + Nearby Mesh (Auto-Failover)')
         : (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
-        ? s.t('无网近场直连', 'Offline Nearby Mesh')
-        : conv.isPublicBroadcast
-        ? s.t('公开频道', 'Public Channel')
+        ? s.t('无网近场端到端加密', 'Offline Nearby E2EE Mesh')
         : s.t('端到端隐私保护', 'End-to-End Encrypted');
 
     final convDisplayTitle = ctrl.displayTitleForConversation(conv);
@@ -6536,19 +6734,18 @@ class _ChatsViewState extends State<ChatsView> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            (conv.plane == 'relaymesh' ||
-                                    conv.plane == 'bitchat')
+                            conv.isPublicBroadcast
+                                ? Icons.campaign_rounded
+                                : (conv.plane == 'relaymesh' ||
+                                      conv.plane == 'bitchat')
                                 ? Icons.wifi_tethering_rounded
-                                : conv.isPublicBroadcast
-                                ? Icons.public_rounded
                                 : Icons.lock_rounded,
                             size: 11.5,
-                            color:
-                                (conv.plane == 'relaymesh' ||
-                                    conv.plane == 'bitchat')
+                            color: conv.isPublicBroadcast
+                                ? WeChatColors.unreadRed
+                                : (conv.plane == 'relaymesh' ||
+                                      conv.plane == 'bitchat')
                                 ? pal.meshAmber
-                                : conv.isPublicBroadcast
-                                ? pal.textSecondary
                                 : pal.accent,
                           ),
                           const SizedBox(width: 4),
@@ -6556,9 +6753,13 @@ class _ChatsViewState extends State<ChatsView> {
                             headerSubtitle,
                             style: TextStyle(
                               fontSize: 11,
-                              color:
-                                  (conv.plane == 'relaymesh' ||
-                                      conv.plane == 'bitchat')
+                              fontWeight: conv.isPublicBroadcast
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: conv.isPublicBroadcast
+                                  ? WeChatColors.unreadRed
+                                  : (conv.plane == 'relaymesh' ||
+                                        conv.plane == 'bitchat')
                                   ? pal.meshAmber
                                   : pal.textSecondary,
                             ),
@@ -6888,6 +7089,45 @@ class _ChatsViewState extends State<ChatsView> {
                         ? null
                         : () => unawaited(ctrl.acceptMessageRequest(conv)),
                     child: Text(s.t('接受', 'Accept')),
+                  ),
+                ],
+              ),
+            ),
+          if (conv.isPublicBroadcast)
+            Container(
+              key: const Key('public-broadcast-warning-banner'),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              decoration: BoxDecoration(
+                color: pal.bannerWarnBg,
+                border: Border(
+                  bottom: BorderSide(color: pal.bannerWarnBorder, width: 0.7),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.campaign_rounded,
+                    size: 16,
+                    color: WeChatColors.unreadRed,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      (conv.plane == 'relaymesh' || conv.plane == 'bitchat')
+                          ? s.t(
+                              '未加密近场公开广播：附近任何设备可见，请勿发送隐私信息',
+                              'Unencrypted Nearby Broadcast: visible to any radio nearby — do not share secrets',
+                            )
+                          : s.t(
+                              '未加密公开频道：全网中继可见，请勿发送隐私信息',
+                              'Unencrypted Public Channel: publicly visible on relays — do not share secrets',
+                            ),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: WeChatColors.unreadRed,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -9366,8 +9606,16 @@ class _ChatsViewState extends State<ChatsView> {
     final pal = WeChatColors.of(context);
     final ctrl = widget.store.controller;
     final cache = widget.store.assetCache;
+    final conv = ctrl.selectedConversation;
+    final isMessageReq =
+        !outgoing && conv != null && ctrl.isConversationMessageRequest(conv);
+    // Never decode untrusted stranger images or inline `thumb` bytes via Skia
+    // until the user explicitly accepts the Message Request (Round-3 #4).
     final thumbImage =
-        (att.isImage && !hasLocalFile && att.thumbnailB64 != null)
+        (!isMessageReq &&
+            att.isImage &&
+            !hasLocalFile &&
+            att.thumbnailB64 != null)
         ? cache.thumbnailImage(att.attachmentId, att.thumbnailB64)
         : null;
 
@@ -9377,7 +9625,45 @@ class _ChatsViewState extends State<ChatsView> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (att.isImage && hasLocalFile)
+          if (isMessageReq && att.isImage)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Container(
+                key: Key('sandboxed-image-placeholder-${att.attachmentId}'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: pal.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.shield_outlined,
+                      size: 16,
+                      color: pal.textSecondary,
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        widget.store.strings.t(
+                          '陌生人请求：已暂停图片解码预览',
+                          'Message Request: image preview paused',
+                        ),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: pal.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (att.isImage && hasLocalFile)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: GestureDetector(

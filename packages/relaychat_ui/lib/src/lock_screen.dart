@@ -71,6 +71,7 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
     // OS biometric PIN entries, diagnostic logs, and decoded GPU/RAM image caches (Alert #5).
     if (ctrl.activeAccount?.accountId != targetAccountId) {
       unawaited(widget.store.mediaBridge.clearAllBiometricPins());
+      unawaited(widget.store.mediaBridge.scrubAllPickedTempFiles());
       RelayChatDiagnosticsLog.shared.purgeAll();
       widget.store.handleMemoryPressure();
       return;
