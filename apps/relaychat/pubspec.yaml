@@ -1,7 +1,7 @@
 name: relaychat
 description: RelayChat (微联) multi-plane client — Nostr NIP-17, Marmot OpenMLS, NIP-28, Blossom E2EE, LiveKit Calls, and RelayMesh/BitChat Offline Mesh.
 publish_to: none
-version: 0.2.2+3
+version: 0.2.3+4
 
 environment:
   sdk: ^3.14.0

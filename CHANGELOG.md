@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.3 (2026-12-16)
+
+- fix(contracts): emit declared permissionRequired event for quarantined MLS welcomes (`63133e98`)
+- security: fix all 10 round-3 technical and anti-social-engineering findings (`4f50fb8a`)
+- security: fix all 9 round-2 audit findings and remove legacy compat paths (`ba5780cc`)
+- ci(security): eliminate gitleaks false positive on synthetic SFrame test fixture (`0ea11f4e`)
+- test(security): assert RCAT1 encrypted cache in real_stack_e2e & avoid gitleaks test literal false positive (`cc189bcc`)
+- security(mobile): remediate all 16 audit findings (Alerts #1-#16) & harden device-compromise defenses (`2bad0ec0`)
+- perf(mobile): 10-pass deep battery, memory & UI rendering optimization campaign (#56) (`d7f5f15c`)
+- perf(mobile): extreme battery, memory & UI rendering optimizations + power benchmark (#56) (`72eccae3`)
+- test(e2e): read expected engine version dynamically from Cargo.toml across auto-releases (`24f47458`)
+- chore(license): switch to Proprietary All Rights Reserved license and remove all 0xchat references (`adbe9c45`)
+
 ## v0.2.2 (2026-12-15)
 
 - feat(release): consolidate to 3-workflow CI/CD with path filtering, dev->main Release PR, stripped Rust & per-ABI Android APKs (`89d0810a`)
