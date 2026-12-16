@@ -169,9 +169,19 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
     try {
       final mediaBridge = RelayChatMediaHostBridge();
       unawaited(mediaBridge.setScreenPrivacy(enabled: true));
+      final isMobileHost = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
       final vaultKek = widget.gatewayOverride == null
           ? await mediaBridge.getOrCreateVaultKek()
           : null;
+      // Fail-closed on mobile (Alert #10): never write an unwrapped plaintext
+      // `vault.key` if the OS hardware Keystore / Keychain KEK is unavailable.
+      if (widget.gatewayOverride == null &&
+          isMobileHost &&
+          (vaultKek == null || vaultKek.trim().isEmpty)) {
+        throw StateError(
+          'Hardware Keystore/Keychain unavailable; refusing to open unencrypted mobile vault.',
+        );
+      }
       final vaultDir =
           widget.dataDir ??
           (widget.gatewayOverride == null
@@ -185,6 +195,7 @@ class _RelayChatRootAppState extends State<RelayChatRootApp> {
           await WorkerIsolateEngineGateway.open(
             dataDir: vaultDir!,
             vaultKekBase64: vaultKek,
+            requireKek: isMobileHost,
           );
       ownsGateway = widget.gatewayOverride == null;
       ctrl = RelayChatController(gw);
@@ -504,6 +515,28 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     }
     final parsed = RelayChatDeepLink.tryParse(rawUri);
     if (parsed == null || !mounted) return;
+    // Block loopback destinations in external mobile provisioning/invite deep links
+    // so a malicious link cannot redirect a mobile user to a co-resident loopback daemon.
+    if (!kIsWeb &&
+        (Platform.isAndroid || Platform.isIOS) &&
+        parsed.provisioning != null) {
+      bool isLoopbackUrl(String raw) {
+        final h = Uri.tryParse(raw.trim())?.host.toLowerCase() ?? '';
+        return h == 'localhost' ||
+            h == '127.0.0.1' ||
+            h == '::1' ||
+            h == '[::1]';
+      }
+
+      final p = parsed.provisioning!;
+      final hasLoopback =
+          p.relays.any(isLoopbackUrl) ||
+          p.dmRelays.any(isLoopbackUrl) ||
+          isLoopbackUrl(p.blossomUrl) ||
+          isLoopbackUrl(p.serviceUrl) ||
+          isLoopbackUrl(p.callUrl);
+      if (hasLoopback) return;
+    }
     final ctrl = widget.store.controller;
     final acct = ctrl.activeAccount;
     if (acct == null || acct.locked || _deepLinkDialogOpen) {
@@ -512,6 +545,15 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
       return;
     }
     final s = widget.store.strings;
+    final provSummary = parsed.provisioning == null
+        ? ''
+        : [
+            ...parsed.provisioning!.relays,
+            if (parsed.provisioning!.serviceUrl.isNotEmpty)
+              parsed.provisioning!.serviceUrl,
+            if (parsed.provisioning!.blossomUrl.isNotEmpty)
+              parsed.provisioning!.blossomUrl,
+          ].take(4).join('\n• ');
     _deepLinkDialogOpen = true;
     bool? confirmed;
     try {
@@ -533,8 +575,8 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
           content: Text(
             switch (parsed.kind) {
               DeepLinkKind.provision => s.t(
-                '检测到一键服务器配置链接（${parsed.provisioning!.relays.length} 个消息节点），是否立即应用？',
-                'Apply server configuration (${parsed.provisioning!.relays.length} relays)?',
+                '检测到一键服务器配置链接（${parsed.provisioning!.relays.length} 个消息节点），请核对目标地址后再确认：\n• $provSummary',
+                'Apply server configuration (${parsed.provisioning!.relays.length} relays)? Verify targets:\n• $provSummary',
               ),
               DeepLinkKind.addContact => s.t(
                 '添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」到通讯录？',
@@ -552,8 +594,8 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
                   'A name alone cannot grant admission to ${parsed.groupTitle}. Ask an admin for a timed invite code.',
                 ),
               DeepLinkKind.invite => s.t(
-                '应用邀请链接：${parsed.provisioning != null ? "配置专属服务器 + " : ""}${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
-                'Accept invite: ${parsed.provisioning != null ? "configure server + " : ""}${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
+                '应用邀请链接：${parsed.provisioning != null ? "配置专属服务器（$provSummary）+ " : ""}${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
+                'Accept invite: ${parsed.provisioning != null ? "configure server ($provSummary) + " : ""}${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
               ),
             },
             style: TextStyle(
@@ -1117,264 +1159,321 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
               systemNavigationBarIconBrightness: Brightness.dark,
             );
 
-      return AnnotatedRegion<SystemUiOverlayStyle>(
-        value: overlayStyle,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final useRail = constraints.maxWidth >= 860;
-            final inMobileChatRoom =
-                !useRail && _tabIndex == 0 && ctrl.selectedConversation != null;
+      return Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => widget.store.recordUserActivity(),
+        child: AnnotatedRegion<SystemUiOverlayStyle>(
+          value: overlayStyle,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final useRail = constraints.maxWidth >= 860;
+              final inMobileChatRoom =
+                  !useRail &&
+                  _tabIndex == 0 &&
+                  ctrl.selectedConversation != null;
 
-            final s = widget.store.strings;
-            final mobileTitle = switch (_tabIndex) {
-              0 =>
-                ctrl.totalUnreadCount > 0
-                    ? '${s.appTitle} (${ctrl.totalUnreadCount})'
-                    : s.appTitle,
-              1 => s.tabContacts,
-              2 => s.tabDiscover,
-              _ => s.tabMe,
-            };
+              final s = widget.store.strings;
+              final mobileTitle = switch (_tabIndex) {
+                0 =>
+                  ctrl.totalUnreadCount > 0
+                      ? '${s.appTitle} (${ctrl.totalUnreadCount})'
+                      : s.appTitle,
+                1 => s.tabContacts,
+                2 => s.tabDiscover,
+                _ => s.tabMe,
+              };
 
-            final callerName = incomingCall == null
-                ? ''
-                : WeChatFormatters.peerDisplayName(
-                    incomingCall.callerPubkey,
-                    ctrl.peers,
-                    myExternalId: acct.primaryExternalId,
-                  );
+              final callerName = incomingCall == null
+                  ? ''
+                  : WeChatFormatters.peerDisplayName(
+                      incomingCall.callerPubkey,
+                      ctrl.peers,
+                      myExternalId: acct.primaryExternalId,
+                    );
 
-            final contentStack = Column(
-              children: [
-                if (incomingCall != null)
-                  Container(
-                    key: const Key('incoming-call-banner'),
-                    color: const Color(0xFF1F242D),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 10,
-                    ),
-                    child: Row(
-                      children: [
-                        WeChatAvatar(
-                          label: callerName,
-                          seed: incomingCall.callerPubkey,
-                          size: 36,
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                callerName,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 15,
-                                ),
-                              ),
-                              Text(
-                                incomingCall.video
-                                    ? s.t(
-                                        '邀请你进行视频通话',
-                                        'Incoming encrypted video call',
-                                      )
-                                    : s.t(
-                                        '邀请你进行语音通话',
-                                        'Incoming encrypted audio call',
-                                      ),
-                                style: const TextStyle(
-                                  color: Color(0xFFB2B2B2),
-                                  fontSize: 12.5,
-                                ),
-                              ),
-                            ],
+              final contentStack = Column(
+                children: [
+                  if (incomingCall != null)
+                    Container(
+                      key: const Key('incoming-call-banner'),
+                      color: const Color(0xFF1F242D),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        children: [
+                          WeChatAvatar(
+                            label: callerName,
+                            seed: incomingCall.callerPubkey,
+                            size: 36,
                           ),
-                        ),
-                        TextButton(
-                          key: const Key('decline-incoming-call-btn'),
-                          style: TextButton.styleFrom(
-                            foregroundColor: WeChatColors.unreadRed,
-                          ),
-                          onPressed: () => ctrl.declineIncomingCall(),
-                          child: Text(s.t('挂断', 'Decline')),
-                        ),
-                        const SizedBox(width: 6),
-                        FilledButton.icon(
-                          key: const Key('accept-incoming-call-btn'),
-                          onPressed: () async {
-                            await ctrl.acceptIncomingCall();
-                            if (mounted) setState(() => _tabIndex = 0);
-                          },
-                          icon: const Icon(Icons.call, size: 16),
-                          label: Text(s.t('接听', 'Answer')),
-                        ),
-                      ],
-                    ),
-                  ),
-                if (bannerText != null)
-                  Container(
-                    color: pal.bannerErrorBg,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 6,
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.info_outline,
-                          size: 17,
-                          color: WeChatColors.unreadRed,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            s.friendlyError(bannerText),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: pal.textPrimary,
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  callerName,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 15,
+                                  ),
+                                ),
+                                Text(
+                                  incomingCall.video
+                                      ? s.t(
+                                          '邀请你进行视频通话',
+                                          'Incoming encrypted video call',
+                                        )
+                                      : s.t(
+                                          '邀请你进行语音通话',
+                                          'Incoming encrypted audio call',
+                                        ),
+                                  style: const TextStyle(
+                                    color: Color(0xFFB2B2B2),
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ),
-                        TextButton(
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            foregroundColor: Theme.of(context)
-                                .colorScheme
-                                .secondary,
+                          TextButton(
+                            key: const Key('decline-incoming-call-btn'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: WeChatColors.unreadRed,
+                            ),
+                            onPressed: () => ctrl.declineIncomingCall(),
+                            child: Text(s.t('挂断', 'Decline')),
                           ),
-                          onPressed: ctrl.clearNotifications,
-                          child: Text(s.t('知道了', 'Dismiss')),
-                        ),
-                      ],
+                          const SizedBox(width: 6),
+                          FilledButton.icon(
+                            key: const Key('accept-incoming-call-btn'),
+                            onPressed: () async {
+                              await ctrl.acceptIncomingCall();
+                              if (mounted) setState(() => _tabIndex = 0);
+                            },
+                            icon: const Icon(Icons.call, size: 16),
+                            label: Text(s.t('接听', 'Answer')),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                Expanded(child: body),
-              ],
-            );
-
-            Widget wrapWithPrivacyCurtain(Widget child) {
-              if (!_privacyCurtainActive) return child;
-              return Stack(
-                children: [
-                  child,
-                  Positioned.fill(
-                    child: AbsorbPointer(
-                      child: ColoredBox(
-                        key: const Key('app-privacy-curtain'),
-                        color: pal.canvasBg,
-                        child: Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.shield_outlined,
-                                size: 42,
-                                color: pal.accent,
-                              ),
-                              const SizedBox(height: 10),
-                              Text(
-                                s.appTitle,
+                  ValueListenableBuilder<int>(
+                    valueListenable: widget.store.statusListenable,
+                    builder: (context, _, _) {
+                      if (!widget.store.isDeviceCompromised) {
+                        return const SizedBox.shrink();
+                      }
+                      return Container(
+                        key: const Key('device-compromised-banner'),
+                        color: pal.bannerWarnBg,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.gpp_maybe_outlined,
+                              size: 18,
+                              color: WeChatColors.orangeAccent,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                s.t(
+                                  '安全警告：检测到设备可能存在 Root/越狱、调试器或注入框架，请谨慎使用敏感密钥。',
+                                  'Security warning: Root/jailbreak, debugger, or hooking framework detected on this device.',
+                                ),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12.5,
                                   color: pal.textPrimary,
                                 ),
                               ),
-                              const SizedBox(height: 4),
-                              Text(
-                                s.t('隐私保护已开启', 'Privacy Shield Active'),
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: pal.textSecondary,
-                                ),
+                            ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
                               ),
-                            ],
+                              onPressed:
+                                  widget.store.dismissDeviceSecurityWarning,
+                              child: Text(s.t('忽略', 'Dismiss')),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                  if (bannerText != null)
+                    Container(
+                      color: pal.bannerErrorBg,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.info_outline,
+                            size: 17,
+                            color: WeChatColors.unreadRed,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              s.friendlyError(bannerText),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: pal.textPrimary,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              foregroundColor: Theme.of(context)
+                                  .colorScheme
+                                  .secondary,
+                            ),
+                            onPressed: ctrl.clearNotifications,
+                            child: Text(s.t('知道了', 'Dismiss')),
+                          ),
+                        ],
+                      ),
+                    ),
+                  Expanded(child: body),
+                ],
+              );
+
+              Widget wrapWithPrivacyCurtain(Widget child) {
+                if (!_privacyCurtainActive) return child;
+                return Stack(
+                  children: [
+                    child,
+                    Positioned.fill(
+                      child: AbsorbPointer(
+                        child: ColoredBox(
+                          key: const Key('app-privacy-curtain'),
+                          color: pal.canvasBg,
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.shield_outlined,
+                                  size: 42,
+                                  color: pal.accent,
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  s.appTitle,
+                                  style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w700,
+                                    color: pal.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  s.t('隐私保护已开启', 'Privacy Shield Active'),
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: pal.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ],
-              );
-            }
+                  ],
+                );
+              }
 
-            if (useRail) {
+              if (useRail) {
+                return wrapWithPrivacyCurtain(
+                  Scaffold(
+                    backgroundColor: pal.canvasBg,
+                    body: Row(
+                      children: [
+                        _buildDesktopSidebar(context, ctrl, acct),
+                        Expanded(child: contentStack),
+                      ],
+                    ),
+                  ),
+                );
+              }
+
+              final canSystemPop = !inMobileChatRoom && _tabIndex == 0;
               return wrapWithPrivacyCurtain(
-                Scaffold(
-                  backgroundColor: pal.canvasBg,
-                  body: Row(
-                    children: [
-                      _buildDesktopSidebar(context, ctrl, acct),
-                      Expanded(child: contentStack),
-                    ],
+                PopScope(
+                  canPop: canSystemPop,
+                  onPopInvokedWithResult: (didPop, _) {
+                    if (didPop) return;
+                    if (inMobileChatRoom) {
+                      WeChatPlatform.selectionHaptic();
+                      unawaited(ctrl.selectConversation(null));
+                    } else if (_tabIndex != 0) {
+                      WeChatPlatform.selectionHaptic();
+                      setState(() => _tabIndex = 0);
+                    }
+                  },
+                  child: Scaffold(
+                    backgroundColor: pal.canvasBg,
+                    appBar: (inMobileChatRoom || _tabIndex == 3)
+                        ? null
+                        : AppBar(
+                            title: Text(mobileTitle),
+                            bottom: PreferredSize(
+                              preferredSize: const Size.fromHeight(0.6),
+                              child: Divider(
+                                height: 0.6,
+                                thickness: 0.6,
+                                color: pal.divider,
+                              ),
+                            ),
+                            actions: [
+                              if (acct.hasPin)
+                                IconButton(
+                                  key: const Key('appbar-lock-vault-btn'),
+                                  tooltip: s.lockScreen,
+                                  onPressed: ctrl.busy
+                                      ? null
+                                      : ctrl.lockCurrentAccount,
+                                  icon: const Icon(
+                                    Icons.lock_outline,
+                                    size: 21,
+                                  ),
+                                ),
+                              IconButton(
+                                tooltip: s.refresh,
+                                onPressed: (ctrl.busy || ctrl.isSyncing)
+                                    ? null
+                                    : ctrl.refreshAll,
+                                icon: const Icon(Icons.sync, size: 21),
+                              ),
+                            ],
+                          ),
+                    body: SafeArea(
+                      top: inMobileChatRoom || _tabIndex == 3,
+                      bottom: false,
+                      child: contentStack,
+                    ),
+                    bottomNavigationBar: inMobileChatRoom
+                        ? null
+                        : _buildWeChatBottomBar(context, ctrl),
                   ),
                 ),
               );
-            }
-
-            final canSystemPop = !inMobileChatRoom && _tabIndex == 0;
-            return wrapWithPrivacyCurtain(
-              PopScope(
-                canPop: canSystemPop,
-                onPopInvokedWithResult: (didPop, _) {
-                  if (didPop) return;
-                  if (inMobileChatRoom) {
-                    WeChatPlatform.selectionHaptic();
-                    unawaited(ctrl.selectConversation(null));
-                  } else if (_tabIndex != 0) {
-                    WeChatPlatform.selectionHaptic();
-                    setState(() => _tabIndex = 0);
-                  }
-                },
-                child: Scaffold(
-                  backgroundColor: pal.canvasBg,
-                  appBar: (inMobileChatRoom || _tabIndex == 3)
-                      ? null
-                      : AppBar(
-                          title: Text(mobileTitle),
-                          bottom: PreferredSize(
-                            preferredSize: const Size.fromHeight(0.6),
-                            child: Divider(
-                              height: 0.6,
-                              thickness: 0.6,
-                              color: pal.divider,
-                            ),
-                          ),
-                          actions: [
-                            if (acct.hasPin)
-                              IconButton(
-                                key: const Key('appbar-lock-vault-btn'),
-                                tooltip: s.lockScreen,
-                                onPressed: ctrl.busy
-                                    ? null
-                                    : ctrl.lockCurrentAccount,
-                                icon: const Icon(Icons.lock_outline, size: 21),
-                              ),
-                            IconButton(
-                              tooltip: s.refresh,
-                              onPressed: (ctrl.busy || ctrl.isSyncing)
-                                  ? null
-                                  : ctrl.refreshAll,
-                              icon: const Icon(Icons.sync, size: 21),
-                            ),
-                          ],
-                        ),
-                  body: SafeArea(
-                    top: inMobileChatRoom || _tabIndex == 3,
-                    bottom: false,
-                    child: contentStack,
-                  ),
-                  bottomNavigationBar: inMobileChatRoom
-                      ? null
-                      : _buildWeChatBottomBar(context, ctrl),
-                ),
-              ),
-            );
-          },
+            },
+          ),
         ),
       );
     },

@@ -269,7 +269,19 @@ async fn e2e_encrypted_inline_thumbnail_blossom_range_and_progress() {
         "attachment_id": bob_att["attachment_id"],
     }))
     .await;
-    let decrypted = fs::read(dl["local_cache_path"].as_str().unwrap()).unwrap();
+    let on_disk = fs::read(dl["local_cache_path"].as_str().unwrap()).unwrap();
+    assert!(on_disk.starts_with(b"RCAT1"));
+    assert_ne!(on_disk, big_img);
+    let read_res = ffi_ok(json!({
+        "command": "attachments_read_bytes",
+        "engine_handle": h_b,
+        "account_id": b_id,
+        "attachment_id": bob_att["attachment_id"],
+    }))
+    .await;
+    let decrypted = base64::engine::general_purpose::STANDARD
+        .decode(read_res["bytes_b64"].as_str().unwrap())
+        .unwrap();
     assert_eq!(decrypted, big_img);
 
     ffi_ok(json!({"command": "engine_close", "engine_handle": h_a})).await;
@@ -888,8 +900,19 @@ async fn e2e_relaychat_bot_bidirectional_approval_and_blossom_image() {
         "attachment_id": att_id,
     }))
     .await;
+    let on_disk_png = fs::read(dl["local_cache_path"].as_str().unwrap()).unwrap();
+    assert!(on_disk_png.starts_with(b"RCAT1"));
+    let read_png = ffi_ok(json!({
+        "command": "attachments_read_bytes",
+        "engine_handle": h_bob,
+        "account_id": b_id,
+        "attachment_id": att_id,
+    }))
+    .await;
     assert_eq!(
-        fs::read(dl["local_cache_path"].as_str().unwrap()).unwrap(),
+        base64::engine::general_purpose::STANDARD
+            .decode(read_png["bytes_b64"].as_str().unwrap())
+            .unwrap(),
         png_bytes
     );
 

@@ -55,4 +55,27 @@ class RelayMeshPeerLinkTest {
             }
         }
     }
+
+    @Test fun mismatchedPairingSecretFailsHmacHandshake() {
+        val ownerClosed = CountDownLatch(1)
+        val owner = RelayMeshPeerLink(
+            local, iface, true, "shared-svc", { it() }, { received.add(it) },
+            { ownerClosed.countDown() }, sessionSecret = "secret-alpha"
+        )
+        val client = RelayMeshPeerLink(
+            local, iface, false, "shared-svc", { it() }, { received.add(it) },
+            { closed.countDown() }, sessionSecret = "secret-wrong"
+        )
+        owner.use { o ->
+            o.start()
+            client.use { c ->
+                c.start()
+                assertTrue(closed.await(5, TimeUnit.SECONDS))
+                assertTrue(ownerClosed.await(5, TimeUnit.SECONDS))
+                assertFalse(o.connected)
+                assertFalse(c.connected)
+                assertTrue(received.isEmpty())
+            }
+        }
+    }
 }

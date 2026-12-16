@@ -746,6 +746,7 @@ class CallSessionView {
     required this.revision,
     required this.keyEpoch,
     required this.keyFingerprint,
+    this.sframeKeyB64,
     this.participants = const [],
     this.participantId,
     this.invitationCapability,
@@ -764,6 +765,7 @@ class CallSessionView {
         revision: (json['revision'] as num?)?.toInt() ?? 1,
         keyEpoch: (json['key_epoch'] as num?)?.toInt() ?? 1,
         keyFingerprint: json['key_fingerprint'] as String? ?? '',
+        sframeKeyB64: json['sframe_key_b64'] as String?,
         participants: (json['participants'] as List<dynamic>? ?? const [])
             .map((e) => e.toString())
             .toList(growable: false),
@@ -782,6 +784,7 @@ class CallSessionView {
   final int revision;
   final int keyEpoch;
   final String keyFingerprint;
+  final String? sframeKeyB64;
   final List<String> participants;
   final String? participantId;
   final String? invitationCapability;

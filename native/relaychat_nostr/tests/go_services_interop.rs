@@ -297,7 +297,21 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
     }))
     .await;
     let bob_cached = dl["local_cache_path"].as_str().unwrap();
-    assert_eq!(fs::read(bob_cached).unwrap(), raw_image);
+    assert!(fs::read(bob_cached).unwrap().starts_with(b"RCAT1"));
+    let bob_plain = ffi_ok(json!({
+        "command": "attachments_read_bytes",
+        "engine_handle": h_bob,
+        "account_id": bob_id,
+        "attachment_id": bob_att_id,
+    }))
+    .await;
+    use base64::Engine;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(bob_plain["bytes_b64"].as_str().unwrap())
+            .unwrap(),
+        raw_image
+    );
     let evicted = ffi_ok(json!({
         "command": "attachments_evict_cache", "engine_handle": h_bob,
         "account_id": bob_id, "attachment_id": bob_att_id,
@@ -310,8 +324,22 @@ async fn rust_engine_interoperates_with_go_relaychatd_services_blossom_and_calls
         "account_id": bob_id, "attachment_id": bob_att_id,
     }))
     .await;
+    assert!(
+        fs::read(again["local_cache_path"].as_str().unwrap())
+            .unwrap()
+            .starts_with(b"RCAT1")
+    );
+    let again_plain = ffi_ok(json!({
+        "command": "attachments_read_bytes",
+        "engine_handle": h_bob,
+        "account_id": bob_id,
+        "attachment_id": bob_att_id,
+    }))
+    .await;
     assert_eq!(
-        fs::read(again["local_cache_path"].as_str().unwrap()).unwrap(),
+        base64::engine::general_purpose::STANDARD
+            .decode(again_plain["bytes_b64"].as_str().unwrap())
+            .unwrap(),
         raw_image
     );
 

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'crash_diagnostics.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -65,7 +66,15 @@ class _RelayChatLockScreenState extends State<RelayChatLockScreen> {
     if (targetAccountId == null || pin.isEmpty) return;
     _pinCtrl.clear();
     await ctrl.unlockCurrentAccount(pin);
-    if (!mounted || ctrl.activeAccount?.accountId != targetAccountId) return;
+    if (!mounted) return;
+    // If Duress PIN executed a wipe or switched to a decoy account, purge all
+    // OS biometric PIN entries, diagnostic logs, and decoded GPU/RAM image caches (Alert #5).
+    if (ctrl.activeAccount?.accountId != targetAccountId) {
+      unawaited(widget.store.mediaBridge.clearAllBiometricPins());
+      RelayChatDiagnosticsLog.shared.purgeAll();
+      widget.store.handleMemoryPressure();
+      return;
+    }
     if (ctrl.isAccountLocked) {
       _failedAttempts += 1;
       if (_failedAttempts >= 3) {

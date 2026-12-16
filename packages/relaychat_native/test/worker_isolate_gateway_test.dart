@@ -207,9 +207,19 @@ void main() {
     expect(pol.any((r) => r.url == relay.url), isTrue);
 
     // 3. MLS multi-device pairing across two separate encrypted vaults
-    final pairToken = await c1.exportMlsDevicePairing(includeAccountKeys: true);
+    // Exporting keys when PIN is configured must require currentPin (Alert #8).
+    await c1.exportMlsDevicePairing(includeAccountKeys: true);
+    expect(c1.errorMessage, isNotNull);
+    final pairToken = await c1.exportMlsDevicePairing(
+      includeAccountKeys: true,
+      currentPin: '9182',
+    );
     expect(pairToken, isNotNull);
-    await c2.acceptMlsDevicePairing(pairToken!);
+    expect(pairToken!.startsWith('relaychat-pair-v2:'), isTrue);
+    final pairCode = c1.lastDevicePairingCode;
+    expect(pairCode, isNotNull);
+    expect(pairToken.contains(pairCode!), isFalse);
+    await c2.acceptMlsDevicePairing(pairToken, passphrase: pairCode);
     expect(c2.activeAccount?.nostrPublicKey, c1.activeAccount?.nostrPublicKey);
 
     // 4. Courier opt-in toggle on real Rust engine

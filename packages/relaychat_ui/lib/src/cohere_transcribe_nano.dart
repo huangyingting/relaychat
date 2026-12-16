@@ -2142,11 +2142,49 @@ Future<void> _downloadWorkerMain(_DownloadWorkerInit init) async {
         finish({'ok': false, 'reason': 'download_cancelled'});
         return;
       }
-      final uri = Uri.parse(urlStr);
-      final req = await client.getUrl(uri);
-      final resp = await req.close().timeout(const Duration(minutes: 15));
-      if (cancelled) {
-        finish({'ok': false, 'reason': 'download_cancelled'});
+      var uri = Uri.parse(urlStr);
+      bool isLoopbackHost(String host) {
+        final h = host.toLowerCase();
+        return h == '127.0.0.1' || h == 'localhost' || h == '::1';
+      }
+
+      final allowLoopbackHttp =
+          uri.scheme.toLowerCase() == 'http' && isLoopbackHost(uri.host);
+      HttpClientResponse? resp;
+      for (var hops = 0; hops < 6; hops++) {
+        final scheme = uri.scheme.toLowerCase();
+        // Enforce HTTPS on all remote requests and every redirect hop (Alert #7).
+        final schemeAllowed =
+            scheme == 'https' ||
+            (allowLoopbackHttp && scheme == 'http' && isLoopbackHost(uri.host));
+        if (!schemeAllowed) {
+          finish({'ok': false, 'reason': 'insecure_redirect'});
+          return;
+        }
+        final req = await client.getUrl(uri);
+        req.followRedirects = false;
+        final candidate = await req.close().timeout(
+          const Duration(minutes: 15),
+        );
+        if (cancelled) {
+          finish({'ok': false, 'reason': 'download_cancelled'});
+          return;
+        }
+        if (candidate.statusCode >= 300 && candidate.statusCode < 400) {
+          final loc = candidate.headers.value(HttpHeaders.locationHeader);
+          await candidate.drain<void>();
+          if (loc == null || loc.trim().isEmpty) {
+            finish({'ok': false, 'reason': 'http_${candidate.statusCode}'});
+            return;
+          }
+          uri = uri.resolve(loc.trim());
+          continue;
+        }
+        resp = candidate;
+        break;
+      }
+      if (resp == null) {
+        finish({'ok': false, 'reason': 'too_many_redirects'});
         return;
       }
       if (resp.statusCode < 200 || resp.statusCode >= 300) {

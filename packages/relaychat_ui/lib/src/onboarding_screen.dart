@@ -50,6 +50,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   final _nip49PassCtrl = TextEditingController();
   final _bunkerUriCtrl = TextEditingController();
   final _pairTokenCtrl = TextEditingController();
+  final _pairCodeCtrl = TextEditingController();
   final _backupBundleCtrl = TextEditingController();
   final _backupPassCtrl = TextEditingController();
 
@@ -63,6 +64,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _nip49PassCtrl.dispose();
     _bunkerUriCtrl.dispose();
     _pairTokenCtrl.dispose();
+    _pairCodeCtrl.dispose();
     _backupBundleCtrl.dispose();
     _backupPassCtrl.dispose();
     super.dispose();
@@ -100,6 +102,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _nip49PassCtrl.clear();
     _bunkerUriCtrl.clear();
     _pairTokenCtrl.clear();
+    _pairCodeCtrl.clear();
     _backupBundleCtrl.clear();
     _backupPassCtrl.clear();
   }
@@ -135,7 +138,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       case _OnboardingMode.pairDevice:
         final pairToken = _pairTokenCtrl.text.trim();
         if (pairToken.isEmpty) return;
-        await ctrl.acceptMlsDevicePairing(pairToken);
+        await ctrl.acceptMlsDevicePairing(
+          pairToken,
+          passphrase: _pairCodeCtrl.text.trim(),
+        );
       case _OnboardingMode.restoreBackup:
         final bundle = _backupBundleCtrl.text.trim();
         if (bundle.isEmpty || _backupPassCtrl.text.isEmpty) return;
@@ -500,6 +506,24 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                       ),
                                     ),
                                   ],
+                                ),
+                                const SizedBox(height: 10),
+                                TextField(
+                                  key: const Key('onboarding-pair-code'),
+                                  controller: _pairCodeCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '独立配对口令',
+                                      'Out-of-Band Pairing Code',
+                                    ),
+                                    hintText: widget.store.strings.t(
+                                      '输入旧设备屏幕上显示的独立配对口令',
+                                      'Enter the pairing code shown on your existing device',
+                                    ),
+                                  ),
                                 ),
                                 const SizedBox(height: 16),
                               ],

@@ -254,10 +254,19 @@ impl RelayChatEngine {
         data_dir: Option<&Path>,
         vault_kek: Option<[u8; 32]>,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::open_with_kek_policy(data_dir, vault_kek, false)
+    }
+
+    pub fn open_with_kek_policy(
+        data_dir: Option<&Path>,
+        vault_kek: Option<[u8; 32]>,
+        require_kek: bool,
+    ) -> Result<Arc<Self>, EngineError> {
         crate::ensure_crypto_provider();
         let store = match data_dir {
             Some(dir) => match vault_kek {
-                Some(kek) => ClientStore::open_in_dir_with_kek(dir, Some(kek))?,
+                Some(kek) => ClientStore::open_in_dir_with_kek_policy(dir, Some(kek), require_kek)?,
+                None if require_kek => ClientStore::open_in_dir_with_kek_policy(dir, None, true)?,
                 None => ClientStore::open_in_dir(dir)?,
             },
             None => {
@@ -481,7 +490,17 @@ impl RelayChatEngine {
     }
 
     pub fn set_account_pin(&self, account_id: &str, pin: &str) -> Result<AccountView, EngineError> {
-        self.store.set_account_pin(account_id, pin)?;
+        self.set_account_pin_with_current(account_id, pin, None)
+    }
+
+    pub fn set_account_pin_with_current(
+        &self,
+        account_id: &str,
+        pin: &str,
+        current_pin: Option<&str>,
+    ) -> Result<AccountView, EngineError> {
+        self.store
+            .set_account_pin_with_current(account_id, pin, current_pin)?;
         let acct = self.store.get_account(account_id)?;
         self.events.emit(
             account_id,
@@ -544,17 +563,31 @@ impl RelayChatEngine {
                     self.stop_account_runtimes(&existing.account_id).await;
                     let _ = self.store.delete_account(&existing.account_id);
                 }
+                // Cryptographically shred any unrecoverable flash pages previously
+                // encrypted under the old master key (Alert #5).
+                let _ = self.store.rotate_vault_master_key_for_wipe();
+                let decoy = self.store.create_local_account(Some("RelayChat"))?;
+                self.events.emit(
+                    &decoy.account_id,
+                    decoy.session_generation,
+                    "accountState",
+                    json!({"state": "unlocked", "account": &decoy, "duress_wiped": true}),
+                );
+                return Ok(decoy);
             } else {
                 self.stop_account_runtimes(account_id).await;
+                let decoy = self.store.create_local_account(Some("RelayChat"))?;
+                // Hide real accounts from `list_accounts()` while in decoy session (Alert #5).
+                self.store
+                    .set_decoy_visible_account(Some(decoy.account_id.clone()));
+                self.events.emit(
+                    &decoy.account_id,
+                    decoy.session_generation,
+                    "accountState",
+                    json!({"state": "unlocked", "account": &decoy}),
+                );
+                return Ok(decoy);
             }
-            let decoy = self.store.create_local_account(Some("RelayChat"))?;
-            self.events.emit(
-                &decoy.account_id,
-                decoy.session_generation,
-                "accountState",
-                json!({"state": "unlocked", "account": &decoy}),
-            );
-            return Ok(decoy);
         }
         let acct = match self.store.unlock_account(account_id, Some(pin)) {
             Ok(acct) => {
@@ -2389,8 +2422,9 @@ impl RelayChatEngine {
         text: &str,
         hop_ttl: u8,
     ) -> Result<Vec<u8>, EngineError> {
-        let acct = self.store.get_account(account_id)?;
-        crate::mesh::encode_lora_frame(&acct.mesh_fingerprint, text, hop_ttl)
+        let secrets = self.store.load_account_secrets(account_id)?;
+        let sign_sk = secrets.mesh_sign_secret()?;
+        crate::mesh::encode_lora_frame_signed(&sign_sk, text, hop_ttl)
     }
 
     pub fn ingest_lora_frame_for_account(
@@ -2400,7 +2434,14 @@ impl RelayChatEngine {
     ) -> Result<Option<crate::store::MessageViewDto>, EngineError> {
         let acct = self.store.get_account(account_id)?;
         let decoded = crate::mesh::decode_lora_frame(raw)?;
-        let sender_fp = format!("{:0<64}", decoded.sender_short_hex);
+        let sender_fp = decoded.sender_fingerprint_hex;
+        // Enforce peer blocklist against verified Ed25519 sender fingerprint (Alert #13).
+        if self
+            .store
+            .is_peer_blocked(account_id, "relaymesh", &sender_fp)
+        {
+            return Ok(None);
+        }
         if !self.store.mark_mesh_seen(
             account_id,
             "relaymesh",
@@ -2410,13 +2451,14 @@ impl RelayChatEngine {
         )? {
             return Ok(None);
         }
+        // Never auto-pin unknown LoRa broadcasters; record as `unknown` until verified (Alert #13).
         let _ = self.store.upsert_peer(
             account_id,
             "relaymesh",
             &sender_fp,
             Some(&sender_fp),
             Some(&format!("LoRa-{}", &decoded.sender_short_hex[..6])),
-            None,
+            Some("unknown"),
         )?;
         let conv = self.store.upsert_conversation(
             account_id,
@@ -4703,9 +4745,31 @@ impl RelayChatEngine {
         self.mesh.set_mode(true, Some(mode))?;
 
         const MAX_UDP_MESH_PEERS: usize = 64;
-        let is_valid_udp_peer = |addr: &SocketAddr| {
-            addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+        // Restrict UDP mesh peers strictly to local/private LAN & link-local addresses
+        // so a malicious Wi-Fi hotspot/NSD record can never trigger unproxied WAN UDP
+        // packets that deanonymize Tor users (Alert #7).
+        let is_valid_udp_peer = |addr: &SocketAddr| -> bool {
+            if addr.port() == 0 {
+                return false;
+            }
+            match addr.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    ip.is_loopback() || ip.is_private() || ip.is_link_local()
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let seg0 = ip.segments()[0];
+                    ip.is_loopback()
+                        || (seg0 & 0xfe00) == 0xfc00 // Unique Local Address fc00::/7
+                        || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                }
+            }
         };
+        let tor_proxy_active = self
+            .store
+            .get_setting(account_id, "endpoint_proxy_url")
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
 
         let local_addr = {
             let mut map = self.mesh_udp_runtimes.write().await;
@@ -4788,8 +4852,10 @@ impl RelayChatEngine {
                     }
                 });
                 // Best-effort zero-config LAN UDP multicast discovery (`239.255.77.77:49217`)
-                // so peers on the same Wi-Fi automatically find each other without manual ip:port.
-                let discovery_task = {
+                // disabled automatically while Tor/SOCKS5 proxy is configured to prevent LAN leaks (Alert #7).
+                let discovery_task = if tor_proxy_active {
+                    None
+                } else {
                     const LAN_MCAST_GROUP: std::net::Ipv4Addr =
                         std::net::Ipv4Addr::new(239, 255, 77, 77);
                     const LAN_MCAST_PORT: u16 = 49217;
@@ -5983,22 +6049,37 @@ impl RelayChatEngine {
         &self,
         account_id: &str,
         include_account_keys: bool,
+        current_pin: Option<&str>,
+        passphrase: Option<&str>,
     ) -> Result<Value, EngineError> {
-        let token =
-            self.mls
-                .export_device_pairing_bundle(&self.store, account_id, include_account_keys)?;
-        Ok(json!({"pairing_token": token}))
+        // Require Vault PIN re-authentication before exporting raw account keys (Alert #8).
+        if include_account_keys && self.store.has_account_pin(account_id) {
+            self.store
+                .verify_pin_for_sensitive_action(account_id, current_pin)?;
+        }
+        let (token, pairing_code) = self.mls.export_device_pairing_bundle_v2(
+            &self.store,
+            account_id,
+            include_account_keys,
+            passphrase,
+        )?;
+        Ok(json!({
+            "pairing_token": token,
+            "pairing_code": &*pairing_code,
+        }))
     }
 
     pub async fn accept_device_pairing(
         self: &Arc<Self>,
         existing_account_id: Option<&str>,
         pairing_token: &str,
+        passphrase: &str,
     ) -> Result<Value, EngineError> {
-        let res = self.mls.accept_device_pairing_bundle(
+        let res = self.mls.accept_device_pairing_bundle_v2(
             &self.store,
             existing_account_id,
             pairing_token,
+            passphrase,
         )?;
         if existing_account_id.is_none()
             && let Some(aid) = res.get("account_id").and_then(|v| v.as_str())
@@ -6771,11 +6852,19 @@ impl RelayChatEngine {
         path_str: Option<&str>,
         vault_kek: Option<[u8; 32]>,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::open_at_path_with_kek_policy(path_str, vault_kek, false)
+    }
+
+    pub fn open_at_path_with_kek_policy(
+        path_str: Option<&str>,
+        vault_kek: Option<[u8; 32]>,
+        require_kek: bool,
+    ) -> Result<Arc<Self>, EngineError> {
         let p = path_str
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        Self::open_with_kek(p.as_deref(), vault_kek)
+        Self::open_with_kek_policy(p.as_deref(), vault_kek, require_kek)
     }
 
     /// Publishes an encrypted self-addressed NIP-17 multi-device sync envelope (`__relaychat_sync_v1__`)

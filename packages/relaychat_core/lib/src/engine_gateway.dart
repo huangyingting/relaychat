@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'models.dart';
 
@@ -200,6 +201,14 @@ abstract interface class RelayChatEngineGateway {
     required String attachmentId,
   });
 
+  /// Decrypts an at-rest encrypted (`RCAT1`) cached attachment into RAM without
+  /// writing plaintext to flash storage (Alert #4).
+  Future<Uint8List?> readAttachmentBytes({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  });
+
   // === RelayMesh v1 & BitChat Offline Mesh ===
   Future<MeshStatus> startMesh({
     required String accountId,
@@ -335,6 +344,7 @@ abstract interface class RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String pin,
+    String? currentPin,
   });
 
   Future<AccountSummary> clearAccountPin({
@@ -397,15 +407,18 @@ abstract interface class RelayChatEngineGateway {
     required String deviceId,
   });
 
-  Future<String> exportDevicePairing({
+  Future<({String pairingToken, String pairingCode})> exportDevicePairing({
     required String accountId,
     required int sessionGeneration,
     bool includeAccountKeys = true,
+    String? currentPin,
+    String? passphrase,
   });
 
   Future<Map<String, dynamic>> acceptDevicePairing({
     String? accountId,
     required String pairingToken,
+    String? passphrase,
   });
 
   Future<bool> cancelUpload({

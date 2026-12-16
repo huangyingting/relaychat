@@ -1239,10 +1239,15 @@ class _ChatsViewState extends State<ChatsView> {
       );
     } finally {
       if (tempCompressedPath != null) {
+        unawaited(widget.store.mediaBridge.scrubTempFile(tempCompressedPath));
         try {
           final f = File(tempCompressedPath);
           if (await f.exists()) await f.delete();
         } catch (_) {}
+      }
+      // Immediately zero-overwrite & unlink Android `cacheDir/relaychat_pick_*` plaintext originals (Alert #4).
+      if (filePath.contains('relaychat_pick_')) {
+        unawaited(widget.store.mediaBridge.scrubTempFile(filePath));
       }
     }
   }
@@ -2012,7 +2017,15 @@ class _ChatsViewState extends State<ChatsView> {
         return;
       }
       if (needsPlay) {
-        await widget.store.mediaBridge.playAudioFile(path);
+        // Decrypt `RCAT1` encrypted attachment directly into RAM for playback (Alert #4).
+        final decrypted = await widget.store.controller.readAttachmentBytes(
+          att.attachmentId,
+        );
+        if (decrypted != null && decrypted.isNotEmpty) {
+          await widget.store.mediaBridge.playAudioBytes(decrypted);
+        } else {
+          await widget.store.mediaBridge.playAudioFile(path);
+        }
       }
       if (startPosMs > 0) {
         await widget.store.mediaBridge.seekAudio(startPosMs);
@@ -2414,7 +2427,7 @@ class _ChatsViewState extends State<ChatsView> {
           ),
           FilledButton.icon(
             onPressed: () {
-              Clipboard.setData(ClipboardData(text: url));
+              unawaited(widget.store.mediaBridge.copySensitiveToClipboard(url));
               Navigator.pop(ctx);
             },
             icon: const Icon(Icons.copy_rounded, size: 15),
@@ -3016,8 +3029,10 @@ class _ChatsViewState extends State<ChatsView> {
                     ),
                     const SizedBox(width: 6),
                     InkWell(
-                      onTap: () => Clipboard.setData(
-                        ClipboardData(text: sos.formattedCoords),
+                      onTap: () => unawaited(
+                        widget.store.mediaBridge.copySensitiveToClipboard(
+                          sos.formattedCoords,
+                        ),
                       ),
                       child: Icon(
                         Icons.copy_rounded,
@@ -3083,8 +3098,10 @@ class _ChatsViewState extends State<ChatsView> {
                   ),
                   const SizedBox(width: 6),
                   InkWell(
-                    onTap: () => Clipboard.setData(
-                      ClipboardData(text: loc.formattedCoords),
+                    onTap: () => unawaited(
+                      widget.store.mediaBridge.copySensitiveToClipboard(
+                        loc.formattedCoords,
+                      ),
                     ),
                     child: Icon(Icons.copy_rounded, size: 14, color: textColor),
                   ),
@@ -3749,8 +3766,12 @@ class _ChatsViewState extends State<ChatsView> {
         ctrl.setReplyingTo(msg);
         _composerFocus.requestFocus();
       case 'copy':
-        Clipboard.setData(ClipboardData(text: msg.displayText));
-        _showToast(s.t('已复制消息文本', 'Message copied'));
+        unawaited(
+          widget.store.mediaBridge.copySensitiveToClipboard(msg.displayText),
+        );
+        _showToast(
+          s.t('已复制消息文本（45秒后自动清除）', 'Message copied (auto-clears in 45s)'),
+        );
       case 'react_fire':
         ctrl.toggleReaction(msg.messageId, '🔥');
       case 'react_like':
@@ -4005,29 +4026,38 @@ class _ChatsViewState extends State<ChatsView> {
                   child: InteractiveViewer(
                     minScale: 0.8,
                     maxScale: 4.5,
-                    child: Image(
-                      image: ResizeImage(
-                        FileImage(File(currentPath)),
-                        width:
-                            (MediaQuery.sizeOf(context).width *
-                                    MediaQuery.devicePixelRatioOf(context) *
-                                    1.5)
-                                .round()
-                                .clamp(720, 2048),
-                        height:
-                            (MediaQuery.sizeOf(context).height *
-                                    MediaQuery.devicePixelRatioOf(context) *
-                                    1.5)
-                                .round()
-                                .clamp(720, 2048),
-                        policy: ResizeImagePolicy.fit,
-                      ),
-                      gaplessPlayback: true,
-                      fit: BoxFit.contain,
-                      errorBuilder: (_, _, _) => const Icon(
-                        Icons.broken_image_outlined,
-                        size: 48,
-                        color: Colors.white54,
+                    child: ValueListenableBuilder<int>(
+                      valueListenable:
+                          widget.store.assetCache.fileAvailabilityListenable,
+                      builder: (ctx, _, _) => Image(
+                        image: ResizeImage(
+                          widget.store.assetCache.decryptedAttachmentImage(
+                                current.attachmentId,
+                                () => widget.store.controller
+                                    .readAttachmentBytes(current.attachmentId),
+                              ) ??
+                              FileImage(File(currentPath)),
+                          width:
+                              (MediaQuery.sizeOf(context).width *
+                                      MediaQuery.devicePixelRatioOf(context) *
+                                      1.5)
+                                  .round()
+                                  .clamp(720, 2048),
+                          height:
+                              (MediaQuery.sizeOf(context).height *
+                                      MediaQuery.devicePixelRatioOf(context) *
+                                      1.5)
+                                  .round()
+                                  .clamp(720, 2048),
+                          policy: ResizeImagePolicy.fit,
+                        ),
+                        gaplessPlayback: true,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, _, _) => const Icon(
+                          Icons.broken_image_outlined,
+                          size: 48,
+                          color: Colors.white54,
+                        ),
                       ),
                     ),
                   ),
@@ -5703,7 +5733,7 @@ class _ChatsViewState extends State<ChatsView> {
             Expanded(
               child: convs.isEmpty
                   ? Center(
-                      child: Padding(
+                      child: SingleChildScrollView(
                         padding: const EdgeInsets.all(28),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
@@ -5822,8 +5852,9 @@ class _ChatsViewState extends State<ChatsView> {
                                                             .trim(),
                                                     },
                                               ).toString();
-                                          Clipboard.setData(
-                                            ClipboardData(text: link),
+                                          unawaited(
+                                            widget.store.mediaBridge
+                                                .copySensitiveToClipboard(link),
                                           );
                                           _showToast(
                                             s.t(
@@ -8673,7 +8704,11 @@ class _ChatsViewState extends State<ChatsView> {
                 case 'reply':
                   ctrl.setReplyingTo(msg);
                 case 'copy':
-                  Clipboard.setData(ClipboardData(text: msg.displayText));
+                  unawaited(
+                    widget.store.mediaBridge.copySensitiveToClipboard(
+                      msg.displayText,
+                    ),
+                  );
                 case 'react_fire':
                   ctrl.toggleReaction(msg.messageId, '🔥');
                 case 'react_like':
@@ -9337,7 +9372,13 @@ class _ChatsViewState extends State<ChatsView> {
                     child: Image(
                       key: Key('inline-image-${att.attachmentId}'),
                       image: ResizeImage(
-                        FileImage(File(att.localCachePath!)),
+                        cache.decryptedAttachmentImage(
+                              att.attachmentId,
+                              () => widget.store.controller.readAttachmentBytes(
+                                att.attachmentId,
+                              ),
+                            ) ??
+                            FileImage(File(att.localCachePath!)),
                         width: (280 * MediaQuery.devicePixelRatioOf(context))
                             .round()
                             .clamp(240, 840),
@@ -9931,7 +9972,13 @@ class _ChatsViewState extends State<ChatsView> {
                     child: Image(
                       key: Key('inline-image-${att.attachmentId}'),
                       image: ResizeImage(
-                        FileImage(File(att.localCachePath!)),
+                        widget.store.assetCache.decryptedAttachmentImage(
+                              att.attachmentId,
+                              () => widget.store.controller.readAttachmentBytes(
+                                att.attachmentId,
+                              ),
+                            ) ??
+                            FileImage(File(att.localCachePath!)),
                         width: (280 * MediaQuery.devicePixelRatioOf(context))
                             .round()
                             .clamp(240, 840),

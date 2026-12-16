@@ -203,9 +203,14 @@ void main() {
     ]);
     expect(ctrl.nip65Relays.length, 1);
 
-    final pairToken = await ctrl.exportMlsDevicePairing();
-    expect(pairToken, contains('relaychat.device.pair.v1'));
-    await ctrl.acceptMlsDevicePairing(pairToken!);
+    // Exporting keys when PIN is configured must fail without currentPin (Alert #8).
+    expect(await ctrl.exportMlsDevicePairing(), isNull);
+    final pairToken = await ctrl.exportMlsDevicePairing(currentPin: '8426');
+    expect(pairToken, startsWith('relaychat-pair-v2:'));
+    final pairCode = ctrl.lastDevicePairingCode;
+    expect(pairCode, isNotNull);
+    expect(pairToken!.contains(pairCode!), isFalse);
+    await ctrl.acceptMlsDevicePairing(pairToken, passphrase: pairCode);
     expect(ctrl.localDevices.length, greaterThanOrEqualTo(2));
 
     // 4. Voice note send + remote attachment delete + courier opt-in

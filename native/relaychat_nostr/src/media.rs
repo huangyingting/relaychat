@@ -966,15 +966,18 @@ pub async fn encrypt_and_upload_attachment(
         uploaded_url.ok_or(last_err)?
     };
 
-    // Write local decrypted cache file ONLY after Blossom upload (or local staging) succeeds
-    // so failed uploads never leave orphaned plaintext files on disk!
+    // Write encrypted local cache file (`RCAT1`) ONLY after Blossom upload (or local staging)
+    // succeeds so zero plaintext photos/voice/files ever touch flash storage (Alert #4).
     let cache_dir = store.data_dir().join("attachments").join(account_id);
-    let cached_plain_path = cache_dir.join(format!(
+    let cache_file_name = format!(
         "{}_{}",
         &encrypted.ciphertext_sha256[..16],
         sanitize_filename(&file_name)
-    ));
-    write_private_file(&cached_plain_path, &plaintext)?;
+    );
+    let cached_enc_path = cache_dir.join(&cache_file_name);
+    let cached_cipher =
+        store.encrypt_cached_attachment_bytes(account_id, &cache_file_name, &plaintext)?;
+    write_private_file(&cached_enc_path, &cached_cipher)?;
     if let Some(path) = checkpoint {
         let _ = fs::remove_file(path);
     }
@@ -1006,7 +1009,7 @@ pub async fn encrypt_and_upload_attachment(
             waveform,
             thumbnail_b64,
         },
-        local_cache_path: cached_plain_path,
+        local_cache_path: cached_enc_path,
     })
 }
 
@@ -1394,12 +1397,15 @@ pub async fn download_and_decrypt_attachment(
     )?);
 
     let cache_dir = store.data_dir().join("attachments").join(account_id);
-    let out_path = cache_dir.join(format!(
+    let cache_file_name = format!(
         "{}_{}",
         &desc.ciphertext_sha256[..16],
         sanitize_filename(&desc.file_name)
-    ));
-    write_private_file(&out_path, &plaintext)?;
+    );
+    let out_path = cache_dir.join(&cache_file_name);
+    let cached_cipher =
+        store.encrypt_cached_attachment_bytes(account_id, &cache_file_name, &plaintext)?;
+    write_private_file(&out_path, &cached_cipher)?;
     let out_path_str = out_path.to_string_lossy().into_owned();
     store.update_attachment_downloaded(account_id, attachment_id, &out_path_str)?;
 

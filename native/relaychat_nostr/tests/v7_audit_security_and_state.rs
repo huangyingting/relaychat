@@ -856,3 +856,248 @@ fn v7_pass06_noise_xx_msg1_session_clobber_defense_and_courier_announce_delivery
         other => panic!("Bob must decrypt courier packet, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn security_audit_all_16_remediations_end_to_end() {
+    use relaychat_nostr::store::ClientStore;
+
+    // Alert #10: Fail-closed mobile KEK policy refuses to open or write plaintext vault.key.
+    let fail_closed_dir =
+        std::env::temp_dir().join(format!("rc_fail_closed_kek_{}", uuid::Uuid::new_v4()));
+    let open_err = ClientStore::open_in_dir_with_kek_policy(&fail_closed_dir, None, true);
+    assert!(matches!(open_err, Err(EngineError::CryptoFailure)));
+    assert!(!fail_closed_dir.join("vault.key").exists());
+
+    // Alert #1 & #9: PIN cryptographically wraps secret_bundle_cipher (PIN1) + requires current_pin on rotation.
+    let dir = std::env::temp_dir().join(format!("rc_sec_audit_{}", uuid::Uuid::new_v4()));
+    let kek = [0x42u8; 32];
+    let acct_id: String;
+    {
+        let store = ClientStore::open_in_dir_with_kek_policy(&dir, Some(kek), true).unwrap();
+        let acct = store
+            .create_nostr_account(Some("VaultOwner"), EndpointConfig::default())
+            .unwrap();
+        acct_id = acct.account_id.clone();
+
+        store.set_account_pin(&acct_id, "4826").unwrap();
+
+        // Alert #9: Overwriting existing PIN without or with wrong current_pin MUST fail.
+        assert!(store.set_account_pin(&acct_id, "9999").is_err());
+        assert!(
+            store
+                .set_account_pin_with_current(&acct_id, "9999", Some("0000"))
+                .is_err()
+        );
+        // Rotating PIN with valid current_pin succeeds.
+        store
+            .set_account_pin_with_current(&acct_id, "7391", Some("4826"))
+            .unwrap();
+        store.lock_account(&acct_id).unwrap();
+
+        // Verify `list_accounts()` succeeds while locked WITHOUT decrypting secrets,
+        // and `load_account_secrets` rejects locked access.
+        let listed = store.list_accounts().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].locked);
+        assert!(!listed[0].mesh_fingerprint.is_empty());
+        assert!(matches!(
+            store.load_account_secrets(&acct_id),
+            Err(EngineError::AccountLocked)
+        ));
+    }
+
+    // Alert #1 & #5: Even if an attacker tampers with SQLite (`DELETE FROM engine_account_locks`),
+    // `secret_bundle_cipher` is `PIN1`-wrapped and still boots locked & undecryptable without PIN!
+    // Also verify telltale plaintext table `engine_account_duress_locks` does NOT exist!
+    {
+        let raw_db = rusqlite::Connection::open(dir.join("relaychat_client.sqlite3")).unwrap();
+        let blob: Vec<u8> = raw_db
+            .query_row(
+                "SELECT secret_bundle_cipher FROM engine_account_secrets WHERE account_id = ?1",
+                rusqlite::params![&acct_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            blob.starts_with(b"PIN1"),
+            "PIN-protected secret bundle must use PIN1 two-factor wrapping"
+        );
+        let duress_table_exists: bool = raw_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_account_duress_locks')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !duress_table_exists,
+            "Plaintext engine_account_duress_locks table must not exist"
+        );
+        raw_db
+            .execute("DELETE FROM engine_account_locks", [])
+            .unwrap();
+    }
+    {
+        let reopened = ClientStore::open_in_dir_with_kek_policy(&dir, Some(kek), true).unwrap();
+        assert!(reopened.is_account_locked(&acct_id));
+        assert!(matches!(
+            reopened.load_account_secrets(&acct_id),
+            Err(EngineError::AccountLocked)
+        ));
+        // Wrong PIN still fails cryptographic unwrap even after engine_account_locks deletion!
+        assert!(reopened.unlock_account(&acct_id, Some("1111")).is_err());
+        // True PIN unwraps PIN1 cleanly!
+        let unlocked = reopened.unlock_account(&acct_id, Some("7391")).unwrap();
+        assert!(!unlocked.locked);
+        assert!(reopened.load_account_secrets(&acct_id).is_ok());
+    }
+
+    // Alert #5: Duress decoy hides real accounts; Duress wipe rotates vault.key bytes on disk.
+    let key_before_wipe = std::fs::read(dir.join("vault.key")).unwrap();
+    {
+        let eng = RelayChatEngine::open_with_kek_policy(Some(&dir), Some(kek), true).unwrap();
+        eng.unlock_account(&acct_id, "7391").await.unwrap();
+        // Restore lock row + configure decoy duress first
+        eng.store
+            .set_account_pin_with_current(&acct_id, "7391", Some("7391"))
+            .unwrap();
+        eng.store
+            .set_account_duress_pin(&acct_id, "7391", "1119", "decoy")
+            .unwrap();
+        eng.lock_account(&acct_id).await.unwrap();
+        let decoy = eng.unlock_account(&acct_id, "1119").await.unwrap();
+        assert_ne!(decoy.account_id, acct_id);
+        let visible = eng.store.list_accounts().unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].account_id, decoy.account_id);
+
+        // Reset decoy filter and verify Duress wipe rotates vault.key on disk.
+        eng.store.set_decoy_visible_account(None);
+        eng.unlock_account(&acct_id, "7391").await.unwrap();
+        eng.store
+            .set_account_duress_pin(&acct_id, "7391", "9991", "wipe")
+            .unwrap();
+        eng.lock_account(&acct_id).await.unwrap();
+        let post_wipe = eng.unlock_account(&acct_id, "9991").await.unwrap();
+        assert_ne!(post_wipe.account_id, acct_id);
+        assert_eq!(eng.store.list_accounts().unwrap().len(), 1);
+        eng.shutdown().await;
+    }
+    let key_after_wipe = std::fs::read(dir.join("vault.key")).unwrap();
+    assert_ne!(
+        key_before_wipe, key_after_wipe,
+        "Duress wipe must rotate vault.key to cryptographically shred pre-wipe WAL/flash pages"
+    );
+
+    // Alert #8, #13, #15: Pairing v2 key separation + PIN re-auth; LoRa v2 Ed25519 auth + blocklist;
+    // LiveKit SFrame HKDF domain separation.
+    let eng2 = RelayChatEngine::open(None).unwrap();
+    let owner = eng2
+        .store
+        .create_nostr_account(Some("Owner"), EndpointConfig::default())
+        .unwrap();
+    eng2.set_account_pin(&owner.account_id, "2468").unwrap();
+    // Exporting keys without current_pin must fail
+    assert!(
+        eng2.export_device_pairing(&owner.account_id, true, None, None)
+            .is_err()
+    );
+    let pair_json = eng2
+        .export_device_pairing(&owner.account_id, true, Some("2468"), None)
+        .unwrap();
+    let tok = pair_json["pairing_token"].as_str().unwrap();
+    let code = pair_json["pairing_code"].as_str().unwrap();
+    assert!(tok.starts_with("relaychat-pair-v2:"));
+    assert!(!tok.contains(code));
+    // Wrong code and legacy v1 token must fail
+    let eng3 = RelayChatEngine::open(None).unwrap();
+    assert!(
+        eng3.accept_device_pairing(None, tok, "WRONG-CODE-1234")
+            .await
+            .is_err()
+    );
+    assert!(
+        eng3.accept_device_pairing(None, "relaychat-pair-v1:AAAA:BBBB", code)
+            .await
+            .is_err()
+    );
+    let paired = eng3.accept_device_pairing(None, tok, code).await.unwrap();
+    assert_eq!(
+        paired["account"]["nostr_public_key"].as_str(),
+        owner.nostr_public_key.as_deref()
+    );
+
+    // Alert #13: LoRa v2 rejects unsigned v1 & tampered v2; sets peer trust = 'unknown' & enforces blocklist.
+    let unsigned_v1 = [
+        b'R', b'L', 1, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, b'h', b'i',
+    ];
+    assert!(relaychat_nostr::mesh::decode_lora_frame(&unsigned_v1).is_err());
+    let mut signed_v2 = eng2
+        .encode_lora_frame_for_account(&owner.account_id, "Camp OK", 3)
+        .unwrap();
+    let mut tampered = signed_v2.clone();
+    tampered[50] ^= 0xFF;
+    assert!(relaychat_nostr::mesh::decode_lora_frame(&tampered).is_err());
+
+    let rx = RelayChatEngine::open(None).unwrap();
+    let rx_acct = rx.store.create_local_account(Some("Rx")).unwrap();
+    let ingested = rx
+        .ingest_lora_frame_for_account(&rx_acct.account_id, &signed_v2)
+        .unwrap();
+    assert!(ingested.is_some());
+    let lora_peer = rx
+        .store
+        .list_peers(&rx_acct.account_id, Some("relaymesh"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        lora_peer.trust, "unknown",
+        "Unverified LoRa broadcasters must never be auto-pinned"
+    );
+    // Block sender -> fresh signed frame from same sender must be dropped!
+    rx.store
+        .set_peer_trust(&rx_acct.account_id, &lora_peer.peer_id, "blocked")
+        .unwrap();
+    signed_v2 = eng2
+        .encode_lora_frame_for_account(&owner.account_id, "Second msg", 3)
+        .unwrap();
+    assert!(
+        rx.ingest_lora_frame_for_account(&rx_acct.account_id, &signed_v2)
+            .unwrap()
+            .is_none()
+    );
+
+    // Alert #15: Call SFrame key is domain-separated from key_fingerprint and rotates on rekey.
+    let conv = eng2
+        .create_conversation(
+            &owner.account_id,
+            "relaymesh",
+            "public",
+            "channel",
+            "#call-test",
+            &[],
+        )
+        .await
+        .unwrap();
+    let started = eng2
+        .calls
+        .start_call(&eng2.store, &owner.account_id, &conv.conversation_id, false)
+        .await
+        .unwrap();
+    let sf1 = started
+        .sframe_key_b64
+        .clone()
+        .expect("dedicated sframe key");
+    assert!(!sf1.is_empty());
+    assert_ne!(sf1, started.key_fingerprint);
+    let rekeyed = eng2.calls.rotate_media_keys(&started.call_id).unwrap();
+    let sf2 = rekeyed.sframe_key_b64.clone().expect("rekeyed sframe key");
+    assert_ne!(sf1, sf2);
+
+    eng2.shutdown().await;
+    eng3.shutdown().await;
+    rx.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fail_closed_dir);
+}

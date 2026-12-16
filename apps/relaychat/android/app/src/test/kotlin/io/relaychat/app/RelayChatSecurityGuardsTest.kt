@@ -170,6 +170,12 @@ class RelayChatSecurityGuardsTest {
             "https://100.64.0.1/push",
             "https://0.0.0.0/push",
             "https://[::1]/push",
+            "https://[0:0:0:0:0:0:0:1]/push",
+            "https://[::ffff:127.0.0.1]/push",
+            "https://[::ffff:10.0.0.1]/push",
+            "https://2130706433/push",
+            "https://0x7f000001/push",
+            "https://0177.0.0.1/push",
             "https://[fe80::1]/push",
             "https://[fc00::1]/push",
             "https://[fd12:3456::1]/push",
@@ -182,6 +188,8 @@ class RelayChatSecurityGuardsTest {
 
         val allowed = listOf(
             "https://ntfy.sh/up_relaychat_topic",
+            "https://fdroid.org/unifiedpush",
+            "https://fcm.googleapis.com/push",
             "https://push.example.org:443/unifiedpush",
             "https://172.32.0.1/up",
             "https://100.128.0.1/up"

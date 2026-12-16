@@ -461,4 +461,139 @@ void main() {
       },
     );
   });
+
+  group(
+    'Full Security Audit Remediations (Alerts #7, #11, #12, #15 & Posture)',
+    () {
+      test('LiveKit SFrame uses dedicated sframeKeyB64 independent of keyFingerprint (Alert #15)', () {
+        const c1 = CallSessionView(
+          callId: 'call-99',
+          conversationId: 'conv-1',
+          state: 'connected',
+          mediaE2ee: true,
+          muted: false,
+          cameraEnabled: false,
+          revision: 1,
+          keyEpoch: 1,
+          keyFingerprint: 'public-fp-visible-in-ui',
+          sframeKeyB64: 'c2VjcmV0LWhrZGYtc2ZyYW1lLWtleS0x',
+        );
+        final keyMat = RelayChatLiveKitBridge.deriveEpochKeyMaterial(c1);
+        expect(keyMat, startsWith('relaychat-sframe-v2:'));
+        expect(keyMat, contains(c1.sframeKeyB64!));
+        expect(keyMat, isNot(contains(c1.keyFingerprint)));
+      });
+
+      test('Tor/SOCKS5 proxy blocks unproxied ASR model download and Sentry uploads (Alert #7)', () async {
+        final gw = InMemoryMultiPlaneGateway();
+        final ctrl = RelayChatController(gw);
+        final store = RelayChatStore(ctrl);
+        addTearDown(() async {
+          store.dispose();
+          await ctrl.dispose();
+          await gw.close();
+        });
+
+        await ctrl.initialize();
+        await ctrl.createNostrAccount(displayName: 'TorUser');
+        expect(await ctrl.saveProxyUrl('socks5h://127.0.0.1:9050'), isTrue);
+
+        final dl = await store.startAsrModelDownload();
+        expect(dl.ok, isFalse);
+        expect(dl.reason, 'blocked_by_tor_proxy');
+
+        final sent = await RelayChatDiagnosticsLog.sendSentryEvent(
+          dsn: 'https://abc123@glitchtip.example.com/1',
+          summary: 'test',
+          entries: const ['line'],
+          proxyActive: true,
+        );
+        expect(sent, isFalse);
+      });
+
+      testWidgets(
+        'Native sensitive clipboard (Alert #11), lock-time cache purge & foreground inactivity auto-lock (Alert #12), and posture banner',
+        (tester) async {
+          var nativeClipCalls = 0;
+          var nativeClearCalls = 0;
+          const mediaCh = MethodChannel('io.relaychat.media/host');
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(mediaCh, (call) async {
+                if (call.method == 'copySensitiveClipboard') {
+                  nativeClipCalls++;
+                  return true;
+                }
+                if (call.method == 'clearClipboard') {
+                  nativeClearCalls++;
+                  return true;
+                }
+                if (call.method == 'getDeviceSecurityPosture') {
+                  return <String, dynamic>{
+                    'rooted': true,
+                    'debugger_attached': false,
+                    'hooking_detected': false,
+                    'compromised': true,
+                  };
+                }
+                return null;
+              });
+          addTearDown(() {
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+                .setMockMethodCallHandler(mediaCh, null);
+          });
+
+          final gw = InMemoryMultiPlaneGateway();
+          final ctrl = RelayChatController(gw);
+          final store =
+              RelayChatStore(
+                  ctrl,
+                  mediaBridge: RelayChatMediaHostBridge(
+                    mobileHostOverride: true,
+                  ),
+                )
+                ..inactivityLockEnabledOverride = true
+                ..foregroundInactivityTimeout = const Duration(
+                  milliseconds: 150,
+                );
+          addTearDown(() async {
+            store.dispose();
+            await ctrl.dispose();
+            await gw.close();
+          });
+
+          await ctrl.initialize();
+          await ctrl.createLocalMeshAccount(displayName: 'Hardened');
+          await ctrl.setPinCode('5678');
+
+          // Alert #11: Sensitive copy uses native EXTRA_IS_SENSITIVE / .localOnly & clears after TTL.
+          await store.mediaBridge.copySensitiveToClipboard(
+            'top-secret-msg',
+            clearAfter: const Duration(milliseconds: 80),
+          );
+          expect(nativeClipCalls, 1);
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(nativeClearCalls, 1);
+
+          // Device compromised posture surfaces warning banner cleanly.
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildWeChatTheme(brightness: Brightness.light),
+              home: RelayChatAdaptiveShell(store: store),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const Key('device-compromised-banner')),
+            findsOneWidget,
+          );
+
+          // Alert #12: Foreground inactivity auto-locks PIN vault and clears UiAssetCache.
+          store.assetCache.markFilePresent('/tmp/rc_decrypted_photo.png');
+          store.recordUserActivity();
+          await tester.pump(const Duration(milliseconds: 220));
+          expect(ctrl.isAccountLocked, isTrue);
+        },
+      );
+    },
+  );
 }

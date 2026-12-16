@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -392,6 +393,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   static const Set<String> _mediaCommands = {
     'attachments_send',
     'attachments_download',
+    'attachments_read_bytes',
     'attachments_delete',
     'attachments_evict_cache',
     'attachments_send_voice_note',
@@ -524,6 +526,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     String? libraryPath,
     String? dataDir,
     String? vaultKekBase64,
+    bool requireKek = false,
     Duration commandTimeout = const Duration(seconds: 30),
     bool? lazyMediaLane,
   }) async {
@@ -595,6 +598,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         if (dataDir != null && dataDir.trim().isNotEmpty) 'data_dir': dataDir,
         if (vaultKekBase64 != null && vaultKekBase64.trim().isNotEmpty)
           'vault_kek_b64': vaultKekBase64.trim(),
+        if (requireKek) 'require_kek': true,
       });
       cmdSendPort.send([0, replyPort.sendPort, openPayload]);
       final openRaw = await openCompleter.future.timeout(commandTimeout);
@@ -1428,6 +1432,22 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     return AttachmentSummary.fromJson(map);
   }
 
+  @override
+  Future<Uint8List?> readAttachmentBytes({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    final map = await _invoke('attachments_read_bytes', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'attachment_id': attachmentId,
+    }) as Map<String, dynamic>;
+    final b64 = map['bytes_b64'] as String?;
+    if (b64 == null || b64.isEmpty) return null;
+    return base64Decode(b64);
+  }
+
   // === RelayMesh v1 & BitChat Offline Mesh ===
   @override
   Future<MeshStatus> startMesh({
@@ -1736,11 +1756,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String pin,
+    String? currentPin,
   }) async {
     final map = await _invoke('accounts_set_pin', {
       'account_id': accountId,
       'session_generation': sessionGeneration,
       'pin': pin,
+      if (currentPin != null && currentPin.isNotEmpty)
+        'current_pin': currentPin,
     }) as Map<String, dynamic>;
     return AccountSummary.fromJson(map);
   }
@@ -1902,27 +1925,38 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   @override
-  Future<String> exportDevicePairing({
+  Future<({String pairingToken, String pairingCode})> exportDevicePairing({
     required String accountId,
     required int sessionGeneration,
     bool includeAccountKeys = true,
+    String? currentPin,
+    String? passphrase,
   }) async {
     final map = await _invoke('devices_pair_export', {
       'account_id': accountId,
       'session_generation': sessionGeneration,
       'include_account_keys': includeAccountKeys,
+      if (currentPin != null && currentPin.isNotEmpty)
+        'current_pin': currentPin,
+      if (passphrase != null && passphrase.isNotEmpty) 'passphrase': passphrase,
     }) as Map<String, dynamic>;
-    return map['pairing_token'] as String? ?? '';
+    return (
+      pairingToken: map['pairing_token'] as String? ?? '',
+      pairingCode: map['pairing_code'] as String? ?? '',
+    );
   }
 
   @override
   Future<Map<String, dynamic>> acceptDevicePairing({
     String? accountId,
     required String pairingToken,
+    String? passphrase,
   }) async {
     final map = await _invoke('devices_pair_accept', {
       if (accountId != null && accountId.isNotEmpty) 'account_id': accountId,
       'pairing_token': pairingToken.trim(),
+      if (passphrase != null && passphrase.isNotEmpty)
+        'passphrase': passphrase.trim(),
     }) as Map<String, dynamic>;
     return map;
   }

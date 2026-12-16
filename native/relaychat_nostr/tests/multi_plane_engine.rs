@@ -433,8 +433,17 @@ async fn nostr_nip17_dm_reactions_edit_redact_attachments_and_nip28_channels() {
         .await
         .unwrap();
     assert_eq!(decrypted_att.state, "available");
-    let downloaded_bytes = fs::read(decrypted_att.local_cache_path.unwrap()).unwrap();
-    assert_eq!(downloaded_bytes, plain_attachment);
+    let on_disk = fs::read(decrypted_att.local_cache_path.unwrap()).unwrap();
+    assert!(
+        on_disk.starts_with(b"RCAT1"),
+        "Cached attachments on disk must be encrypted with RCAT1 (Alert #4)"
+    );
+    assert_ne!(on_disk, plain_attachment);
+    let downloaded_bytes = bob_engine
+        .store
+        .read_cached_attachment_bytes(&bob.account_id, &bob_att_id)
+        .unwrap();
+    assert_eq!(&*downloaded_bytes, plain_attachment);
     let _ = fs::remove_file(&sample_file);
 
     // 3. NIP-28 Public Channel (`kind 40` + `kind 42`)

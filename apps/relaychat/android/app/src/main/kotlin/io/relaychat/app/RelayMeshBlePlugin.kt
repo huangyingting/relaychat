@@ -225,10 +225,11 @@ class RelayMeshBlePlugin(
                     result.success(false)
                     return
                 }
+                val pairingSecret = call.argument<String>("pairing_secret")?.trim() ?: ""
                 val generation = wifiGeneration
                 requestWifiPermission { granted ->
                     if (!granted || generation != wifiGeneration) result.success(false)
-                    else wifiDirect.start { result.success(it) }
+                    else wifiDirect.start(pairingSecret = pairingSecret) { result.success(it) }
                 }
             }
             "stopWifiDirect" -> {

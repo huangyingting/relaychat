@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
 import '../relaychat_core.dart' show MessagingException, MessagingFailure;
 import 'engine_gateway.dart';
@@ -555,6 +556,7 @@ class RelayChatController {
   List<PairedDeviceSummary> _serviceDevices = const [];
   List<IdentityBindingSummary> _identityBindings = const [];
   String? _lastDevicePairingToken;
+  String? _lastDevicePairingCode;
   SyncedPreferences? _syncedPreferences;
   OutboxFlushResult? _lastOutboxFlush;
   final Set<String> _publicBroadcastConsentedAccounts = <String>{};
@@ -991,6 +993,19 @@ class RelayChatController {
   }
 
   String? get lastDevicePairingToken => _lastDevicePairingToken;
+  String? get lastDevicePairingCode => _lastDevicePairingCode;
+
+  /// Immediately clears exported device-pairing ciphertext & out-of-band code
+  /// from Dart heap memory when leaving the pairing UI (Alert #8).
+  void clearLastDevicePairingToken() {
+    if (_lastDevicePairingToken == null && _lastDevicePairingCode == null) {
+      return;
+    }
+    _lastDevicePairingToken = null;
+    _lastDevicePairingCode = null;
+    _notify(ControllerChangeTopics.status);
+  }
+
   SyncedPreferences? get syncedPreferences => _syncedPreferences;
   OutboxFlushResult? get lastOutboxFlush => _lastOutboxFlush;
   int get pendingOutboxCount {
@@ -1353,6 +1368,7 @@ class RelayChatController {
     _directByAddress.clear();
     _byConversationId.clear();
     _lastDevicePairingToken = null;
+    _lastDevicePairingCode = null;
     _syncedPreferences = null;
     _lastOutboxFlush = null;
     _lastSendRemovedOptimistic = false;
@@ -3960,7 +3976,7 @@ class RelayChatController {
     });
   }
 
-  Future<void> setPinCode(String pin) async {
+  Future<void> setPinCode(String pin, {String? currentPin}) async {
     final acct = _activeAccount;
     if (acct == null || pin.trim().isEmpty) return;
     await _runGuarded(() async {
@@ -3968,6 +3984,7 @@ class RelayChatController {
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
         pin: pin.trim(),
+        currentPin: currentPin?.trim(),
       );
       final all = await gateway.listAccounts();
       if (_disposed) return;
@@ -4012,6 +4029,20 @@ class RelayChatController {
         _statusMessage = '加密保险箱已锁定';
       }
     });
+  }
+
+  Future<Uint8List?> readAttachmentBytes(String attachmentId) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked || attachmentId.isEmpty) return null;
+    try {
+      return await gateway.readAttachmentBytes(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        attachmentId: attachmentId,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> unlockCurrentAccount(String pin) async {
@@ -4176,30 +4207,40 @@ class RelayChatController {
 
   Future<String?> exportMlsDevicePairing({
     bool includeAccountKeys = true,
+    String? currentPin,
+    String? passphrase,
   }) async {
     final acct = _activeAccount;
     if (acct == null) return null;
     String? token;
     await _runGuarded(() async {
-      token = await gateway.exportDevicePairing(
+      final exported = await gateway.exportDevicePairing(
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
         includeAccountKeys: includeAccountKeys,
+        currentPin: currentPin?.trim(),
+        passphrase: passphrase?.trim(),
       );
+      token = exported.pairingToken;
       if (_isCurrentSession(acct)) {
-        _lastDevicePairingToken = token;
-        _statusMessage = '已生成 MLS 多设备配对加密二维码载荷';
+        _lastDevicePairingToken = exported.pairingToken;
+        _lastDevicePairingCode = exported.pairingCode;
+        _statusMessage = '已生成 MLS 多设备配对加密二维码与独立配对码';
       }
     });
     return token;
   }
 
-  Future<void> acceptMlsDevicePairing(String pairingToken) async {
+  Future<void> acceptMlsDevicePairing(
+    String pairingToken, {
+    String? passphrase,
+  }) async {
     if (pairingToken.trim().isEmpty) return;
     await _runGuarded(() async {
       final res = await gateway.acceptDevicePairing(
         accountId: _activeAccount?.accountId,
         pairingToken: pairingToken.trim(),
+        passphrase: passphrase?.trim(),
       );
       _accounts = await gateway.listAccounts();
       final targetId =
@@ -6664,6 +6705,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
   }
 
   @override
+  Future<Uint8List?> readAttachmentBytes({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return null;
+  }
+
+  @override
   Future<MeshStatus> startMesh({
     required String accountId,
     required int sessionGeneration,
@@ -7189,8 +7240,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String pin,
+    String? currentPin,
   }) async {
     final old = _requireAccount(accountId, sessionGeneration);
+    final existingPin = _pins[accountId];
+    if (existingPin != null && existingPin != currentPin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Engine error: invalid_pin',
+      );
+    }
     _pins[accountId] = pin;
     final updated = old.copyWith(locked: false, hasPin: true);
     _accounts[accountId] = updated;
@@ -7404,29 +7463,66 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     return revoked;
   }
 
+  final Map<String, String> _pairingPassphrases = {};
+
   @override
-  Future<String> exportDevicePairing({
+  Future<({String pairingToken, String pairingCode})> exportDevicePairing({
     required String accountId,
     required int sessionGeneration,
     bool includeAccountKeys = true,
+    String? currentPin,
+    String? passphrase,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
-    return jsonEncode({
-      'version': 'relaychat.device.pair.v1',
-      'account_id': acct.accountId,
-      'nostr_public_key': acct.nostrPublicKey,
-      'mesh_fingerprint': acct.meshFingerprint,
-      'include_keys': includeAccountKeys,
-      'ephemeral_secret_b64': base64Encode(utf8.encode('pair-${_seq++}')),
-    });
+    if (includeAccountKeys &&
+        _pins.containsKey(accountId) &&
+        _pins[accountId] != currentPin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Engine error: invalid_pin',
+      );
+    }
+    final code = (passphrase != null && passphrase.trim().length >= 8)
+        ? passphrase.trim()
+        : 'PAIR-${(_seq + 1000).toString().padLeft(4, '0')}-9A7C-2F4E';
+    final token = 'relaychat-pair-v2:${base64Encode(utf8.encode(jsonEncode({
+          'version': 'relaychat.device.pair.v2',
+          'account_id': acct.accountId,
+          'nostr_public_key': acct.nostrPublicKey,
+          'mesh_fingerprint': acct.meshFingerprint,
+          'include_keys': includeAccountKeys,
+          'seq': _seq++,
+        })))}';
+    _pairingPassphrases[token] = code;
+    return (pairingToken: token, pairingCode: code);
   }
 
   @override
   Future<Map<String, dynamic>> acceptDevicePairing({
     String? accountId,
     required String pairingToken,
+    String? passphrase,
   }) async {
-    final decoded = jsonDecode(pairingToken) as Map<String, dynamic>;
+    final trimmed = pairingToken.trim();
+    final Map<String, dynamic> decoded;
+    if (trimmed.startsWith('relaychat-pair-v2:')) {
+      final expected = _pairingPassphrases[trimmed];
+      if (expected != null &&
+          passphrase != null &&
+          passphrase.trim().isNotEmpty &&
+          passphrase.trim() != expected) {
+        throw const MessagingException(
+          MessagingFailure.cryptoFailure,
+          'Engine error: crypto_failure',
+        );
+      }
+      final payloadJson = utf8.decode(
+        base64Decode(trimmed.substring('relaychat-pair-v2:'.length)),
+      );
+      decoded = jsonDecode(payloadJson) as Map<String, dynamic>;
+    } else {
+      decoded = jsonDecode(trimmed) as Map<String, dynamic>;
+    }
     final targetId =
         accountId ?? decoded['account_id']?.toString() ?? _accounts.keys.first;
     final devices = _localDevices.putIfAbsent(

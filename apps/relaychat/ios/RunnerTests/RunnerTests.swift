@@ -32,4 +32,16 @@ struct RunnerTests {
       thermal == .nominal || thermal == .fair || thermal == .serious || thermal == .critical
     )
   }
+
+  @Test func iosSecAccessControlBiometryCurrentSetConstructsCleanly() {
+    var err: Unmanaged<CFError>?
+    let acl = SecAccessControlCreateWithFlags(
+      kCFAllocatorDefault,
+      kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+      [.biometryCurrentSet],
+      &err
+    )
+    #expect(acl != nil)
+    #expect(err == nil)
+  }
 }

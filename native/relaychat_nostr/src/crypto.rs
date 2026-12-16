@@ -148,6 +148,26 @@ pub fn hash_pin_argon2id(pin: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32
     Ok(out)
 }
 
+/// Derives a two-factor AEAD wrap key combining the hardware-backed OS vault subkey
+/// AND the user's Vault PIN via Argon2id(pin, wrap_salt) + HKDF-SHA256.
+/// `wrap_salt` MUST be independent of the verifier salt stored in `engine_account_locks`
+/// so the stored verifier hash can never derive the wrap key (Alert #1).
+pub fn derive_pin_wrap_key(
+    vault_subkey: &[u8; 32],
+    pin: &str,
+    wrap_salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+    let pin_ikm = hash_pin_argon2id(pin, wrap_salt)?;
+    let mut combined = Zeroizing::new([0u8; 64]);
+    combined[..32].copy_from_slice(vault_subkey);
+    combined[32..].copy_from_slice(pin_ikm.as_ref());
+    let hk = Hkdf::<Sha256>::new(Some(b"relaychat-pin-wrap-v1"), combined.as_ref());
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(b"account-secrets-pin1", okm.as_mut())
+        .map_err(|_| EngineError::CryptoFailure)?;
+    Ok(okm)
+}
+
 pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {

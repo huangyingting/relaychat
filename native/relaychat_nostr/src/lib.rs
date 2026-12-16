@@ -125,13 +125,13 @@ mod tls_tests {
         let snap = eng_a.snapshot(&acct.account_id).await.expect("snapshot");
         assert_eq!(snap["relay_health"]["status"], "offline");
 
-        let token = eng_a
+        let (token, code) = eng_a
             .mls
-            .export_device_pairing_bundle(&eng_a.store, &acct.account_id, true)
+            .export_device_pairing_bundle_v2(&eng_a.store, &acct.account_id, true, None)
             .expect("export pairing");
         let eng_b = RelayChatEngine::open(None).expect("open B");
         let accepted = eng_b
-            .accept_device_pairing(None, &token)
+            .accept_device_pairing(None, &token, &code)
             .await
             .expect("accept pairing");
         assert_eq!(accepted["backfilled_messages"].as_u64(), Some(1));
@@ -711,23 +711,25 @@ mod tls_tests {
             .store
             .create_nostr_account(Some("Origin"), crate::store::EndpointConfig::default())
             .unwrap();
-        let pair_tok = n_eng
+        let (pair_tok, pair_code) = n_eng
             .mls
-            .export_device_pairing_bundle(&n_eng.store, &n_acct.account_id, true)
+            .export_device_pairing_bundle_v2(&n_eng.store, &n_acct.account_id, true, None)
             .unwrap();
         {
             let target1 = RelayChatEngine::open(Some(&dir)).unwrap();
             let _ = target1
                 .mls
-                .accept_device_pairing_bundle(&target1.store, None, &pair_tok)
+                .accept_device_pairing_bundle_v2(&target1.store, None, &pair_tok, &pair_code)
                 .unwrap();
         }
         {
             let target2 = RelayChatEngine::open(Some(&dir)).unwrap();
-            let replay_res =
-                target2
-                    .mls
-                    .accept_device_pairing_bundle(&target2.store, None, &pair_tok);
+            let replay_res = target2.mls.accept_device_pairing_bundle_v2(
+                &target2.store,
+                None,
+                &pair_tok,
+                &pair_code,
+            );
             assert_eq!(replay_res, Err(EngineError::IdempotencyConflict));
         }
         let _ = std::fs::remove_dir_all(&dir);

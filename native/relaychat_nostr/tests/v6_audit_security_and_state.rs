@@ -114,13 +114,18 @@ async fn v6_nip59_invariants_nip05_ssrf_and_mls_multi_device_replay_guards() {
         )
         .unwrap();
 
-    let bundle_token = engine_dev2
+    let (bundle_token, bundle_code) = engine_dev2
         .mls
-        .export_device_pairing_bundle(&engine_dev2.store, &acct2.account_id, false)
+        .export_device_pairing_bundle_v2(&engine_dev2.store, &acct2.account_id, false, None)
         .unwrap();
     let paired_info = engine_dev1
         .mls
-        .accept_device_pairing_bundle(&engine_dev1.store, Some(&acct1.account_id), &bundle_token)
+        .accept_device_pairing_bundle_v2(
+            &engine_dev1.store,
+            Some(&acct1.account_id),
+            &bundle_token,
+            &bundle_code,
+        )
         .unwrap();
     let dev2_kp_b64 = paired_info["mls_keypackage_b64"]
         .as_str()
@@ -130,7 +135,12 @@ async fn v6_nip59_invariants_nip05_ssrf_and_mls_multi_device_replay_guards() {
     // Replay of the exact same pairing bundle MUST be rejected!
     let replay_err = engine_dev1
         .mls
-        .accept_device_pairing_bundle(&engine_dev1.store, Some(&acct1.account_id), &bundle_token)
+        .accept_device_pairing_bundle_v2(
+            &engine_dev1.store,
+            Some(&acct1.account_id),
+            &bundle_token,
+            &bundle_code,
+        )
         .expect_err("replayed device pairing bundle must be rejected");
     assert!(matches!(replay_err, EngineError::IdempotencyConflict));
 

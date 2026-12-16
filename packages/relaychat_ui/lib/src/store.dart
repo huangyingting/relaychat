@@ -727,11 +727,106 @@ class RelayChatMediaHostBridge {
     }
   }
 
-  Future<void> registerUnifiedPush() async {
-    if (!_hasMobileHostPlugin) return;
+  Future<List<Map<String, dynamic>>> listUnifiedPushDistributors() async {
+    if (!_hasMobileHostPlugin) return const <Map<String, dynamic>>[];
     try {
-      await _media.invokeMethod<bool>('registerUnifiedPush');
+      final raw = await _media.invokeListMethod<dynamic>(
+        'listUnifiedPushDistributors',
+      );
+      if (raw == null) return const <Map<String, dynamic>>[];
+      return raw
+          .whereType<Map>()
+          .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+          .toList(growable: false);
+    } catch (_) {
+      return const <Map<String, dynamic>>[];
+    }
+  }
+
+  Future<bool> registerUnifiedPush({String? distributorPackage}) async {
+    if (!_hasMobileHostPlugin) return false;
+    try {
+      return (await _media.invokeMethod<bool>('registerUnifiedPush', {
+            if (distributorPackage != null &&
+                distributorPackage.trim().isNotEmpty)
+              'distributor_package': distributorPackage.trim(),
+          })) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> scrubTempFile(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return;
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<void>('scrubTempFile', {'path': trimmed});
+        return;
+      } catch (_) {}
+    }
+  }
+
+  Future<Map<String, dynamic>> getDeviceSecurityPosture() async {
+    if (!_hasMobileHostPlugin) {
+      return const <String, dynamic>{
+        'rooted': false,
+        'debugger_attached': false,
+        'hooking_detected': false,
+        'compromised': false,
+      };
+    }
+    try {
+      final raw = await _media.invokeMapMethod<String, dynamic>(
+        'getDeviceSecurityPosture',
+      );
+      if (raw != null) return raw;
     } catch (_) {}
+    return const <String, dynamic>{
+      'rooted': false,
+      'debugger_attached': false,
+      'hooking_detected': false,
+      'compromised': false,
+    };
+  }
+
+  Future<void> playAudioBytes(Uint8List bytes) async {
+    if (bytes.isEmpty) return;
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<void>('playAudioBytes', {
+          'audio_b64': base64Encode(bytes),
+        });
+        return;
+      } on MissingPluginException {
+        // Desktop fallback below.
+      } on PlatformException {
+        return;
+      }
+    }
+    if (!kIsWeb &&
+        !Platform.environment.containsKey('FLUTTER_TEST') &&
+        Platform.isLinux) {
+      final tmp = File(
+        '${Directory.systemTemp.path}/relaychat_play_${DateTime.now().millisecondsSinceEpoch}.wav',
+      );
+      try {
+        await tmp.writeAsBytes(bytes, flush: true);
+        await playAudioFile(tmp.path);
+        unawaited(
+          Future<void>.delayed(const Duration(seconds: 65), () async {
+            if (await tmp.exists()) {
+              await tmp.delete().catchError((Object _) => tmp);
+            }
+          }),
+        );
+      } catch (_) {
+        if (await tmp.exists()) {
+          await tmp.delete().catchError((Object _) => tmp);
+        }
+      }
+    }
   }
 
   Future<bool> isIgnoringBatteryOptimizations() async {
@@ -843,10 +938,29 @@ class RelayChatMediaHostBridge {
     final seq = ++_clipboardSeq;
     _clipboardClearTimer?.cancel();
     _clipboardClearTimer = null;
-    await Clipboard.setData(ClipboardData(text: secret));
+    var usedNativeSensitive = false;
+    if (_hasMobileHostPlugin) {
+      try {
+        usedNativeSensitive =
+            (await _media.invokeMethod<bool>('copySensitiveClipboard', {
+              'text': secret,
+              'clear_after_ms': clearAfter.inMilliseconds,
+            })) ??
+            false;
+      } catch (_) {}
+    }
+    if (!usedNativeSensitive) {
+      await Clipboard.setData(ClipboardData(text: secret));
+    }
     if (seq != _clipboardSeq) return;
     _clipboardClearTimer = Timer(clearAfter, () async {
       try {
+        if (usedNativeSensitive) {
+          await _media.invokeMethod<void>('clearClipboard', {
+            'expected_text': secret,
+          });
+          return;
+        }
         final current = await Clipboard.getData(Clipboard.kTextPlain);
         if (current?.text == secret) {
           await Clipboard.setData(const ClipboardData(text: ''));
@@ -1239,6 +1353,20 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  /// Purges ALL saved biometric PIN entries and deletes the hardware biometric
+  /// keypair across Android Keystore & iOS Keychain on Duress wipe (Alert #5).
+  Future<bool> clearAllBiometricPins() async {
+    if (!_hasNativeMediaChannel) return false;
+    try {
+      final ok = await _biometrics.invokeMethod<bool>('clearAllPins');
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   Future<bool> setScreenPrivacy({required bool enabled}) async {
     if (!_hasMobileHostPlugin) return false;
     try {
@@ -1558,6 +1686,70 @@ class RelayChatStore extends ChangeNotifier {
     _powerStateSub = this.mediaBridge.powerStateChanges.listen(
       _onHostPowerStateChanged,
     );
+    unawaited(_refreshDeviceSecurityPosture());
+  }
+
+  Map<String, dynamic> _deviceSecurityPosture = const <String, dynamic>{
+    'rooted': false,
+    'debugger_attached': false,
+    'hooking_detected': false,
+    'compromised': false,
+  };
+  bool _securityPostureDismissed = false;
+  Timer? _inactivityLockTimer;
+  Duration foregroundInactivityTimeout = const Duration(minutes: 5);
+  @visibleForTesting
+  bool? inactivityLockEnabledOverride;
+
+  Map<String, dynamic> get deviceSecurityPosture =>
+      Map<String, dynamic>.unmodifiable(_deviceSecurityPosture);
+  bool get isDeviceCompromised =>
+      !_securityPostureDismissed &&
+      _deviceSecurityPosture['compromised'] == true;
+
+  void dismissDeviceSecurityWarning() {
+    if (!_securityPostureDismissed) {
+      _securityPostureDismissed = true;
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _refreshDeviceSecurityPosture() async {
+    final posture = await mediaBridge.getDeviceSecurityPosture();
+    _deviceSecurityPosture = posture;
+    if (posture['compromised'] == true) {
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+  }
+
+  /// Resets the foreground inactivity auto-lock timer when a PIN-protected
+  /// vault is unlocked in the foreground (Alert #12).
+  void recordUserActivity() {
+    _inactivityLockTimer?.cancel();
+    _inactivityLockTimer = null;
+    final enabled =
+        inactivityLockEnabledOverride ??
+        (!Platform.environment.containsKey('FLUTTER_TEST'));
+    if (!enabled) return;
+    final acct = controller.activeAccount;
+    if (acct == null ||
+        acct.locked ||
+        !acct.hasPin ||
+        _appBackgroundedNotifier.value) {
+      return;
+    }
+    _inactivityLockTimer = Timer(foregroundInactivityTimeout, () {
+      _inactivityLockTimer = null;
+      final cur = controller.activeAccount;
+      if (cur != null &&
+          !cur.locked &&
+          cur.hasPin &&
+          controller.activeCall == null) {
+        unawaited(controller.lockCurrentAccount());
+      }
+    });
   }
 
   final RelayChatController controller;
@@ -1814,6 +2006,19 @@ class RelayChatStore extends ChangeNotifier {
   Future<CohereModelDownloadResult> startAsrModelDownload({
     String? modelId,
   }) async {
+    // Prevent direct unproxied Hugging Face downloads while Tor/SOCKS5 proxy is active (Alert #7).
+    if (controller.proxyUrl.trim().isNotEmpty) {
+      _asrDownloadFeedback = strings.t(
+        '已启用 Tor/SOCKS5 代理，为防 IP 泄露已阻止直连下载语音包',
+        'Direct voice-pack download blocked while Tor/SOCKS5 proxy is active',
+      );
+      _statusNotifier.value++;
+      notifyListeners();
+      return const CohereModelDownloadResult(
+        ok: false,
+        reason: 'blocked_by_tor_proxy',
+      );
+    }
     if (_downloadingAsrModel) {
       return const CohereModelDownloadResult(
         ok: false,
@@ -2411,6 +2616,7 @@ class RelayChatStore extends ChangeNotifier {
     final active = await RelayChatDiagnosticsLog.configureNativeCrashCapture(
       enabled: validOptIn,
       dsn: cleanDsn,
+      proxyActive: controller.proxyUrl.trim().isNotEmpty,
     );
     _statusNotifier.value++;
     notifyListeners();
@@ -2510,6 +2716,7 @@ class RelayChatStore extends ChangeNotifier {
           RelayChatDiagnosticsLog.configureNativeCrashCapture(
             enabled: true,
             dsn: nextDsn,
+            proxyActive: controller.proxyUrl.trim().isNotEmpty,
           ),
         );
       }
@@ -2696,6 +2903,12 @@ class RelayChatStore extends ChangeNotifier {
     if (session != _hostSession) {
       cohereNanoService.cancelPending();
       _clearTranscriptionQueue('session_changed');
+      // Immediately clear decoded decrypted images & thumbnails from GPU/RAM on
+      // every vault lock, logout, or account switch (Alert #12).
+      assetCache.clear();
+      final imgCache = PaintingBinding.instance.imageCache;
+      imgCache.clear();
+      imgCache.clearLiveImages();
       _hostSession = session;
       _lastAutoAttachment = null;
       _autoTranscribe = false;
@@ -2708,6 +2921,8 @@ class RelayChatStore extends ChangeNotifier {
       _pttCallId = null;
     }
     if (acct == null || controller.isAccountLocked) {
+      _inactivityLockTimer?.cancel();
+      _inactivityLockTimer = null;
       unawaited(mediaBridge.stopAudioPlayback());
       unawaited(mediaBridge.setWalkieTalkiePtt(false));
       if (_lastUnreadCount != 0) {
@@ -2777,6 +2992,12 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(livekitBridge.syncCall(activeCall, proxyActive: proxyActive));
     _syncCallAudioFallback(activeCall);
     final desiredBleMode = _computeEffectiveBleMode();
+    if (proxyActive && _nsdActive) {
+      // Stop LAN mDNS/NSD immediately whenever Tor/SOCKS5 proxy is active (Alert #7).
+      _nsdActive = false;
+      _discoveredNsdPeers.clear();
+      unawaited(mediaBridge.stopNsdDiscovery());
+    }
     if (desiredBleMode != _lastSyncedBleMode) {
       _lastSyncedBleMode = desiredBleMode;
       unawaited(bleBridge.syncWithMode(desiredBleMode));
@@ -2785,7 +3006,9 @@ class RelayChatStore extends ChangeNotifier {
         _discoveredNsdPeers.clear();
         _nsdActive = false;
         unawaited(mediaBridge.stopNsdDiscovery());
-      } else if (!_appBackgroundedNotifier.value && !_nsdActive) {
+      } else if (!_appBackgroundedNotifier.value &&
+          !_nsdActive &&
+          !proxyActive) {
         _nsdActive = true;
         final udpAddr = controller.mesh.localUdpAddr ?? '';
         final colonIdx = udpAddr.lastIndexOf(':');
@@ -2930,6 +3153,8 @@ class RelayChatStore extends ChangeNotifier {
     bleBridge.setBackgrounded(backgrounded);
 
     if (backgrounded) {
+      _inactivityLockTimer?.cancel();
+      _inactivityLockTimer = null;
       cohereNanoService.releaseIdleModels();
       controller.evictInactiveTimelines(keepMax: 4);
       if (_nsdActive) {
@@ -2979,7 +3204,10 @@ class RelayChatStore extends ChangeNotifier {
       _lastSyncedBleMode = effectiveMode;
       await bleBridge.syncWithMode(effectiveMode);
     }
-    if (!backgrounded && effectiveMode != 'off' && !_nsdActive) {
+    if (!backgrounded &&
+        effectiveMode != 'off' &&
+        !_nsdActive &&
+        controller.proxyUrl.trim().isEmpty) {
       _nsdActive = true;
       final udpAddr = controller.mesh.localUdpAddr ?? '';
       final colonIdx = udpAddr.lastIndexOf(':');
@@ -3019,6 +3247,8 @@ class RelayChatStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    _inactivityLockTimer?.cancel();
+    _inactivityLockTimer = null;
     _nostrSuspendTimer?.cancel();
     _nostrSuspendTimer = null;
     _appBackgroundedNotifier.dispose();

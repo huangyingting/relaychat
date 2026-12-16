@@ -85,6 +85,8 @@ enum Request {
         data_dir: Option<String>,
         #[serde(default)]
         vault_kek_b64: Option<String>,
+        #[serde(default)]
+        require_kek: bool,
     },
     EngineClose {
         engine_handle: u64,
@@ -322,6 +324,13 @@ enum Request {
         session_generation: Option<u64>,
         attachment_id: String,
     },
+    AttachmentsReadBytes {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        attachment_id: String,
+    },
     MeshStart {
         engine_handle: u64,
         account_id: String,
@@ -512,6 +521,8 @@ enum Request {
         #[serde(default)]
         session_generation: Option<u64>,
         pin: String,
+        #[serde(default)]
+        current_pin: Option<String>,
     },
     AccountsClearPin {
         engine_handle: u64,
@@ -592,12 +603,18 @@ enum Request {
         session_generation: Option<u64>,
         #[serde(default = "default_true")]
         include_account_keys: bool,
+        #[serde(default)]
+        current_pin: Option<String>,
+        #[serde(default)]
+        passphrase: Option<String>,
     },
     DevicesPairAccept {
         engine_handle: u64,
         #[serde(default)]
         account_id: Option<String>,
         pairing_token: String,
+        #[serde(default)]
+        passphrase: String,
     },
     AttachmentsDelete {
         engine_handle: u64,
@@ -933,6 +950,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::EngineOpen {
             data_dir,
             vault_kek_b64,
+            require_kek,
         } => {
             if engines()
                 .lock()
@@ -961,9 +979,10 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 }
                 None => None,
             };
-            let inst = RelayChatEngine::open_at_path_with_kek(
+            let inst = RelayChatEngine::open_at_path_with_kek_policy(
                 data_dir.as_deref(),
                 vault_kek.as_deref().copied(),
+                require_kek,
             )?;
             let handle = match allocate_handle() {
                 Ok(handle) => handle,
@@ -1434,6 +1453,19 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                     .await?
             ))
         }
+        Request::AttachmentsReadBytes {
+            engine_handle,
+            account_id,
+            session_generation,
+            attachment_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let plain = inst
+                .store
+                .read_cached_attachment_bytes(&account_id, &attachment_id)?;
+            Ok(json!({"bytes_b64": BASE64_STD.encode(&*plain)}))
+        }
         Request::MeshStart {
             engine_handle,
             account_id,
@@ -1848,11 +1880,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             pin,
+            current_pin,
         } => {
             let pin = Zeroizing::new(pin);
+            let current_pin = current_pin.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.set_account_pin(&account_id, &pin)?))
+            Ok(json!(inst.set_account_pin_with_current(
+                &account_id,
+                &pin,
+                current_pin.as_deref().map(String::as_str),
+            )?))
         }
         Request::AccountsClearPin {
             engine_handle,
@@ -1983,17 +2021,28 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             include_account_keys,
+            current_pin,
+            passphrase,
         } => {
+            let current_pin = current_pin.map(Zeroizing::new);
+            let passphrase = passphrase.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            inst.export_device_pairing(&account_id, include_account_keys)
+            inst.export_device_pairing(
+                &account_id,
+                include_account_keys,
+                current_pin.as_deref().map(String::as_str),
+                passphrase.as_deref().map(String::as_str),
+            )
         }
         Request::DevicesPairAccept {
             engine_handle,
             account_id,
             pairing_token,
+            passphrase,
         } => {
             let pairing_token = Zeroizing::new(pairing_token);
+            let passphrase = Zeroizing::new(passphrase);
             let inst = engine(engine_handle)?;
             if let Some(ref aid) = account_id {
                 if aid.trim().is_empty() || aid.len() > 128 {
@@ -2001,7 +2050,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 }
                 inst.verify_generation(aid, None)?;
             }
-            inst.accept_device_pairing(account_id.as_deref(), &pairing_token)
+            inst.accept_device_pairing(account_id.as_deref(), &pairing_token, &passphrase)
                 .await
         }
         Request::AttachmentsDelete {
@@ -2556,7 +2605,12 @@ pub unsafe extern "C" fn relaychat_nostr_request(data: *const u8, length: usize)
 pub unsafe extern "C" fn relaychat_nostr_free(value: *mut c_char) {
     if !value.is_null() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(unsafe { CString::from_raw(value) });
+            // Scrub decrypted timeline/key/audio JSON bytes before freeing FFI heap slab (Alert #12).
+            let mut bytes = unsafe { CString::from_raw(value) }.into_bytes_with_nul();
+            for b in &mut bytes {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }));
     }
 }

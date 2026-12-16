@@ -1412,13 +1412,16 @@ pub fn compare_commit_priority(
 
 impl MarmotEngine {
     /// Exports a one-time AEAD-encrypted multi-device pairing package (`devices.pair` `export`)
-    /// containing an OpenMLS KeyPackage + signed device attestation + endpoint configuration.
-    pub fn export_device_pairing_bundle(
+    /// containing an OpenMLS KeyPackage + signed device attestation + endpoint configuration,
+    /// sealed with Argon2id(out_of_band_code, salt) so the decryption key is NEVER embedded
+    /// inside the QR code or clipboard token (Alert #8).
+    pub fn export_device_pairing_bundle_v2(
         &self,
         store: &ClientStore,
         account_id: &str,
         include_account_keys: bool,
-    ) -> Result<String, EngineError> {
+        passphrase: Option<&str>,
+    ) -> Result<(String, Zeroizing<String>), EngineError> {
         let acct = store.get_account(account_id)?;
         let secrets = store.load_account_secrets(account_id)?;
         let endpoints = store.get_endpoints(account_id)?;
@@ -1524,59 +1527,76 @@ impl MarmotEngine {
             recent_history,
             synced_settings,
         };
-        let otp_secret = Zeroizing::new(random_bytes::<32>());
-        let aead_key = Zeroizing::new(crate::crypto::derive_subkey(
-            &otp_secret,
-            b"relaychat-pair-bundle-v1",
-        )?);
+        let pairing_code: Zeroizing<String> =
+            match passphrase.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(user_pass) => {
+                    if user_pass.len() < 8 || user_pass.len() > 256 {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    Zeroizing::new(user_pass.to_owned())
+                }
+                None => {
+                    let raw = random_bytes::<8>();
+                    let hx = hex::encode(raw).to_ascii_uppercase();
+                    Zeroizing::new(format!(
+                        "{}-{}-{}-{}",
+                        &hx[0..4],
+                        &hx[4..8],
+                        &hx[8..12],
+                        &hx[12..16]
+                    ))
+                }
+            };
+        let salt = random_bytes::<16>();
+        let aead_key = crate::crypto::derive_passphrase_key(&pairing_code, &salt)?;
         let plain_res = serde_json::to_vec(&payload);
         drop(payload);
         let plain = Zeroizing::new(plain_res.map_err(|_| EngineError::CryptoFailure)?);
-        let cipher = crate::crypto::encrypt_field(&aead_key, "pair", "bundle", "v1", &plain)?;
-        let sec_encoded = Zeroizing::new(BASE64_STD.encode(*otp_secret));
-        Ok(format!(
-            "relaychat-pair-v1:{}:{}",
-            *sec_encoded,
+        let cipher = crate::crypto::encrypt_field(&aead_key, "pair", "bundle", "v2", &plain)?;
+        let token = format!(
+            "relaychat-pair-v2:{}:{}",
+            BASE64_STD.encode(salt),
             BASE64_STD.encode(cipher)
-        ))
+        );
+        Ok((token, pairing_code))
     }
 
-    /// Accepts a `relaychat-pair-v1:...` bundle (`devices.pair` `accept`), verifying the Ed25519
-    /// device attestation and either registering the verified sibling device on an existing
-    /// account or provisioning the paired account on the new device!
-    pub fn accept_device_pairing_bundle(
+    /// Accepts a passphrase-sealed `relaychat-pair-v2:<salt>:<cipher>` bundle (`devices.pair` `accept`),
+    /// verifying the out-of-band pairing code and Ed25519 device attestation (Alert #8).
+    /// Rejects legacy key-in-token `relaychat-pair-v1:` bundles.
+    pub fn accept_device_pairing_bundle_v2(
         &self,
         store: &ClientStore,
         existing_account_id: Option<&str>,
         pairing_token: &str,
+        passphrase: &str,
     ) -> Result<serde_json::Value, EngineError> {
         let trimmed_tok = pairing_token.trim();
+        let trimmed_code = passphrase.trim();
         if trimmed_tok.len() > 131_072 {
             return Err(EngineError::PayloadTooLarge);
         }
-        let rest = trimmed_tok
-            .strip_prefix("relaychat-pair-v1:")
-            .ok_or(EngineError::InvalidRequest)?;
-        let (sec_b64, cip_b64) = rest.split_once(':').ok_or(EngineError::InvalidRequest)?;
-        let sec_vec = Zeroizing::new(
-            BASE64_STD
-                .decode(sec_b64)
-                .map_err(|_| EngineError::InvalidRequest)?,
-        );
-        if sec_vec.len() != 32 {
+        if trimmed_code.len() < 8 || trimmed_code.len() > 256 {
             return Err(EngineError::InvalidRequest);
         }
-        let mut otp_secret = Zeroizing::new([0u8; 32]);
-        otp_secret.copy_from_slice(&sec_vec);
+        let rest = trimmed_tok
+            .strip_prefix("relaychat-pair-v2:")
+            .ok_or(EngineError::InvalidRequest)?;
+        let (salt_b64, cip_b64) = rest.split_once(':').ok_or(EngineError::InvalidRequest)?;
+        let salt_vec = BASE64_STD
+            .decode(salt_b64)
+            .map_err(|_| EngineError::InvalidRequest)?;
+        if salt_vec.len() != 16 {
+            return Err(EngineError::InvalidRequest);
+        }
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_vec);
         let cipher = BASE64_STD
             .decode(cip_b64)
             .map_err(|_| EngineError::InvalidRequest)?;
-        let aead_key = Zeroizing::new(crate::crypto::derive_subkey(
-            &otp_secret,
-            b"relaychat-pair-bundle-v1",
-        )?);
+        let aead_key = crate::crypto::derive_passphrase_key(trimmed_code, &salt)?;
         let plain = Zeroizing::new(crate::crypto::decrypt_field(
-            &aead_key, "pair", "bundle", "v1", &cipher,
+            &aead_key, "pair", "bundle", "v2", &cipher,
         )?);
         let payload: DevicePairingPayload =
             serde_json::from_slice(&plain).map_err(|_| EngineError::InvalidRequest)?;
