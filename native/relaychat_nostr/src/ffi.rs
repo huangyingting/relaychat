@@ -136,6 +136,8 @@ enum Request {
         #[serde(default)]
         session_generation: Option<u64>,
         passphrase: String,
+        #[serde(default)]
+        current_pin: Option<String>,
     },
     AccountsRestore {
         engine_handle: u64,
@@ -1107,11 +1109,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             passphrase,
+            current_pin,
         } => {
             let passphrase = Zeroizing::new(passphrase);
+            let current_pin = current_pin.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let (bundle, ncryptsec) = inst.store.export_backup(&account_id, &passphrase)?;
+            let (bundle, ncryptsec) = inst.store.export_backup(
+                &account_id,
+                &passphrase,
+                current_pin.as_deref().map(String::as_str),
+            )?;
             let ncryptsec = ncryptsec.map(Zeroizing::new);
             Ok(json!({
                 "encrypted_bundle": bundle,
@@ -1831,7 +1839,11 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 inst.store.put_setting(&account_id, &name, &value)?
             };
             if name == "endpoint_proxy_url" {
+                let proxy_enabled = parsed_proxy.is_some();
                 crate::set_active_socks5_proxy(Some(&account_id), parsed_proxy);
+                if proxy_enabled {
+                    inst.stop_udp_multicast_discovery(&account_id).await;
+                }
                 let endpoints = inst.store.get_endpoints(&account_id)?;
                 inst.configure_endpoints(&account_id, endpoints).await?;
             } else if name.starts_with("pinned_msg:")

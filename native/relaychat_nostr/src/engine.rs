@@ -27,11 +27,12 @@ use crate::calls::{
     register_device_with_auxiliary,
 };
 use crate::media::{
-    MAX_ATTACHMENT_BYTES, build_attachment_metadata_tags, build_nip17_kind15_tags,
-    delete_attachment_everywhere, download_and_decrypt_attachment, encrypt_and_upload_attachment,
-    extract_wav_metadata, infer_mime_type, message_kind_for_mime,
-    parse_attachment_descriptor_from_tags, parse_nip17_kind15_rumor, sanitize_display_filename,
-    write_voice_note_wav,
+    MAX_ATTACHMENT_BYTES, build_attachment_metadata_tags, build_compact_voice_note_wav_bytes,
+    build_nip17_kind15_tags, build_voice_note_wav_bytes, delete_attachment_everywhere,
+    download_and_decrypt_attachment, encrypt_and_upload_attachment,
+    encrypt_and_upload_attachment_bytes, extract_wav_metadata, infer_mime_type,
+    message_kind_for_mime, parse_attachment_descriptor_from_tags, parse_nip17_kind15_rumor,
+    sanitize_display_filename,
 };
 use crate::mesh::{
     BITCHAT_MAX_FRAME_BYTES, DEFAULT_GATT_MTU_PAYLOAD, MAX_OFFLINE_ATTACHMENT_BYTES,
@@ -223,6 +224,14 @@ struct ActiveMeshUdpRuntime {
     listener_task: JoinHandle<()>,
     ingest_worker: JoinHandle<()>,
     discovery_task: Option<JoinHandle<()>>,
+}
+
+enum AttachmentUploadInput<'a> {
+    FilePath(&'a str),
+    Memory {
+        file_name: String,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    },
 }
 
 pub struct RelayChatEngine {
@@ -3915,6 +3924,29 @@ impl RelayChatEngine {
         expires_in_ms: Option<u64>,
         thumbnail_b64: Option<&str>,
     ) -> Result<(OperationDto, AttachmentView), EngineError> {
+        self.send_encrypted_attachment_inner(
+            account_id,
+            conversation_id,
+            client_id,
+            AttachmentUploadInput::FilePath(file_path),
+            mime_type,
+            expires_in_ms,
+            thumbnail_b64,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_encrypted_attachment_inner(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        client_id: &str,
+        input: AttachmentUploadInput<'_>,
+        mime_type: Option<&str>,
+        expires_in_ms: Option<u64>,
+        thumbnail_b64: Option<&str>,
+    ) -> Result<(OperationDto, AttachmentView), EngineError> {
         let acct = self.store.get_account(account_id)?;
         let conv = self.store.get_conversation(account_id, conversation_id)?;
         if conv.kind == "direct"
@@ -3926,22 +3958,39 @@ impl RelayChatEngine {
         }
         let expires_at_ms = expires_in_ms.map(|ttl| now_ms().saturating_add(ttl.max(1000)));
         if conv.plane == "relaymesh" && conv.crypto_suite == "noise" {
-            let p = Path::new(file_path);
-            let meta = std::fs::metadata(p).map_err(|_| EngineError::InvalidRequest)?;
-            if !meta.is_file() || meta.len() == 0 {
-                return Err(EngineError::InvalidRequest);
-            }
-            if meta.len() > 262_144 {
-                return Err(EngineError::PayloadTooLarge);
-            }
-            let file_bytes =
-                zeroize::Zeroizing::new(std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?);
-            let fname = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(sanitize_display_filename)
-                .unwrap_or_else(|| "attachment.bin".into());
-            let resolved_mime = infer_mime_type(p, mime_type);
+            let (file_bytes, fname, resolved_mime) = match input {
+                AttachmentUploadInput::FilePath(file_path) => {
+                    let p = Path::new(file_path);
+                    let meta = std::fs::metadata(p).map_err(|_| EngineError::InvalidRequest)?;
+                    if !meta.is_file() || meta.len() == 0 {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    if meta.len() > 262_144 {
+                        return Err(EngineError::PayloadTooLarge);
+                    }
+                    let fb = zeroize::Zeroizing::new(
+                        std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?,
+                    );
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(sanitize_display_filename)
+                        .unwrap_or_else(|| "attachment.bin".into());
+                    let resolved_mime = infer_mime_type(p, mime_type);
+                    (fb, fname, resolved_mime)
+                }
+                AttachmentUploadInput::Memory { file_name, bytes } => {
+                    if bytes.is_empty() {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    if bytes.len() > 262_144 {
+                        return Err(EngineError::PayloadTooLarge);
+                    }
+                    let safe_name = sanitize_display_filename(&file_name);
+                    let resolved_mime = infer_mime_type(Path::new(&safe_name), mime_type);
+                    (bytes, safe_name, resolved_mime)
+                }
+            };
             let raw_bytes = match crate::media::strip_image_metadata(&resolved_mime, &file_bytes) {
                 Some(cleaned) => zeroize::Zeroizing::new(cleaned),
                 None => file_bytes,
@@ -4062,9 +4111,33 @@ impl RelayChatEngine {
         let outcome = tokio::select! {
             biased;
             _ = cancelled => Err(EngineError::UploadCancelled),
-            result = encrypt_and_upload_attachment(
-                &self.store, account_id, signer.as_ref(), &endpoints.blossom_url, Path::new(file_path), mime_type,
-            ) => result,
+            result = async {
+                match input {
+                    AttachmentUploadInput::FilePath(file_path) => {
+                        encrypt_and_upload_attachment(
+                            &self.store,
+                            account_id,
+                            signer.as_ref(),
+                            &endpoints.blossom_url,
+                            Path::new(file_path),
+                            mime_type,
+                        )
+                        .await
+                    }
+                    AttachmentUploadInput::Memory { file_name, bytes } => {
+                        encrypt_and_upload_attachment_bytes(
+                            &self.store,
+                            account_id,
+                            signer.as_ref(),
+                            &endpoints.blossom_url,
+                            &file_name,
+                            mime_type.unwrap_or("application/octet-stream"),
+                            bytes,
+                        )
+                        .await
+                    }
+                }
+            } => result,
         };
         let registered = self
             .uploads
@@ -4549,8 +4622,7 @@ impl RelayChatEngine {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
             .take(16)
             .collect();
-        let voice_dir = self.store.data_dir().join("voice_staging").join(account_id);
-        let file_path = voice_dir.join(format!(
+        let file_name = format!(
             "voice_{}_{}.wav",
             now_ms(),
             if safe_cid_prefix.is_empty() {
@@ -4558,40 +4630,31 @@ impl RelayChatEngine {
             } else {
                 &safe_cid_prefix
             }
-        ));
+        );
         let conv_plane = self
             .store
             .get_conversation(account_id, conversation_id)
             .map(|c| c.plane)
             .unwrap_or_default();
-        if matches!(conv_plane.as_str(), "relaymesh" | "bitchat") {
-            crate::media::write_compact_voice_note_wav(
-                &file_path,
-                pcm_or_wav.as_deref(),
-                sample_rate_hz,
-                duration_ms,
-            )?;
+        // Build WAV strictly in RAM (`Zeroizing<Vec<u8>>`) — zero plaintext ever touches `voice_staging/` (Round-2 #3).
+        let wav_bytes = if matches!(conv_plane.as_str(), "relaymesh" | "bitchat") {
+            build_compact_voice_note_wav_bytes(pcm_or_wav.as_deref(), sample_rate_hz, duration_ms)?
         } else {
-            write_voice_note_wav(
-                &file_path,
-                pcm_or_wav.as_deref(),
-                sample_rate_hz,
-                duration_ms,
-            )?;
-        }
-        let path_str = file_path.to_string_lossy().into_owned();
-        let res = self
-            .send_encrypted_attachment_expiring(
-                account_id,
-                conversation_id,
-                client_id,
-                &path_str,
-                Some("audio/wav"),
-                expires_in_ms,
-            )
-            .await;
-        let _ = std::fs::remove_file(&file_path);
-        res
+            build_voice_note_wav_bytes(pcm_or_wav.as_deref(), sample_rate_hz, duration_ms)?
+        };
+        self.send_encrypted_attachment_inner(
+            account_id,
+            conversation_id,
+            client_id,
+            AttachmentUploadInput::Memory {
+                file_name,
+                bytes: wav_bytes,
+            },
+            Some("audio/wav"),
+            expires_in_ms,
+            None,
+        )
+        .await
     }
 
     pub async fn mark_message_read(
@@ -4975,6 +5038,17 @@ impl RelayChatEngine {
             json!({"mesh": &status}),
         );
         Ok(status)
+    }
+
+    /// Immediately aborts any running LAN UDP multicast discovery beacon for `account_id`
+    /// when a Tor/SOCKS5 proxy is enabled at runtime so zero cleartext LAN beacons leak (Round-2 #4).
+    pub async fn stop_udp_multicast_discovery(&self, account_id: &str) {
+        let mut map = self.mesh_udp_runtimes.write().await;
+        if let Some(rt) = map.get_mut(account_id)
+            && let Some(dt) = rt.discovery_task.take()
+        {
+            dt.abort();
+        }
     }
 
     pub async fn stop_mesh(&self, account_id: &str) -> Result<MeshStatusDto, EngineError> {

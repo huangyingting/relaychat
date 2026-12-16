@@ -1925,6 +1925,74 @@ void main() {
       await gw.close();
     },
   );
+
+  test(
+    'Round-2 security: exportBackup PIN re-auth, clearLastBackup, and canonical loopback/SSRF URL filtering',
+    () async {
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+      await ctrl.setPinCode('123456');
+
+      // Missing or wrong currentPin must fail backup export when PIN is set.
+      expect(await ctrl.exportBackup('backup-secret'), isNull);
+      expect(
+        await ctrl.exportBackup('backup-secret', currentPin: '000000'),
+        isNull,
+      );
+      expect(ctrl.lastBackup, isNull);
+
+      final exported = await ctrl.exportBackup(
+        'backup-secret',
+        currentPin: '123456',
+      );
+      expect(exported, isNotNull);
+      expect(ctrl.lastBackup, isNotNull);
+      ctrl.clearLastBackup();
+      expect(ctrl.lastBackup, isNull);
+
+      // Canonical loopback detection catches trailing dot, *.localhost, expanded IPv6 & IPv4-mapped forms.
+      for (final u in const [
+        'https://localhost:8443',
+        'https://localhost.:8443',
+        'https://sub.localhost:8443',
+        'wss://[0:0:0:0:0:0:0:1]:8443',
+        'https://[::ffff:127.0.0.1]/api',
+        'https://[::127.0.0.1]/api',
+        'https://127.0.0.2/api',
+      ]) {
+        expect(
+          ProvisioningBundle.isLoopbackUrl(u),
+          isTrue,
+          reason: 'Expected loopback detection for $u',
+        );
+      }
+      expect(
+        ProvisioningBundle.isLoopbackUrl('https://relay.example.org'),
+        isFalse,
+      );
+
+      // ProvisioningBundle blocks IPv6 transition/private & obfuscated IPv4 endpoints.
+      for (final bad in const [
+        'relaychat://provision?service=https://[64:ff9b::127.0.0.1]',
+        'relaychat://provision?service=https://[2002:7f00:0001::1]',
+        'relaychat://provision?service=https://[2001:0000:4136::1]',
+        'relaychat://provision?service=https://2130706433',
+        'relaychat://provision?service=https://198.18.0.1',
+        'relaychat://provision?service=https://sub.localhost:8443',
+      ]) {
+        expect(
+          ProvisioningBundle.tryParse(bad),
+          isNull,
+          reason: 'Expected provisioning deep link to be rejected: $bad',
+        );
+      }
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
 }
 
 class _EvictableCacheGateway extends InMemoryMultiPlaneGateway {

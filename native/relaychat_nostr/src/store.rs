@@ -165,6 +165,11 @@ CREATE TABLE IF NOT EXISTS engine_attachment_cleanup (
     PRIMARY KEY (account_id, attachment_id)
 );
 
+CREATE TABLE IF NOT EXISTS engine_vault_meta (
+    key TEXT PRIMARY KEY,
+    value_cipher BLOB NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS messages_expiry
     ON messages(account_id, expires_at_ms)
     WHERE expires_at_ms IS NOT NULL;
@@ -698,10 +703,13 @@ impl ClientStore {
                 k.copy_from_slice(&plain);
                 k
             } else if bytes.len() == 32 {
+                if require_kek {
+                    // Fail closed on mobile: never accept an unwrapped raw `vault.key`.
+                    return Err(EngineError::CryptoFailure);
+                }
                 let mut k = Zeroizing::new([0u8; 32]);
                 k.copy_from_slice(&bytes);
                 if kek_z.is_some() {
-                    // Transparently migrate legacy unwrapped vault.key to KEK-wrapped KEK1 format.
                     write_vault_key(&k)?;
                 }
                 k
@@ -776,64 +784,6 @@ impl ClientStore {
         conn.execute_batch(ENGINE_INTERNAL_SQL)
             .map_err(|_| EngineError::CryptoFailure)?;
         let _ = conn.execute(
-            "ALTER TABLE engine_account_locks ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE engine_account_locks ADD COLUMN locked_until_ms INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE engine_account_locks ADD COLUMN duress_slot_cipher BLOB",
-            [],
-        );
-        // Migrate legacy plaintext `engine_account_duress_locks` into encrypted constant-size
-        // `duress_slot_cipher` and drop the telltale plaintext table (Alert #5).
-        let legacy_duress_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_account_duress_locks')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if legacy_duress_exists {
-            if let Ok(meta_key) = derive_subkey(&vault_master_key, b"vault-metadata-v1") {
-                let mut rows_to_migrate = Vec::<(String, Vec<u8>, Vec<u8>, String)>::new();
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT account_id, salt, verifier, action FROM engine_account_duress_locks",
-                ) && let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, Vec<u8>>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                }) {
-                    for row in rows.flatten() {
-                        rows_to_migrate.push(row);
-                    }
-                }
-                for (aid, s, v, act) in rows_to_migrate {
-                    if s.len() == 16 && v.len() == 32 {
-                        let mut slot = Zeroizing::new([0u8; 50]);
-                        slot[0] = 1; // enabled
-                        slot[1] = if act == "decoy" { 2 } else { 1 };
-                        slot[2..18].copy_from_slice(&s);
-                        slot[18..50].copy_from_slice(&v);
-                        if let Ok(enc) =
-                            encrypt_field(&meta_key, &aid, "duress_slot", &aid, slot.as_ref())
-                        {
-                            let _ = conn.execute(
-                                "UPDATE engine_account_locks SET duress_slot_cipher = ?1 WHERE account_id = ?2",
-                                params![enc, aid],
-                            );
-                        }
-                    }
-                }
-            }
-            let _ = conn.execute("DROP TABLE IF EXISTS engine_account_duress_locks", []);
-        }
-        let _ = conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (1, ?1), (2, ?1)",
             params![now_ms() as i64],
         );
@@ -865,45 +815,21 @@ impl ClientStore {
                 initial_locked.insert(id);
             }
         }
-        // Backfill non-secret lock-screen metadata (`engine_account_meta`) for legacy unwrapped accounts.
-        if let Ok(vk) = derive_subkey(&vault_master_key, b"vault-account-secrets-v1") {
-            let mut missing_meta = Vec::<(String, Vec<u8>)>::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT s.account_id, s.secret_bundle_cipher
-                 FROM engine_account_secrets s
-                 LEFT JOIN engine_account_meta m ON s.account_id = m.account_id
-                 WHERE m.account_id IS NULL",
-            ) && let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    missing_meta.push(row);
-                }
-            }
-            for (aid, blob) in missing_meta {
-                if blob.len() >= 4 && &blob[0..4] == PIN_WRAPPED_MAGIC {
-                    continue;
-                }
-                if let Ok(plain) = decrypt_field(&vk, &aid, "engine_account_secrets", &aid, &blob)
-                    && let Ok(secrets) = serde_json::from_slice::<AccountSecrets>(&plain)
-                    && let Ok(noise_sk) = secrets.noise_static_secret()
-                {
-                    let fp = Self::mesh_fingerprint_for(&noise_sk);
-                    let sm = if secrets.bunker_uri.is_some() {
-                        Some("nip46_bunker")
-                    } else if secrets.nostr_secret_hex.is_some() {
-                        Some("local_keys")
-                    } else {
-                        None
-                    };
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO engine_account_meta(account_id, mesh_fingerprint, signer_mode)
-                         VALUES (?1, ?2, ?3)",
-                        params![aid, fp, sm],
-                    );
-                }
-            }
-        }
+        // Restore persisted encrypted duress decoy account concealment across restarts (Round-2 #8).
+        let persisted_decoy: Option<String> = derive_subkey(&vault_master_key, b"vault-metadata-v1")
+            .ok()
+            .and_then(|mk| {
+                let blob: Vec<u8> = conn
+                    .query_row(
+                        "SELECT value_cipher FROM engine_vault_meta WHERE key = 'duress_decoy_account_id'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()??;
+                let plain = decrypt_field(&mk, "vault", "engine_vault_meta", "duress_decoy_account_id", &blob).ok()?;
+                String::from_utf8(plain).ok().filter(|s| !s.is_empty())
+            });
         Ok(Self {
             conn: Mutex::new(conn),
             vault_master_key: Mutex::new(vault_master_key),
@@ -911,7 +837,7 @@ impl ClientStore {
             data_dir,
             locked_accounts: Mutex::new(initial_locked),
             unlocked_pin_keys: Mutex::new(HashMap::new()),
-            decoy_visible_account_id: Mutex::new(None),
+            decoy_visible_account_id: Mutex::new(persisted_decoy),
             in_memory_only: AtomicBool::new(in_memory_only),
         })
     }
@@ -995,12 +921,48 @@ impl ClientStore {
             .lock()
             .map_err(|_| EngineError::SessionClosed)?;
         *mk = fresh;
+        drop(mk);
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM engine_vault_meta", []);
+        }
+        if let Ok(mut decoy) = self.decoy_visible_account_id.lock() {
+            *decoy = None;
+        }
         Ok(())
     }
 
+    /// Persists the duress `"decoy"` visibility filter encrypted in `engine_vault_meta`
+    /// so force-closing and restarting the app never reveals hidden real accounts (Round-2 #8).
     pub fn set_decoy_visible_account(&self, decoy_account_id: Option<String>) {
         if let Ok(mut guard) = self.decoy_visible_account_id.lock() {
-            *guard = decoy_account_id;
+            *guard = decoy_account_id.clone();
+        }
+        match decoy_account_id {
+            Some(ref id) if !id.is_empty() => {
+                if let Ok(mk) = self.metadata_subkey()
+                    && let Ok(cipher) = encrypt_field(
+                        &mk,
+                        "vault",
+                        "engine_vault_meta",
+                        "duress_decoy_account_id",
+                        id.as_bytes(),
+                    )
+                    && let Ok(conn) = self.conn.lock()
+                {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO engine_vault_meta(key, value_cipher) VALUES ('duress_decoy_account_id', ?1)",
+                        params![cipher],
+                    );
+                }
+            }
+            _ => {
+                if let Ok(conn) = self.conn.lock() {
+                    let _ = conn.execute(
+                        "DELETE FROM engine_vault_meta WHERE key = 'duress_decoy_account_id'",
+                        [],
+                    );
+                }
+            }
         }
     }
 
@@ -1080,10 +1042,9 @@ impl ClientStore {
         field_name: &str,
         stored: &str,
     ) -> Result<String, EngineError> {
-        let Some(b64) = stored.strip_prefix("ENC1:") else {
-            // Backward-compatible read for pre-v1.8 plaintext endpoint rows.
-            return Ok(stored.to_string());
-        };
+        let b64 = stored
+            .strip_prefix("ENC1:")
+            .ok_or(EngineError::CryptoFailure)?;
         let key = self.metadata_subkey()?;
         let blob = base64::engine::general_purpose::STANDARD
             .decode(b64)
@@ -1801,24 +1762,9 @@ impl ClientStore {
                 .lock()
                 .map_err(|_| EngineError::SessionClosed)?
                 .insert(account_id.to_owned(), wrap_key);
-        } else if let Some(provided) = pin
-            && self.has_account_pin(account_id)
-        {
-            // Transparently upgrade legacy pinned accounts to PIN1 two-factor wrapping.
-            let secrets = self.decrypt_secret_bundle(account_id, &blob, None)?;
-            let (wrapped_blob, wrap_key) =
-                self.wrap_secrets_with_pin(account_id, &secrets, provided)?;
-            {
-                let conn = self.conn.lock().map_err(|_| EngineError::SessionClosed)?;
-                let _ = conn.execute(
-                    "UPDATE engine_account_secrets SET secret_bundle_cipher = ?1 WHERE account_id = ?2",
-                    params![wrapped_blob, account_id],
-                );
-            }
-            self.unlocked_pin_keys
-                .lock()
-                .map_err(|_| EngineError::SessionClosed)?
-                .insert(account_id.to_owned(), wrap_key);
+        } else if self.has_account_pin(account_id) {
+            // Fail closed: any pinned account must use PIN1 two-factor wrapping.
+            return Err(EngineError::CryptoFailure);
         }
         self.locked_accounts
             .lock()
@@ -2119,7 +2065,10 @@ impl ClientStore {
         &self,
         account_id: &str,
         passphrase: &str,
+        current_pin: Option<&str>,
     ) -> Result<(String, Option<String>), EngineError> {
+        // Require primary PIN re-authentication whenever a Vault PIN is configured (Round-2 #1).
+        self.verify_pin_for_sensitive_action(account_id, current_pin)?;
         let account = self.get_account(account_id)?;
         let secrets = self.load_account_secrets(account_id)?;
         let endpoints = self.get_endpoints(account_id)?;
@@ -4058,27 +4007,27 @@ impl ClientStore {
             return Err(EngineError::PayloadTooLarge);
         }
         let raw = Zeroizing::new(fs::read(path).map_err(|_| EngineError::InvalidRequest)?);
-        if raw.len() > ATTACHMENT_CACHE_MAGIC.len()
-            && &raw[..ATTACHMENT_CACHE_MAGIC.len()] == ATTACHMENT_CACHE_MAGIC
+        if raw.len() <= ATTACHMENT_CACHE_MAGIC.len()
+            || &raw[..ATTACHMENT_CACHE_MAGIC.len()] != ATTACHMENT_CACHE_MAGIC
         {
-            let secrets = self.load_account_secrets(account_id)?;
-            let pk = secrets.projection_key()?;
-            let cache_key = derive_subkey(&pk, b"attachment-cache-v1")?;
-            let file_tag = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&desc.ciphertext_sha256);
-            let plain = decrypt_field(
-                &cache_key,
-                account_id,
-                "attachment_cache_v1",
-                file_tag,
-                &raw[ATTACHMENT_CACHE_MAGIC.len()..],
-            )?;
-            Ok(Zeroizing::new(plain))
-        } else {
-            Ok(raw)
+            // Fail closed: never read unencrypted plaintext attachment cache files.
+            return Err(EngineError::CryptoFailure);
         }
+        let secrets = self.load_account_secrets(account_id)?;
+        let pk = secrets.projection_key()?;
+        let cache_key = derive_subkey(&pk, b"attachment-cache-v1")?;
+        let file_tag = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&desc.ciphertext_sha256);
+        let plain = decrypt_field(
+            &cache_key,
+            account_id,
+            "attachment_cache_v1",
+            file_tag,
+            &raw[ATTACHMENT_CACHE_MAGIC.len()..],
+        )?;
+        Ok(Zeroizing::new(plain))
     }
 
     pub fn update_attachment_downloaded(
@@ -4111,11 +4060,33 @@ impl ClientStore {
             params![path_cipher, account_id, attachment_id],
         )
         .map_err(|_| EngineError::CryptoFailure)?;
-        let _ = conn.execute(
-            "UPDATE engine_attachment_cleanup SET path_cipher = ?1
-             WHERE account_id = ?2 AND attachment_id = ?3",
-            params![cleanup_path_cipher, account_id, attachment_id],
-        );
+        // Always upsert into `engine_attachment_cleanup` so disappearing message sweeps
+        // never orphan downloaded cache files (Round-2 #9).
+        let att_meta: Option<(String, String)> = conn
+            .query_row(
+                "SELECT message_id, ciphertext_sha256 FROM attachments
+                 WHERE account_id = ?1 AND attachment_id = ?2",
+                params![account_id, attachment_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| EngineError::CryptoFailure)?;
+        if let Some((message_id, staged_hash)) = att_meta {
+            let _ = conn.execute(
+                "INSERT INTO engine_attachment_cleanup(account_id, attachment_id, message_id, path_cipher, staged_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(account_id, attachment_id) DO UPDATE SET
+                   path_cipher = excluded.path_cipher,
+                   staged_hash = COALESCE(engine_attachment_cleanup.staged_hash, excluded.staged_hash)",
+                params![
+                    account_id,
+                    attachment_id,
+                    message_id,
+                    cleanup_path_cipher,
+                    staged_hash,
+                ],
+            );
+        }
         Ok(())
     }
 

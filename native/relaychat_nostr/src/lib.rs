@@ -291,7 +291,7 @@ mod tls_tests {
             .expect("put proxy");
         let (bundle, _) = eng_a
             .store
-            .export_backup(&acct.account_id, "strong-backup-passphrase")
+            .export_backup(&acct.account_id, "strong-backup-passphrase", None)
             .expect("export");
         let eng_b = RelayChatEngine::open(None).expect("open B");
         let restored = eng_b
@@ -679,7 +679,7 @@ mod tls_tests {
             .unwrap();
         let (bundle, _) = eng_a
             .store
-            .export_backup(&a.account_id, "backup-passphrase-123")
+            .export_backup(&a.account_id, "backup-passphrase-123", None)
             .unwrap();
         let eng_c = RelayChatEngine::open(None).unwrap();
         let restored = eng_c
@@ -967,6 +967,162 @@ mod tls_tests {
                 "plaintext leaked in raw vault files: {secret}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_security_hardening_and_legacy_removal() {
+        let dir = std::env::temp_dir().join(format!("rc_r2_sec_{}", uuid::Uuid::new_v4()));
+        let kek = [0x42u8; 32];
+
+        // 1. Mobile fail-closed KEK policy rejects raw unwrapped 32-byte vault.key (no legacy compat)
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vault.key"), [0x99u8; 32]).unwrap();
+        assert!(store::ClientStore::open_in_dir_with_kek_policy(&dir, Some(kek), true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Open cleanly with KEK
+        let eng = RelayChatEngine::open_with_kek_policy(Some(&dir), Some(kek), true).unwrap();
+        let acct = eng
+            .store
+            .create_nostr_account(Some("Alice"), store::EndpointConfig::default())
+            .unwrap();
+        eng.store
+            .set_account_pin(&acct.account_id, "123456")
+            .unwrap();
+
+        // 2. Round-2 #1: export_backup requires primary PIN re-authentication
+        assert!(
+            eng.store
+                .export_backup(&acct.account_id, "backup-pass", None)
+                .is_err()
+        );
+        assert!(
+            eng.store
+                .export_backup(&acct.account_id, "backup-pass", Some("000000"))
+                .is_err()
+        );
+        assert!(
+            eng.store
+                .export_backup(&acct.account_id, "backup-pass", Some("123456"))
+                .is_ok()
+        );
+
+        // 3. Round-2 #3: send_voice_note never writes plaintext to voice_staging/
+        let peer_pk = nostr_sdk::prelude::Keys::generate().public_key().to_hex();
+        let conv = eng
+            .store
+            .upsert_conversation(
+                &acct.account_id,
+                "nostr",
+                &peer_pk,
+                "nip17",
+                "direct",
+                "private",
+                "Bob",
+            )
+            .unwrap();
+        let (_, voice_att) = eng
+            .send_voice_note(
+                &acct.account_id,
+                &conv.conversation_id,
+                "cid-voice-r2",
+                None,
+                16_000,
+                500,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !dir.join("voice_staging").exists(),
+            "voice_staging directory must never be created on disk"
+        );
+        let voice_cache = std::path::PathBuf::from(voice_att.local_cache_path.as_ref().unwrap());
+        let raw_on_disk = std::fs::read(&voice_cache).unwrap();
+        assert!(raw_on_disk.starts_with(store::ATTACHMENT_CACHE_MAGIC));
+        let decrypted_wav = eng
+            .store
+            .read_cached_attachment_bytes(&acct.account_id, &voice_att.attachment_id)
+            .unwrap();
+        assert!(decrypted_wav.starts_with(b"RIFF"));
+
+        // 4. Legacy plaintext attachment cache fallback removed: tampering to non-RCAT1 fails closed
+        let mut tampered_path = voice_cache.clone();
+        tampered_path.set_extension("plain");
+        std::fs::write(&tampered_path, b"RIFF_UNENCRYPTED_PLAINTEXT").unwrap();
+        eng.store
+            .update_attachment_downloaded(
+                &acct.account_id,
+                &voice_att.attachment_id,
+                tampered_path.to_str().unwrap(),
+            )
+            .unwrap();
+        assert!(
+            eng.store
+                .read_cached_attachment_bytes(&acct.account_id, &voice_att.attachment_id)
+                .is_err()
+        );
+
+        // 5. Round-2 #9: update_attachment_downloaded upserts engine_attachment_cleanup even when
+        // no cleanup row existed, so sweep_expired unlinks the downloaded cache file on expiry.
+        let (_, exp_att) = eng
+            .send_voice_note_expiring(
+                &acct.account_id,
+                &conv.conversation_id,
+                "cid-exp-r2",
+                None,
+                16_000,
+                400,
+                Some(1_000),
+            )
+            .await
+            .unwrap();
+        let exp_path = std::path::PathBuf::from(exp_att.local_cache_path.as_ref().unwrap());
+        assert!(exp_path.exists());
+        // Simulate missing cleanup row before download upsert
+        eng.store
+            .update_attachment_downloaded(
+                &acct.account_id,
+                &exp_att.attachment_id,
+                exp_path.to_str().unwrap(),
+            )
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
+        let purged = eng.store.sweep_expired(&acct.account_id).unwrap();
+        assert!(purged >= 1);
+        assert!(
+            !exp_path.exists(),
+            "expired downloaded attachment must be unlinked from disk"
+        );
+
+        // 6. Round-2 #4: stop_udp_multicast_discovery aborts active UDP discovery cleanly
+        let _ = eng
+            .start_mesh(&acct.account_id, "balanced", &[])
+            .await
+            .unwrap();
+        eng.stop_udp_multicast_discovery(&acct.account_id).await;
+
+        // 7. Round-2 #8: Duress "decoy" concealment persists across engine close & cold reopen
+        eng.store
+            .set_account_duress_pin(&acct.account_id, "123456", "999999", "decoy")
+            .unwrap();
+        eng.lock_account(&acct.account_id).await.unwrap();
+        let decoy = eng
+            .unlock_account(&acct.account_id, "999999")
+            .await
+            .unwrap();
+        assert_ne!(decoy.account_id, acct.account_id);
+        let visible_before = eng.store.list_accounts().unwrap();
+        assert_eq!(visible_before.len(), 1);
+        assert_eq!(visible_before[0].account_id, decoy.account_id);
+        eng.shutdown().await;
+
+        // Reopen vault cold: decoy filter MUST survive restart so real account stays hidden!
+        let eng2 = RelayChatEngine::open_with_kek_policy(Some(&dir), Some(kek), true).unwrap();
+        let visible_after = eng2.store.list_accounts().unwrap();
+        assert_eq!(visible_after.len(), 1);
+        assert_eq!(visible_after[0].account_id, decoy.account_id);
+        eng2.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

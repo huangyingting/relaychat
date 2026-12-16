@@ -1263,10 +1263,7 @@ class _ChatsViewState extends State<ChatsView> {
           await _handleDroppedFile(pastedPath);
         }
       } finally {
-        try {
-          final f = File(pastedPath);
-          if (await f.exists()) await f.delete();
-        } catch (_) {}
+        unawaited(widget.store.mediaBridge.scrubTempFile(pastedPath));
       }
     }
   }
@@ -1768,6 +1765,7 @@ class _ChatsViewState extends State<ChatsView> {
       }
     }
 
+    final pickedTempPaths = <String>{};
     final filePath = await showDialog<String?>(
       context: context,
       builder: (ctx) => DialogResourceScope<TextEditingController>(
@@ -1800,6 +1798,9 @@ class _ChatsViewState extends State<ChatsView> {
                 onPressed: () async {
                   final picked = await widget.store.mediaBridge
                       .pickAttachmentFile();
+                  if (picked != null && picked.contains('relaychat_pick_')) {
+                    pickedTempPaths.add(picked);
+                  }
                   if (ctx.mounted && picked != null) {
                     pathCtrl.text = picked;
                     inferMime(picked);
@@ -1823,50 +1824,61 @@ class _ChatsViewState extends State<ChatsView> {
         ),
       ),
     );
-    if (filePath != null &&
-        filePath.isNotEmpty &&
-        mounted &&
-        ctrl.activeAccount?.accountId == targetAccountId &&
-        !ctrl.isAccountLocked &&
-        ctrl.selectedConversationId == conv.conversationId) {
-      inferMime(filePath);
-      final lowerPicked = filePath.toLowerCase();
-      final isImg =
-          lowerPicked.endsWith('.jpg') ||
-          lowerPicked.endsWith('.jpeg') ||
-          lowerPicked.endsWith('.png') ||
-          lowerPicked.endsWith('.webp') ||
-          lowerPicked.endsWith('.gif');
-      if (isImg) {
-        final preview = await _showImageSendPreviewDialog(filePath);
-        if (preview == null ||
-            !mounted ||
-            ctrl.activeAccount?.accountId != targetAccountId ||
-            ctrl.isAccountLocked ||
-            ctrl.selectedConversationId != conv.conversationId) {
-          return;
+    var handedToSend = false;
+    try {
+      if (filePath != null &&
+          filePath.isNotEmpty &&
+          mounted &&
+          ctrl.activeAccount?.accountId == targetAccountId &&
+          !ctrl.isAccountLocked &&
+          ctrl.selectedConversationId == conv.conversationId) {
+        inferMime(filePath);
+        final lowerPicked = filePath.toLowerCase();
+        final isImg =
+            lowerPicked.endsWith('.jpg') ||
+            lowerPicked.endsWith('.jpeg') ||
+            lowerPicked.endsWith('.png') ||
+            lowerPicked.endsWith('.webp') ||
+            lowerPicked.endsWith('.gif');
+        if (isImg) {
+          final preview = await _showImageSendPreviewDialog(filePath);
+          if (preview == null ||
+              !mounted ||
+              ctrl.activeAccount?.accountId != targetAccountId ||
+              ctrl.isAccountLocked ||
+              ctrl.selectedConversationId != conv.conversationId) {
+            return;
+          }
+          handedToSend = true;
+          await _compressAndSendAttachment(
+            filePath: filePath,
+            targetAccountId: targetAccountId,
+            targetConvId: conv.conversationId,
+            fallbackMime: detectedMime,
+            qualityOverride: preview.quality,
+          );
+          if (preview.caption.isNotEmpty &&
+              mounted &&
+              ctrl.activeAccount?.accountId == targetAccountId &&
+              !ctrl.isAccountLocked &&
+              ctrl.selectedConversationId == conv.conversationId) {
+            await ctrl.sendComposerText(preview.caption);
+          }
+        } else {
+          handedToSend = true;
+          await _compressAndSendAttachment(
+            filePath: filePath,
+            targetAccountId: targetAccountId,
+            targetConvId: conv.conversationId,
+            fallbackMime: detectedMime,
+          );
         }
-        await _compressAndSendAttachment(
-          filePath: filePath,
-          targetAccountId: targetAccountId,
-          targetConvId: conv.conversationId,
-          fallbackMime: detectedMime,
-          qualityOverride: preview.quality,
-        );
-        if (preview.caption.isNotEmpty &&
-            mounted &&
-            ctrl.activeAccount?.accountId == targetAccountId &&
-            !ctrl.isAccountLocked &&
-            ctrl.selectedConversationId == conv.conversationId) {
-          await ctrl.sendComposerText(preview.caption);
+      }
+    } finally {
+      for (final p in pickedTempPaths) {
+        if (!handedToSend || p != filePath) {
+          unawaited(widget.store.mediaBridge.scrubTempFile(p));
         }
-      } else {
-        await _compressAndSendAttachment(
-          filePath: filePath,
-          targetAccountId: targetAccountId,
-          targetConvId: conv.conversationId,
-          fallbackMime: detectedMime,
-        );
       }
     }
   }
@@ -2447,8 +2459,9 @@ class _ChatsViewState extends State<ChatsView> {
   Future<OfflineLocationCard?> _pickGpx() async {
     final s = widget.store.strings;
     final path = await widget.store.mediaBridge.pickAttachmentFile();
-    if (path == null || !mounted) return null;
+    if (path == null) return null;
     try {
+      if (!mounted) return null;
       final points = await OfflineGpx.read(path);
       if (!mounted || widget.store.controller.isAccountLocked) return null;
       return await showDialog<OfflineLocationCard>(
@@ -2492,6 +2505,10 @@ class _ChatsViewState extends State<ChatsView> {
         );
       }
       return null;
+    } finally {
+      if (path.contains('relaychat_pick_')) {
+        unawaited(widget.store.mediaBridge.scrubTempFile(path));
+      }
     }
   }
 

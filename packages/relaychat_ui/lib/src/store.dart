@@ -113,11 +113,19 @@ class RelayMeshBleHostBridge {
 
   /// Issue #17: Starts or stops Android Wi-Fi Direct P2P discovery for
   /// high-bandwidth offline media/voice transport alongside BLE GATT.
-  Future<bool> setWifiDirectEnabled(bool enabled) async {
+  /// Requires a >=8-char shared pairing secret so mutual HMAC + TXT gating
+  /// prevents unauthorized P2P hijacking (Round-2 #5).
+  Future<bool> setWifiDirectEnabled(
+    bool enabled, {
+    String pairingSecret = '',
+  }) async {
     if (!isSupportedMobilePlatform) return false;
+    final cleanSecret = pairingSecret.trim();
+    if (enabled && cleanSecret.length < 8) return false;
     try {
       return await _control.invokeMethod<bool>(
             enabled ? 'startWifiDirect' : 'stopWifiDirect',
+            enabled ? {'pairing_secret': cleanSecret} : null,
           ) ??
           false;
     } on MissingPluginException {
@@ -234,9 +242,11 @@ class RelayChatMediaHostBridge {
 
   late final bool? _mobileHostOverride;
   Process? _linuxAudioProcess;
+  String? _linuxAudioTempPath;
   Process? _linuxRecordProcess;
   String? _linuxRecordTempPath;
   DateTime? _linuxRecordStartTime;
+  String? _privateLinuxTempDirPath;
   Timer? _clipboardClearTimer;
   int _clipboardSeq = 0;
   final StreamController<String> _droppedFilesController =
@@ -757,6 +767,66 @@ class RelayChatMediaHostBridge {
     }
   }
 
+  Future<String> _ensurePrivateLinuxTempDir() async {
+    final cached = _privateLinuxTempDirPath;
+    if (cached != null && await Directory(cached).exists()) {
+      return cached;
+    }
+    final runtimeDir = Platform.environment['XDG_RUNTIME_DIR']?.trim();
+    final homeDir = Platform.environment['HOME']?.trim();
+    final base = (runtimeDir != null && runtimeDir.isNotEmpty)
+        ? '$runtimeDir/relaychat-tmp'
+        : (homeDir != null && homeDir.isNotEmpty)
+        ? '$homeDir/.cache/relaychat-tmp'
+        : '${Directory.systemTemp.path}/relaychat-tmp-$pid';
+    final dir = Directory(base);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    try {
+      await Process.run('chmod', ['0700', base]);
+    } catch (_) {}
+    _privateLinuxTempDirPath = base;
+    return base;
+  }
+
+  String _randomTempFilename(String prefix, String ext) {
+    final rng = Random.secure();
+    final hex = List<String>.generate(
+      12,
+      (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    return '${prefix}_$hex.$ext';
+  }
+
+  Future<void> _secureScrubLocalFile(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      final type = await FileSystemEntity.type(trimmed, followLinks: false);
+      if (type != FileSystemEntityType.file) return;
+      final f = File(trimmed);
+      final len = await f.length();
+      if (len > 0 && len <= 20 * 1024 * 1024) {
+        final raf = await f.open(mode: FileMode.writeOnlyAppend);
+        try {
+          await raf.setPosition(0);
+          final zeros = Uint8List(min(len, 65536));
+          var remaining = len;
+          while (remaining > 0) {
+            final n = remaining < zeros.length ? remaining : zeros.length;
+            await raf.writeFrom(zeros, 0, n);
+            remaining -= n;
+          }
+          await raf.flush();
+        } finally {
+          await raf.close();
+        }
+      }
+      await f.delete();
+    } catch (_) {}
+  }
+
   Future<void> scrubTempFile(String path) async {
     final trimmed = path.trim();
     if (trimmed.isEmpty) return;
@@ -765,6 +835,14 @@ class RelayChatMediaHostBridge {
         await _media.invokeMethod<void>('scrubTempFile', {'path': trimmed});
         return;
       } catch (_) {}
+    }
+    final privDir = _privateLinuxTempDirPath;
+    if ((privDir != null && trimmed.startsWith('$privDir/')) ||
+        trimmed.contains('relaychat_pick_') ||
+        trimmed.contains('relaychat_paste_') ||
+        trimmed.contains('relaychat_play_') ||
+        trimmed.contains('relaychat_rec_')) {
+      await _secureScrubLocalFile(trimmed);
     }
   }
 
@@ -808,23 +886,22 @@ class RelayChatMediaHostBridge {
     if (!kIsWeb &&
         !Platform.environment.containsKey('FLUTTER_TEST') &&
         Platform.isLinux) {
-      final tmp = File(
-        '${Directory.systemTemp.path}/relaychat_play_${DateTime.now().millisecondsSinceEpoch}.wav',
-      );
+      _cleanupLinuxAudioTemp();
+      final dir = await _ensurePrivateLinuxTempDir();
+      final tmpPath = '$dir/${_randomTempFilename('relaychat_play', 'wav')}';
+      final tmp = File(tmpPath);
       try {
         await tmp.writeAsBytes(bytes, flush: true);
-        await playAudioFile(tmp.path);
-        unawaited(
-          Future<void>.delayed(const Duration(seconds: 65), () async {
-            if (await tmp.exists()) {
-              await tmp.delete().catchError((Object _) => tmp);
-            }
-          }),
-        );
-      } catch (_) {
-        if (await tmp.exists()) {
-          await tmp.delete().catchError((Object _) => tmp);
+        try {
+          await Process.run('chmod', ['0600', tmpPath]);
+        } catch (_) {}
+        _linuxAudioTempPath = tmpPath;
+        await playAudioFile(tmpPath);
+        if (_linuxAudioProcess == null) {
+          _cleanupLinuxAudioTemp();
         }
+      } catch (_) {
+        _cleanupLinuxAudioTemp();
       }
     }
   }
@@ -852,6 +929,7 @@ class RelayChatMediaHostBridge {
     cancelClipboardTimer();
     _linuxAudioProcess?.kill();
     _linuxAudioProcess = null;
+    _cleanupLinuxAudioTemp();
     _linuxRecordProcess?.kill();
     _linuxRecordProcess = null;
     _cleanupLinuxRecordTemp();
@@ -888,18 +966,19 @@ class RelayChatMediaHostBridge {
     _linuxCallPlayProcess?.kill();
   }
 
+  void _cleanupLinuxAudioTemp() {
+    final p = _linuxAudioTempPath;
+    _linuxAudioTempPath = null;
+    if (p != null) {
+      unawaited(_secureScrubLocalFile(p));
+    }
+  }
+
   void _cleanupLinuxRecordTemp() {
     final p = _linuxRecordTempPath;
     _linuxRecordTempPath = null;
     if (p != null) {
-      unawaited(
-        File(p)
-            .exists()
-            .then<void>((ok) async {
-              if (ok) await File(p).delete();
-            })
-            .catchError((Object _) {}),
-      );
+      unawaited(_secureScrubLocalFile(p));
     }
   }
 
@@ -1106,6 +1185,9 @@ class RelayChatMediaHostBridge {
             proc.exitCode.then((_) {
               if (identical(_linuxAudioProcess, proc)) {
                 _linuxAudioProcess = null;
+                if (_linuxAudioTempPath == trimmed) {
+                  _cleanupLinuxAudioTemp();
+                }
               }
             }),
           );
@@ -1122,6 +1204,7 @@ class RelayChatMediaHostBridge {
   Future<void> stopAudioPlayback() async {
     _linuxAudioProcess?.kill();
     _linuxAudioProcess = null;
+    _cleanupLinuxAudioTemp();
     if (!_hasNativeMediaChannel) return;
     try {
       await _media.invokeMethod<void>('stopAudio');
@@ -1156,8 +1239,8 @@ class RelayChatMediaHostBridge {
       try {
         _linuxRecordProcess?.kill();
         _cleanupLinuxRecordTemp();
-        final tmpPath =
-            '${Directory.systemTemp.path}/relaychat_rec_${DateTime.now().millisecondsSinceEpoch}.pcm';
+        final dir = await _ensurePrivateLinuxTempDir();
+        final tmpPath = '$dir/${_randomTempFilename('relaychat_rec', 'pcm')}';
         final proc = await Process.start('arecord', [
           '-q',
           '-f',
@@ -1262,8 +1345,8 @@ class RelayChatMediaHostBridge {
         !Platform.isLinux) {
       return null;
     }
-    final tmpPath =
-        '${Directory.systemTemp.path}/relaychat_paste_${DateTime.now().millisecondsSinceEpoch}.png';
+    final dir = await _ensurePrivateLinuxTempDir();
+    final tmpPath = '$dir/${_randomTempFilename('relaychat_paste', 'png')}';
     for (final (cmd, args) in const <(String, List<String>)>[
       ('wl-paste', ['--type', 'image/png']),
       ('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-o']),
@@ -1275,6 +1358,9 @@ class RelayChatMediaHostBridge {
           if (bytes.length > 64 && bytes.length <= 20 * 1024 * 1024) {
             final f = File(tmpPath);
             await f.writeAsBytes(bytes, flush: true);
+            try {
+              await Process.run('chmod', ['0600', tmpPath]);
+            } catch (_) {}
             return f.path;
           }
         }
@@ -1850,6 +1936,7 @@ class RelayChatStore extends ChangeNotifier {
   int _callSframeTxCount = 0;
   String _lastSyncedBleMode = 'off';
   bool _nsdActive = false;
+  bool _lastProxyActive = false;
   bool _lowBatteryMode = false;
   String _thermalState = 'nominal';
   Timer? _nostrSuspendTimer;
@@ -2362,10 +2449,16 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setWifiDirectEnabled(bool enabled) async {
+  Future<void> setWifiDirectEnabled(
+    bool enabled, {
+    String pairingSecret = '',
+  }) async {
     final session = _hostSession;
     if (enabled && (session == null || !controller.mesh.enabled)) return;
-    final ok = await bleBridge.setWifiDirectEnabled(enabled);
+    final ok = await bleBridge.setWifiDirectEnabled(
+      enabled,
+      pairingSecret: pairingSecret,
+    );
     if (enabled && (session != _hostSession || !controller.mesh.enabled)) {
       await bleBridge.setWifiDirectEnabled(false);
       return;
@@ -2657,6 +2750,9 @@ class RelayChatStore extends ChangeNotifier {
     _avatarPath = (path != null && path.trim().isNotEmpty) ? path.trim() : null;
     if (prev != null && prev != _avatarPath) {
       assetCache.invalidateFile(prev);
+      if (prev.contains('relaychat_pick_')) {
+        unawaited(mediaBridge.scrubTempFile(prev));
+      }
     }
     if (_avatarPath != null) {
       assetCache.invalidateFile(_avatarPath);
@@ -2989,6 +3085,28 @@ class RelayChatStore extends ChangeNotifier {
         ? controller.activeCall
         : null;
     final proxyActive = controller.proxyUrl.trim().isNotEmpty;
+    if (proxyActive != _lastProxyActive) {
+      _lastProxyActive = proxyActive;
+      if (proxyActive) {
+        // Immediately close any already-initialized Sentry SDK when Tor/SOCKS5
+        // proxy is enabled at runtime so zero direct WAN traffic leaks (Round-2 #4).
+        unawaited(
+          RelayChatDiagnosticsLog.configureNativeCrashCapture(
+            enabled: false,
+            dsn: '',
+            proxyActive: true,
+          ),
+        );
+      } else if (_crashReportingOptIn && _glitchtipDsn.isNotEmpty) {
+        unawaited(
+          RelayChatDiagnosticsLog.configureNativeCrashCapture(
+            enabled: true,
+            dsn: _glitchtipDsn,
+            proxyActive: false,
+          ),
+        );
+      }
+    }
     unawaited(livekitBridge.syncCall(activeCall, proxyActive: proxyActive));
     _syncCallAudioFallback(activeCall);
     final desiredBleMode = _computeEffectiveBleMode();

@@ -836,6 +836,85 @@ pub async fn encrypt_and_upload_attachment(
     .await
     .map_err(|_| EngineError::CryptoFailure)??;
 
+    upload_and_cache_prepared_attachment(
+        store,
+        account_id,
+        nostr_signer,
+        &mirrors,
+        file_name,
+        mime_type,
+        plaintext,
+        encrypted,
+        checkpoint,
+    )
+    .await
+}
+
+/// Encrypts an in-memory buffer (such as a recorded voice note WAV) with AES-256-GCM,
+/// uploads ciphertext to Blossom (or stages ciphertext locally), and writes ONLY an
+/// `RCAT1`-encrypted local cache file — zero plaintext bytes ever touch disk (Round-2 #3).
+pub async fn encrypt_and_upload_attachment_bytes(
+    store: &ClientStore,
+    account_id: &str,
+    nostr_signer: Option<&AccountNostrSigner>,
+    blossom_url: &str,
+    file_name: &str,
+    explicit_mime: &str,
+    raw_bytes: Zeroizing<Vec<u8>>,
+) -> Result<PreparedAttachment, EngineError> {
+    if raw_bytes.is_empty() {
+        return Err(EngineError::InvalidRequest);
+    }
+    if raw_bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(EngineError::PayloadTooLarge);
+    }
+    static MEM_UPLOAD_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _slot = MEM_UPLOAD_SLOT.lock().await;
+    let safe_name = sanitize_display_filename(file_name);
+    let mime_type = infer_mime_type(Path::new(&safe_name), Some(explicit_mime));
+    let mirrors: Vec<&str> = blossom_url
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
+    let mime_for_worker = mime_type.clone();
+    let (plaintext, encrypted) = tokio::task::spawn_blocking(move || {
+        let plaintext = strip_image_metadata(&mime_for_worker, &raw_bytes)
+            .map(Zeroizing::new)
+            .unwrap_or(raw_bytes);
+        let encrypted = encrypt_attachment_aes256gcm(&plaintext)?;
+        Ok::<_, EngineError>((plaintext, encrypted))
+    })
+    .await
+    .map_err(|_| EngineError::CryptoFailure)??;
+
+    upload_and_cache_prepared_attachment(
+        store,
+        account_id,
+        nostr_signer,
+        &mirrors,
+        safe_name,
+        mime_type,
+        plaintext,
+        encrypted,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_and_cache_prepared_attachment(
+    store: &ClientStore,
+    account_id: &str,
+    nostr_signer: Option<&AccountNostrSigner>,
+    mirrors: &[&str],
+    file_name: String,
+    mime_type: String,
+    plaintext: Zeroizing<Vec<u8>>,
+    encrypted: EncryptedBlobMaterial,
+    checkpoint: Option<PathBuf>,
+) -> Result<PreparedAttachment, EngineError> {
     let blob_url = if mirrors.is_empty() {
         let local_blob_dir = store.data_dir().join("blossom_staging");
         let cipher_path = local_blob_dir.join(&encrypted.ciphertext_sha256);
@@ -1527,14 +1606,12 @@ pub async fn delete_attachment_everywhere(
 }
 
 /// Encodes a standard 16-bit mono PCM RIFF/WAVE (`audio/wav`) voice note to `out_path`.
-/// Accepts raw 16-bit LE PCM samples (or an already-valid RIFF WAVE buffer) from the platform
-/// microphone bridge, or synthesizes a clean 440Hz/660Hz acoustic chime when `pcm_or_wav` is empty.
-pub fn write_voice_note_wav(
-    out_path: &Path,
+/// Builds a standard 16-bit LE PCM RIFF/WAVE voice note purely in RAM (Round-2 #3).
+pub fn build_voice_note_wav_bytes(
     pcm_or_wav: Option<&[u8]>,
     sample_rate_hz: u32,
     duration_ms: u64,
-) -> Result<u64, EngineError> {
+) -> Result<Zeroizing<Vec<u8>>, EngineError> {
     if let Some(raw) = pcm_or_wav
         && raw.len() as u64 > MAX_ATTACHMENT_BYTES
     {
@@ -1548,17 +1625,16 @@ pub fn write_voice_note_wav(
         if extract_wav_metadata(raw).0.unwrap_or(0) == 0 {
             return Err(EngineError::InvalidRequest);
         }
-        write_private_file(out_path, raw)?;
-        return Ok(raw.len() as u64);
+        return Ok(Zeroizing::new(raw.to_vec()));
     }
     let rate = sample_rate_hz.clamp(8_000, 48_000);
-    let pcm_bytes: Vec<u8> = match pcm_or_wav.filter(|b| !b.is_empty()) {
+    let pcm_bytes: Zeroizing<Vec<u8>> = match pcm_or_wav.filter(|b| !b.is_empty()) {
         Some(raw_pcm) => {
             let even_len = raw_pcm.len() & !1;
             if even_len == 0 {
                 return Err(EngineError::EmptyMessage);
             }
-            raw_pcm[..even_len].to_vec()
+            Zeroizing::new(raw_pcm[..even_len].to_vec())
         }
         None => {
             let clamped_ms = duration_ms.clamp(250, 30_000);
@@ -1573,7 +1649,7 @@ pub fn write_voice_note_wav(
                 let sample = (wave * 12_000.0) as i16;
                 samples.extend_from_slice(&sample.to_le_bytes());
             }
-            samples
+            Zeroizing::new(samples)
         }
     };
     if (44 + pcm_bytes.len()) as u64 > MAX_ATTACHMENT_BYTES {
@@ -1585,7 +1661,7 @@ pub fn write_voice_note_wav(
     let block_align = 2u16;
     let bits_per_sample = 16u16;
 
-    let mut wav = Vec::with_capacity(44 + pcm_bytes.len());
+    let mut wav = Zeroizing::new(Vec::with_capacity(44 + pcm_bytes.len()));
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&riff_chunk_size.to_le_bytes());
     wav.extend_from_slice(b"WAVE");
@@ -1600,7 +1676,18 @@ pub fn write_voice_note_wav(
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
     wav.extend_from_slice(&pcm_bytes);
+    Ok(wav)
+}
 
+/// Accepts raw 16-bit LE PCM samples (or an already-valid RIFF WAVE buffer) from the platform
+/// microphone bridge, or synthesizes a clean 440Hz/660Hz acoustic chime when `pcm_or_wav` is empty.
+pub fn write_voice_note_wav(
+    out_path: &Path,
+    pcm_or_wav: Option<&[u8]>,
+    sample_rate_hz: u32,
+    duration_ms: u64,
+) -> Result<u64, EngineError> {
+    let wav = build_voice_note_wav_bytes(pcm_or_wav, sample_rate_hz, duration_ms)?;
     write_private_file(out_path, &wav)?;
     Ok(wav.len() as u64)
 }
@@ -1923,19 +2010,18 @@ fn parse_wav_chunks(wav: &[u8]) -> Option<(u16, usize, u32, usize, &[u8])> {
     ))
 }
 
-/// Writes a compact IMA-ADPCM voice note WAV (used automatically on low-bandwidth RelayMesh/BLE).
-pub fn write_compact_voice_note_wav(
-    out_path: &Path,
+/// Builds a compact IMA-ADPCM voice note WAV purely in RAM (Round-2 #3).
+pub fn build_compact_voice_note_wav_bytes(
     pcm_or_wav: Option<&[u8]>,
     sample_rate_hz: u32,
     duration_ms: u64,
-) -> Result<u64, EngineError> {
+) -> Result<Zeroizing<Vec<u8>>, EngineError> {
     if let Some(raw) = pcm_or_wav
         && raw.len() as u64 > MAX_ATTACHMENT_BYTES
     {
         return Err(EngineError::PayloadTooLarge);
     }
-    let (rate, pcm_bytes): (u32, Vec<u8>) = match pcm_or_wav.filter(|b| !b.is_empty()) {
+    let (rate, pcm_bytes): (u32, Zeroizing<Vec<u8>>) = match pcm_or_wav.filter(|b| !b.is_empty()) {
         Some(raw) if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" => {
             let (fmt_tag, channels, hdr_rate, bps, data) =
                 parse_wav_chunks(raw).ok_or(EngineError::InvalidRequest)?;
@@ -1943,14 +2029,13 @@ pub fn write_compact_voice_note_wav(
                 if extract_wav_metadata(raw).0.unwrap_or(0) == 0 {
                     return Err(EngineError::InvalidRequest);
                 }
-                write_private_file(out_path, raw)?;
-                return Ok(raw.len() as u64);
+                return Ok(Zeroizing::new(raw.to_vec()));
             }
             if fmt_tag != 1 || bps != 16 || data.len() < channels * 2 {
                 return Err(EngineError::InvalidRequest);
             }
             if channels == 1 {
-                (hdr_rate, data[..(data.len() & !1)].to_vec())
+                (hdr_rate, Zeroizing::new(data[..(data.len() & !1)].to_vec()))
             } else {
                 // Downmix multi-channel 16-bit LE PCM to mono before ADPCM compression.
                 let frame_bytes = channels * 2;
@@ -1965,7 +2050,7 @@ pub fn write_compact_voice_note_wav(
                         as i16;
                     mono.extend_from_slice(&avg.to_le_bytes());
                 }
-                (hdr_rate, mono)
+                (hdr_rate, Zeroizing::new(mono))
             }
         }
         Some(raw_pcm) => {
@@ -1975,7 +2060,7 @@ pub fn write_compact_voice_note_wav(
             }
             (
                 sample_rate_hz.clamp(8_000, 48_000),
-                raw_pcm[..even_len].to_vec(),
+                Zeroizing::new(raw_pcm[..even_len].to_vec()),
             )
         }
         None => {
@@ -1992,13 +2077,24 @@ pub fn write_compact_voice_note_wav(
                 let sample = (wave * 12_000.0) as i16;
                 samples.extend_from_slice(&sample.to_le_bytes());
             }
-            (r, samples)
+            (r, Zeroizing::new(samples))
         }
     };
-    let wav = encode_compact_adpcm_wav(&pcm_bytes, rate)?;
+    let wav = Zeroizing::new(encode_compact_adpcm_wav(&pcm_bytes, rate)?);
     if wav.len() as u64 > MAX_ATTACHMENT_BYTES {
         return Err(EngineError::PayloadTooLarge);
     }
+    Ok(wav)
+}
+
+/// Writes a compact IMA-ADPCM voice note WAV (used automatically on low-bandwidth RelayMesh/BLE).
+pub fn write_compact_voice_note_wav(
+    out_path: &Path,
+    pcm_or_wav: Option<&[u8]>,
+    sample_rate_hz: u32,
+    duration_ms: u64,
+) -> Result<u64, EngineError> {
+    let wav = build_compact_voice_note_wav_bytes(pcm_or_wav, sample_rate_hz, duration_ms)?;
     write_private_file(out_path, &wav)?;
     Ok(wav.len() as u64)
 }

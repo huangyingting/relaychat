@@ -57,6 +57,10 @@ internal class RelayMeshPeerLink(
     }
 
     fun start() {
+        if (sessionSecret.trim().length < 8) {
+            dispatch(onClosed)
+            return
+        }
         workers.execute {
             try {
                 val peer = if (server) accept() else connect()

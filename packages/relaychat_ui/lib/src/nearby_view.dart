@@ -1024,7 +1024,7 @@ class _NearbyViewState extends State<NearbyView> {
           WeChatSwitchRow(
             key: const Key('mesh-wifi-direct-switch'),
             title: 'Wi-Fi Direct / P2P 高带宽通道',
-            subtitle: 'Android · 开启附近组网后发现设备，发现不代表已连接',
+            subtitle: 'Android · 需与附近伙伴约定共享配对口令（≥8 位，双向 HMAC 鉴权）',
             value: widget.store.wifiDirectEnabled,
             onChanged:
                 ctrl.busy ||
@@ -1033,7 +1033,89 @@ class _NearbyViewState extends State<NearbyView> {
                     !widget.store.bleBridge.isSupportedMobilePlatform
                 ? null
                 : (v) async {
-                    await widget.store.setWifiDirectEnabled(v);
+                    var pairingSecret = '';
+                    if (v) {
+                      final entered = await showDialog<String>(
+                        context: context,
+                        builder: (ctx) =>
+                            DialogResourceScope<TextEditingController>(
+                              create: TextEditingController.new,
+                              dispose: (c) {
+                                c.clear();
+                                c.dispose();
+                              },
+                              builder: (ctx, secretCtrl) => WeChatDialog(
+                                title: s.t(
+                                  '输入 Wi-Fi Direct 共享配对口令',
+                                  'Enter Wi-Fi Direct Pairing Passphrase',
+                                ),
+                                subtitle: s.t(
+                                  '双方输入相同口令（至少 8 位）用于双向 HMAC 鉴权，防止附近未知设备劫持连接',
+                                  'Both peers enter the same >=8-char passphrase for mutual HMAC authentication',
+                                ),
+                                icon: Icons.wifi_tethering_rounded,
+                                content: TextField(
+                                  key: const Key('wifi-direct-secret-input'),
+                                  controller: secretCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  autofocus: true,
+                                  decoration: InputDecoration(
+                                    labelText: s.t(
+                                      '共享配对口令（至少 8 位）',
+                                      'Shared Passphrase (>=8 chars)',
+                                    ),
+                                    isDense: true,
+                                  ),
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () {
+                                      secretCtrl.clear();
+                                      Navigator.pop(ctx);
+                                    },
+                                    child: Text(s.t('取消', 'Cancel')),
+                                  ),
+                                  FilledButton(
+                                    key: const Key(
+                                      'wifi-direct-secret-confirm-btn',
+                                    ),
+                                    onPressed: () {
+                                      final val = secretCtrl.text.trim();
+                                      secretCtrl.clear();
+                                      Navigator.pop(ctx, val);
+                                    },
+                                    child: Text(s.t('开启', 'Enable')),
+                                  ),
+                                ],
+                              ),
+                            ),
+                      );
+                      if (!mounted || entered == null || entered.length < 8) {
+                        if (mounted &&
+                            context.mounted &&
+                            entered != null &&
+                            entered.length < 8) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                s.t(
+                                  '配对口令长度不能少于 8 位',
+                                  'Pairing passphrase must be at least 8 characters',
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                        return;
+                      }
+                      pairingSecret = entered;
+                    }
+                    await widget.store.setWifiDirectEnabled(
+                      v,
+                      pairingSecret: pairingSecret,
+                    );
                     if (!mounted) return;
                     await _radioStatus();
                     if (v &&

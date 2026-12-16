@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
@@ -90,19 +91,24 @@ class _OfflineMapState extends State<_OfflineMap> {
             'GPS ${_gps!.formattedCoords} · $time${accuracy == null ? "" : " ±$accuracy m"}';
       } else {
         final path = await bridge.pickAttachmentFile();
-        if (path == null ||
-            !mounted ||
-            widget.store.controller.isAccountLocked) {
-          return;
-        }
-        if (kind == 'GPX') {
-          final track = await OfflineGpx.readTrack(path);
-          if (!mounted || widget.store.controller.isAccountLocked) return;
-          _track = track;
-        } else {
-          final map = await OfflineGeoJson.read(path);
-          if (!mounted || widget.store.controller.isAccountLocked) return;
-          _map = map;
+        if (path == null) return;
+        try {
+          if (!mounted || widget.store.controller.isAccountLocked) {
+            return;
+          }
+          if (kind == 'GPX') {
+            final track = await OfflineGpx.readTrack(path);
+            if (!mounted || widget.store.controller.isAccountLocked) return;
+            _track = track;
+          } else {
+            final map = await OfflineGeoJson.read(path);
+            if (!mounted || widget.store.controller.isAccountLocked) return;
+            _map = map;
+          }
+        } finally {
+          if (path.contains('relaychat_pick_')) {
+            unawaited(bridge.scrubTempFile(path));
+          }
         }
       }
       _reset();

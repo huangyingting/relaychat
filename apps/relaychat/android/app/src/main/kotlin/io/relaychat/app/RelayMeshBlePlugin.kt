@@ -226,6 +226,10 @@ class RelayMeshBlePlugin(
                     return
                 }
                 val pairingSecret = call.argument<String>("pairing_secret")?.trim() ?: ""
+                if (pairingSecret.length < 8) {
+                    result.success(false)
+                    return
+                }
                 val generation = wifiGeneration
                 requestWifiPermission { granted ->
                     if (!granted || generation != wifiGeneration) result.success(false)

@@ -151,6 +151,7 @@ class _SettingsViewState extends State<SettingsView> {
     _pairCodeAcceptCtrl.clear();
     _pushTokenCtrl.clear();
     widget.store.controller.clearLastDevicePairingToken();
+    widget.store.controller.clearLastBackup();
     _relaysCtrl.dispose();
     _dmRelaysCtrl.dispose();
     _blossomCtrl.dispose();
@@ -691,9 +692,13 @@ class _SettingsViewState extends State<SettingsView> {
                 onPressed: () async {
                   final picked = await widget.store.mediaBridge
                       .pickAttachmentFile();
-                  if (mounted && picked != null && picked.isNotEmpty) {
-                    widget.store.setAvatarPath(picked);
-                    showCopiedToast('已更新本地头像');
+                  if (picked != null && picked.isNotEmpty) {
+                    if (mounted && !ctrl.isAccountLocked) {
+                      widget.store.setAvatarPath(picked);
+                      showCopiedToast('已更新本地头像');
+                    } else if (picked.contains('relaychat_pick_')) {
+                      unawaited(widget.store.mediaBridge.scrubTempFile(picked));
+                    }
                   }
                 },
                 icon: const Icon(Icons.photo_camera_outlined, size: 16),
@@ -1531,11 +1536,70 @@ class _SettingsViewState extends State<SettingsView> {
                 key: const Key('settings-export-backup-btn'),
                 onPressed: ctrl.busy
                     ? null
-                    : () {
+                    : () async {
                         final pass = _backupPassCtrl.text;
                         if (pass.isEmpty) return;
+                        String? currentPin;
+                        if (acct.hasPin) {
+                          currentPin = await showDialog<String>(
+                            context: context,
+                            builder: (ctx) =>
+                                DialogResourceScope<TextEditingController>(
+                                  create: TextEditingController.new,
+                                  dispose: (c) {
+                                    c.clear();
+                                    c.dispose();
+                                  },
+                                  builder: (ctx, pCtrl) => WeChatDialog(
+                                    title: s.t(
+                                      '验证当前锁屏密码以导出备份',
+                                      'Verify PIN to Export Backup',
+                                    ),
+                                    icon: Icons.verified_user_outlined,
+                                    content: TextField(
+                                      key: const Key(
+                                        'backup-export-pin-confirm',
+                                      ),
+                                      controller: pCtrl,
+                                      obscureText: true,
+                                      enableSuggestions: false,
+                                      autocorrect: false,
+                                      autofocus: true,
+                                      decoration: InputDecoration(
+                                        labelText: s.t(
+                                          '输入当前锁屏密码',
+                                          'Enter current PIN',
+                                        ),
+                                        isDense: true,
+                                      ),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () => Navigator.pop(ctx),
+                                        child: Text(s.t('取消', 'Cancel')),
+                                      ),
+                                      FilledButton(
+                                        key: const Key(
+                                          'backup-export-pin-confirm-btn',
+                                        ),
+                                        onPressed: () => Navigator.pop(
+                                          ctx,
+                                          pCtrl.text.trim(),
+                                        ),
+                                        child: Text(s.t('确认', 'Confirm')),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                          );
+                          if (!mounted ||
+                              currentPin == null ||
+                              currentPin.isEmpty) {
+                            return;
+                          }
+                        }
                         _backupPassCtrl.clear();
-                        ctrl.exportBackup(pass);
+                        await ctrl.exportBackup(pass, currentPin: currentPin);
                       },
                 icon: const Icon(Icons.save_alt, size: 18),
                 label: Text(widget.store.strings.t('生成备份', 'Export Backup')),
@@ -1603,6 +1667,11 @@ class _SettingsViewState extends State<SettingsView> {
                             ),
                           ),
                         ),
+                      TextButton(
+                        key: const Key('clear-backup-bundle-btn'),
+                        onPressed: ctrl.clearLastBackup,
+                        child: Text(s.t('隐藏并清除', 'Hide & Clear')),
+                      ),
                     ],
                   ),
                 ],
@@ -2892,11 +2961,13 @@ class _SettingsViewState extends State<SettingsView> {
                           );
                           final dsn = _glitchtipDsnCtrl.text.trim();
                           if (dsn.isNotEmpty) {
+                            final proxyOn = ctrl.proxyUrl.trim().isNotEmpty;
                             final ok =
                                 await RelayChatDiagnosticsLog.sendSentryEvent(
                                   dsn: dsn,
                                   summary: summary,
                                   entries: entries,
+                                  proxyActive: proxyOn,
                                 );
                             if (mounted) {
                               setState(() {
@@ -2904,6 +2975,11 @@ class _SettingsViewState extends State<SettingsView> {
                                     ? s.t(
                                         '已发送脱敏诊断事件到自建 GlitchTip / Sentry',
                                         'Sent scrubbed event to GlitchTip / Sentry',
+                                      )
+                                    : proxyOn
+                                    ? s.t(
+                                        '已启用 Tor/SOCKS5 代理，已阻止直连 Sentry 以防泄露 IP',
+                                        'Blocked direct Sentry upload while Tor/SOCKS5 proxy is active',
                                       )
                                     : s.t(
                                         'DSN 发送失败，请检查地址与网络',
@@ -3027,11 +3103,13 @@ class _SettingsViewState extends State<SettingsView> {
                               _testingSentry = true;
                               _sentryFeedback = null;
                             });
+                            final proxyOn = ctrl.proxyUrl.trim().isNotEmpty;
                             final ok =
                                 await RelayChatDiagnosticsLog.sendSentryEvent(
                                   dsn: dsn,
                                   summary: 'RelayChat GlitchTip/Sentry connectivity test',
                                   entries: const ['connectivity_test=ok'],
+                                  proxyActive: proxyOn,
                                 );
                             if (mounted) {
                               setState(() {
@@ -3040,6 +3118,11 @@ class _SettingsViewState extends State<SettingsView> {
                                     ? s.t(
                                         '测试连接成功，服务端已接收',
                                         'Connection test succeeded',
+                                      )
+                                    : proxyOn
+                                    ? s.t(
+                                        '已启用 Tor/SOCKS5 代理，已阻止直连 Sentry 以防泄露 IP',
+                                        'Blocked direct Sentry test while Tor/SOCKS5 proxy is active',
                                       )
                                     : s.t(
                                         '测试连接失败，请检查 DSN 与网络',

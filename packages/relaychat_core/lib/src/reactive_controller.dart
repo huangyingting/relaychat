@@ -1006,6 +1006,14 @@ class RelayChatController {
     _notify(ControllerChangeTopics.status);
   }
 
+  /// Immediately clears exported encrypted backup / `ncryptsec` from Dart heap
+  /// memory when leaving Settings or dismissing backup output (Round-2 #1).
+  void clearLastBackup() {
+    if (_lastBackup == null) return;
+    _lastBackup = null;
+    _notify(ControllerChangeTopics.status);
+  }
+
   SyncedPreferences? get syncedPreferences => _syncedPreferences;
   OutboxFlushResult? get lastOutboxFlush => _lastOutboxFlush;
   int get pendingOutboxCount {
@@ -1417,7 +1425,10 @@ class RelayChatController {
     });
   }
 
-  Future<BackupExportBundle?> exportBackup(String passphrase) async {
+  Future<BackupExportBundle?> exportBackup(
+    String passphrase, {
+    String? currentPin,
+  }) async {
     final acct = _activeAccount;
     if (acct == null) return null;
     BackupExportBundle? bundle;
@@ -1426,6 +1437,7 @@ class RelayChatController {
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
         passphrase: passphrase,
+        currentPin: currentPin,
       );
       if (_isCurrentSession(acct)) {
         _lastBackup = bundle;
@@ -5957,8 +5969,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String passphrase,
+    String? currentPin,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
+    final configuredPin = _pins[accountId];
+    if (configuredPin != null && currentPin != configuredPin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Invalid PIN for backup export',
+      );
+    }
     final payload = base64Encode(utf8.encode(jsonEncode(acct.toJson())));
     return BackupExportBundle(
       encryptedBundle: 'RCHATBK1:$payload',

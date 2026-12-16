@@ -59,13 +59,16 @@ internal class RelayMeshWifiDirect(
         return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun start(pairingSecret: String = "", done: (Boolean) -> Unit) {
-        if (!supported || !permitted() || manager == null) {
+    fun start(pairingSecret: String, done: (Boolean) -> Unit) {
+        val trimmedSecret = pairingSecret.trim()
+        // Fail closed: require a non-empty >=8-char pairing secret so nearby attackers
+        // cannot spoof DNS-SD advertisements or derive the HMAC handshake key (Round-2 #5).
+        if (!supported || !permitted() || manager == null || trimmedSecret.length < 8) {
             stop()
             return done(false)
         }
         if (channel != null) return done(active)
-        sessionSecret = pairingSecret.trim()
+        sessionSecret = trimmedSecret
         starting = done
         try {
             var session: WifiP2pManager.Channel? = null
@@ -127,17 +130,21 @@ internal class RelayMeshWifiDirect(
         val name = "rc-" + UUID.randomUUID().toString()
         serviceId = name
         val tag = secretTag(sessionSecret)
-        val txt = if (tag.isNotEmpty()) mapOf("v" to "2", "h" to tag) else mapOf("v" to "2")
+        if (tag.isEmpty()) {
+            stop()
+            return
+        }
+        val txt = mapOf("v" to "2", "h" to tag)
         val local = WifiP2pDnsSdServiceInfo.newInstance(name, serviceType, txt)
         service = local
         val matchedTxtPeers = HashSet<String>()
         mgr.setDnsSdResponseListeners(
             ch,
             { instance, type, device ->
-                // Require matching pairing-secret TXT hash whenever a session secret is configured
-                // and rate-limit invitations so spoofed advertisements cannot force arbitrary joins (Alert #14).
+                // Strictly require matching pairing-secret TXT hash and rate-limit invitations
+                // so spoofed advertisements cannot force arbitrary joins (Alert #14 / Round-2 #5).
                 val now = System.currentTimeMillis()
-                val secretOk = tag.isEmpty() || matchedTxtPeers.contains(device.deviceAddress)
+                val secretOk = matchedTxtPeers.contains(device.deviceAddress)
                 if (active && !connecting && link == null && secretOk &&
                     now - lastConnectAttemptMs >= 5_000L &&
                     instance.startsWith("rc-") &&
@@ -153,7 +160,7 @@ internal class RelayMeshWifiDirect(
                 }
             },
             { _, record, device ->
-                if (tag.isNotEmpty() && record["h"] == tag) {
+                if (record["h"] == tag) {
                     matchedTxtPeers.add(device.deviceAddress)
                 }
             }

@@ -750,15 +750,17 @@ pub fn is_ssrf_blocked_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
                 return !allow_loopback;
             }
             let segs = v6.segments();
-            // IPv4-compatible ::a.b.c.d (deprecated RFC 4291)
-            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-                let compat_v4 = std::net::Ipv4Addr::new(
+            // IPv4-compatible ::a.b.c.d (deprecated RFC 4291) & IPv4-translated ::ffff:0:a.b.c.d (RFC 2765)
+            if (segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1))
+                || (segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0)
+            {
+                let embedded_v4 = std::net::Ipv4Addr::new(
                     (segs[6] >> 8) as u8,
                     segs[6] as u8,
                     (segs[7] >> 8) as u8,
                     segs[7] as u8,
                 );
-                return is_ssrf_blocked_ip(std::net::IpAddr::V4(compat_v4), allow_loopback);
+                return is_ssrf_blocked_ip(std::net::IpAddr::V4(embedded_v4), allow_loopback);
             }
             // NAT64 Well-Known (64:ff9b::/96, RFC 6052) & Local-Use (64:ff9b:1::/48, RFC 8215),
             // 6to4 (2002::/16, RFC 3056), Teredo (2001:0000::/32, RFC 4380), Discard (0100::/64, RFC 6666)

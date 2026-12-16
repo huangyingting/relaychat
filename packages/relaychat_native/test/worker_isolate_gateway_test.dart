@@ -418,12 +418,27 @@ void main() {
     expect(c1.timelineFor(relayMeshTarget.conversationId), isNotEmpty);
 
     // 8. v7+ FFI: 4-lane concurrent execution (Media + Sync + Command + Realtime)
-    //    without head-of-line blocking + PIN brute-force rate-limit cooldown
+    //    without head-of-line blocking + PIN re-auth on backup export + brute-force cooldown
+    await expectLater(
+      gw1.exportBackup(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+        passphrase: 'v7-heavy-argon2id-passphrase',
+      ),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'failure',
+          MessagingFailure.accountLocked,
+        ),
+      ),
+    );
     final concurrentFutures = await Future.wait<Object?>([
       gw1.exportBackup(
         accountId: c1.activeAccount!.accountId,
         sessionGeneration: c1.activeAccount!.sessionGeneration,
         passphrase: 'v7-heavy-argon2id-passphrase',
+        currentPin: '9182',
       ),
       gw1.runDiagnostics(
         accountId: c1.activeAccount!.accountId,

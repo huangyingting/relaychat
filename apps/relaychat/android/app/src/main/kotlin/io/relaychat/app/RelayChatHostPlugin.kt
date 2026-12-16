@@ -101,7 +101,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
         private const val REQ_SCAN_QR = 9402
         private const val REQ_CONFIRM_CREDENTIAL = 9403
         private const val REQ_RUNTIME_PERMS = 9404
-        private const val KEYSTORE_LEGACY_ALIAS = "io.relaychat.vault.pin.v2"
         private const val KEYSTORE_KEK_ALIAS = "io.relaychat.vault.kek.v3"
         private const val KEYSTORE_BIOPIN_ALIAS = "io.relaychat.vault.biopin.v3"
         private const val CALL_NOTIF_CHANNEL = "io.relaychat.calls"
@@ -1221,7 +1220,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
                 activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                     .edit()
-                    .remove("pin_$accountId")
                     .remove("pin_v3_$accountId")
                     .apply()
                 result.success(true)
@@ -1267,11 +1265,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 val prefs = activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                 val storedV3 = prefs.getString("pin_v3_$accountId", null)
                 if (storedV3.isNullOrEmpty()) {
-                    // Purge any legacy unauthenticated pin_<accountId> entry so user re-enrolls
-                    // under hardware-enforced BiometricPrompt.CryptoObject (Alert #2).
-                    if (prefs.contains("pin_$accountId")) {
-                        prefs.edit().remove("pin_$accountId").apply()
-                    }
                     result.success(null)
                     return
                 }
@@ -1523,11 +1516,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
-    private fun getOrCreateLegacyVaultSecretKey(): SecretKey? {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        return ks.getKey(KEYSTORE_LEGACY_ALIAS, null) as? SecretKey
-    }
-
     /**
      * Dedicated Vault KEK wrapping key (`io.relaychat.vault.kek.v3`) separated from
      * biometric PIN keys, configured with `setUnlockedDeviceRequired(true)` and
@@ -1629,7 +1617,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
             val ct = cipher.doFinal(payload)
             activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                 .edit()
-                .remove("pin_$accountId")
                 .putString("pin_v3_$accountId", Base64.encodeToString(ct, Base64.NO_WRAP))
                 .apply()
             true
@@ -1652,7 +1639,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
             activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                 .edit()
                 .remove("pin_v3_$accountId")
-                .remove("pin_$accountId")
                 .apply()
             runCatching {
                 val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -1805,42 +1791,6 @@ class RelayChatHostPlugin(private val activity: Activity) {
             } finally {
                 plain?.fill(0)
             }
-        }
-        // Transparently migrate legacy `kek_v1` wrapped under unauthenticated `pin.v2` key
-        // into the dedicated `UnlockedDeviceRequired`/StrongBox `kek.v3` key (Alert #2).
-        val legacyV1 = prefs.getString("kek_v1", null)
-        if (!legacyV1.isNullOrEmpty()) {
-            var plain: ByteArray? = null
-            try {
-                val legacyKey = getOrCreateLegacyVaultSecretKey()
-                val parts = legacyV1.split(":")
-                if (legacyKey != null && parts.size == 2) {
-                    val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-                    val ct = Base64.decode(parts[1], Base64.NO_WRAP)
-                    if (iv.size == 12 && ct.size >= 48) {
-                        val dec = Cipher.getInstance("AES/GCM/NoPadding")
-                        dec.init(Cipher.DECRYPT_MODE, legacyKey, GCMParameterSpec(128, iv))
-                        dec.updateAAD("relaychat-vault-kek-v1".toByteArray(Charsets.UTF_8))
-                        plain = dec.doFinal(ct)
-                        if (plain.size == 32) {
-                            val enc = Cipher.getInstance("AES/GCM/NoPadding")
-                            enc.init(Cipher.ENCRYPT_MODE, getOrCreateKekSecretKey())
-                            enc.updateAAD("relaychat-vault-kek-v3".toByteArray(Charsets.UTF_8))
-                            val newCt = enc.doFinal(plain)
-                            val storedV3 = Base64.encodeToString(enc.iv, Base64.NO_WRAP) + ":" +
-                                Base64.encodeToString(newCt, Base64.NO_WRAP)
-                            if (prefs.edit().putString("kek_v3", storedV3).remove("kek_v1").commit()) {
-                                return Base64.encodeToString(plain, Base64.NO_WRAP)
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                return null
-            } finally {
-                plain?.fill(0)
-            }
-            return null
         }
         val fresh = ByteArray(32)
         SecureRandom().nextBytes(fresh)

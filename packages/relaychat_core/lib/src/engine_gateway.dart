@@ -39,6 +39,7 @@ abstract interface class RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String passphrase,
+    String? currentPin,
   });
 
   Future<AccountSummary> restoreBackup({

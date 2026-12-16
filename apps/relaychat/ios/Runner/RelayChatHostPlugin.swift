@@ -332,6 +332,25 @@ final class RelayChatHostPlugin: NSObject,
                 var resourceValues = URLResourceValues()
                 resourceValues.isExcludedFromBackup = true
                 try vaultUrl.setResourceValues(resourceValues)
+                // Recursively apply Class A (`FileProtectionType.complete`) to every child
+                // file and subdirectory inside the vault (Round-2 #2).
+                if let enumerator = fm.enumerator(
+                    at: vaultUrl,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+                ) {
+                    for case let itemUrl as URL in enumerator {
+                        let vals = try? itemUrl.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        if vals?.isSymbolicLink == true { continue }
+                        let mode: Int16 = (vals?.isDirectory == true) ? 0o700 : 0o600
+                        try? fm.setAttributes(
+                            [
+                                .posixPermissions: NSNumber(value: mode),
+                                .protectionKey: FileProtectionType.complete,
+                            ],
+                            ofItemAtPath: itemUrl.path
+                        )
+                    }
+                }
                 result(vaultUrl.path)
             } catch {
                 result(FlutterError(code: "io_error", message: error.localizedDescription, details: nil))
@@ -741,14 +760,32 @@ final class RelayChatHostPlugin: NSObject,
             cb?(nil)
             return
         }
-        try? FileManager.default.setAttributes(
-            [
-                .posixPermissions: NSNumber(value: Int16(0o600)),
-                .protectionKey: FileProtectionType.completeUnlessOpen,
-            ],
-            ofItemAtPath: url.path
+        let rawName = url.lastPathComponent
+        let cleanName = String(
+            rawName.unicodeScalars
+                .filter { $0.value >= 0x20 && $0.value != 0x7F && $0 != "/" && $0 != "\\" }
+                .prefix(80)
         )
-        cb?(url.path)
+        let safeName = cleanName.isEmpty ? "file.bin" : cleanName
+        let stagedUrl = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "relaychat_pick_\(UUID().uuidString)_\(safeName)"
+        )
+        do {
+            try FileManager.default.copyItem(at: url, to: stagedUrl)
+            try? FileManager.default.setAttributes(
+                [
+                    .posixPermissions: NSNumber(value: Int16(0o600)),
+                    .protectionKey: FileProtectionType.complete,
+                ],
+                ofItemAtPath: stagedUrl.path
+            )
+            // Zero-overwrite & delete the original Inbox copy so only the prefixed staged file exists (Round-2 #3).
+            Self.secureRemoveFile(at: url)
+            cb?(stagedUrl.path)
+        } catch {
+            Self.secureRemoveFile(at: url)
+            cb?(nil)
+        }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -850,14 +887,12 @@ final class RelayChatHostPlugin: NSObject,
             return
         }
         if call.method == "clearAllPins" {
-            for svc in ["io.relaychat.vault.pin", "io.relaychat.vault.pin.v2"] {
-                let q: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: svc,
-                    kSecAttrSynchronizable as String: kCFBooleanFalse!,
-                ]
-                SecItemDelete(q as CFDictionary)
-            }
+            let q: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "io.relaychat.vault.pin.v2",
+                kSecAttrSynchronizable as String: kCFBooleanFalse!,
+            ]
+            SecItemDelete(q as CFDictionary)
             result(true)
             return
         }
@@ -882,15 +917,6 @@ final class RelayChatHostPlugin: NSObject,
                 result(false)
                 return
             }
-            // Remove any legacy unauthenticated pin entry before writing ACL-protected v2 item.
-            let legacyQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: "io.relaychat.vault.pin",
-                kSecAttrAccount as String: accountId,
-                kSecAttrSynchronizable as String: kCFBooleanFalse!,
-            ]
-            SecItemDelete(legacyQuery as CFDictionary)
-
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: "io.relaychat.vault.pin.v2",
@@ -914,20 +940,14 @@ final class RelayChatHostPlugin: NSObject,
             result(SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess)
 
         case "clearPin":
-            var ok = true
-            for svc in ["io.relaychat.vault.pin", "io.relaychat.vault.pin.v2"] {
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: svc,
-                    kSecAttrAccount as String: accountId,
-                    kSecAttrSynchronizable as String: kCFBooleanFalse!,
-                ]
-                let status = SecItemDelete(query as CFDictionary)
-                if status != errSecSuccess && status != errSecItemNotFound {
-                    ok = false
-                }
-            }
-            result(ok)
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "io.relaychat.vault.pin.v2",
+                kSecAttrAccount as String: accountId,
+                kSecAttrSynchronizable as String: kCFBooleanFalse!,
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            result(status == errSecSuccess || status == errSecItemNotFound)
 
         case "unlockPin":
             guard !isEvaluatingBiometrics else {
@@ -1136,7 +1156,7 @@ final class RelayChatHostPlugin: NSObject,
     }
 
     private func getOrCreateKeychainVaultKek() -> String? {
-        // Primary Class A (`WhenPasscodeSetThisDeviceOnly`) KEK prevents AFU forensic extraction (Alert #3).
+        // Class A (`WhenPasscodeSetThisDeviceOnly`) KEK prevents AFU forensic extraction (Alert #3).
         let v2Query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "io.relaychat.vault.kek",
@@ -1154,33 +1174,11 @@ final class RelayChatHostPlugin: NSObject,
             return nil
         }
 
-        // Transparently migrate legacy Class C (`vault_kek_v1`) to Class A (`vault_kek_v2`).
-        let legacyQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "io.relaychat.vault.kek",
-            kSecAttrAccount as String: "vault_kek_v1",
-            kSecAttrSynchronizable as String: kCFBooleanFalse!,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var existingV1: AnyObject?
-        let statusV1 = SecItemCopyMatching(legacyQuery as CFDictionary, &existingV1)
-        let keyBytes: Data
-        let migratingLegacy: Bool
-        if statusV1 == errSecSuccess, let data = existingV1 as? Data, data.count == 32 {
-            keyBytes = data
-            migratingLegacy = true
-        } else if statusV1 == errSecItemNotFound {
-            var raw = Data(count: 32)
-            let rc = raw.withUnsafeMutableBytes { ptr in
-                SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
-            }
-            guard rc == errSecSuccess else { return nil }
-            keyBytes = raw
-            migratingLegacy = false
-        } else {
-            return nil
+        var keyBytes = Data(count: 32)
+        let rc = keyBytes.withUnsafeMutableBytes { ptr in
+            SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
         }
+        guard rc == errSecSuccess else { return nil }
 
         let addV2: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -1199,12 +1197,6 @@ final class RelayChatHostPlugin: NSObject,
             addStatus = SecItemAdd(fallbackV2 as CFDictionary, nil)
         }
         guard addStatus == errSecSuccess else { return nil }
-        if migratingLegacy {
-            var delLegacy = legacyQuery
-            delLegacy.removeValue(forKey: kSecReturnData as String)
-            delLegacy.removeValue(forKey: kSecMatchLimit as String)
-            SecItemDelete(delLegacy as CFDictionary)
-        }
         return keyBytes.base64EncodedString()
     }
 

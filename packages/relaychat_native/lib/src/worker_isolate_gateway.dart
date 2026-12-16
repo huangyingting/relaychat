@@ -1048,11 +1048,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String passphrase,
+    String? currentPin,
   }) async {
     final map = await _invoke('accounts_backup', {
       'account_id': accountId,
       'session_generation': sessionGeneration,
       'passphrase': passphrase,
+      if (currentPin != null && currentPin.isNotEmpty)
+        'current_pin': currentPin,
     }) as Map<String, dynamic>;
     return BackupExportBundle.fromJson(map);
   }

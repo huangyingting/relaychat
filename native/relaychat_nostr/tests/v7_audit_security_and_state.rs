@@ -265,7 +265,7 @@ fn v7_pass02_crash_recovery_forged_receipt_guard_full_backup_and_locked_sweep() 
             .unwrap();
 
         let (bundle, nc) = store
-            .export_backup(&account_id, "vault-v7-strong-pass")
+            .export_backup(&account_id, "vault-v7-strong-pass", None)
             .unwrap();
         assert!(nc.unwrap().starts_with("ncryptsec1"));
         backup_bundle = bundle;

@@ -71,14 +71,19 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
 
-        private fun isBlockedIpv4(b0: Int, b1: Int): Boolean =
+        private fun isBlockedIpv4(b0: Int, b1: Int, b2: Int = 0): Boolean =
             b0 == 0 ||
                 b0 == 10 ||
                 b0 == 127 ||
-                (b0 == 100 && b1 in 64..127) || // CGNAT
+                (b0 == 100 && b1 in 64..127) || // RFC 6598 CGNAT
                 (b0 == 169 && b1 == 254) || // Link-local / cloud metadata
                 (b0 == 172 && b1 in 16..31) || // RFC1918
+                (b0 == 192 && b1 == 0 && b2 == 0) || // RFC 6890 IETF protocol assignments
+                (b0 == 192 && b1 == 0 && b2 == 2) || // TEST-NET-1
                 (b0 == 192 && b1 == 168) || // RFC1918
+                (b0 == 198 && b1 in 18..19) || // RFC 2544 benchmarking
+                (b0 == 198 && b1 == 51 && b2 == 100) || // TEST-NET-2
+                (b0 == 203 && b1 == 0 && b2 == 113) || // TEST-NET-3
                 b0 >= 224 // Multicast / reserved
 
         fun isSafeUnifiedPushEndpoint(raw: String?): Boolean {
@@ -91,12 +96,17 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
             if (!uri.userInfo.isNullOrEmpty()) return false
             if (uri.port != -1 && uri.port != 443) return false
             val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
-            if (host.isEmpty() || host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+            if (host.isEmpty() ||
+                host == "localhost" ||
+                host.endsWith(".localhost") ||
+                host.endsWith(".local") ||
+                host.endsWith(".internal")
+            ) {
                 return false
             }
             val bare = host.removePrefix("[").removeSuffix("]")
-            // Reject IPv6 literals via real numeric parsing (blocks [::1], [::ffff:127.0.0.1],
-            // [0:0:0:0:0:0:0:1], [fe80::1], [fc00::1], [fd12::1] without false-blocking fdroid.org).
+            // Reject IPv6 literals via real numeric parsing (blocks loopback, ULA, link-local,
+            // IPv4-mapped/compatible/translated, NAT64, 6to4, Teredo, discard & documentation, Round-2 #7).
             if (host.startsWith("[") || bare.contains(':')) {
                 val addr = runCatching { java.net.InetAddress.getByName(bare) }.getOrNull()
                     ?: return false
@@ -110,19 +120,46 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
                 }
                 val bytes = addr.address
                 if (bytes.size == 4) {
-                    if (isBlockedIpv4(bytes[0].toInt() and 0xff, bytes[1].toInt() and 0xff)) {
+                    if (isBlockedIpv4(
+                            bytes[0].toInt() and 0xff,
+                            bytes[1].toInt() and 0xff,
+                            bytes[2].toInt() and 0xff
+                        )
+                    ) {
                         return false
                     }
                 } else if (bytes.size == 16) {
-                    val first = bytes[0].toInt() and 0xff
-                    // Unique Local Address fc00::/7
-                    if ((first and 0xfe) == 0xfc) return false
+                    val b0 = bytes[0].toInt() and 0xff
+                    val b1 = bytes[1].toInt() and 0xff
+                    val b2 = bytes[2].toInt() and 0xff
+                    val b3 = bytes[3].toInt() and 0xff
+                    // Unique Local Address fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10
+                    if ((b0 and 0xfe) == 0xfc) return false
+                    if (b0 == 0xfe && (b1 and 0xc0) == 0x80) return false
+                    if (b0 == 0xfe && (b1 and 0xc0) == 0xc0) return false
+                    // NAT64 Well-Known 64:ff9b::/96 & Local-Use 64:ff9b:1::/48
+                    val isNat64 = b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b &&
+                        ((4..11).all { bytes[it] == 0.toByte() } ||
+                            (bytes[4] == 0.toByte() && bytes[5] == 1.toByte()))
+                    if (isNat64) return false
+                    // 6to4 2002::/16, Teredo 2001:0000::/32, Documentation 2001:0db8::/32, Discard 0100::/64
+                    if (b0 == 0x20 && b1 == 0x02) return false
+                    if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return false
+                    if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8) return false
+                    if (b0 == 0x01 && b1 == 0x00 && (2..7).all { bytes[it] == 0.toByte() }) return false
+                    // IPv4-compatible ::a.b.c.d & IPv4-translated ::ffff:0:a.b.c.d
+                    val isV4Compat = (0..11).all { bytes[it] == 0.toByte() }
+                    val isV4Translated = (0..7).all { bytes[it] == 0.toByte() } &&
+                        bytes[8] == 0xff.toByte() && bytes[9] == 0xff.toByte() &&
+                        bytes[10] == 0.toByte() && bytes[11] == 0.toByte()
+                    if (isV4Compat || isV4Translated) return false
                     // IPv4-mapped IPv6 ::ffff:a.b.c.d
                     val isV4Mapped = (0..9).all { bytes[it] == 0.toByte() } &&
                         bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()
                     if (isV4Mapped && isBlockedIpv4(
                             bytes[12].toInt() and 0xff,
-                            bytes[13].toInt() and 0xff
+                            bytes[13].toInt() and 0xff,
+                            bytes[14].toInt() and 0xff
                         )
                     ) {
                         return false
@@ -144,7 +181,7 @@ class RelayChatUnifiedPushReceiver : BroadcastReceiver() {
                 }
                 val octets = labels.map { it.toIntOrNull() ?: return false }
                 if (octets.any { it !in 0..255 }) return false
-                if (isBlockedIpv4(octets[0], octets[1])) return false
+                if (isBlockedIpv4(octets[0], octets[1], octets[2])) return false
                 return true
             }
             // Standard DNS hostname: must contain at least one dot and valid LDH labels.

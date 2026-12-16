@@ -515,26 +515,19 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
     }
     final parsed = RelayChatDeepLink.tryParse(rawUri);
     if (parsed == null || !mounted) return;
-    // Block loopback destinations in external mobile provisioning/invite deep links
-    // so a malicious link cannot redirect a mobile user to a co-resident loopback daemon.
+    // Block loopback destinations (including localhost., *.localhost, expanded IPv6
+    // [0:0:0:0:0:0:0:1], and IPv4-mapped [::ffff:127.0.0.1]) in external mobile
+    // provisioning/invite deep links (Round-2 #6).
     if (!kIsWeb &&
         (Platform.isAndroid || Platform.isIOS) &&
         parsed.provisioning != null) {
-      bool isLoopbackUrl(String raw) {
-        final h = Uri.tryParse(raw.trim())?.host.toLowerCase() ?? '';
-        return h == 'localhost' ||
-            h == '127.0.0.1' ||
-            h == '::1' ||
-            h == '[::1]';
-      }
-
       final p = parsed.provisioning!;
       final hasLoopback =
-          p.relays.any(isLoopbackUrl) ||
-          p.dmRelays.any(isLoopbackUrl) ||
-          isLoopbackUrl(p.blossomUrl) ||
-          isLoopbackUrl(p.serviceUrl) ||
-          isLoopbackUrl(p.callUrl);
+          p.relays.any(ProvisioningBundle.isLoopbackUrl) ||
+          p.dmRelays.any(ProvisioningBundle.isLoopbackUrl) ||
+          ProvisioningBundle.isLoopbackUrl(p.blossomUrl) ||
+          ProvisioningBundle.isLoopbackUrl(p.serviceUrl) ||
+          ProvisioningBundle.isLoopbackUrl(p.callUrl);
       if (hasLoopback) return;
     }
     final ctrl = widget.store.controller;
@@ -545,15 +538,22 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
       return;
     }
     final s = widget.store.strings;
+    // Display EVERY provisioning endpoint without truncation (relays, dmRelays,
+    // serviceUrl, blossomUrl, callUrl) so no attacker endpoint can be hidden (Round-2 #6).
     final provSummary = parsed.provisioning == null
         ? ''
         : [
-            ...parsed.provisioning!.relays,
+            for (final r in parsed.provisioning!.relays)
+              '${s.t("消息节点", "Relay")}: $r',
+            for (final d in parsed.provisioning!.dmRelays)
+              '${s.t("私聊节点", "DM Relay")}: $d',
             if (parsed.provisioning!.serviceUrl.isNotEmpty)
-              parsed.provisioning!.serviceUrl,
+              '${s.t("服务地址", "Service")}: ${parsed.provisioning!.serviceUrl}',
             if (parsed.provisioning!.blossomUrl.isNotEmpty)
-              parsed.provisioning!.blossomUrl,
-          ].take(4).join('\n• ');
+              '${s.t("媒体服务", "Media")}: ${parsed.provisioning!.blossomUrl}',
+            if (parsed.provisioning!.callUrl.isNotEmpty)
+              '${s.t("通话服务", "Call")}: ${parsed.provisioning!.callUrl}',
+          ].join('\n• ');
     _deepLinkDialogOpen = true;
     bool? confirmed;
     try {
@@ -572,36 +572,41 @@ class _RelayChatAdaptiveShellState extends State<RelayChatAdaptiveShell>
           },
           icon: Icons.link_rounded,
           iconColor: WeChatColors.of(ctx).accent,
-          content: Text(
-            switch (parsed.kind) {
-              DeepLinkKind.provision => s.t(
-                '检测到一键服务器配置链接（${parsed.provisioning!.relays.length} 个消息节点），请核对目标地址后再确认：\n• $provSummary',
-                'Apply server configuration (${parsed.provisioning!.relays.length} relays)? Verify targets:\n• $provSummary',
-              ),
-              DeepLinkKind.addContact => s.t(
-                '添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」到通讯录？',
-                'Add contact "${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}"?',
-              ),
-              DeepLinkKind.joinChannel => s.t(
-                '加入公开讨论频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}」？',
-                'Join public channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}"?',
-              ),
-              DeepLinkKind.invite
-                  when parsed.groupTitle.isNotEmpty &&
-                      parsed.targetId.isEmpty =>
-                s.t(
-                  '「${parsed.groupTitle}」仅提供群名，不能用于入群。请向管理员索取限时群邀请码。',
-                  'A name alone cannot grant admission to ${parsed.groupTitle}. Ask an admin for a timed invite code.',
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 280),
+            child: SingleChildScrollView(
+              child: Text(
+                switch (parsed.kind) {
+                  DeepLinkKind.provision => s.t(
+                    '检测到一键服务器配置链接（${parsed.provisioning!.relays.length} 个消息节点），请完整核对所有目标地址后再确认：\n• $provSummary',
+                    'Apply server configuration (${parsed.provisioning!.relays.length} relays)? Verify ALL targets:\n• $provSummary',
+                  ),
+                  DeepLinkKind.addContact => s.t(
+                    '添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」到通讯录？',
+                    'Add contact "${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}"?',
+                  ),
+                  DeepLinkKind.joinChannel => s.t(
+                    '加入公开讨论频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}」？',
+                    'Join public channel "${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.targetId}"?',
+                  ),
+                  DeepLinkKind.invite
+                      when parsed.groupTitle.isNotEmpty &&
+                          parsed.targetId.isEmpty =>
+                    s.t(
+                      '「${parsed.groupTitle}」仅提供群名，不能用于入群。请向管理员索取限时群邀请码。',
+                      'A name alone cannot grant admission to ${parsed.groupTitle}. Ask an admin for a timed invite code.',
+                    ),
+                  DeepLinkKind.invite => s.t(
+                    '应用邀请链接：${parsed.provisioning != null ? "配置专属服务器（$provSummary）+ " : ""}${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
+                    'Accept invite: ${parsed.provisioning != null ? "configure server ($provSummary) + " : ""}${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
+                  ),
+                },
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 1.5,
+                  color: WeChatColors.of(ctx).textSecondary,
                 ),
-              DeepLinkKind.invite => s.t(
-                '应用邀请链接：${parsed.provisioning != null ? "配置专属服务器（$provSummary）+ " : ""}${parsed.targetId.isNotEmpty ? "添加好友「${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}」" : "加入频道「${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}」"}？',
-                'Accept invite: ${parsed.provisioning != null ? "configure server ($provSummary) + " : ""}${parsed.targetId.isNotEmpty ? "add ${parsed.displayName.isNotEmpty ? parsed.displayName : WeChatFormatters.shortId(parsed.targetId)}" : "join ${parsed.displayName.isNotEmpty ? parsed.displayName : parsed.channelId}"}?',
               ),
-            },
-            style: TextStyle(
-              fontSize: 14,
-              height: 1.5,
-              color: WeChatColors.of(ctx).textSecondary,
             ),
           ),
           actions: [
