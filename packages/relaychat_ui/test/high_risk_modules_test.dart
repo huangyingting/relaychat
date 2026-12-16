@@ -476,7 +476,7 @@ void main() {
           revision: 1,
           keyEpoch: 1,
           keyFingerprint: 'public-fp-visible-in-ui',
-          sframeKeyB64: 'test-sframe-key-material-00001',
+          sframeKeyB64: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
         );
         final keyMat = RelayChatLiveKitBridge.deriveEpochKeyMaterial(c1);
         expect(keyMat, startsWith('relaychat-sframe-v2:'));
