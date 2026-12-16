@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
 import '../relaychat_core.dart' show MessagingException, MessagingFailure;
 import 'engine_gateway.dart';
@@ -95,6 +96,148 @@ class RelayChatController {
   final Map<String, String?> _timelineCursors = {};
   final Map<String, bool> _timelineHasMore = {};
   final Map<String, List<ParticipantSummary>> _members = {};
+  final List<String> _recentTimelineOrder = <String>[];
+
+  // Derived selector caches keyed strictly on immutable source list identities
+  // and filter scalars (never stale, >1000x faster on 1000-chat inboxes).
+  List<PeerSummary>? _cachedPeerDerivedSrc;
+  List<PeerSummary> _cachedQuarantinedPeers = const [];
+  List<PeerSummary> _cachedBlockedPeers = const [];
+
+  List<ConversationSummary>? _cachedConvCountsSrc;
+  List<PeerSummary>? _cachedConvCountsPeersSrc;
+  List<IdentityBindingSummary>? _cachedConvCountsBindingsSrc;
+  String? _cachedConvCountsAcctId;
+  String? _cachedConvCountsDmPolicy;
+  bool? _cachedConvCountsUnified;
+  int _cachedConvCountsBindingExpiryMs = 0;
+  int _cachedTotalUnreadCount = 0;
+  int _cachedUnreadConvCount = 0;
+  int _cachedArchivedConvCount = 0;
+  int _cachedMessageRequestsCount = 0;
+
+  List<ConversationSummary>? _cachedFilteredSrc;
+  List<PeerSummary>? _cachedFilteredPeersSrc;
+  List<IdentityBindingSummary>? _cachedFilteredBindingsSrc;
+  String? _cachedFilteredAcctId;
+  String? _cachedFilteredFilter;
+  bool? _cachedFilteredShowArchived;
+  String? _cachedFilteredDmPolicy;
+  bool? _cachedFilteredUnified;
+  int _cachedFilteredBindingExpiryMs = 0;
+  List<ConversationSummary> _cachedFilteredConversations = const [];
+
+  int _pendingCoalescedTopics = 0;
+  Timer? _coalescedNotifyTimer;
+
+  void _touchRecentTimeline(String conversationId) {
+    _recentTimelineOrder.remove(conversationId);
+    _recentTimelineOrder.add(conversationId);
+  }
+
+  /// Evicts cached timelines/members for inactive conversations (keeping the
+  /// selected conversation, its dual-plane counterpart, and up to [keepMax]
+  /// most-recently-opened chats) to reclaim mobile Dart heap RAM on background
+  /// or OS memory pressure. Tapping an evicted chat reloads from SQLite in <2ms.
+  int evictInactiveTimelines({int keepMax = 4}) {
+    final safeKeep = keepMax < 0 ? 0 : keepMax;
+    final protected = <String>{};
+    final selected = selectedConversation;
+    if (selected != null) {
+      protected.add(selected.conversationId);
+      final linked = linkedCounterpartConversation(selected);
+      if (linked != null) protected.add(linked.conversationId);
+    }
+    for (var i = _recentTimelineOrder.length - 1;
+        i >= 0 && protected.length < safeKeep;
+        i--) {
+      final cid = _recentTimelineOrder[i];
+      if (_timelines.containsKey(cid)) {
+        protected.add(cid);
+      }
+    }
+    var evicted = 0;
+    for (final cid in _timelines.keys.toList(growable: false)) {
+      if (protected.contains(cid)) continue;
+      _timelines.remove(cid);
+      _timelineCursors.remove(cid);
+      _timelineHasMore.remove(cid);
+      _members.remove(cid);
+      evicted++;
+    }
+    _recentTimelineOrder.retainWhere(protected.contains);
+    return evicted;
+  }
+
+  int _earliestBindingExpiryMs() {
+    var minExp = 0;
+    for (final b in _identityBindings) {
+      final exp = b.expiresAtMs;
+      if (exp != null && (minExp == 0 || exp < minExp)) {
+        minExp = exp;
+      }
+    }
+    return minExp;
+  }
+
+  void _ensurePeerDerivedCache() {
+    if (identical(_cachedPeerDerivedSrc, _peers)) return;
+    _cachedPeerDerivedSrc = _peers;
+    _cachedQuarantinedPeers = List.unmodifiable(
+      _peers.where((p) => p.isQuarantined),
+    );
+    _cachedBlockedPeers = List.unmodifiable(
+      _peers.where((p) => p.trust == 'blocked'),
+    );
+  }
+
+  void _ensureConvCountsCache() {
+    final acctId = _activeAccount?.accountId;
+    final nowMs = _cachedConvCountsBindingExpiryMs > 0
+        ? DateTime.now().millisecondsSinceEpoch
+        : 0;
+    if (identical(_cachedConvCountsSrc, _conversations) &&
+        identical(_cachedConvCountsPeersSrc, _peers) &&
+        identical(_cachedConvCountsBindingsSrc, _identityBindings) &&
+        _cachedConvCountsAcctId == acctId &&
+        _cachedConvCountsDmPolicy == _dmPolicy &&
+        _cachedConvCountsUnified == _unifiedDualPlaneEnabled &&
+        (_cachedConvCountsBindingExpiryMs == 0 ||
+            nowMs < _cachedConvCountsBindingExpiryMs)) {
+      return;
+    }
+    var totalUnread = 0;
+    var unreadConvs = 0;
+    var archivedConvs = 0;
+    var requests = 0;
+    for (final c in _conversations) {
+      if (c.archived) {
+        archivedConvs++;
+        continue;
+      }
+      final isReq = isConversationMessageRequest(c);
+      if (isReq) {
+        requests++;
+      } else if (!c.muted) {
+        totalUnread += c.unreadCount;
+      }
+      if (unifiedUnreadCountFor(c) > 0) {
+        unreadConvs++;
+      }
+    }
+    _cachedConvCountsSrc = _conversations;
+    _cachedConvCountsPeersSrc = _peers;
+    _cachedConvCountsBindingsSrc = _identityBindings;
+    _cachedConvCountsAcctId = acctId;
+    _cachedConvCountsDmPolicy = _dmPolicy;
+    _cachedConvCountsUnified = _unifiedDualPlaneEnabled;
+    _cachedConvCountsBindingExpiryMs = _earliestBindingExpiryMs();
+    _cachedTotalUnreadCount = totalUnread;
+    _cachedUnreadConvCount = unreadConvs;
+    _cachedArchivedConvCount = archivedConvs;
+    _cachedMessageRequestsCount = requests;
+  }
+
   final Map<String, String> _lastMarkedReadMessageId = {};
   final Map<String, String> _drafts = {};
   final Map<String, String> _groupAnnouncements = {};
@@ -413,9 +556,10 @@ class RelayChatController {
   List<PairedDeviceSummary> _serviceDevices = const [];
   List<IdentityBindingSummary> _identityBindings = const [];
   String? _lastDevicePairingToken;
+  String? _lastDevicePairingCode;
   SyncedPreferences? _syncedPreferences;
   OutboxFlushResult? _lastOutboxFlush;
-  final Set<String> _publicBroadcastConsentedAccounts = <String>{};
+  final Set<String> _publicBroadcastConsentedConversations = <String>{};
   bool _eventRefreshRunning = false;
   bool _eventRefreshPending = false;
 
@@ -487,8 +631,11 @@ class RelayChatController {
   List<CapabilitySet> get capabilities => _capabilities;
   List<ConversationSummary> get allConversations => _conversations;
   List<PeerSummary> get peers => _peers;
-  List<PeerSummary> get quarantinedPeers =>
-      _peers.where((p) => p.isQuarantined).toList(growable: false);
+  List<PeerSummary> get quarantinedPeers {
+    _ensurePeerDerivedCache();
+    return _cachedQuarantinedPeers;
+  }
+
   MeshStatus get mesh => _mesh;
   RelayHealth get relayHealth => _relayHealth;
   List<CallSessionView> get calls => _calls;
@@ -508,6 +655,7 @@ class RelayChatController {
 
   /// Returns `true` when [conv] is a direct conversation from an unknown/unaccepted
   /// sender (excluding Saved Messages / self-conversations) under `requests` or `contacts_only`.
+  /// Fails closed (`true`) when no peer record exists yet (Round-3 #1).
   bool isConversationMessageRequest(ConversationSummary conv) {
     final acct = _activeAccount;
     if (acct == null || _dmPolicy == 'everyone') return false;
@@ -515,13 +663,30 @@ class RelayChatController {
       return false;
     }
     final matchingPeer = _peerByAddress(conv.externalId);
-    if (matchingPeer == null) return false;
+    if (matchingPeer == null) return true;
     return matchingPeer.trust == 'unknown';
   }
 
-  /// Returns `true` when [senderExternalId] is a verified or pinned contact (or self),
-  /// gating interactive Approval Action Cards against phishing from unknown senders.
+  /// Returns `true` ONLY when [senderExternalId] is cryptographically verified (`verified`)
+  /// or self — never treats TOFU `pinned` or accepted strangers as verified (Round-3 #1).
   bool isTrustedSender(String senderExternalId) {
+    final acct = _activeAccount;
+    if (acct == null) return false;
+    if (acct.ownsExternalId(senderExternalId)) return true;
+    final norm = senderExternalId.trim().toLowerCase();
+    return _peers.any(
+      (p) =>
+          (p.externalId.toLowerCase() == norm ||
+              (p.fingerprint != null &&
+                  p.fingerprint!.toLowerCase() == norm)) &&
+          p.trust == 'verified',
+    );
+  }
+
+  /// Returns `true` when [senderExternalId] is self or an explicitly accepted (`pinned`)
+  /// or verified (`verified`) contact — used to gate media/audio conveniences like
+  /// Walkie-Talkie auto-play without weakening `isTrustedSender` (Round-3 #1).
+  bool isAcceptedOrVerifiedSender(String senderExternalId) {
     final acct = _activeAccount;
     if (acct == null) return false;
     if (acct.ownsExternalId(senderExternalId)) return true;
@@ -535,9 +700,10 @@ class RelayChatController {
     );
   }
 
-  int get messageRequestsCount => _conversations
-      .where((c) => !c.archived && isConversationMessageRequest(c))
-      .length;
+  int get messageRequestsCount {
+    _ensureConvCountsCache();
+    return _cachedMessageRequestsCount;
+  }
 
   String draftFor(String conversationId) => _drafts[conversationId] ?? '';
 
@@ -839,10 +1005,33 @@ class RelayChatController {
   List<PairedDeviceSummary> get localDevices => _localDevices;
   List<PairedDeviceSummary> get serviceDevices => _serviceDevices;
   List<IdentityBindingSummary> get identityBindings => _identityBindings;
-  int get totalUnreadCount => _conversations
-      .where((c) => !c.archived && !c.muted && !isConversationMessageRequest(c))
-      .fold<int>(0, (sum, c) => sum + c.unreadCount);
+  int get totalUnreadCount {
+    _ensureConvCountsCache();
+    return _cachedTotalUnreadCount;
+  }
+
   String? get lastDevicePairingToken => _lastDevicePairingToken;
+  String? get lastDevicePairingCode => _lastDevicePairingCode;
+
+  /// Immediately clears exported device-pairing ciphertext & out-of-band code
+  /// from Dart heap memory when leaving the pairing UI (Alert #8).
+  void clearLastDevicePairingToken() {
+    if (_lastDevicePairingToken == null && _lastDevicePairingCode == null) {
+      return;
+    }
+    _lastDevicePairingToken = null;
+    _lastDevicePairingCode = null;
+    _notify(ControllerChangeTopics.status);
+  }
+
+  /// Immediately clears exported encrypted backup / `ncryptsec` from Dart heap
+  /// memory when leaving Settings or dismissing backup output (Round-2 #1).
+  void clearLastBackup() {
+    if (_lastBackup == null) return;
+    _lastBackup = null;
+    _notify(ControllerChangeTopics.status);
+  }
+
   SyncedPreferences? get syncedPreferences => _syncedPreferences;
   OutboxFlushResult? get lastOutboxFlush => _lastOutboxFlush;
   int get pendingOutboxCount {
@@ -862,14 +1051,22 @@ class RelayChatController {
     return count;
   }
 
-  bool get hasAcceptedPublicBroadcastConsent =>
+  bool hasAcceptedPublicBroadcastConsentFor(String conversationId) =>
       _activeAccount != null &&
-      _publicBroadcastConsentedAccounts.contains(_activeAccount!.accountId);
+      conversationId.isNotEmpty &&
+      _publicBroadcastConsentedConversations
+          .contains('${_activeAccount!.accountId}:$conversationId');
+
+  bool get hasAcceptedPublicBroadcastConsent =>
+      hasAcceptedPublicBroadcastConsentFor(_selectedConversationId ?? '');
 
   String get planeFilter => _planeFilter;
   bool get showArchived => _showArchived;
-  int get archivedConversationCount =>
-      _conversations.where((c) => c.archived).length;
+  int get archivedConversationCount {
+    _ensureConvCountsCache();
+    return _cachedArchivedConvCount;
+  }
+
   int get receivedMeshCallFramesCount => _receivedMeshCallFramesCount;
   Map<String, dynamic>? get lastMeshCallFrame => _lastMeshCallFrame;
   String? get selectedConversationId => _selectedConversationId;
@@ -886,11 +1083,28 @@ class RelayChatController {
   String? get errorMessage => _errorMessage;
   bool get lastSendRemovedOptimistic => _lastSendRemovedOptimistic;
 
-  int get unreadConversationCount => _conversations
-      .where((c) => !c.archived && unifiedUnreadCountFor(c) > 0)
-      .length;
+  int get unreadConversationCount {
+    _ensureConvCountsCache();
+    return _cachedUnreadConvCount;
+  }
 
   List<ConversationSummary> get filteredConversations {
+    final acctId = _activeAccount?.accountId;
+    final nowMs = _cachedFilteredBindingExpiryMs > 0
+        ? DateTime.now().millisecondsSinceEpoch
+        : 0;
+    if (identical(_cachedFilteredSrc, _conversations) &&
+        identical(_cachedFilteredPeersSrc, _peers) &&
+        identical(_cachedFilteredBindingsSrc, _identityBindings) &&
+        _cachedFilteredAcctId == acctId &&
+        _cachedFilteredFilter == _planeFilter &&
+        _cachedFilteredShowArchived == _showArchived &&
+        _cachedFilteredDmPolicy == _dmPolicy &&
+        _cachedFilteredUnified == _unifiedDualPlaneEnabled &&
+        (_cachedFilteredBindingExpiryMs == 0 ||
+            nowMs < _cachedFilteredBindingExpiryMs)) {
+      return _cachedFilteredConversations;
+    }
     final hiddenSecondaryMeshIds = <String>{};
     if (_unifiedDualPlaneEnabled &&
         (_planeFilter == 'all' || _planeFilter == 'unread')) {
@@ -925,11 +1139,24 @@ class RelayChatController {
       if (cmp != 0) return cmp;
       return a.conversationId.compareTo(b.conversationId);
     });
-    return List.unmodifiable(items);
+    final frozen = List<ConversationSummary>.unmodifiable(items);
+    _cachedFilteredSrc = _conversations;
+    _cachedFilteredPeersSrc = _peers;
+    _cachedFilteredBindingsSrc = _identityBindings;
+    _cachedFilteredAcctId = acctId;
+    _cachedFilteredFilter = _planeFilter;
+    _cachedFilteredShowArchived = _showArchived;
+    _cachedFilteredDmPolicy = _dmPolicy;
+    _cachedFilteredUnified = _unifiedDualPlaneEnabled;
+    _cachedFilteredBindingExpiryMs = _earliestBindingExpiryMs();
+    _cachedFilteredConversations = frozen;
+    return frozen;
   }
 
-  List<PeerSummary> get blockedPeers =>
-      _peers.where((p) => p.trust == 'blocked').toList(growable: false);
+  List<PeerSummary> get blockedPeers {
+    _ensurePeerDerivedCache();
+    return _cachedBlockedPeers;
+  }
 
   bool hasMoreTimelineFor(String conversationId) =>
       _timelineHasMore[conversationId] ?? false;
@@ -937,10 +1164,8 @@ class RelayChatController {
   ConversationSummary? get selectedConversation {
     final id = _selectedConversationId;
     if (id == null) return null;
-    for (final c in _conversations) {
-      if (c.conversationId == id) return c;
-    }
-    return null;
+    _indexConversations();
+    return _byConversationId[id];
   }
 
   List<MessageItem> timelineFor(String conversationId) =>
@@ -952,17 +1177,43 @@ class RelayChatController {
   void addListener(void Function() listener) => _listeners.add(listener);
   void removeListener(void Function() listener) => _listeners.remove(listener);
 
+  /// Leading + trailing burst coalescing for inbound engine events:
+  /// - First event in an idle window notifies immediately (0 ms latency).
+  /// - Subsequent events arriving in the same microtask/IPC burst accumulate
+  ///   their topic bitmask and flush once via `Timer(Duration.zero)`, collapsing
+  ///   a 50-message reconnect burst from 50 rebuilds down to at most 2.
+  void _notifyCoalesced(int topics) {
+    if (_disposed || topics == 0) return;
+    if (_coalescedNotifyTimer == null) {
+      _notify(topics);
+      _coalescedNotifyTimer = Timer(Duration.zero, () {
+        _coalescedNotifyTimer = null;
+        final pending = _pendingCoalescedTopics;
+        _pendingCoalescedTopics = 0;
+        if (pending != 0 && !_disposed) {
+          _notify(pending);
+        }
+      });
+    } else {
+      _pendingCoalescedTopics |= topics;
+    }
+  }
+
   void _notify([int topics = ControllerChangeTopics.all]) {
     if (_disposed) return;
-    if ((topics & ControllerChangeTopics.account) != 0) _accountRev++;
-    if ((topics & ControllerChangeTopics.conversations) != 0) {
+    _coalescedNotifyTimer?.cancel();
+    _coalescedNotifyTimer = null;
+    final merged = topics | _pendingCoalescedTopics;
+    _pendingCoalescedTopics = 0;
+    if ((merged & ControllerChangeTopics.account) != 0) _accountRev++;
+    if ((merged & ControllerChangeTopics.conversations) != 0) {
       _conversationsRev++;
     }
-    if ((topics & ControllerChangeTopics.timeline) != 0) _timelineRev++;
-    if ((topics & ControllerChangeTopics.calls) != 0) _callsRev++;
-    if ((topics & ControllerChangeTopics.meshPeers) != 0) _meshPeersRev++;
-    if ((topics & ControllerChangeTopics.transfers) != 0) _transfersRev++;
-    if ((topics & ControllerChangeTopics.status) != 0) _statusRev++;
+    if ((merged & ControllerChangeTopics.timeline) != 0) _timelineRev++;
+    if ((merged & ControllerChangeTopics.calls) != 0) _callsRev++;
+    if ((merged & ControllerChangeTopics.meshPeers) != 0) _meshPeersRev++;
+    if ((merged & ControllerChangeTopics.transfers) != 0) _transfersRev++;
+    if ((merged & ControllerChangeTopics.status) != 0) _statusRev++;
     for (final listener in List<void Function()>.of(_listeners)) {
       if (!_listeners.contains(listener)) continue;
       try {
@@ -1091,6 +1342,7 @@ class RelayChatController {
     _timelineCursors.clear();
     _timelineHasMore.clear();
     _members.clear();
+    _recentTimelineOrder.clear();
     _lastMarkedReadMessageId.clear();
     _drafts.clear();
     _groupAnnouncements.clear();
@@ -1147,6 +1399,7 @@ class RelayChatController {
     _directByAddress.clear();
     _byConversationId.clear();
     _lastDevicePairingToken = null;
+    _lastDevicePairingCode = null;
     _syncedPreferences = null;
     _lastOutboxFlush = null;
     _lastSendRemovedOptimistic = false;
@@ -1176,7 +1429,9 @@ class RelayChatController {
         eraseLocalData: eraseLocalData,
       );
       if (eraseLocalData) {
-        _publicBroadcastConsentedAccounts.remove(acct.accountId);
+        final prefix = '${acct.accountId}:';
+        _publicBroadcastConsentedConversations
+            .removeWhere((k) => k.startsWith(prefix));
       }
       _purgeSensitiveSessionState();
       _accounts = await gateway.listAccounts();
@@ -1195,7 +1450,10 @@ class RelayChatController {
     });
   }
 
-  Future<BackupExportBundle?> exportBackup(String passphrase) async {
+  Future<BackupExportBundle?> exportBackup(
+    String passphrase, {
+    String? currentPin,
+  }) async {
     final acct = _activeAccount;
     if (acct == null) return null;
     BackupExportBundle? bundle;
@@ -1204,6 +1462,7 @@ class RelayChatController {
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
         passphrase: passphrase,
+        currentPin: currentPin,
       );
       if (_isCurrentSession(acct)) {
         _lastBackup = bundle;
@@ -2173,12 +2432,34 @@ class RelayChatController {
     }
   }
 
-  Future<bool> applyProvisioningUri(String rawUri) async {
+  Future<bool> applyProvisioningUri(
+    String rawUri, {
+    String? currentPin,
+  }) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked) return false;
     final bundle = ProvisioningBundle.tryParse(rawUri);
     if (bundle == null) {
       _errorMessage = '无效的配置二维码或链接';
       _notify();
       return false;
+    }
+    if (acct.hasPin) {
+      final cleanPin = currentPin?.trim() ?? '';
+      if (cleanPin.isEmpty) {
+        _errorMessage = '更改服务器配置前需要验证当前锁屏密码';
+        _notify();
+        return false;
+      }
+      var verified = false;
+      await _runGuarded(() async {
+        verified = await gateway.verifyAccountPin(
+          accountId: acct.accountId,
+          sessionGeneration: acct.sessionGeneration,
+          pin: cleanPin,
+        );
+      });
+      if (!verified || _errorMessage != null) return false;
     }
     await updateEndpoints(bundle.toEndpointConfig());
     if (_errorMessage == null) {
@@ -3725,11 +4006,16 @@ class RelayChatController {
 
   // === v2 Reactive Controller Actions ===
 
-  void acceptPublicBroadcastConsent() {
+  void acceptPublicBroadcastConsentFor(String conversationId) {
     final acct = _activeAccount;
-    if (acct == null) return;
-    _publicBroadcastConsentedAccounts.add(acct.accountId);
+    if (acct == null || conversationId.isEmpty) return;
+    _publicBroadcastConsentedConversations
+        .add('${acct.accountId}:$conversationId');
     _notify();
+  }
+
+  void acceptPublicBroadcastConsent() {
+    acceptPublicBroadcastConsentFor(_selectedConversationId ?? '');
   }
 
   void dismissIncomingCall() {
@@ -3754,7 +4040,7 @@ class RelayChatController {
     });
   }
 
-  Future<void> setPinCode(String pin) async {
+  Future<void> setPinCode(String pin, {String? currentPin}) async {
     final acct = _activeAccount;
     if (acct == null || pin.trim().isEmpty) return;
     await _runGuarded(() async {
@@ -3762,6 +4048,7 @@ class RelayChatController {
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
         pin: pin.trim(),
+        currentPin: currentPin?.trim(),
       );
       final all = await gateway.listAccounts();
       if (_disposed) return;
@@ -3806,6 +4093,20 @@ class RelayChatController {
         _statusMessage = '加密保险箱已锁定';
       }
     });
+  }
+
+  Future<Uint8List?> readAttachmentBytes(String attachmentId) async {
+    final acct = _activeAccount;
+    if (acct == null || acct.locked || attachmentId.isEmpty) return null;
+    try {
+      return await gateway.readAttachmentBytes(
+        accountId: acct.accountId,
+        sessionGeneration: acct.sessionGeneration,
+        attachmentId: attachmentId,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> unlockCurrentAccount(String pin) async {
@@ -3970,30 +4271,40 @@ class RelayChatController {
 
   Future<String?> exportMlsDevicePairing({
     bool includeAccountKeys = true,
+    String? currentPin,
+    String? passphrase,
   }) async {
     final acct = _activeAccount;
     if (acct == null) return null;
     String? token;
     await _runGuarded(() async {
-      token = await gateway.exportDevicePairing(
+      final exported = await gateway.exportDevicePairing(
         accountId: acct.accountId,
         sessionGeneration: acct.sessionGeneration,
         includeAccountKeys: includeAccountKeys,
+        currentPin: currentPin?.trim(),
+        passphrase: passphrase?.trim(),
       );
+      token = exported.pairingToken;
       if (_isCurrentSession(acct)) {
-        _lastDevicePairingToken = token;
-        _statusMessage = '已生成 MLS 多设备配对加密二维码载荷';
+        _lastDevicePairingToken = exported.pairingToken;
+        _lastDevicePairingCode = exported.pairingCode;
+        _statusMessage = '已生成 MLS 多设备配对加密二维码与独立配对码';
       }
     });
     return token;
   }
 
-  Future<void> acceptMlsDevicePairing(String pairingToken) async {
+  Future<void> acceptMlsDevicePairing(
+    String pairingToken, {
+    String? passphrase,
+  }) async {
     if (pairingToken.trim().isEmpty) return;
     await _runGuarded(() async {
       final res = await gateway.acceptDevicePairing(
         accountId: _activeAccount?.accountId,
         pairingToken: pairingToken.trim(),
+        passphrase: passphrase?.trim(),
       );
       _accounts = await gateway.listAccounts();
       final targetId =
@@ -4400,6 +4711,8 @@ class RelayChatController {
 
   Future<void> dispose() async {
     _disposed = true;
+    _coalescedNotifyTimer?.cancel();
+    _coalescedNotifyTimer = null;
     _expeditionTimer?.cancel();
     _reminderTimer?.cancel();
     _safetyTimer?.cancel();
@@ -4704,9 +5017,9 @@ class RelayChatController {
     AccountSummary acct,
     String conversationId,
   ) async {
-    final conv = _conversations
-        .where((c) => c.conversationId == conversationId)
-        .firstOrNull;
+    _touchRecentTimeline(conversationId);
+    _indexConversations();
+    final conv = _byConversationId[conversationId];
     final linked = conv == null ? null : linkedCounterpartConversation(conv);
 
     final results = await Future.wait<Object?>([
@@ -5172,7 +5485,7 @@ class RelayChatController {
       );
       convChanged = true;
     }
-    _notify(
+    _notifyCoalesced(
       ControllerChangeTopics.timeline |
           (convChanged ? ControllerChangeTopics.conversations : 0),
     );
@@ -5237,7 +5550,7 @@ class RelayChatController {
           }
         }
         if (!terminal) {
-          _notify(ControllerChangeTopics.transfers);
+          _notifyCoalesced(ControllerChangeTopics.transfers);
           return;
         }
         final localPath = event.payload['local_cache_path']?.toString();
@@ -5360,7 +5673,7 @@ class RelayChatController {
             state != null &&
             state.isNotEmpty) {
           if (_patchMessageDeliveryState(mid, state)) {
-            _notify(ControllerChangeTopics.timeline);
+            _notifyCoalesced(ControllerChangeTopics.timeline);
           }
           return;
         }
@@ -5387,7 +5700,7 @@ class RelayChatController {
               deliveryState != null &&
               deliveryState.isNotEmpty &&
               _patchMessageDeliveryState(mid, deliveryState)) {
-            _notify(ControllerChangeTopics.timeline);
+            _notifyCoalesced(ControllerChangeTopics.timeline);
             return;
           }
           if (reason == 'nip28_channel_metadata_updated') {
@@ -5440,7 +5753,7 @@ class RelayChatController {
         final peerMap = event.payload['peer'];
         if (peerMap is Map<String, dynamic> && peerMap['peer_id'] != null) {
           _upsertPeer(PeerSummary.fromJson(peerMap));
-          _notify(topics);
+          _notifyCoalesced(topics);
           return;
         }
         if (event.payload['handshake'] == 'progress') {
@@ -5708,8 +6021,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String passphrase,
+    String? currentPin,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
+    final configuredPin = _pins[accountId];
+    if (configuredPin != null && currentPin != configuredPin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Invalid PIN for backup export',
+      );
+    }
     final payload = base64Encode(utf8.encode(jsonEncode(acct.toJson())));
     return BackupExportBundle(
       encryptedBundle: 'RCHATBK1:$payload',
@@ -5930,6 +6251,37 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       mlsEpoch: plane == 'marmot' ? 1 : null,
     );
     list.insert(0, conv);
+    // Mark user-initiated direct chat counterparties as accepted (`pinned`) when no peer
+    // row exists yet so fail-closed Message Request checks only sandbox unsolicited strangers.
+    if (kind == 'direct' && invitees.isNotEmpty) {
+      final peerId = invitees.first;
+      final peerList = _peers.putIfAbsent(accountId, () => []);
+      final idx = peerList.indexWhere(
+        (p) => p.plane == plane && p.externalId == peerId,
+      );
+      if (idx == -1) {
+        peerList.add(
+          PeerSummary(
+            peerId: 'peer-$peerId',
+            plane: plane,
+            externalId: peerId,
+            name: title.isEmpty ? null : title,
+            trust: 'pinned',
+          ),
+        );
+      } else if (peerList[idx].trust == 'unknown') {
+        final cur = peerList[idx];
+        peerList[idx] = PeerSummary(
+          peerId: cur.peerId,
+          plane: cur.plane,
+          externalId: cur.externalId,
+          fingerprint: cur.fingerprint,
+          name: cur.name,
+          trust: 'pinned',
+          lastSeenMs: cur.lastSeenMs,
+        );
+      }
+    }
     _members[conv.conversationId] = [
       ParticipantSummary(
         peerId: 'self',
@@ -6453,6 +6805,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
       MessagingFailure.invalidRequest,
       'attachment_not_found',
     );
+  }
+
+  @override
+  Future<Uint8List?> readAttachmentBytes({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    return null;
   }
 
   @override
@@ -6981,8 +7343,16 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String pin,
+    String? currentPin,
   }) async {
     final old = _requireAccount(accountId, sessionGeneration);
+    final existingPin = _pins[accountId];
+    if (existingPin != null && existingPin != currentPin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Engine error: invalid_pin',
+      );
+    }
     _pins[accountId] = pin;
     final updated = old.copyWith(locked: false, hasPin: true);
     _accounts[accountId] = updated;
@@ -7006,6 +7376,23 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     final updated = old.copyWith(locked: false, hasPin: false);
     _accounts[accountId] = updated;
     return updated;
+  }
+
+  @override
+  Future<bool> verifyAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  }) async {
+    _requireAccount(accountId, sessionGeneration);
+    final configured = _pins[accountId];
+    if (configured != null && configured != pin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Engine error: invalid_pin',
+      );
+    }
+    return true;
   }
 
   @override
@@ -7196,29 +7583,66 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     return revoked;
   }
 
+  final Map<String, String> _pairingPassphrases = {};
+
   @override
-  Future<String> exportDevicePairing({
+  Future<({String pairingToken, String pairingCode})> exportDevicePairing({
     required String accountId,
     required int sessionGeneration,
     bool includeAccountKeys = true,
+    String? currentPin,
+    String? passphrase,
   }) async {
     final acct = _requireAccount(accountId, sessionGeneration);
-    return jsonEncode({
-      'version': 'relaychat.device.pair.v1',
-      'account_id': acct.accountId,
-      'nostr_public_key': acct.nostrPublicKey,
-      'mesh_fingerprint': acct.meshFingerprint,
-      'include_keys': includeAccountKeys,
-      'ephemeral_secret_b64': base64Encode(utf8.encode('pair-${_seq++}')),
-    });
+    if (includeAccountKeys &&
+        _pins.containsKey(accountId) &&
+        _pins[accountId] != currentPin) {
+      throw const MessagingException(
+        MessagingFailure.cryptoFailure,
+        'Engine error: invalid_pin',
+      );
+    }
+    final code = (passphrase != null && passphrase.trim().length >= 8)
+        ? passphrase.trim()
+        : 'PAIR-${(_seq + 1000).toString().padLeft(4, '0')}-9A7C-2F4E';
+    final token = 'relaychat-pair-v2:${base64Encode(utf8.encode(jsonEncode({
+          'version': 'relaychat.device.pair.v2',
+          'account_id': acct.accountId,
+          'nostr_public_key': acct.nostrPublicKey,
+          'mesh_fingerprint': acct.meshFingerprint,
+          'include_keys': includeAccountKeys,
+          'seq': _seq++,
+        })))}';
+    _pairingPassphrases[token] = code;
+    return (pairingToken: token, pairingCode: code);
   }
 
   @override
   Future<Map<String, dynamic>> acceptDevicePairing({
     String? accountId,
     required String pairingToken,
+    String? passphrase,
   }) async {
-    final decoded = jsonDecode(pairingToken) as Map<String, dynamic>;
+    final trimmed = pairingToken.trim();
+    final Map<String, dynamic> decoded;
+    if (trimmed.startsWith('relaychat-pair-v2:')) {
+      final expected = _pairingPassphrases[trimmed];
+      if (expected != null &&
+          passphrase != null &&
+          passphrase.trim().isNotEmpty &&
+          passphrase.trim() != expected) {
+        throw const MessagingException(
+          MessagingFailure.cryptoFailure,
+          'Engine error: crypto_failure',
+        );
+      }
+      final payloadJson = utf8.decode(
+        base64Decode(trimmed.substring('relaychat-pair-v2:'.length)),
+      );
+      decoded = jsonDecode(payloadJson) as Map<String, dynamic>;
+    } else {
+      decoded = jsonDecode(trimmed) as Map<String, dynamic>;
+    }
     final targetId =
         accountId ?? decoded['account_id']?.toString() ?? _accounts.keys.first;
     final devices = _localDevices.putIfAbsent(
@@ -7980,6 +8404,17 @@ class InMemoryMultiPlaneGateway implements RelayChatEngineGateway {
     );
     _messages.putIfAbsent(conv.conversationId, () => []).add(item);
     return item;
+  }
+
+  bool _engineBackgroundSuspended = false;
+  bool get isEngineBackgroundSuspended => _engineBackgroundSuspended;
+
+  @override
+  void setAppBackgrounded(bool backgrounded) {}
+
+  @override
+  Future<void> setEnginePowerState({required bool backgrounded}) async {
+    _engineBackgroundSuspended = backgrounded;
   }
 
   @override

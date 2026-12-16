@@ -34,9 +34,19 @@ class RelayMeshBleHostBridge {
   Timer? _outboundPump;
   bool _active = false;
   bool _draining = false;
+  bool _backgrounded = false;
   int _idleMs = 120;
   int _radioSession = 0;
   bool _wakePending = false;
+
+  int get idleDrainCeilingMs => _backgrounded ? 60000 : 15000;
+
+  void setBackgrounded(bool backgrounded) {
+    _backgrounded = backgrounded;
+    if (!backgrounded && _active && _idleMs > 15000) {
+      _idleMs = 15000;
+    }
+  }
 
   void wakeOutbound() {
     if (!_active) return;
@@ -57,7 +67,9 @@ class RelayMeshBleHostBridge {
     try {
       final frames = await controller.gateway.drainGattFrames();
       if (!_active || session != _radioSession) return;
-      _idleMs = frames.isEmpty ? (_idleMs * 2).clamp(120, 3000) : 120;
+      _idleMs = frames.isEmpty
+          ? (_idleMs * 2).clamp(120, idleDrainCeilingMs)
+          : 120;
       for (final frame in frames) {
         if (!_active || session != _radioSession) break;
         await _control.invokeMethod<void>('broadcastFrame', {
@@ -101,11 +113,19 @@ class RelayMeshBleHostBridge {
 
   /// Issue #17: Starts or stops Android Wi-Fi Direct P2P discovery for
   /// high-bandwidth offline media/voice transport alongside BLE GATT.
-  Future<bool> setWifiDirectEnabled(bool enabled) async {
+  /// Requires a >=8-char shared pairing secret so mutual HMAC + TXT gating
+  /// prevents unauthorized P2P hijacking (Round-2 #5).
+  Future<bool> setWifiDirectEnabled(
+    bool enabled, {
+    String pairingSecret = '',
+  }) async {
     if (!isSupportedMobilePlatform) return false;
+    final cleanSecret = pairingSecret.trim();
+    if (enabled && cleanSecret.length < 8) return false;
     try {
       return await _control.invokeMethod<bool>(
             enabled ? 'startWifiDirect' : 'stopWifiDirect',
+            enabled ? {'pairing_secret': cleanSecret} : null,
           ) ??
           false;
     } on MissingPluginException {
@@ -222,9 +242,11 @@ class RelayChatMediaHostBridge {
 
   late final bool? _mobileHostOverride;
   Process? _linuxAudioProcess;
+  String? _linuxAudioTempPath;
   Process? _linuxRecordProcess;
   String? _linuxRecordTempPath;
   DateTime? _linuxRecordStartTime;
+  String? _privateLinuxTempDirPath;
   Timer? _clipboardClearTimer;
   int _clipboardSeq = 0;
   final StreamController<String> _droppedFilesController =
@@ -241,6 +263,10 @@ class RelayChatMediaHostBridge {
       StreamController<String>.broadcast();
   final StreamController<void> _wakeSyncController =
       StreamController<void>.broadcast();
+  final StreamController<
+    ({bool powerSave, bool? charging, String thermalState})
+  >
+  _powerStateController = StreamController.broadcast();
   Process? _linuxCallRecProcess;
   Process? _linuxCallPlayProcess;
   StreamSubscription<List<int>>? _linuxCallRecSub;
@@ -257,6 +283,22 @@ class RelayChatMediaHostBridge {
   Stream<String> get unifiedPushEndpoints =>
       _unifiedPushEndpointController.stream;
   Stream<void> get wakeSyncRequests => _wakeSyncController.stream;
+  Stream<({bool powerSave, bool? charging, String thermalState})>
+  get powerStateChanges => _powerStateController.stream;
+
+  @visibleForTesting
+  void emitPowerStateChanged({
+    required bool powerSave,
+    bool? charging,
+    String thermalState = 'nominal',
+  }) {
+    if (_powerStateController.isClosed) return;
+    _powerStateController.add((
+      powerSave: powerSave,
+      charging: charging,
+      thermalState: thermalState,
+    ));
+  }
 
   @visibleForTesting
   void emitDroppedFile(String path) {
@@ -328,6 +370,22 @@ class RelayChatMediaHostBridge {
       } else if (call.method == 'wakeSyncRequested') {
         if (!_wakeSyncController.isClosed) {
           _wakeSyncController.add(null);
+        }
+      } else if (call.method == 'powerStateChanged') {
+        final args = call.arguments;
+        if (args is Map && !_powerStateController.isClosed) {
+          final powerSave = args['power_save'] == true;
+          final rawCharging = args['charging'];
+          final charging = rawCharging is bool ? rawCharging : null;
+          final thermal = (args['thermal_state'] ?? 'nominal')
+              .toString()
+              .trim()
+              .toLowerCase();
+          _powerStateController.add((
+            powerSave: powerSave,
+            charging: charging,
+            thermalState: thermal.isEmpty ? 'nominal' : thermal,
+          ));
         }
       }
       return null;
@@ -437,6 +495,46 @@ class RelayChatMediaHostBridge {
     try {
       final value = await _media.invokeMethod<int>('batteryPercent');
       return value != null && value >= 0 && value <= 100 ? value : null;
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<bool> isPowerSaveMode() async {
+    if (!_hasMobileHostPlugin) return false;
+    try {
+      return (await _media.invokeMethod<bool>('isPowerSaveMode')) ?? false;
+    } on Exception {
+      return false;
+    }
+  }
+
+  Future<bool?> isCharging() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      return await _media.invokeMethod<bool>('isCharging');
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<String> getThermalState() async {
+    if (!_hasMobileHostPlugin) return 'nominal';
+    try {
+      final raw = await _media.invokeMethod<String>('getThermalState');
+      final clean = (raw ?? 'nominal').trim().toLowerCase();
+      return clean.isEmpty ? 'nominal' : clean;
+    } on Exception {
+      return 'nominal';
+    }
+  }
+
+  Future<Map<String, dynamic>?> getEnergyMetricsSummary() async {
+    if (!_hasMobileHostPlugin) return null;
+    try {
+      return await _media.invokeMapMethod<String, dynamic>(
+        'getEnergyMetricsSummary',
+      );
     } on Exception {
       return null;
     }
@@ -639,11 +737,196 @@ class RelayChatMediaHostBridge {
     }
   }
 
-  Future<void> registerUnifiedPush() async {
-    if (!_hasMobileHostPlugin) return;
+  Future<List<Map<String, dynamic>>> listUnifiedPushDistributors() async {
+    if (!_hasMobileHostPlugin) return const <Map<String, dynamic>>[];
     try {
-      await _media.invokeMethod<bool>('registerUnifiedPush');
+      final raw = await _media.invokeListMethod<dynamic>(
+        'listUnifiedPushDistributors',
+      );
+      if (raw == null) return const <Map<String, dynamic>>[];
+      return raw
+          .whereType<Map>()
+          .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+          .toList(growable: false);
+    } catch (_) {
+      return const <Map<String, dynamic>>[];
+    }
+  }
+
+  Future<bool> registerUnifiedPush({String? distributorPackage}) async {
+    if (!_hasMobileHostPlugin) return false;
+    try {
+      return (await _media.invokeMethod<bool>('registerUnifiedPush', {
+            if (distributorPackage != null &&
+                distributorPackage.trim().isNotEmpty)
+              'distributor_package': distributorPackage.trim(),
+          })) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String> _ensurePrivateLinuxTempDir() async {
+    final cached = _privateLinuxTempDirPath;
+    if (cached != null && await Directory(cached).exists()) {
+      return cached;
+    }
+    final runtimeDir = Platform.environment['XDG_RUNTIME_DIR']?.trim();
+    final homeDir = Platform.environment['HOME']?.trim();
+    final base = (runtimeDir != null && runtimeDir.isNotEmpty)
+        ? '$runtimeDir/relaychat-tmp'
+        : (homeDir != null && homeDir.isNotEmpty)
+        ? '$homeDir/.cache/relaychat-tmp'
+        : '${Directory.systemTemp.path}/relaychat-tmp-$pid';
+    final dir = Directory(base);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    try {
+      await Process.run('chmod', ['0700', base]);
     } catch (_) {}
+    _privateLinuxTempDirPath = base;
+    return base;
+  }
+
+  String _randomTempFilename(String prefix, String ext) {
+    final rng = Random.secure();
+    final hex = List<String>.generate(
+      12,
+      (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    return '${prefix}_$hex.$ext';
+  }
+
+  Future<void> _secureScrubLocalFile(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      final type = await FileSystemEntity.type(trimmed, followLinks: false);
+      if (type != FileSystemEntityType.file) return;
+      final f = File(trimmed);
+      final len = await f.length();
+      if (len > 0 && len <= 20 * 1024 * 1024) {
+        final raf = await f.open(mode: FileMode.writeOnlyAppend);
+        try {
+          await raf.setPosition(0);
+          final zeros = Uint8List(min(len, 65536));
+          var remaining = len;
+          while (remaining > 0) {
+            final n = remaining < zeros.length ? remaining : zeros.length;
+            await raf.writeFrom(zeros, 0, n);
+            remaining -= n;
+          }
+          await raf.flush();
+        } finally {
+          await raf.close();
+        }
+      }
+      await f.delete();
+    } catch (_) {}
+  }
+
+  Future<void> scrubTempFile(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return;
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<void>('scrubTempFile', {'path': trimmed});
+        return;
+      } catch (_) {}
+    }
+    final privDir = _privateLinuxTempDirPath;
+    if ((privDir != null && trimmed.startsWith('$privDir/')) ||
+        trimmed.contains('relaychat_pick_') ||
+        trimmed.contains('relaychat_paste_') ||
+        trimmed.contains('relaychat_play_') ||
+        trimmed.contains('relaychat_rec_')) {
+      await _secureScrubLocalFile(trimmed);
+    }
+  }
+
+  /// Zero-overwrites and deletes every staged picked/temp file across the host
+  /// sandbox (called on Account Wipe and Duress Wipe, Round-3 #8).
+  Future<void> scrubAllPickedTempFiles() async {
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<void>('scrubAllPickedTempFiles');
+      } catch (_) {}
+    }
+    final privDir = _privateLinuxTempDirPath;
+    if (privDir != null) {
+      try {
+        final dir = Directory(privDir);
+        if (await dir.exists()) {
+          await for (final entity in dir.list(followLinks: false)) {
+            if (entity is File) {
+              await _secureScrubLocalFile(entity.path);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<Map<String, dynamic>> getDeviceSecurityPosture() async {
+    if (!_hasMobileHostPlugin) {
+      return const <String, dynamic>{
+        'rooted': false,
+        'debugger_attached': false,
+        'hooking_detected': false,
+        'compromised': false,
+      };
+    }
+    try {
+      final raw = await _media.invokeMapMethod<String, dynamic>(
+        'getDeviceSecurityPosture',
+      );
+      if (raw != null) return raw;
+    } catch (_) {}
+    return const <String, dynamic>{
+      'rooted': false,
+      'debugger_attached': false,
+      'hooking_detected': false,
+      'compromised': false,
+    };
+  }
+
+  Future<void> playAudioBytes(Uint8List bytes) async {
+    if (bytes.isEmpty) return;
+    if (_hasMobileHostPlugin) {
+      try {
+        await _media.invokeMethod<void>('playAudioBytes', {
+          'audio_b64': base64Encode(bytes),
+        });
+        return;
+      } on MissingPluginException {
+        // Desktop fallback below.
+      } on PlatformException {
+        return;
+      }
+    }
+    if (!kIsWeb &&
+        !Platform.environment.containsKey('FLUTTER_TEST') &&
+        Platform.isLinux) {
+      _cleanupLinuxAudioTemp();
+      final dir = await _ensurePrivateLinuxTempDir();
+      final tmpPath = '$dir/${_randomTempFilename('relaychat_play', 'wav')}';
+      final tmp = File(tmpPath);
+      try {
+        await tmp.writeAsBytes(bytes, flush: true);
+        try {
+          await Process.run('chmod', ['0600', tmpPath]);
+        } catch (_) {}
+        _linuxAudioTempPath = tmpPath;
+        await playAudioFile(tmpPath);
+        if (_linuxAudioProcess == null) {
+          _cleanupLinuxAudioTemp();
+        }
+      } catch (_) {
+        _cleanupLinuxAudioTemp();
+      }
+    }
   }
 
   Future<bool> isIgnoringBatteryOptimizations() async {
@@ -669,6 +952,7 @@ class RelayChatMediaHostBridge {
     cancelClipboardTimer();
     _linuxAudioProcess?.kill();
     _linuxAudioProcess = null;
+    _cleanupLinuxAudioTemp();
     _linuxRecordProcess?.kill();
     _linuxRecordProcess = null;
     _cleanupLinuxRecordTemp();
@@ -697,23 +981,27 @@ class RelayChatMediaHostBridge {
     if (!_wakeSyncController.isClosed) {
       unawaited(_wakeSyncController.close());
     }
+    if (!_powerStateController.isClosed) {
+      unawaited(_powerStateController.close());
+    }
     unawaited(_linuxCallRecSub?.cancel() ?? Future<void>.value());
     _linuxCallRecProcess?.kill();
     _linuxCallPlayProcess?.kill();
+  }
+
+  void _cleanupLinuxAudioTemp() {
+    final p = _linuxAudioTempPath;
+    _linuxAudioTempPath = null;
+    if (p != null) {
+      unawaited(_secureScrubLocalFile(p));
+    }
   }
 
   void _cleanupLinuxRecordTemp() {
     final p = _linuxRecordTempPath;
     _linuxRecordTempPath = null;
     if (p != null) {
-      unawaited(
-        File(p)
-            .exists()
-            .then<void>((ok) async {
-              if (ok) await File(p).delete();
-            })
-            .catchError((Object _) {}),
-      );
+      unawaited(_secureScrubLocalFile(p));
     }
   }
 
@@ -752,10 +1040,29 @@ class RelayChatMediaHostBridge {
     final seq = ++_clipboardSeq;
     _clipboardClearTimer?.cancel();
     _clipboardClearTimer = null;
-    await Clipboard.setData(ClipboardData(text: secret));
+    var usedNativeSensitive = false;
+    if (_hasMobileHostPlugin) {
+      try {
+        usedNativeSensitive =
+            (await _media.invokeMethod<bool>('copySensitiveClipboard', {
+              'text': secret,
+              'clear_after_ms': clearAfter.inMilliseconds,
+            })) ??
+            false;
+      } catch (_) {}
+    }
+    if (!usedNativeSensitive) {
+      await Clipboard.setData(ClipboardData(text: secret));
+    }
     if (seq != _clipboardSeq) return;
     _clipboardClearTimer = Timer(clearAfter, () async {
       try {
+        if (usedNativeSensitive) {
+          await _media.invokeMethod<void>('clearClipboard', {
+            'expected_text': secret,
+          });
+          return;
+        }
         final current = await Clipboard.getData(Clipboard.kTextPlain);
         if (current?.text == secret) {
           await Clipboard.setData(const ClipboardData(text: ''));
@@ -901,6 +1208,9 @@ class RelayChatMediaHostBridge {
             proc.exitCode.then((_) {
               if (identical(_linuxAudioProcess, proc)) {
                 _linuxAudioProcess = null;
+                if (_linuxAudioTempPath == trimmed) {
+                  _cleanupLinuxAudioTemp();
+                }
               }
             }),
           );
@@ -917,6 +1227,7 @@ class RelayChatMediaHostBridge {
   Future<void> stopAudioPlayback() async {
     _linuxAudioProcess?.kill();
     _linuxAudioProcess = null;
+    _cleanupLinuxAudioTemp();
     if (!_hasNativeMediaChannel) return;
     try {
       await _media.invokeMethod<void>('stopAudio');
@@ -951,8 +1262,8 @@ class RelayChatMediaHostBridge {
       try {
         _linuxRecordProcess?.kill();
         _cleanupLinuxRecordTemp();
-        final tmpPath =
-            '${Directory.systemTemp.path}/relaychat_rec_${DateTime.now().millisecondsSinceEpoch}.pcm';
+        final dir = await _ensurePrivateLinuxTempDir();
+        final tmpPath = '$dir/${_randomTempFilename('relaychat_rec', 'pcm')}';
         final proc = await Process.start('arecord', [
           '-q',
           '-f',
@@ -1057,8 +1368,8 @@ class RelayChatMediaHostBridge {
         !Platform.isLinux) {
       return null;
     }
-    final tmpPath =
-        '${Directory.systemTemp.path}/relaychat_paste_${DateTime.now().millisecondsSinceEpoch}.png';
+    final dir = await _ensurePrivateLinuxTempDir();
+    final tmpPath = '$dir/${_randomTempFilename('relaychat_paste', 'png')}';
     for (final (cmd, args) in const <(String, List<String>)>[
       ('wl-paste', ['--type', 'image/png']),
       ('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-o']),
@@ -1070,6 +1381,9 @@ class RelayChatMediaHostBridge {
           if (bytes.length > 64 && bytes.length <= 20 * 1024 * 1024) {
             final f = File(tmpPath);
             await f.writeAsBytes(bytes, flush: true);
+            try {
+              await Process.run('chmod', ['0600', tmpPath]);
+            } catch (_) {}
             return f.path;
           }
         }
@@ -1140,6 +1454,20 @@ class RelayChatMediaHostBridge {
       final ok = await _biometrics.invokeMethod<bool>('clearPin', {
         'account_id': accountId,
       });
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Purges ALL saved biometric PIN entries and deletes the hardware biometric
+  /// keypair across Android Keystore & iOS Keychain on Duress wipe (Alert #5).
+  Future<bool> clearAllBiometricPins() async {
+    if (!_hasNativeMediaChannel) return false;
+    try {
+      final ok = await _biometrics.invokeMethod<bool>('clearAllPins');
       return ok ?? false;
     } on MissingPluginException {
       return false;
@@ -1464,6 +1792,73 @@ class RelayChatStore extends ChangeNotifier {
         unawaited(controller.refreshAll());
       }
     });
+    _powerStateSub = this.mediaBridge.powerStateChanges.listen(
+      _onHostPowerStateChanged,
+    );
+    unawaited(_refreshDeviceSecurityPosture());
+  }
+
+  Map<String, dynamic> _deviceSecurityPosture = const <String, dynamic>{
+    'rooted': false,
+    'debugger_attached': false,
+    'hooking_detected': false,
+    'compromised': false,
+  };
+  bool _securityPostureDismissed = false;
+  Timer? _inactivityLockTimer;
+  Duration foregroundInactivityTimeout = const Duration(minutes: 5);
+  @visibleForTesting
+  bool? inactivityLockEnabledOverride;
+
+  Map<String, dynamic> get deviceSecurityPosture =>
+      Map<String, dynamic>.unmodifiable(_deviceSecurityPosture);
+  bool get isDeviceCompromised =>
+      !_securityPostureDismissed &&
+      _deviceSecurityPosture['compromised'] == true;
+
+  void dismissDeviceSecurityWarning() {
+    if (!_securityPostureDismissed) {
+      _securityPostureDismissed = true;
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _refreshDeviceSecurityPosture() async {
+    final posture = await mediaBridge.getDeviceSecurityPosture();
+    _deviceSecurityPosture = posture;
+    if (posture['compromised'] == true) {
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+  }
+
+  /// Resets the foreground inactivity auto-lock timer when a PIN-protected
+  /// vault is unlocked in the foreground (Alert #12).
+  void recordUserActivity() {
+    _inactivityLockTimer?.cancel();
+    _inactivityLockTimer = null;
+    final enabled =
+        inactivityLockEnabledOverride ??
+        (!Platform.environment.containsKey('FLUTTER_TEST'));
+    if (!enabled) return;
+    final acct = controller.activeAccount;
+    if (acct == null ||
+        acct.locked ||
+        !acct.hasPin ||
+        _appBackgroundedNotifier.value) {
+      return;
+    }
+    _inactivityLockTimer = Timer(foregroundInactivityTimeout, () {
+      _inactivityLockTimer = null;
+      final cur = controller.activeAccount;
+      if (cur != null &&
+          !cur.locked &&
+          cur.hasPin &&
+          controller.activeCall == null) {
+        unawaited(controller.lockCurrentAccount());
+      }
+    });
   }
 
   final RelayChatController controller;
@@ -1487,6 +1882,7 @@ class RelayChatStore extends ChangeNotifier {
   final ValueNotifier<int> _meshPeersNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _transfersNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _statusNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _accountBusyNotifier = ValueNotifier<bool>(false);
 
   int _lastAccountRev = 0;
   int _lastConversationsRev = 0;
@@ -1510,6 +1906,7 @@ class RelayChatStore extends ChangeNotifier {
   ValueListenable<int> get meshPeersListenable => _meshPeersNotifier;
   ValueListenable<int> get transfersListenable => _transfersNotifier;
   ValueListenable<int> get statusListenable => _statusNotifier;
+  ValueListenable<bool> get accountBusyListenable => _accountBusyNotifier;
 
   RelayChatShellSlice _computeShellSlice() {
     final acct = controller.activeAccount;
@@ -1544,6 +1941,8 @@ class RelayChatStore extends ChangeNotifier {
   StreamSubscription<String>? _nsdSub;
   StreamSubscription<String>? _upSub;
   StreamSubscription<void>? _wakeSub;
+  StreamSubscription<({bool powerSave, bool? charging, String thermalState})>?
+  _powerStateSub;
   late final StreamSubscription<String> _reminderSub;
   final Set<String> _discoveredNsdPeers = <String>{};
   String? _lastRegisteredUpKey;
@@ -1559,6 +1958,24 @@ class RelayChatStore extends ChangeNotifier {
   int _outstandingAudio = 0;
   int _callSframeTxCount = 0;
   String _lastSyncedBleMode = 'off';
+  bool _nsdActive = false;
+  bool _lastProxyActive = false;
+  bool _lowBatteryMode = false;
+  String _thermalState = 'nominal';
+  Timer? _nostrSuspendTimer;
+  bool _nostrSuspendedForBackground = false;
+  Duration nostrBackgroundSuspendGrace = const Duration(seconds: 20);
+  final ValueNotifier<bool> _appBackgroundedNotifier = ValueNotifier<bool>(
+    false,
+  );
+  ValueListenable<bool> get appBackgroundedListenable =>
+      _appBackgroundedNotifier;
+  bool get isAppBackgrounded => _appBackgroundedNotifier.value;
+  bool get isLowBatteryMode => _lowBatteryMode;
+  String get thermalState => _thermalState;
+  bool get isThermalThrottled =>
+      _thermalState == 'severe' || _thermalState == 'critical';
+  bool get isNostrSuspendedForBackground => _nostrSuspendedForBackground;
   String? _prefsLoadedForAccountId;
   int _lastUnreadCount = 0;
 
@@ -1699,6 +2116,19 @@ class RelayChatStore extends ChangeNotifier {
   Future<CohereModelDownloadResult> startAsrModelDownload({
     String? modelId,
   }) async {
+    // Prevent direct unproxied Hugging Face downloads while Tor/SOCKS5 proxy is active (Alert #7).
+    if (controller.proxyUrl.trim().isNotEmpty) {
+      _asrDownloadFeedback = strings.t(
+        '已启用 Tor/SOCKS5 代理，为防 IP 泄露已阻止直连下载语音包',
+        'Direct voice-pack download blocked while Tor/SOCKS5 proxy is active',
+      );
+      _statusNotifier.value++;
+      notifyListeners();
+      return const CohereModelDownloadResult(
+        ok: false,
+        reason: 'blocked_by_tor_proxy',
+      );
+    }
     if (_downloadingAsrModel) {
       return const CohereModelDownloadResult(
         ok: false,
@@ -1714,22 +2144,23 @@ class RelayChatStore extends ChangeNotifier {
     _asrDownloadFeedback = null;
     _statusNotifier.value++;
     notifyListeners();
+    var lastReportedPct = -1;
+    void handleProgress(double p) {
+      _asrDownloadProgress = p;
+      final pct = (p * 100).floor();
+      if (pct != lastReportedPct || p >= 1.0) {
+        lastReportedPct = pct;
+        _statusNotifier.value++;
+        notifyListeners();
+      }
+    }
+
     try {
       final res = target == SenseVoiceSmallSpec.modelId
           ? await cohereNanoService.downloadSenseVoiceModel(
-              onProgress: (p) {
-                _asrDownloadProgress = p;
-                _statusNotifier.value++;
-                notifyListeners();
-              },
+              onProgress: handleProgress,
             )
-          : await cohereNanoService.downloadModel(
-              onProgress: (p) {
-                _asrDownloadProgress = p;
-                _statusNotifier.value++;
-                notifyListeners();
-              },
-            );
+          : await cohereNanoService.downloadModel(onProgress: handleProgress);
       await refreshAsrStatus(force: true);
       final s = strings;
       _asrDownloadFeedback = res.ok
@@ -1806,6 +2237,9 @@ class RelayChatStore extends ChangeNotifier {
     if (!Platform.isLinux ||
         !_autoTranscribe ||
         _autoBusy ||
+        _appBackgroundedNotifier.value ||
+        _lowBatteryMode ||
+        isThermalThrottled ||
         controller.activeCall != null) {
       return;
     }
@@ -1837,13 +2271,20 @@ class RelayChatStore extends ChangeNotifier {
     final session = _hostSession;
     _autoBusy = true;
     try {
-      await for (final device in Directory('/sys/class/power_supply').list()) {
-        final type = await File('${device.path}/type').readAsString();
-        if (type.trim() != 'Battery') continue;
-        final state = (await File(
-          '${device.path}/status',
-        ).readAsString()).trim();
-        if (state != 'Charging' && state != 'Full') return;
+      if (Platform.isAndroid || Platform.isIOS) {
+        final charging = await mediaBridge.isCharging();
+        if (charging != true) return;
+      } else {
+        await for (final device in Directory(
+          '/sys/class/power_supply',
+        ).list()) {
+          final type = await File('${device.path}/type').readAsString();
+          if (type.trim() != 'Battery') continue;
+          final state = (await File(
+            '${device.path}/status',
+          ).readAsString()).trim();
+          if (state != 'Charging' && state != 'Full') return;
+        }
       }
       if (_autoTranscribe &&
           session == _hostSession &&
@@ -2031,10 +2472,16 @@ class RelayChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setWifiDirectEnabled(bool enabled) async {
+  Future<void> setWifiDirectEnabled(
+    bool enabled, {
+    String pairingSecret = '',
+  }) async {
     final session = _hostSession;
     if (enabled && (session == null || !controller.mesh.enabled)) return;
-    final ok = await bleBridge.setWifiDirectEnabled(enabled);
+    final ok = await bleBridge.setWifiDirectEnabled(
+      enabled,
+      pairingSecret: pairingSecret,
+    );
     if (enabled && (session != _hostSession || !controller.mesh.enabled)) {
       await bleBridge.setWifiDirectEnabled(false);
       return;
@@ -2285,6 +2732,7 @@ class RelayChatStore extends ChangeNotifier {
     final active = await RelayChatDiagnosticsLog.configureNativeCrashCapture(
       enabled: validOptIn,
       dsn: cleanDsn,
+      proxyActive: controller.proxyUrl.trim().isNotEmpty,
     );
     _statusNotifier.value++;
     notifyListeners();
@@ -2325,14 +2773,53 @@ class RelayChatStore extends ChangeNotifier {
     _avatarPath = (path != null && path.trim().isNotEmpty) ? path.trim() : null;
     if (prev != null && prev != _avatarPath) {
       assetCache.invalidateFile(prev);
+      if (prev.contains('relaychat_pick_')) {
+        unawaited(mediaBridge.scrubTempFile(prev));
+      }
     }
-    if (_avatarPath != null) {
+    if (_avatarPath != null && !_avatarPath!.startsWith('vault-b64:')) {
       assetCache.invalidateFile(_avatarPath);
     }
     unawaited(controller.saveLocalSetting('ui_avatar_path', _avatarPath ?? ''));
     _syncShellSlice();
     _statusNotifier.value++;
     notifyListeners();
+  }
+
+  /// Imports a picked avatar image into encrypted vault `settings` (`vault-b64:...`)
+  /// and immediately zero-overwrites & deletes the plaintext temp copy so zero
+  /// unencrypted avatar files persist on disk or survive wipe (Round-3 #8).
+  Future<bool> setAvatarFromPickedFile(String pickedPath) async {
+    final trimmed = pickedPath.trim();
+    if (trimmed.isEmpty) return false;
+    String? compressedPath;
+    try {
+      compressedPath = await mediaBridge.compressImageIfNeeded(
+        trimmed,
+        maxDim: 256,
+        quality: 78,
+      );
+      final sourcePath = compressedPath ?? trimmed;
+      final f = File(sourcePath);
+      if (await f.exists()) {
+        final len = await f.length();
+        if (len > 0 && len <= 96 * 1024) {
+          final bytes = await f.readAsBytes();
+          setAvatarPath('vault-b64:${base64Encode(bytes)}');
+          return true;
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      if (compressedPath != null && compressedPath != trimmed) {
+        await mediaBridge.scrubTempFile(compressedPath);
+      }
+      if (trimmed.contains('relaychat_pick_')) {
+        await mediaBridge.scrubTempFile(trimmed);
+      }
+    }
   }
 
   Future<void> _loadPersistedPreferences(String accountId) async {
@@ -2384,6 +2871,7 @@ class RelayChatStore extends ChangeNotifier {
           RelayChatDiagnosticsLog.configureNativeCrashCapture(
             enabled: true,
             dsn: nextDsn,
+            proxyActive: controller.proxyUrl.trim().isNotEmpty,
           ),
         );
       }
@@ -2570,6 +3058,12 @@ class RelayChatStore extends ChangeNotifier {
     if (session != _hostSession) {
       cohereNanoService.cancelPending();
       _clearTranscriptionQueue('session_changed');
+      // Immediately clear decoded decrypted images & thumbnails from GPU/RAM on
+      // every vault lock, logout, or account switch (Alert #12).
+      assetCache.clear();
+      final imgCache = PaintingBinding.instance.imageCache;
+      imgCache.clear();
+      imgCache.clearLiveImages();
       _hostSession = session;
       _lastAutoAttachment = null;
       _autoTranscribe = false;
@@ -2582,6 +3076,8 @@ class RelayChatStore extends ChangeNotifier {
       _pttCallId = null;
     }
     if (acct == null || controller.isAccountLocked) {
+      _inactivityLockTimer?.cancel();
+      _inactivityLockTimer = null;
       unawaited(mediaBridge.stopAudioPlayback());
       unawaited(mediaBridge.setWalkieTalkiePtt(false));
       if (_lastUnreadCount != 0) {
@@ -2648,22 +3144,51 @@ class RelayChatStore extends ChangeNotifier {
         ? controller.activeCall
         : null;
     final proxyActive = controller.proxyUrl.trim().isNotEmpty;
+    if (proxyActive != _lastProxyActive) {
+      _lastProxyActive = proxyActive;
+      if (proxyActive) {
+        // Immediately close any already-initialized Sentry SDK AND cancel any
+        // in-flight direct HuggingFace ASR model download when Tor/SOCKS5 proxy
+        // is enabled at runtime so zero direct WAN traffic leaks (Round-2 #4 / Round-3 #10).
+        cancelAsrModelDownload();
+        unawaited(
+          RelayChatDiagnosticsLog.configureNativeCrashCapture(
+            enabled: false,
+            dsn: '',
+            proxyActive: true,
+          ),
+        );
+      } else if (_crashReportingOptIn && _glitchtipDsn.isNotEmpty) {
+        unawaited(
+          RelayChatDiagnosticsLog.configureNativeCrashCapture(
+            enabled: true,
+            dsn: _glitchtipDsn,
+            proxyActive: false,
+          ),
+        );
+      }
+    }
     unawaited(livekitBridge.syncCall(activeCall, proxyActive: proxyActive));
     _syncCallAudioFallback(activeCall);
-    final desiredBleMode =
-        (controller.activeAccount != null &&
-            !controller.isAccountLocked &&
-            controller.mesh.enabled)
-        ? controller.mesh.mode
-        : 'off';
+    final desiredBleMode = _computeEffectiveBleMode();
+    if (proxyActive && _nsdActive) {
+      // Stop LAN mDNS/NSD immediately whenever Tor/SOCKS5 proxy is active (Alert #7).
+      _nsdActive = false;
+      _discoveredNsdPeers.clear();
+      unawaited(mediaBridge.stopNsdDiscovery());
+    }
     if (desiredBleMode != _lastSyncedBleMode) {
       _lastSyncedBleMode = desiredBleMode;
       unawaited(bleBridge.syncWithMode(desiredBleMode));
       if (desiredBleMode == 'off') {
         _wifiDirectEnabled = false;
         _discoveredNsdPeers.clear();
+        _nsdActive = false;
         unawaited(mediaBridge.stopNsdDiscovery());
-      } else {
+      } else if (!_appBackgroundedNotifier.value &&
+          !_nsdActive &&
+          !proxyActive) {
+        _nsdActive = true;
         final udpAddr = controller.mesh.localUdpAddr ?? '';
         final colonIdx = udpAddr.lastIndexOf(':');
         final boundPort = colonIdx != -1
@@ -2706,6 +3231,7 @@ class RelayChatStore extends ChangeNotifier {
       _lastStatusRev = controller.statusRev;
       _statusNotifier.value++;
     }
+    _accountBusyNotifier.value = controller.busy;
     _syncShellSlice();
     notifyListeners();
   }
@@ -2748,6 +3274,140 @@ class RelayChatStore extends ChangeNotifier {
     }
   }
 
+  void _onHostPowerStateChanged(
+    ({bool powerSave, bool? charging, String thermalState}) event,
+  ) {
+    final prevLow = _lowBatteryMode;
+    final prevThermal = _thermalState;
+    _thermalState = event.thermalState;
+    _lowBatteryMode = event.powerSave || isThermalThrottled;
+    if (isThermalThrottled) {
+      cohereNanoService.releaseIdleModels();
+      if (_nsdActive) {
+        _nsdActive = false;
+        unawaited(mediaBridge.stopNsdDiscovery());
+      }
+    }
+    final effectiveMode = _computeEffectiveBleMode();
+    if (effectiveMode != _lastSyncedBleMode) {
+      _lastSyncedBleMode = effectiveMode;
+      unawaited(bleBridge.syncWithMode(effectiveMode));
+    }
+    if (prevLow != _lowBatteryMode || prevThermal != _thermalState) {
+      _statusNotifier.value++;
+      notifyListeners();
+    }
+  }
+
+  String _computeEffectiveBleMode() {
+    if (controller.activeAccount == null ||
+        controller.isAccountLocked ||
+        !controller.mesh.enabled) {
+      return 'off';
+    }
+    final raw = controller.mesh.mode;
+    // Automatically step normal foreground BLE down to low-power background
+    // duty cycle when backgrounded, <=20% battery, OS Battery Saver, or severe
+    // thermal pressure — while never throttling explicit emergency SOS mode.
+    if ((_appBackgroundedNotifier.value ||
+            _lowBatteryMode ||
+            isThermalThrottled) &&
+        raw == 'foreground') {
+      return 'background';
+    }
+    return raw;
+  }
+
+  /// Coordinates mobile battery & RAM savings on app pause/resume (#56):
+  /// - Elongates FFI event-pump sleep (5s -> 25s, 100x fewer idle wakeups)
+  /// - Steps active foreground BLE down to low-power background duty cycle
+  /// - Raises idle BLE GATT drain ceiling from 15s -> 60s in background
+  /// - Pauses NSD LAN discovery while backgrounded
+  /// - Unloads idle 228-339 MB native ASR model weights + inactive timelines
+  /// - Refreshes mobile battery/power-save/thermal state on resume
+  Future<void> setAppBackgrounded(bool backgrounded) async {
+    if (_appBackgroundedNotifier.value == backgrounded) return;
+    _appBackgroundedNotifier.value = backgrounded;
+    controller.gateway.setAppBackgrounded(backgrounded);
+    bleBridge.setBackgrounded(backgrounded);
+
+    if (backgrounded) {
+      _inactivityLockTimer?.cancel();
+      _inactivityLockTimer = null;
+      cohereNanoService.releaseIdleModels();
+      controller.evictInactiveTimelines(keepMax: 4);
+      if (_nsdActive) {
+        _nsdActive = false;
+        unawaited(mediaBridge.stopNsdDiscovery());
+      }
+      // Signal/WhatsApp mobile pattern (#56): suspend persistent Nostr relay
+      // WebSockets after a short grace period so cellular modems enter deep
+      // sleep (push / JobScheduler handles background wakeups). Never suspend
+      // while an active E2EE voice/video call is running.
+      _nostrSuspendTimer?.cancel();
+      if (bleBridge.isSupportedMobilePlatform) {
+        _nostrSuspendTimer = Timer(nostrBackgroundSuspendGrace, () {
+          if (_appBackgroundedNotifier.value && controller.activeCall == null) {
+            _nostrSuspendedForBackground = true;
+            unawaited(
+              controller.gateway
+                  .setEnginePowerState(backgrounded: true)
+                  .catchError((Object _) {}),
+            );
+          }
+        });
+      }
+    } else {
+      _nostrSuspendTimer?.cancel();
+      _nostrSuspendTimer = null;
+      if (_nostrSuspendedForBackground) {
+        _nostrSuspendedForBackground = false;
+        unawaited(
+          controller.gateway
+              .setEnginePowerState(backgrounded: false)
+              .then<void>((_) async {
+                await controller.flushPendingOutbox();
+              })
+              .catchError((Object _) {}),
+        );
+      }
+      final pct = await mediaBridge.batteryPercent();
+      final powerSave = await mediaBridge.isPowerSaveMode();
+      _thermalState = await mediaBridge.getThermalState();
+      _lowBatteryMode =
+          powerSave || isThermalThrottled || (pct != null && pct <= 20);
+    }
+
+    final effectiveMode = _computeEffectiveBleMode();
+    if (effectiveMode != _lastSyncedBleMode) {
+      _lastSyncedBleMode = effectiveMode;
+      await bleBridge.syncWithMode(effectiveMode);
+    }
+    if (!backgrounded &&
+        effectiveMode != 'off' &&
+        !_nsdActive &&
+        controller.proxyUrl.trim().isEmpty) {
+      _nsdActive = true;
+      final udpAddr = controller.mesh.localUdpAddr ?? '';
+      final colonIdx = udpAddr.lastIndexOf(':');
+      final boundPort = colonIdx != -1
+          ? int.tryParse(udpAddr.substring(colonIdx + 1))
+          : null;
+      unawaited(mediaBridge.startNsdDiscovery(port: boundPort));
+    }
+  }
+
+  /// Responds to OS memory-pressure notifications (`didHaveMemoryPressure`, #56)
+  /// by reclaiming decoded thumbnails, GPU image textures, and idle ASR RAM.
+  void handleMemoryPressure() {
+    UiAssetCache.shared.clear();
+    controller.evictInactiveTimelines(keepMax: 1);
+    final imageCache = PaintingBinding.instance.imageCache;
+    imageCache.clear();
+    imageCache.clearLiveImages();
+    cohereNanoService.releaseIdleModels();
+  }
+
   Future<void> setMeshMode(
     String mode, {
     List<String> peerUdpAddrs = const [],
@@ -2757,12 +3417,7 @@ class RelayChatStore extends ChangeNotifier {
       if (!granted) return;
     }
     await controller.configureMesh(mode: mode, peerUdpAddrs: peerUdpAddrs);
-    final effectiveMode =
-        (controller.activeAccount != null &&
-            !controller.isAccountLocked &&
-            controller.mesh.enabled)
-        ? controller.mesh.mode
-        : 'off';
+    final effectiveMode = _computeEffectiveBleMode();
     if (effectiveMode != _lastSyncedBleMode) {
       _lastSyncedBleMode = effectiveMode;
       await bleBridge.syncWithMode(effectiveMode);
@@ -2771,6 +3426,11 @@ class RelayChatStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    _inactivityLockTimer?.cancel();
+    _inactivityLockTimer = null;
+    _nostrSuspendTimer?.cancel();
+    _nostrSuspendTimer = null;
+    _appBackgroundedNotifier.dispose();
     controller.removeListener(_onControllerChanged);
     _speakerTimeout?.cancel();
     _hostSession = null;
@@ -2789,6 +3449,7 @@ class RelayChatStore extends ChangeNotifier {
     unawaited(_nsdSub?.cancel() ?? Future<void>.value());
     unawaited(_upSub?.cancel() ?? Future<void>.value());
     unawaited(_wakeSub?.cancel() ?? Future<void>.value());
+    unawaited(_powerStateSub?.cancel() ?? Future<void>.value());
     unawaited(mediaBridge.stopNsdDiscovery());
     unawaited(bleBridge.stop());
     _themeModeNotifier.dispose();
@@ -2802,6 +3463,7 @@ class RelayChatStore extends ChangeNotifier {
     _meshPeersNotifier.dispose();
     _transfersNotifier.dispose();
     _statusNotifier.dispose();
+    _accountBusyNotifier.dispose();
     super.dispose();
   }
 }

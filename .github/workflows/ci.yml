@@ -189,7 +189,7 @@ jobs:
           fi
       - name: Validate shell scripts & OpenAPI/SQLite/PostgreSQL/doc-hub contracts
         run: |
-          bash -n scripts/build_mobile_native.sh scripts/build_asr_native.sh
+          bash -n scripts/build_mobile_native.sh scripts/build_asr_native.sh scripts/benchmark_mobile_power.sh
           python3 -m pip install -r tools/requirements-design.txt
           python3 -m unittest discover -s tools/tests -v
           python3 tools/validate_design.py

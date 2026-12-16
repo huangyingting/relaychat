@@ -11,10 +11,10 @@ custom backend-managed groups and channels, an encrypted HTTP/WebSocket
 transport, centralized call orchestration, Stream Video/WebRTC, multipart
 object storage, push notifications, and wallet/social modules.
 
-0xchat is a practical development bootstrap, **not a drop-in Mosavi protocol
-implementation**. Its NIP-17 direct messages differ from the kind-4 direct
-message constructor observed in Mosavi. Mosavi's group event layering and
-backend key-management APIs must not be assumed compatible with 0xchat groups.
+Standard NIP-17 direct messages and OpenMLS RFC 9420 groups differ from the
+custom kind-4 DM constructor and backend-managed group key-management APIs
+observed in Mosavi; RelayChat therefore implements standard protocols from
+first principles rather than Mosavi's proprietary wire formats.
 
 The static research phase establishes enough architecture and contracts to
 start an independent implementation. **A full behavioral recovery is not
@@ -411,31 +411,20 @@ server validation, default values, authorization, or response semantics.
 
 ## Independent implementation decision
 
-The product goal is our own comparable messenger, not use of Mosavi services.
-We will use public, documented protocols and our own infrastructure.
+The product goal is RelayChat, an independently authored multi-platform
+messenger using public, documented protocols and self-hostable infrastructure
+rather than Mosavi services.
 
-| Layer | Bootstrap | Independent destination |
-| --- | --- | --- |
-| UI and conversation rules | Our shell/core package | Our maintained UI/domain |
-| Identity and transport | Isolated 0xchat adapter | Own identity/session storage and Nostr adapter |
-| DMs | Upstream NIP-17 | Documented standard protocol; fail-closed verification |
-| Groups | Existing upstream functionality | Explicit group protocol/trust model with rotation tests |
-| Attachments | Existing upstream functionality | Own encrypted storage/resumable upload service |
-| Calls | Existing upstream functionality | Own authorization, state/signaling, TURN/SFU integration |
-| Push | Upstream integration | Own metadata-minimizing push policy/service |
-| Migration | Upstream account/database | Versioned migration with unlock preservation |
-
-The independent domain currently exposes only messaging contracts, identity
-session checks, conversation-history rules, and text sending. The own inbox
-and direct-chat UI depend on an injected gateway. The sole upstream messaging
-adapter is replaceable; default upstream launch remains available.
-An offline preview is deliberately in-memory and is not an encrypted client.
-
-Native package IDs, branding, Firebase/service configuration, wallet,
-calling, onboarding, and protected-account unlock remain upstream.
-**Do not publish a mobile release or claim full feature parity yet.**
-Preserve MIT/LGPL notices and review distribution obligations; an adapter
-boundary does not remove upstream license obligations.
+| Layer | Independent RelayChat implementation |
+| --- | --- |
+| UI and conversation rules | First-party Flutter Material 3 UI (`packages/relaychat_ui`) & pure-Dart reactive domain (`packages/relaychat_core`) |
+| Identity and transport | First-party Rust multi-plane engine (`native/relaychat_nostr`) with encrypted SQLite vault & 5-platform OS Keychain/DPAPI KEK |
+| DMs | Standard NIP-17 / NIP-44 / NIP-59 gift-wrapped DMs with fail-closed verification |
+| Groups | OpenMLS RFC 9420 (`Marmot`) with forward secrecy and post-compromise key rotation |
+| Offline Mesh | First-party RelayMesh v1 (`Noise XX` + BLE/Wi-Fi Direct/LAN/LoRa) & BitChat v1 interop |
+| Attachments | Client-side AES-256-GCM Blossom media store (`BUD-01/02/06/11`) in pure-Rust `services/relaychatd` |
+| Calls | E2EE WebRTC / LiveKit SFU with per-epoch SFrame AEAD & admission broker in `services/relaychatd` |
+| Push | Zero-plaintext wake-only FCM / APNs / anti-SSRF UnifiedPush signals |
 
 ## Reproduction
 

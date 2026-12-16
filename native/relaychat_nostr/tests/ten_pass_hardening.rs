@@ -523,6 +523,17 @@ async fn pass3_marmot_mls_backup_restore_self_update_and_ephemeral_outer_445() {
     let bid = bob["account_id"].as_str().unwrap().to_owned();
     let bpk = bob["nostr_public_key"].as_str().unwrap().to_owned();
 
+    let _ = ffi_ok(json!({
+        "command": "conversations_create",
+        "engine_handle": eng_b,
+        "account_id": bid,
+        "plane": "nostr",
+        "crypto_suite": "nip17",
+        "kind": "direct",
+        "title": "Alice",
+        "invitees": [apk.clone()],
+    }))
+    .await;
     let _ = ffi_ok(
         json!({"command": "mls_publish_key_package", "engine_handle": eng_b, "account_id": bid}),
     )
@@ -550,8 +561,11 @@ async fn pass3_marmot_mls_backup_restore_self_update_and_ephemeral_outer_445() {
             json!({"command": "conversations_list", "engine_handle": eng_b, "account_id": bid}),
         )
         .await;
-        if let Some(first) = b_convs.as_array().and_then(|a| a.first()) {
-            b_gid = first["conversation_id"].as_str().unwrap().to_owned();
+        if let Some(marmot_conv) = b_convs
+            .as_array()
+            .and_then(|a| a.iter().find(|c| c["plane"] == "marmot"))
+        {
+            b_gid = marmot_conv["conversation_id"].as_str().unwrap().to_owned();
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -814,6 +828,19 @@ async fn pass4_and_pass5_bitchat_lz4_fragment_courier_flush_and_offline_mesh_cal
         .await;
     }
 
+    let b_peers = ffi_ok(json!({"command": "peers_list", "engine_handle": eng_b, "account_id": bid, "plane": "relaymesh"})).await;
+    let alice_mesh_ext = b_peers[0]["external_id"].as_str().unwrap().to_owned();
+    let _ = ffi_ok(json!({
+        "command": "conversations_create",
+        "engine_handle": eng_b,
+        "account_id": bid,
+        "plane": "relaymesh",
+        "crypto_suite": "noise",
+        "kind": "direct",
+        "title": "Alice Mesh",
+        "invitees": [alice_mesh_ext],
+    }))
+    .await;
     let a_peers = ffi_ok(json!({"command": "peers_list", "engine_handle": eng_a, "account_id": aid, "plane": "relaymesh"})).await;
     let bob_ext = a_peers[0]["external_id"].as_str().unwrap().to_owned();
     let a_dm = ffi_ok(json!({

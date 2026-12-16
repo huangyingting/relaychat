@@ -203,9 +203,14 @@ void main() {
     ]);
     expect(ctrl.nip65Relays.length, 1);
 
-    final pairToken = await ctrl.exportMlsDevicePairing();
-    expect(pairToken, contains('relaychat.device.pair.v1'));
-    await ctrl.acceptMlsDevicePairing(pairToken!);
+    // Exporting keys when PIN is configured must fail without currentPin (Alert #8).
+    expect(await ctrl.exportMlsDevicePairing(), isNull);
+    final pairToken = await ctrl.exportMlsDevicePairing(currentPin: '8426');
+    expect(pairToken, startsWith('relaychat-pair-v2:'));
+    final pairCode = ctrl.lastDevicePairingCode;
+    expect(pairCode, isNotNull);
+    expect(pairToken!.contains(pairCode!), isFalse);
+    await ctrl.acceptMlsDevicePairing(pairToken, passphrase: pairCode);
     expect(ctrl.localDevices.length, greaterThanOrEqualTo(2));
 
     // 4. Voice note send + remote attachment delete + courier opt-in
@@ -1915,6 +1920,158 @@ void main() {
       expect(evictGw.evictedIds, hasLength(1));
       await evictCtrl.dispose();
       await evictGw.close();
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
+
+  test(
+    'Round-2 security: exportBackup PIN re-auth, clearLastBackup, and canonical loopback/SSRF URL filtering',
+    () async {
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+      await ctrl.setPinCode('123456');
+
+      // Missing or wrong currentPin must fail backup export when PIN is set.
+      expect(await ctrl.exportBackup('backup-secret'), isNull);
+      expect(
+        await ctrl.exportBackup('backup-secret', currentPin: '000000'),
+        isNull,
+      );
+      expect(ctrl.lastBackup, isNull);
+
+      final exported = await ctrl.exportBackup(
+        'backup-secret',
+        currentPin: '123456',
+      );
+      expect(exported, isNotNull);
+      expect(ctrl.lastBackup, isNotNull);
+      ctrl.clearLastBackup();
+      expect(ctrl.lastBackup, isNull);
+
+      // Canonical loopback detection catches trailing dot, *.localhost, expanded IPv6 & IPv4-mapped forms.
+      for (final u in const [
+        'https://localhost:8443',
+        'https://localhost.:8443',
+        'https://sub.localhost:8443',
+        'wss://[0:0:0:0:0:0:0:1]:8443',
+        'https://[::ffff:127.0.0.1]/api',
+        'https://[::127.0.0.1]/api',
+        'https://127.0.0.2/api',
+      ]) {
+        expect(
+          ProvisioningBundle.isLoopbackUrl(u),
+          isTrue,
+          reason: 'Expected loopback detection for $u',
+        );
+      }
+      expect(
+        ProvisioningBundle.isLoopbackUrl('https://relay.example.org'),
+        isFalse,
+      );
+
+      // ProvisioningBundle blocks IPv6 transition/private & obfuscated IPv4 endpoints.
+      for (final bad in const [
+        'relaychat://provision?service=https://[64:ff9b::127.0.0.1]',
+        'relaychat://provision?service=https://[2002:7f00:0001::1]',
+        'relaychat://provision?service=https://[2001:0000:4136::1]',
+        'relaychat://provision?service=https://2130706433',
+        'relaychat://provision?service=https://198.18.0.1',
+        'relaychat://provision?service=https://sub.localhost:8443',
+      ]) {
+        expect(
+          ProvisioningBundle.tryParse(bad),
+          isNull,
+          reason: 'Expected provisioning deep link to be rejected: $bad',
+        );
+      }
+
+      await ctrl.dispose();
+      await gw.close();
+    },
+  );
+
+  test(
+    'Round-3 anti-social-engineering: strict verified isTrustedSender, fail-closed Message Request, provisioning PIN gate, and per-channel broadcast consent',
+    () async {
+      final gw = InMemoryMultiPlaneGateway();
+      final ctrl = RelayChatController(gw);
+      await ctrl.initialize();
+      await ctrl.createNostrAccount(displayName: 'Alice');
+
+      final strangerPk = 'a' * 64;
+      final acceptedPk = 'b' * 64;
+      final verifiedPk = 'c' * 64;
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: strangerPk,
+        name: 'Stranger',
+      );
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: acceptedPk,
+        name: 'AcceptedOnly',
+      );
+      await ctrl.addOrUpdateContact(
+        plane: 'nostr',
+        externalId: verifiedPk,
+        name: 'VerifiedFriend',
+      );
+      final strangerPeer =
+          ctrl.peers.firstWhere((p) => p.externalId == strangerPk);
+      final acceptedPeer =
+          ctrl.peers.firstWhere((p) => p.externalId == acceptedPk);
+      final verifiedPeer =
+          ctrl.peers.firstWhere((p) => p.externalId == verifiedPk);
+      await ctrl.updatePeerTrust(strangerPeer.peerId, 'unknown');
+      await ctrl.updatePeerTrust(acceptedPeer.peerId, 'pinned');
+      await ctrl.updatePeerTrust(verifiedPeer.peerId, 'verified');
+
+      // #1: Only cryptographically `verified` peers (or self) pass `isTrustedSender`
+      expect(ctrl.isTrustedSender(strangerPk), isFalse);
+      expect(ctrl.isTrustedSender(acceptedPk), isFalse);
+      expect(ctrl.isTrustedSender(verifiedPk), isTrue);
+      expect(ctrl.isAcceptedOrVerifiedSender(strangerPk), isFalse);
+      expect(ctrl.isAcceptedOrVerifiedSender(acceptedPk), isTrue);
+      expect(ctrl.isAcceptedOrVerifiedSender(verifiedPk), isTrue);
+
+      // #1: Fail-closed Message Request when no peer row exists yet
+      final missingPeerConv = ConversationSummary(
+        conversationId: 'conv-missing-peer',
+        plane: 'nostr',
+        externalId: 'd' * 64,
+        cryptoSuite: 'nip17',
+        kind: 'direct',
+        privacy: 'private',
+        encryptionEnabled: true,
+        title: 'Unknown',
+        archived: false,
+        lastActivityMs: 1,
+      );
+      expect(ctrl.isConversationMessageRequest(missingPeerConv), isTrue);
+
+      // #3: applyProvisioningUri enforces PIN verification when Vault PIN is set
+      await ctrl.setPinCode('654321');
+      const uri =
+          'relaychat://provision?relays=wss://relay.example.org&service=https://relay.example.org';
+      expect(await ctrl.applyProvisioningUri(uri), isFalse);
+      expect(
+        await ctrl.applyProvisioningUri(uri, currentPin: '000000'),
+        isFalse,
+      );
+      expect(
+        await ctrl.applyProvisioningUri(uri, currentPin: '654321'),
+        isTrue,
+      );
+
+      // #6: Public broadcast consent is scoped per conversation, not once per account
+      expect(ctrl.hasAcceptedPublicBroadcastConsentFor('chan-a'), isFalse);
+      ctrl.acceptPublicBroadcastConsentFor('chan-a');
+      expect(ctrl.hasAcceptedPublicBroadcastConsentFor('chan-a'), isTrue);
+      expect(ctrl.hasAcceptedPublicBroadcastConsentFor('chan-b'), isFalse);
 
       await ctrl.dispose();
       await gw.close();

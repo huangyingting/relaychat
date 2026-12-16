@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:relaychat_core/relaychat_core.dart';
@@ -29,9 +30,42 @@ class _NativeBindings {
   late final _DartReqFn request;
   late final _DartFreeFn free;
 
+  // Reusable per-isolate C scratch buffer (up to 64 KiB) to avoid per-call
+  // calloc/free churn on high-frequency FFI calls while still zeroing all
+  // bytes immediately after every request.
+  static const int _maxReusableScratchBytes = 65536;
+  Pointer<Uint8> _scratchPtr = nullptr;
+  int _scratchCap = 0;
+
+  void dispose() {
+    if (_scratchPtr != nullptr) {
+      calloc.free(_scratchPtr);
+      _scratchPtr = nullptr;
+      _scratchCap = 0;
+    }
+  }
+
   String invoke(String encodedJson) {
     final bytes = utf8.encode(encodedJson);
-    final ptr = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+    final need = bytes.isEmpty ? 1 : bytes.length;
+    final Pointer<Uint8> ptr;
+    var tempAlloc = false;
+    if (need <= _maxReusableScratchBytes) {
+      if (_scratchCap < need) {
+        if (_scratchPtr != nullptr) calloc.free(_scratchPtr);
+        final nextCap = need <= 1024
+            ? 1024
+            : need <= 8192
+                ? 8192
+                : need;
+        _scratchPtr = calloc<Uint8>(nextCap);
+        _scratchCap = nextCap;
+      }
+      ptr = _scratchPtr;
+    } else {
+      ptr = calloc<Uint8>(need);
+      tempAlloc = true;
+    }
     Pointer<Utf8> out = nullptr;
     try {
       if (bytes.isNotEmpty) {
@@ -48,7 +82,7 @@ class _NativeBindings {
         bytes.fillRange(0, bytes.length, 0);
       }
       if (out != nullptr) free(out);
-      calloc.free(ptr);
+      if (tempAlloc) calloc.free(ptr);
     }
   }
 }
@@ -71,6 +105,7 @@ void _commandWorkerEntry(List<Object?> args) {
 
   inbox.listen((Object? message) {
     if (message == 'shutdown') {
+      bindings.dispose();
       inbox.close();
       return;
     }
@@ -80,13 +115,21 @@ void _commandWorkerEntry(List<Object?> args) {
       final payload = message[2] as String;
       try {
         final rawResponse = bindings.invoke(payload);
-        replyPort.send([id, true, rawResponse]);
+        // Decode JSON OFF the Flutter UI isolate so large state snapshots and
+        // timelines never stall frame rasterization.
+        final Object? decoded = jsonDecode(rawResponse);
+        replyPort.send([id, true, decoded]);
+      } on FormatException {
+        replyPort.send([id, false, 'protocol_failure']);
       } catch (e) {
         replyPort.send([id, false, e.toString()]);
       }
     }
   });
 }
+
+const int _kForegroundEventWaitMs = 5000;
+const int _kBackgroundEventWaitMs = 25000;
 
 void _eventPumpEntry(List<Object?> args) {
   final eventOutPort = args[0] as SendPort;
@@ -96,10 +139,16 @@ void _eventPumpEntry(List<Object?> args) {
 
   final controlPort = ReceivePort();
   var running = true;
+  var waitTimeoutMs = _kForegroundEventWaitMs;
   controlPort.listen((Object? msg) {
     if (msg == 'stop') {
       running = false;
       controlPort.close();
+    } else if (msg is List<Object?> &&
+        msg.length == 2 &&
+        msg[0] == 'background') {
+      waitTimeoutMs =
+          msg[1] == true ? _kBackgroundEventWaitMs : _kForegroundEventWaitMs;
     }
   });
   controlInitPort.send(controlPort.sendPort);
@@ -120,7 +169,7 @@ void _eventPumpEntry(List<Object?> args) {
         'command': 'events_wait',
         'engine_handle': engineHandle,
         'after_sequence': afterSequence,
-        'timeout_ms': 250,
+        'timeout_ms': waitTimeoutMs,
       });
       final raw = bindings.invoke(req);
       if (!running) break;
@@ -131,12 +180,22 @@ void _eventPumpEntry(List<Object?> args) {
             retryBackoffMs = 50;
             final list = decoded['result'];
             if (list is List<dynamic> && list.isNotEmpty) {
+              final batch = <BridgeEvent>[];
               for (final item in list) {
                 if (item is Map<String, dynamic>) {
                   final seq = (item['sequence'] as num?)?.toInt() ?? 0;
                   if (seq > afterSequence) afterSequence = seq;
-                  eventOutPort.send(jsonEncode(item));
+                  // Construct BridgeEvent inside the background Event-Pump isolate
+                  // to eliminate double jsonEncode/jsonDecode on the UI isolate.
+                  batch.add(BridgeEvent.fromJson(item));
                 }
+              }
+              if (batch.length == 1) {
+                eventOutPort.send(batch.first);
+              } else if (batch.isNotEmpty) {
+                // Send multi-event bursts in a single IPC message so UI coalescing
+                // collapses reconnect catch-up bursts into one frame rebuild.
+                eventOutPort.send(batch);
               }
             }
           } else if (decoded['error'] == 'session_closed') {
@@ -156,6 +215,7 @@ void _eventPumpEntry(List<Object?> args) {
       // Yield briefly to allow 'stop' control messages on the isolate event loop.
       await Future<void>.delayed(Duration.zero);
     }
+    bindings.dispose();
     controlPort.close();
   });
 }
@@ -248,14 +308,15 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   WorkerIsolateEngineGateway._({
     required this.libraryPath,
     required this.commandTimeout,
+    required bool lazyMediaLane,
     required int engineHandle,
     required Isolate commandIsolate,
     required SendPort commandSendPort,
     required ReceivePort commandReplyPort,
     required ReceivePort commandExitPort,
-    required Isolate mediaIsolate,
-    required SendPort mediaSendPort,
-    required ReceivePort mediaExitPort,
+    Isolate? mediaIsolate,
+    SendPort? mediaSendPort,
+    ReceivePort? mediaExitPort,
     required Isolate syncIsolate,
     required SendPort syncSendPort,
     required ReceivePort syncExitPort,
@@ -266,7 +327,8 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required SendPort eventStopPort,
     required ReceivePort eventReceivePort,
     required ReceivePort eventExitPort,
-  })  : _engineHandle = engineHandle,
+  })  : _lazyMediaLane = lazyMediaLane,
+        _engineHandle = engineHandle,
         _commandIsolate = commandIsolate,
         _commandSendPort = commandSendPort,
         _commandReplyPort = commandReplyPort,
@@ -286,7 +348,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         _eventExitPort = eventExitPort {
     _commandReplyPort.listen(_onWorkerReply);
     _commandExitPort.listen(_onWorkerExit);
-    _mediaExitPort.listen(_onWorkerExit);
+    _mediaExitPort?.listen(_onMediaWorkerExit);
     _syncExitPort.listen(_onWorkerExit);
     _realtimeExitPort.listen(_onWorkerExit);
     _eventReceivePort.listen(_onPumpEvent);
@@ -331,6 +393,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   static const Set<String> _mediaCommands = {
     'attachments_send',
     'attachments_download',
+    'attachments_read_bytes',
     'attachments_delete',
     'attachments_evict_cache',
     'attachments_send_voice_note',
@@ -366,6 +429,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     'services_put_preferences',
     'services_submit_diagnostics',
     'services_wake_push',
+    'engine_set_power_state',
   };
 
   /// Returns the dedicated worker lane name (`realtime`, `media`, `sync`, or `command`)
@@ -379,14 +443,17 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
 
   final String libraryPath;
   final Duration commandTimeout;
+  final bool _lazyMediaLane;
   int? _engineHandle;
   final Isolate _commandIsolate;
   final SendPort _commandSendPort;
   final ReceivePort _commandReplyPort;
   final ReceivePort _commandExitPort;
-  final Isolate _mediaIsolate;
-  final SendPort _mediaSendPort;
-  final ReceivePort _mediaExitPort;
+  Isolate? _mediaIsolate;
+  SendPort? _mediaSendPort;
+  ReceivePort? _mediaExitPort;
+  Future<SendPort>? _mediaSpawnFuture;
+  int _inFlightMediaRequests = 0;
   final Isolate _syncIsolate;
   final SendPort _syncSendPort;
   final ReceivePort _syncExitPort;
@@ -399,9 +466,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   final ReceivePort _eventExitPort;
 
   final _eventsController = StreamController<BridgeEvent>.broadcast();
-  final _pending = <int, Completer<String>>{};
+  final _pending = <int, Completer<Object?>>{};
+  final _mediaPendingIds = <int>{};
   int _nextReqId = 1;
   Future<void>? _closing;
+
+  /// Current number of live background isolates (command + sync + realtime +
+  /// event-pump + optional lazy media lane). Exposed for power/memory tests.
+  int get activeIsolateCount => 4 + (_mediaIsolate != null ? 1 : 0);
 
   static Future<(Isolate, SendPort)> _spawnWorkerLane(
     String resolvedLib,
@@ -454,9 +526,16 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     String? libraryPath,
     String? dataDir,
     String? vaultKekBase64,
+    bool requireKek = false,
     Duration commandTimeout = const Duration(seconds: 30),
+    bool? lazyMediaLane,
   }) async {
     final resolvedLib = resolveNativeLibraryPath(overridePath: libraryPath);
+    // On mobile (Android/iOS), lazily spawn the heavy Media/Backup isolate only
+    // when needed and reclaim it when backgrounded idle (cuts startup Dart
+    // isolates from 5 -> 4 and lowers RSS/cold-boot latency).
+    final useLazyMedia =
+        lazyMediaLane ?? (Platform.isAndroid || Platform.isIOS);
     Isolate? cmdIsolate;
     Isolate? mediaIsolate;
     Isolate? syncIsolate;
@@ -479,29 +558,32 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     SendPort? rtSendPort;
 
     try {
-      // Spawn all 4 worker lanes concurrently for fast cold start.
+      // Spawn core worker lanes concurrently (omitting media lane on mobile until first use).
       final lanes = await Future.wait<(Isolate, SendPort)>([
         _spawnWorkerLane(resolvedLib, 'relaychat-ffi-command', commandTimeout),
-        _spawnWorkerLane(resolvedLib, 'relaychat-ffi-media', commandTimeout),
         _spawnWorkerLane(resolvedLib, 'relaychat-ffi-sync', commandTimeout),
         _spawnWorkerLane(resolvedLib, 'relaychat-ffi-realtime', commandTimeout),
+        if (!useLazyMedia)
+          _spawnWorkerLane(resolvedLib, 'relaychat-ffi-media', commandTimeout),
       ]);
       cmdIsolate = lanes[0].$1;
       cmdSendPort = lanes[0].$2;
-      mediaIsolate = lanes[1].$1;
-      mediaSendPort = lanes[1].$2;
-      syncIsolate = lanes[2].$1;
-      syncSendPort = lanes[2].$2;
-      rtIsolate = lanes[3].$1;
-      rtSendPort = lanes[3].$2;
+      syncIsolate = lanes[1].$1;
+      syncSendPort = lanes[1].$2;
+      rtIsolate = lanes[2].$1;
+      rtSendPort = lanes[2].$2;
+      if (!useLazyMedia) {
+        mediaIsolate = lanes[3].$1;
+        mediaSendPort = lanes[3].$2;
+      }
       replyPort = ReceivePort();
 
       // Open engine via the persistent command worker isolate.
-      final openCompleter = Completer<String>();
+      final openCompleter = Completer<Object?>();
       bootstrapSub = replyPort.listen((Object? raw) {
         if (raw is List<Object?> && raw[0] == 0) {
           if (raw[1] == true) {
-            openCompleter.complete(raw[2] as String);
+            openCompleter.complete(raw[2]);
           } else {
             openCompleter.completeError(
               MessagingException(
@@ -516,6 +598,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         if (dataDir != null && dataDir.trim().isNotEmpty) 'data_dir': dataDir,
         if (vaultKekBase64 != null && vaultKekBase64.trim().isNotEmpty)
           'vault_kek_b64': vaultKekBase64.trim(),
+        if (requireKek) 'require_kek': true,
       });
       cmdSendPort.send([0, replyPort.sendPort, openPayload]);
       final openRaw = await openCompleter.future.timeout(commandTimeout);
@@ -524,15 +607,18 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       replyPort.close();
       replyPort = null;
 
-      final openDecoded = _unwrapEnvelope(openRaw) as Map<String, dynamic>;
+      final openDecoded =
+          _unwrapDecodedEnvelope(openRaw) as Map<String, dynamic>;
       openedHandle = (openDecoded['engine_handle'] as num).toInt();
 
       // Create fresh replyPort & exitPorts for steady-state command multiplexing.
       steadyReplyPort = ReceivePort();
       cmdExitPort = ReceivePort();
       cmdIsolate.addOnExitListener(cmdExitPort.sendPort);
-      mediaExitPort = ReceivePort();
-      mediaIsolate.addOnExitListener(mediaExitPort.sendPort);
+      if (mediaIsolate != null) {
+        mediaExitPort = ReceivePort();
+        mediaIsolate.addOnExitListener(mediaExitPort.sendPort);
+      }
       syncExitPort = ReceivePort();
       syncIsolate.addOnExitListener(syncExitPort.sendPort);
       rtExitPort = ReceivePort();
@@ -561,6 +647,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       return WorkerIsolateEngineGateway._(
         libraryPath: resolvedLib,
         commandTimeout: commandTimeout,
+        lazyMediaLane: useLazyMedia,
         engineHandle: openedHandle,
         commandIsolate: cmdIsolate,
         commandSendPort: cmdSendPort,
@@ -630,6 +717,78 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     }
   }
 
+  Future<SendPort> _ensureMediaLane() {
+    final existing = _mediaSendPort;
+    if (existing != null) return Future<SendPort>.value(existing);
+    final inflight = _mediaSpawnFuture;
+    if (inflight != null) return inflight;
+    final fut = () async {
+      final (iso, port) = await _spawnWorkerLane(
+        libraryPath,
+        'relaychat-ffi-media',
+        commandTimeout,
+      );
+      if (_closing != null) {
+        port.send('shutdown');
+        iso.kill(priority: Isolate.immediate);
+        throw const MessagingException(
+          MessagingFailure.sessionChanged,
+          'Engine gateway is closed',
+        );
+      }
+      final exitPort = ReceivePort();
+      iso.addOnExitListener(exitPort.sendPort);
+      exitPort.listen(_onMediaWorkerExit);
+      _mediaIsolate = iso;
+      _mediaSendPort = port;
+      _mediaExitPort = exitPort;
+      return port;
+    }();
+    _mediaSpawnFuture = fut;
+    fut.whenComplete(() {
+      if (identical(_mediaSpawnFuture, fut)) {
+        _mediaSpawnFuture = null;
+      }
+    });
+    return fut;
+  }
+
+  void _releaseIdleMediaLane() {
+    if (!_lazyMediaLane || _inFlightMediaRequests > 0) return;
+    final iso = _mediaIsolate;
+    final port = _mediaSendPort;
+    final exitPort = _mediaExitPort;
+    if (iso == null) return;
+    _mediaIsolate = null;
+    _mediaSendPort = null;
+    _mediaExitPort = null;
+    if (exitPort != null) {
+      iso.removeOnExitListener(exitPort.sendPort);
+      exitPort.close();
+    }
+    port?.send('shutdown');
+    iso.kill(priority: Isolate.immediate);
+  }
+
+  void _onMediaWorkerExit(Object? _) {
+    _mediaIsolate = null;
+    _mediaSendPort = null;
+    _mediaExitPort?.close();
+    _mediaExitPort = null;
+    for (final id in _mediaPendingIds.toList(growable: false)) {
+      _mediaPendingIds.remove(id);
+      final c = _pending.remove(id);
+      if (c != null && !c.isCompleted) {
+        c.completeError(
+          const MessagingException(
+            MessagingFailure.sessionChanged,
+            'Native media worker isolate terminated',
+          ),
+        );
+      }
+    }
+  }
+
   void _onWorkerExit(Object? _) {
     _engineHandle = null;
     for (final c in _pending.values) {
@@ -643,32 +802,43 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       }
     }
     _pending.clear();
+    _mediaPendingIds.clear();
   }
 
   void _onWorkerReply(Object? raw) {
     if (raw is! List<Object?> || raw.length != 3) return;
     final id = raw[0] as int;
     final ok = raw[1] as bool;
-    final body = raw[2] as String;
+    final body = raw[2];
+    _mediaPendingIds.remove(id);
     final completer = _pending.remove(id);
     if (completer == null) return;
     if (ok) {
       completer.complete(body);
     } else {
       completer.completeError(
-        MessagingException(MessagingFailure.protocolFailure, body),
+        MessagingException(MessagingFailure.protocolFailure, body.toString()),
       );
     }
   }
 
   void _onPumpEvent(Object? raw) {
-    if (_closing != null || raw is! String || _eventsController.isClosed) {
+    if (_closing != null || _eventsController.isClosed) {
       return;
     }
-    try {
-      final map = jsonDecode(raw) as Map<String, dynamic>;
-      _eventsController.add(BridgeEvent.fromJson(map));
-    } catch (_) {}
+    if (raw is BridgeEvent) {
+      _eventsController.add(raw);
+    } else if (raw is List<BridgeEvent>) {
+      for (final ev in raw) {
+        if (_closing != null || _eventsController.isClosed) break;
+        _eventsController.add(ev);
+      }
+    } else if (raw is String) {
+      try {
+        final map = jsonDecode(raw) as Map<String, dynamic>;
+        _eventsController.add(BridgeEvent.fromJson(map));
+      } catch (_) {}
+    }
   }
 
   void _onEventPumpExit(Object? _) {
@@ -688,13 +858,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     );
   }
 
-  static Object? _unwrapEnvelope(String rawResponse) {
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(rawResponse);
-    } on FormatException {
-      throw const MessagingException(MessagingFailure.protocolFailure);
-    }
+  static Object? _unwrapDecodedEnvelope(Object? decoded) {
     if (decoded is! Map<String, dynamic>) {
       throw const MessagingException(MessagingFailure.protocolFailure);
     }
@@ -768,27 +932,48 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
         utf8.encode(encoded).length > maxBytes) {
       throw const MessagingException(MessagingFailure.payloadTooLarge);
     }
+    final lane = laneForCommand(command);
+    final isMedia = lane == 'media';
+    final SendPort targetPort;
+    if (isMedia) {
+      _inFlightMediaRequests++;
+      try {
+        targetPort = await _ensureMediaLane();
+      } catch (_) {
+        _inFlightMediaRequests--;
+        rethrow;
+      }
+    } else {
+      targetPort = switch (lane) {
+        'realtime' => _realtimeSendPort,
+        'sync' => _syncSendPort,
+        _ => _commandSendPort,
+      };
+    }
     final reqId = _allocateReqId();
-    final completer = Completer<String>();
+    final completer = Completer<Object?>();
     _pending[reqId] = completer;
-    final targetPort = switch (laneForCommand(command)) {
-      'realtime' => _realtimeSendPort,
-      'media' => _mediaSendPort,
-      'sync' => _syncSendPort,
-      _ => _commandSendPort,
-    };
+    if (isMedia) _mediaPendingIds.add(reqId);
     targetPort.send([reqId, _commandReplyPort.sendPort, encoded]);
-    final String raw;
+    final Object? decoded;
     try {
-      raw = await completer.future.timeout(commandTimeout);
+      decoded = await completer.future.timeout(commandTimeout);
     } on TimeoutException {
       _pending.remove(reqId);
+      _mediaPendingIds.remove(reqId);
       throw MessagingException(
         MessagingFailure.deliveryUnknown,
         'Engine command timed out: $command',
       );
+    } finally {
+      if (isMedia) {
+        _inFlightMediaRequests--;
+        if (_appBackgrounded && _inFlightMediaRequests == 0) {
+          _releaseIdleMediaLane();
+        }
+      }
     }
-    return _unwrapEnvelope(raw);
+    return _unwrapDecodedEnvelope(decoded);
   }
 
   // === Accounts & Vault ===
@@ -863,11 +1048,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String passphrase,
+    String? currentPin,
   }) async {
     final map = await _invoke('accounts_backup', {
       'account_id': accountId,
       'session_generation': sessionGeneration,
       'passphrase': passphrase,
+      if (currentPin != null && currentPin.isNotEmpty)
+        'current_pin': currentPin,
     }) as Map<String, dynamic>;
     return BackupExportBundle.fromJson(map);
   }
@@ -1247,6 +1435,22 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     return AttachmentSummary.fromJson(map);
   }
 
+  @override
+  Future<Uint8List?> readAttachmentBytes({
+    required String accountId,
+    required int sessionGeneration,
+    required String attachmentId,
+  }) async {
+    final map = await _invoke('attachments_read_bytes', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'attachment_id': attachmentId,
+    }) as Map<String, dynamic>;
+    final b64 = map['bytes_b64'] as String?;
+    if (b64 == null || b64.isEmpty) return null;
+    return base64Decode(b64);
+  }
+
   // === RelayMesh v1 & BitChat Offline Mesh ===
   @override
   Future<MeshStatus> startMesh({
@@ -1555,11 +1759,14 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     required String accountId,
     required int sessionGeneration,
     required String pin,
+    String? currentPin,
   }) async {
     final map = await _invoke('accounts_set_pin', {
       'account_id': accountId,
       'session_generation': sessionGeneration,
       'pin': pin,
+      if (currentPin != null && currentPin.isNotEmpty)
+        'current_pin': currentPin,
     }) as Map<String, dynamic>;
     return AccountSummary.fromJson(map);
   }
@@ -1576,6 +1783,20 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       'current_pin': currentPin,
     }) as Map<String, dynamic>;
     return AccountSummary.fromJson(map);
+  }
+
+  @override
+  Future<bool> verifyAccountPin({
+    required String accountId,
+    required int sessionGeneration,
+    required String pin,
+  }) async {
+    final map = await _invoke('accounts_verify_pin', {
+      'account_id': accountId,
+      'session_generation': sessionGeneration,
+      'pin': pin,
+    }) as Map<String, dynamic>;
+    return map['verified'] == true;
   }
 
   @override
@@ -1721,27 +1942,38 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
   }
 
   @override
-  Future<String> exportDevicePairing({
+  Future<({String pairingToken, String pairingCode})> exportDevicePairing({
     required String accountId,
     required int sessionGeneration,
     bool includeAccountKeys = true,
+    String? currentPin,
+    String? passphrase,
   }) async {
     final map = await _invoke('devices_pair_export', {
       'account_id': accountId,
       'session_generation': sessionGeneration,
       'include_account_keys': includeAccountKeys,
+      if (currentPin != null && currentPin.isNotEmpty)
+        'current_pin': currentPin,
+      if (passphrase != null && passphrase.isNotEmpty) 'passphrase': passphrase,
     }) as Map<String, dynamic>;
-    return map['pairing_token'] as String? ?? '';
+    return (
+      pairingToken: map['pairing_token'] as String? ?? '',
+      pairingCode: map['pairing_code'] as String? ?? '',
+    );
   }
 
   @override
   Future<Map<String, dynamic>> acceptDevicePairing({
     String? accountId,
     required String pairingToken,
+    String? passphrase,
   }) async {
     final map = await _invoke('devices_pair_accept', {
       if (accountId != null && accountId.isNotEmpty) 'account_id': accountId,
       'pairing_token': pairingToken.trim(),
+      if (passphrase != null && passphrase.isNotEmpty)
+        'passphrase': passphrase.trim(),
     }) as Map<String, dynamic>;
     return map;
   }
@@ -2290,6 +2522,31 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     return MessageItem.fromJson(map);
   }
 
+  bool _appBackgrounded = false;
+
+  /// Whether the FFI event-pump isolate is currently in low-wakeup background
+  /// sleep mode (25s idle timeout vs 5s foreground timeout; zero added event
+  /// latency via Rust `tokio::sync::Notify`, #56).
+  bool get isAppBackgrounded => _appBackgrounded;
+
+  @override
+  void setAppBackgrounded(bool backgrounded) {
+    if (_closing != null || _appBackgrounded == backgrounded) return;
+    _appBackgrounded = backgrounded;
+    _eventStopPort.send(['background', backgrounded]);
+    if (backgrounded) {
+      _releaseIdleMediaLane();
+    }
+  }
+
+  @override
+  Future<void> setEnginePowerState({required bool backgrounded}) async {
+    if (_closing != null || _engineHandle == null) return;
+    await _invoke('engine_set_power_state', {
+      'backgrounded': backgrounded,
+    });
+  }
+
   @override
   Future<void> close() => _closing ??= _doClose();
 
@@ -2300,7 +2557,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     if (handle != null) {
       const closeReqId = -1;
       try {
-        final completer = Completer<String>();
+        final completer = Completer<Object?>();
         _pending[closeReqId] = completer;
         _commandSendPort.send([
           closeReqId,
@@ -2314,7 +2571,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     }
     _realtimeSendPort.send('shutdown');
     _syncSendPort.send('shutdown');
-    _mediaSendPort.send('shutdown');
+    _mediaSendPort?.send('shutdown');
     _commandSendPort.send('shutdown');
     for (final c in _pending.values) {
       if (!c.isCompleted) {
@@ -2323,14 +2580,17 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
       }
     }
     _pending.clear();
+    _mediaPendingIds.clear();
     _commandIsolate.removeOnExitListener(_commandExitPort.sendPort);
-    _mediaIsolate.removeOnExitListener(_mediaExitPort.sendPort);
+    if (_mediaIsolate != null && _mediaExitPort != null) {
+      _mediaIsolate!.removeOnExitListener(_mediaExitPort!.sendPort);
+    }
     _syncIsolate.removeOnExitListener(_syncExitPort.sendPort);
     _realtimeIsolate.removeOnExitListener(_realtimeExitPort.sendPort);
     _eventIsolate.removeOnExitListener(_eventExitPort.sendPort);
     _commandReplyPort.close();
     _commandExitPort.close();
-    _mediaExitPort.close();
+    _mediaExitPort?.close();
     _syncExitPort.close();
     _realtimeExitPort.close();
     _eventExitPort.close();
@@ -2339,7 +2599,7 @@ class WorkerIsolateEngineGateway implements RelayChatEngineGateway {
     _eventIsolate.kill(priority: Isolate.immediate);
     _realtimeIsolate.kill(priority: Isolate.immediate);
     _syncIsolate.kill(priority: Isolate.immediate);
-    _mediaIsolate.kill(priority: Isolate.immediate);
+    _mediaIsolate?.kill(priority: Isolate.immediate);
     _commandIsolate.kill(priority: Isolate.immediate);
   }
 }

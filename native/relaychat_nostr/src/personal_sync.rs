@@ -111,13 +111,13 @@ async fn paired_changes_are_private_ordered_and_session_bound() {
             "delivered",
         )
         .unwrap();
-    let token = a
+    let (token, code) = a
         .mls
-        .export_device_pairing_bundle(&a.store, aid, true)
+        .export_device_pairing_bundle_v2(&a.store, aid, true, None)
         .unwrap();
     let accepted = b
         .mls
-        .accept_device_pairing_bundle(&b.store, None, &token)
+        .accept_device_pairing_bundle_v2(&b.store, None, &token, &code)
         .unwrap();
     let bid = accepted["account_id"].as_str().unwrap();
     let gen_b = b.store.get_account(bid).unwrap().session_generation;
@@ -135,12 +135,12 @@ async fn paired_changes_are_private_ordered_and_session_bound() {
     a.put_personal_setting(aid, Some(aa.session_generation), ENABLED, "1")
         .unwrap();
     assert!(send(draft()).is_empty()); // one-way pairing is not enough
-    let token = b
+    let (token, code) = b
         .mls
-        .export_device_pairing_bundle(&b.store, bid, false)
+        .export_device_pairing_bundle_v2(&b.store, bid, false, None)
         .unwrap();
     a.mls
-        .accept_device_pairing_bundle(&a.store, Some(aid), &token)
+        .accept_device_pairing_bundle_v2(&a.store, Some(aid), &token, &code)
         .unwrap();
     let first = send(draft()).pop().unwrap();
     assert!(!first.to_string().contains("secret draft"));

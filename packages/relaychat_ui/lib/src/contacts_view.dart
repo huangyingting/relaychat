@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
+import 'security_dialogs.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -858,6 +859,8 @@ class _ContactsViewState extends State<ContactsView> {
         final directoryPane = Stack(
           children: [
             ListView(
+              addAutomaticKeepAlives: false,
+              scrollCacheExtent: const ScrollCacheExtent.pixels(240),
               padding: EdgeInsets.only(
                 top: 6,
                 bottom: 20,
@@ -876,20 +879,24 @@ class _ContactsViewState extends State<ContactsView> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Row(
+                        Row(
                           children: [
-                            Icon(
-                              Icons.shield_outlined,
-                              color: WeChatColors.orangeAccent,
+                            const Icon(
+                              Icons.gpp_maybe_rounded,
+                              color: WeChatColors.unreadRed,
                               size: 20,
                             ),
-                            SizedBox(width: 8),
+                            const SizedBox(width: 8),
                             Expanded(
                               child: Text(
-                                '安全提醒：以下好友更换了登录设备，请确认是本人后再恢复聊天',
-                                style: TextStyle(
+                                s.t(
+                                  '安全警报：以下好友加密密钥发生突变（可能存在中间人冒充攻击或设备重装），请线下核对指纹后再决定',
+                                  'Security Alert: Contact identity keys changed (possible MITM or reinstall). Verify fingerprints out-of-band.',
+                                ),
+                                style: const TextStyle(
                                   fontWeight: FontWeight.w600,
                                   fontSize: 13.5,
+                                  color: WeChatColors.unreadRed,
                                 ),
                               ),
                             ),
@@ -903,8 +910,33 @@ class _ContactsViewState extends State<ContactsView> {
                               children: [
                                 WeChatAvatar(label: qp.displayName, size: 36),
                                 const SizedBox(width: 10),
-                                Expanded(child: Text(qp.displayName)),
-                                OutlinedButton(
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        qp.displayName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      Text(
+                                        WeChatFormatters.shortId(
+                                          qp.fingerprint ?? qp.externalId,
+                                        ),
+                                        style: WeChatTypography.mono(
+                                          fontSize: 11,
+                                          color: pal.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: WeChatColors.unreadRed,
+                                    foregroundColor: Colors.white,
+                                  ),
                                   onPressed: () => ctrl.resolveQuarantinedPeer(
                                     peerId: qp.peerId,
                                     reverifyAndTrust: false,
@@ -914,15 +946,25 @@ class _ContactsViewState extends State<ContactsView> {
                                   ),
                                 ),
                                 const SizedBox(width: 6),
-                                FilledButton(
-                                  onPressed: () => ctrl.resolveQuarantinedPeer(
-                                    peerId: qp.peerId,
-                                    reverifyAndTrust: true,
-                                  ),
+                                OutlinedButton(
+                                  onPressed: () async {
+                                    final ok =
+                                        await showQuarantineReverifyDialog(
+                                          context: context,
+                                          store: widget.store,
+                                          peer: qp,
+                                        );
+                                    if (ok && mounted) {
+                                      await ctrl.resolveQuarantinedPeer(
+                                        peerId: qp.peerId,
+                                        reverifyAndTrust: true,
+                                      );
+                                    }
+                                  },
                                   child: Text(
                                     widget.store.strings.t(
-                                      '确认是本人',
-                                      'Verify Identity',
+                                      '核对指纹',
+                                      'Verify Key',
                                     ),
                                   ),
                                 ),

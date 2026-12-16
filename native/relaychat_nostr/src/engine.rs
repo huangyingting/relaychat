@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,11 +27,12 @@ use crate::calls::{
     register_device_with_auxiliary,
 };
 use crate::media::{
-    MAX_ATTACHMENT_BYTES, build_attachment_metadata_tags, build_nip17_kind15_tags,
-    delete_attachment_everywhere, download_and_decrypt_attachment, encrypt_and_upload_attachment,
-    extract_wav_metadata, infer_mime_type, message_kind_for_mime,
-    parse_attachment_descriptor_from_tags, parse_nip17_kind15_rumor, sanitize_display_filename,
-    write_voice_note_wav,
+    MAX_ATTACHMENT_BYTES, build_attachment_metadata_tags, build_compact_voice_note_wav_bytes,
+    build_nip17_kind15_tags, build_voice_note_wav_bytes, delete_attachment_everywhere,
+    download_and_decrypt_attachment, encrypt_and_upload_attachment,
+    encrypt_and_upload_attachment_bytes, extract_wav_metadata, infer_mime_type,
+    message_kind_for_mime, parse_attachment_descriptor_from_tags, parse_nip17_kind15_rumor,
+    sanitize_display_filename,
 };
 use crate::mesh::{
     BITCHAT_MAX_FRAME_BYTES, DEFAULT_GATT_MTU_PAYLOAD, MAX_OFFLINE_ATTACHMENT_BYTES,
@@ -120,6 +121,7 @@ pub struct OperationDto {
 
 struct EventBus {
     next_seq: AtomicU64,
+    closed: AtomicBool,
     ring: Mutex<VecDeque<BridgeEventDto>>,
     notify: Notify,
 }
@@ -128,9 +130,17 @@ impl EventBus {
     fn new() -> Self {
         Self {
             next_seq: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
             ring: Mutex::new(VecDeque::with_capacity(EVENT_RING_CAPACITY)),
             notify: Notify::new(),
         }
+    }
+
+    /// Marks the event bus closed and wakes all blocked `events_wait` callers
+    /// immediately so long-sleep mobile event pumps (5s/25s) still shut down in <5 ms (#56).
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     fn emit(&self, account_id: &str, session_generation: u64, event_type: &str, payload: Value) {
@@ -192,7 +202,7 @@ impl EventBus {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let immediate = collect();
-        if !immediate.is_empty() || timeout_ms == 0 {
+        if !immediate.is_empty() || timeout_ms == 0 || self.closed.load(Ordering::SeqCst) {
             return immediate;
         }
         let _ = tokio::time::timeout(Duration::from_millis(timeout_ms.min(30_000)), notified).await;
@@ -216,6 +226,14 @@ struct ActiveMeshUdpRuntime {
     discovery_task: Option<JoinHandle<()>>,
 }
 
+enum AttachmentUploadInput<'a> {
+    FilePath(&'a str),
+    Memory {
+        file_name: String,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    },
+}
+
 pub struct RelayChatEngine {
     pub store: Arc<ClientStore>,
     pub mls: Arc<MarmotEngine>,
@@ -223,6 +241,7 @@ pub struct RelayChatEngine {
     pub calls: Arc<CallSubsystem>,
     events: Arc<EventBus>,
     nostr_runtimes: RwLock<HashMap<String, ActiveNostrRuntime>>,
+    suspended_nostr_accounts: Mutex<Vec<String>>,
     mesh_udp_runtimes: RwLock<HashMap<String, ActiveMeshUdpRuntime>>,
     mesh_tx_lock: tokio::sync::Mutex<()>,
     pub(crate) personal_sync_lock: Mutex<()>,
@@ -231,6 +250,8 @@ pub struct RelayChatEngine {
     sos_last_sent_ms: std::sync::Mutex<HashMap<String, u64>>,
     pending_marmot_frames:
         std::sync::Mutex<HashMap<(String, String), std::collections::VecDeque<Event>>>,
+    giftwrap_sync_cursor_secs: std::sync::Mutex<HashMap<String, (u64, u64)>>,
+    published_relay_list_digest: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl RelayChatEngine {
@@ -242,10 +263,19 @@ impl RelayChatEngine {
         data_dir: Option<&Path>,
         vault_kek: Option<[u8; 32]>,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::open_with_kek_policy(data_dir, vault_kek, false)
+    }
+
+    pub fn open_with_kek_policy(
+        data_dir: Option<&Path>,
+        vault_kek: Option<[u8; 32]>,
+        require_kek: bool,
+    ) -> Result<Arc<Self>, EngineError> {
         crate::ensure_crypto_provider();
         let store = match data_dir {
             Some(dir) => match vault_kek {
-                Some(kek) => ClientStore::open_in_dir_with_kek(dir, Some(kek))?,
+                Some(kek) => ClientStore::open_in_dir_with_kek_policy(dir, Some(kek), require_kek)?,
+                None if require_kek => ClientStore::open_in_dir_with_kek_policy(dir, None, true)?,
                 None => ClientStore::open_in_dir(dir)?,
             },
             None => {
@@ -260,6 +290,7 @@ impl RelayChatEngine {
             calls: Arc::new(CallSubsystem::new()),
             events: Arc::new(EventBus::new()),
             nostr_runtimes: RwLock::new(HashMap::new()),
+            suspended_nostr_accounts: Mutex::new(Vec::new()),
             mesh_udp_runtimes: RwLock::new(HashMap::new()),
             mesh_tx_lock: tokio::sync::Mutex::new(()),
             personal_sync_lock: Mutex::new(()),
@@ -267,7 +298,57 @@ impl RelayChatEngine {
             pin_unlock_failures: std::sync::Mutex::new(HashMap::new()),
             sos_last_sent_ms: std::sync::Mutex::new(HashMap::new()),
             pending_marmot_frames: std::sync::Mutex::new(HashMap::new()),
+            giftwrap_sync_cursor_secs: std::sync::Mutex::new(HashMap::new()),
+            published_relay_list_digest: std::sync::Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn flush_giftwrap_sync_cursors(&self) {
+        let pending: Vec<(String, u64)> = {
+            let Ok(mut map) = self.giftwrap_sync_cursor_secs.lock() else {
+                return;
+            };
+            let mut out = Vec::new();
+            for (aid, (latest, persisted)) in map.iter_mut() {
+                if *latest > *persisted {
+                    *persisted = *latest;
+                    out.push((aid.clone(), *latest));
+                }
+            }
+            out
+        };
+        for (aid, ts) in pending {
+            let _ = self
+                .store
+                .put_setting(&aid, "nostr_giftwrap_sync_secs", &ts.to_string());
+        }
+    }
+
+    fn record_giftwrap_sync_cursor(&self, account_id: &str, now_secs: u64) {
+        // Coalesce cursor persistence to at most once every 30s per account so
+        // burst reconnect syncs don't trigger hundreds of redundant SQLite writes.
+        let should_persist = {
+            let Ok(mut map) = self.giftwrap_sync_cursor_secs.lock() else {
+                return;
+            };
+            let entry = map.entry(account_id.to_owned()).or_insert((now_secs, 0));
+            if now_secs > entry.0 {
+                entry.0 = now_secs;
+            }
+            if now_secs.saturating_sub(entry.1) >= 30 {
+                entry.1 = now_secs;
+                true
+            } else {
+                false
+            }
+        };
+        if should_persist {
+            let _ = self.store.put_setting(
+                account_id,
+                "nostr_giftwrap_sync_secs",
+                &now_secs.to_string(),
+            );
+        }
     }
 
     pub fn cancel_upload(&self, account: &str, generation: u64, client: &str) -> bool {
@@ -281,6 +362,11 @@ impl RelayChatEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.events.close();
+        self.flush_giftwrap_sync_cursors();
+        if let Ok(mut suspended) = self.suspended_nostr_accounts.lock() {
+            suspended.clear();
+        }
         let mut nostr_map = self.nostr_runtimes.write().await;
         for (_, rt) in nostr_map.drain() {
             rt.listener_task.abort();
@@ -301,6 +387,60 @@ impl RelayChatEngine {
         crate::set_active_socks5_proxy(None, None);
     }
 
+    /// Suspends or resumes persistent Nostr relay WebSockets for mobile deep-sleep (#56).
+    /// Disconnecting idle relay sockets in background lets cellular/Wi-Fi modems exit
+    /// high-power RRC tail states (push/JobScheduler handles background wakeups), while
+    /// returning to foreground reconnects all unlocked accounts immediately.
+    pub async fn set_power_state(self: &Arc<Self>, backgrounded: bool) -> usize {
+        if backgrounded {
+            let drained: Vec<(String, ActiveNostrRuntime)> = {
+                let mut map = self.nostr_runtimes.write().await;
+                map.drain().collect()
+            };
+            let count = drained.len();
+            if count > 0
+                && let Ok(mut suspended) = self.suspended_nostr_accounts.lock()
+            {
+                for (aid, _) in &drained {
+                    if !suspended.contains(aid) {
+                        suspended.push(aid.clone());
+                    }
+                }
+            }
+            for (_, rt) in drained {
+                rt.listener_task.abort();
+                rt.sweeper_task.abort();
+                rt.client.disconnect().await;
+            }
+            self.flush_giftwrap_sync_cursors();
+            let _ = self.store.compact_for_background();
+            count
+        } else {
+            let to_resume: Vec<String> = {
+                let Ok(mut suspended) = self.suspended_nostr_accounts.lock() else {
+                    return 0;
+                };
+                std::mem::take(&mut *suspended)
+            };
+            let mut resumed = 0usize;
+            for aid in to_resume {
+                if self.store.is_account_locked(&aid) {
+                    continue;
+                }
+                if let Ok(endpoints) = self.store.get_endpoints(&aid)
+                    && self.ensure_nostr_connected(&aid, &endpoints).await.is_ok()
+                {
+                    resumed += 1;
+                }
+            }
+            resumed
+        }
+    }
+
+    pub async fn active_nostr_runtime_count(&self) -> usize {
+        self.nostr_runtimes.read().await.len()
+    }
+
     pub async fn stop_account_runtimes(&self, account_id: &str) {
         let removed_nostr = {
             let mut nostr_map = self.nostr_runtimes.write().await;
@@ -311,9 +451,18 @@ impl RelayChatEngine {
             rt.sweeper_task.abort();
             rt.client.disconnect().await;
         }
+        if let Ok(mut suspended) = self.suspended_nostr_accounts.lock() {
+            suspended.retain(|a| a != account_id);
+        }
         crate::clear_active_socks5_proxy_for(account_id);
         if let Ok(mut pending) = self.pending_marmot_frames.lock() {
             pending.retain(|(aid, _), _| aid != account_id);
+        }
+        if let Ok(mut cursors) = self.giftwrap_sync_cursor_secs.lock() {
+            cursors.remove(account_id);
+        }
+        if let Ok(mut digests) = self.published_relay_list_digest.lock() {
+            digests.remove(account_id);
         }
         let _ = self.stop_mesh(account_id).await;
         self.mesh.purge_account_state(account_id);
@@ -350,7 +499,17 @@ impl RelayChatEngine {
     }
 
     pub fn set_account_pin(&self, account_id: &str, pin: &str) -> Result<AccountView, EngineError> {
-        self.store.set_account_pin(account_id, pin)?;
+        self.set_account_pin_with_current(account_id, pin, None)
+    }
+
+    pub fn set_account_pin_with_current(
+        &self,
+        account_id: &str,
+        pin: &str,
+        current_pin: Option<&str>,
+    ) -> Result<AccountView, EngineError> {
+        self.store
+            .set_account_pin_with_current(account_id, pin, current_pin)?;
         let acct = self.store.get_account(account_id)?;
         self.events.emit(
             account_id,
@@ -413,17 +572,31 @@ impl RelayChatEngine {
                     self.stop_account_runtimes(&existing.account_id).await;
                     let _ = self.store.delete_account(&existing.account_id);
                 }
+                // Cryptographically shred any unrecoverable flash pages previously
+                // encrypted under the old master key (Alert #5).
+                let _ = self.store.rotate_vault_master_key_for_wipe();
+                let decoy = self.store.create_local_account(Some("RelayChat"))?;
+                self.events.emit(
+                    &decoy.account_id,
+                    decoy.session_generation,
+                    "accountState",
+                    json!({"state": "unlocked", "account": &decoy, "duress_wiped": true}),
+                );
+                return Ok(decoy);
             } else {
                 self.stop_account_runtimes(account_id).await;
+                let decoy = self.store.create_local_account(Some("RelayChat"))?;
+                // Hide real accounts from `list_accounts()` while in decoy session (Alert #5).
+                self.store
+                    .set_decoy_visible_account(Some(decoy.account_id.clone()));
+                self.events.emit(
+                    &decoy.account_id,
+                    decoy.session_generation,
+                    "accountState",
+                    json!({"state": "unlocked", "account": &decoy}),
+                );
+                return Ok(decoy);
             }
-            let decoy = self.store.create_local_account(Some("RelayChat"))?;
-            self.events.emit(
-                &decoy.account_id,
-                decoy.session_generation,
-                "accountState",
-                json!({"state": "unlocked", "account": &decoy}),
-            );
-            return Ok(decoy);
         }
         let acct = match self.store.unlock_account(account_id, Some(pin)) {
             Ok(acct) => {
@@ -763,76 +936,111 @@ impl RelayChatEngine {
                 let _ = tokio::time::timeout(Duration::from_secs(2), client.subscribe(hf)).await;
             }
         }
-        let nip28_filter = Filter::new()
-            .kinds([
-                Kind::ChannelCreation,
-                Kind::ChannelMetadata,
-                Kind::ChannelMessage,
-                Kind::Reaction,
-                Kind::EventDeletion,
-            ])
-            .limit(150);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.subscribe(nip28_filter.clone()),
-        )
-        .await;
+        // Scope NIP-28 relay subscriptions strictly to public channels explicitly joined by
+        // this account — never ingest arbitrary global kind 40/42 relay traffic (Round-3 #2).
+        let joined_nip28_ids: Vec<EventId> = self
+            .store
+            .list_conversations(account_id, true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.plane == "nostr" && c.kind == "channel")
+            .filter_map(|c| EventId::from_hex(&c.external_id).ok())
+            .take(64)
+            .collect();
+        let nip28_filter = if joined_nip28_ids.is_empty() {
+            None
+        } else {
+            let f = Filter::new()
+                .kinds([
+                    Kind::ChannelMetadata,
+                    Kind::ChannelMessage,
+                    Kind::Reaction,
+                    Kind::EventDeletion,
+                ])
+                .events(joined_nip28_ids.clone())
+                .limit(150);
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.subscribe(f.clone())).await;
+            Some(f)
+        };
 
         // Publish NIP-17 DM relay list (`kind 10050`) + NIP-65 relay list (`kind 10002`)
-        // asynchronously so onboarding and account activation never block on slow/offline relays.
-        let publish_client = client.clone();
-        let publish_signer = signer.clone();
-        let publish_dm_relays = endpoints.dm_relays.clone();
-        let publish_relays = endpoints.relays.clone();
-        tokio::spawn(async move {
-            if !publish_dm_relays.is_empty() {
-                let mut tags = Vec::new();
-                for r in &publish_dm_relays {
-                    if let Ok(t) = Tag::parse(["relay", r]) {
-                        tags.push(t);
+        // asynchronously ONLY when endpoints changed since last publish so mobile
+        // background/foreground resumes skip redundant Schnorr signs & relay TX frames.
+        let relay_digest = format!(
+            "{}|{}",
+            endpoints.dm_relays.join(","),
+            endpoints.relays.join(",")
+        );
+        let should_publish_relay_lists = self
+            .published_relay_list_digest
+            .lock()
+            .map(|mut map| {
+                if map.get(account_id).map(String::as_str) == Some(relay_digest.as_str()) {
+                    false
+                } else {
+                    map.insert(account_id.to_owned(), relay_digest);
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if should_publish_relay_lists {
+            let publish_client = client.clone();
+            let publish_signer = signer.clone();
+            let publish_dm_relays = endpoints.dm_relays.clone();
+            let publish_relays = endpoints.relays.clone();
+            tokio::spawn(async move {
+                if !publish_dm_relays.is_empty() {
+                    let mut tags = Vec::new();
+                    for r in &publish_dm_relays {
+                        if let Ok(t) = Tag::parse(["relay", r]) {
+                            tags.push(t);
+                        }
                     }
-                }
-                if !tags.is_empty()
-                    && let Ok(ev) = publish_signer
-                        .sign_builder(EventBuilder::new(Kind::InboxRelays, "").tags(tags))
-                        .await
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        publish_client.send_event(&ev),
-                    )
-                    .await;
-                }
-            }
-            if !publish_relays.is_empty() {
-                let mut r_tags = Vec::new();
-                for r in &publish_relays {
-                    let u = r.trim();
-                    if !u.is_empty()
-                        && let Ok(t) = Tag::parse(["r", u])
+                    if !tags.is_empty()
+                        && let Ok(ev) = publish_signer
+                            .sign_builder(EventBuilder::new(Kind::InboxRelays, "").tags(tags))
+                            .await
                     {
-                        r_tags.push(t);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            publish_client.send_event(&ev),
+                        )
+                        .await;
                     }
                 }
-                if !r_tags.is_empty()
-                    && let Ok(ev) = publish_signer
-                        .sign_builder(EventBuilder::new(Kind::Custom(10002), "").tags(r_tags))
-                        .await
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        publish_client.send_event(&ev),
-                    )
-                    .await;
+                if !publish_relays.is_empty() {
+                    let mut r_tags = Vec::new();
+                    for r in &publish_relays {
+                        let u = r.trim();
+                        if !u.is_empty()
+                            && let Ok(t) = Tag::parse(["r", u])
+                        {
+                            r_tags.push(t);
+                        }
+                    }
+                    if !r_tags.is_empty()
+                        && let Ok(ev) = publish_signer
+                            .sign_builder(EventBuilder::new(Kind::Custom(10002), "").tags(r_tags))
+                            .await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            publish_client.send_event(&ev),
+                        )
+                        .await;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         let engine_weak = Arc::downgrade(self);
         let aid = account_id.to_owned();
         let listener_signer = signer.clone();
         let resub_client = client.clone();
-        let mut resub_filters = vec![giftwrap_filter.clone(), marmot_global_filter, nip28_filter];
+        let mut resub_filters = vec![giftwrap_filter.clone(), marmot_global_filter];
+        if let Some(nf) = nip28_filter {
+            resub_filters.push(nf);
+        }
         if let Some(hf) = marmot_h_filter {
             resub_filters.push(hf);
         }
@@ -897,9 +1105,9 @@ impl RelayChatEngine {
         let sweep_weak = Arc::downgrade(self);
         let sweep_aid = account_id.to_owned();
         let sweeper_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            // Adaptive battery-friendly sweeper (#56): sleeps 60 s when no expiring rows exist,
+            // or wakes right around the earliest pending expiry (clamped to [2 s, 60 s]).
             loop {
-                interval.tick().await;
                 let Some(engine) = sweep_weak.upgrade() else {
                     break;
                 };
@@ -914,6 +1122,16 @@ impl RelayChatEngine {
                         json!({"purged_expired": purged}),
                     );
                 }
+                let sleep_ms: u64 = match engine.store.next_expiry_ms(&sweep_aid) {
+                    Some(next_ms) => {
+                        let now = crate::store::now_ms() as i64;
+                        let delta = next_ms.saturating_sub(now).max(2_000) as u64;
+                        delta.clamp(2_000, 60_000)
+                    }
+                    None => 60_000,
+                };
+                drop(engine);
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
         });
 
@@ -971,12 +1189,9 @@ impl RelayChatEngine {
             }
             let rumor_id = rumor.id().to_hex();
 
-            // Advance NIP-59 sync cursor incrementally as new GiftWraps arrive (#9).
-            let _ = self.store.put_setting(
-                account_id,
-                "nostr_giftwrap_sync_secs",
-                &Timestamp::now().as_secs().to_string(),
-            );
+            // Advance NIP-59 sync cursor with 30s write coalescing so burst syncs
+            // don't execute redundant SQLite commits on every GiftWrap (#9, #56).
+            self.record_giftwrap_sync_cursor(account_id, Timestamp::now().as_secs());
 
             // NIP-13 Proof-of-Work anti-spam check for unknown senders (#4).
             if sender_hex != my_pubkey_hex
@@ -1040,8 +1255,30 @@ impl RelayChatEngine {
                 return Ok(());
             }
 
-            // Marmot OpenMLS Welcome (`kind 444`)
+            // Marmot OpenMLS Welcome (`kind 444`): prevent zero-click forced group joins
+            // from unverified strangers by requiring self, an accepted/verified contact,
+            // or explicit `privacy.dm_policy == "everyone"` (Round-3 #2).
             if rumor.kind == Kind::Custom(KIND_MLS_WELCOME_RUMOR) {
+                let dm_policy = self
+                    .store
+                    .get_setting(account_id, "privacy.dm_policy")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "requests".to_owned());
+                let sender_allowed = sender_hex == my_pubkey_hex
+                    || dm_policy == "everyone"
+                    || self
+                        .store
+                        .is_peer_accepted_contact(account_id, "nostr", &sender_hex);
+                if !sender_allowed {
+                    self.events.emit(
+                        account_id,
+                        acct.session_generation,
+                        "permissionRequired",
+                        json!({"sender": &sender_hex, "reason": "mls_welcome_unverified_sender"}),
+                    );
+                    return Ok(());
+                }
                 let env: MarmotWelcomeEnvelope = serde_json::from_str(&rumor.content)
                     .map_err(|_| EngineError::InvalidRequest)?;
                 let conv = self.mls.join_from_welcome_verified(
@@ -1142,6 +1379,22 @@ impl RelayChatEngine {
                 let Some(peer_pk) = resolve_dm_counterparty(&rumor, &my_pubkey_hex) else {
                     return Ok(());
                 };
+                // Enforce `privacy.dm_policy == "contacts_only"` directly in the Rust engine (Round-3 #2).
+                if sender_hex != my_pubkey_hex {
+                    let dm_policy = self
+                        .store
+                        .get_setting(account_id, "privacy.dm_policy")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "requests".to_owned());
+                    if dm_policy == "contacts_only"
+                        && !self
+                            .store
+                            .is_peer_accepted_contact(account_id, "nostr", &sender_hex)
+                    {
+                        return Ok(());
+                    }
+                }
                 let _ = self
                     .store
                     .upsert_peer(account_id, "nostr", &peer_pk, None, None, None)?;
@@ -1401,7 +1654,8 @@ impl RelayChatEngine {
             return Ok(());
         }
 
-        // NIP-28 Public Channel creation (`kind 40`)
+        // NIP-28 Public Channel creation (`kind 40`): only ingest channels authored by self
+        // or already explicitly joined by this account (never pollute main Inbox, Round-3 #2).
         if event.kind == Kind::ChannelCreation {
             let creator_hex = event.pubkey.to_hex();
             if self
@@ -1411,6 +1665,14 @@ impl RelayChatEngine {
                 return Ok(());
             }
             let chan_id = event.id.to_hex();
+            let already_joined = self
+                .store
+                .list_conversations(account_id, true)?
+                .iter()
+                .any(|c| c.plane == "nostr" && c.external_id == chan_id);
+            if Some(creator_hex.as_str()) != acct.nostr_public_key.as_deref() && !already_joined {
+                return Ok(());
+            }
             let title = serde_json::from_str::<Value>(&event.content)
                 .ok()
                 .and_then(|v| {
@@ -1593,17 +1855,9 @@ impl RelayChatEngine {
                 .list_conversations(account_id, true)?
                 .into_iter()
                 .find(|c| c.plane == "nostr" && c.external_id == channel_root);
-            let conv = match existing {
-                Some(c) => c,
-                None => self.store.upsert_conversation(
-                    account_id,
-                    "nostr",
-                    &channel_root,
-                    "public",
-                    "channel",
-                    "public",
-                    &format!("#channel-{}", &channel_root[..channel_root.len().min(8)]),
-                )?,
+            // Ignore messages for NIP-28 public channels not explicitly joined by the user (Round-3 #2).
+            let Some(conv) = existing else {
+                return Ok(());
             };
             let client_id = find_tag_val(&event.tags, "client-id");
             let expires_at_ms = find_tag_val(&event.tags, "expiration")
@@ -1688,13 +1942,12 @@ impl RelayChatEngine {
                     .first()
                     .ok_or(EngineError::InvalidRecipient)?;
                 let peer_pk = parse_peer(target)?.to_hex();
-                let _ = self.store.upsert_peer(
+                let _ = self.store.mark_peer_accepted_if_untrusted(
                     account_id,
                     "nostr",
                     &peer_pk,
                     None,
                     Some(title),
-                    None,
                 )?;
                 let conv = self.store.upsert_conversation(
                     account_id, "nostr", &peer_pk, "nip17", "direct", "private", title,
@@ -1743,7 +1996,7 @@ impl RelayChatEngine {
                         hex::encode(crate::crypto::random_bytes::<32>())
                     }
                 };
-                self.store.upsert_conversation(
+                let conv = self.store.upsert_conversation(
                     account_id,
                     "nostr",
                     &channel_id,
@@ -1751,7 +2004,42 @@ impl RelayChatEngine {
                     "channel",
                     "public",
                     title,
-                )
+                )?;
+                // Subscribe active Nostr runtime to this explicitly joined/created NIP-28 channel (Round-3 #2).
+                if let Ok(chan_ev_id) = EventId::from_hex(&channel_id) {
+                    let endpoints = self.store.get_endpoints(account_id)?;
+                    if !endpoints.relays.is_empty()
+                        && let Ok((client, _)) =
+                            self.ensure_nostr_connected(account_id, &endpoints).await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            client.subscribe(
+                                Filter::new()
+                                    .kind(Kind::ChannelCreation)
+                                    .id(chan_ev_id)
+                                    .limit(1),
+                            ),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            client.subscribe(
+                                Filter::new()
+                                    .kinds([
+                                        Kind::ChannelMetadata,
+                                        Kind::ChannelMessage,
+                                        Kind::Reaction,
+                                        Kind::EventDeletion,
+                                    ])
+                                    .event(chan_ev_id)
+                                    .limit(150),
+                            ),
+                        )
+                        .await;
+                    }
+                }
+                Ok(conv)
             }
             ("marmot", "marmot", "group") => {
                 let my_pk = acct
@@ -1822,6 +2110,13 @@ impl RelayChatEngine {
                     .first()
                     .ok_or(EngineError::InvalidRecipient)?;
                 let target_fp = normalize_relaymesh_target_fp(&self.store, account_id, raw_target)?;
+                let _ = self.store.mark_peer_accepted_if_untrusted(
+                    account_id,
+                    "relaymesh",
+                    &target_fp,
+                    Some(&target_fp),
+                    Some(title),
+                )?;
                 self.store.upsert_conversation(
                     account_id,
                     "relaymesh",
@@ -2231,8 +2526,9 @@ impl RelayChatEngine {
         text: &str,
         hop_ttl: u8,
     ) -> Result<Vec<u8>, EngineError> {
-        let acct = self.store.get_account(account_id)?;
-        crate::mesh::encode_lora_frame(&acct.mesh_fingerprint, text, hop_ttl)
+        let secrets = self.store.load_account_secrets(account_id)?;
+        let sign_sk = secrets.mesh_sign_secret()?;
+        crate::mesh::encode_lora_frame_signed(&sign_sk, text, hop_ttl)
     }
 
     pub fn ingest_lora_frame_for_account(
@@ -2242,7 +2538,14 @@ impl RelayChatEngine {
     ) -> Result<Option<crate::store::MessageViewDto>, EngineError> {
         let acct = self.store.get_account(account_id)?;
         let decoded = crate::mesh::decode_lora_frame(raw)?;
-        let sender_fp = format!("{:0<64}", decoded.sender_short_hex);
+        let sender_fp = decoded.sender_fingerprint_hex;
+        // Enforce peer blocklist against verified Ed25519 sender fingerprint (Alert #13).
+        if self
+            .store
+            .is_peer_blocked(account_id, "relaymesh", &sender_fp)
+        {
+            return Ok(None);
+        }
         if !self.store.mark_mesh_seen(
             account_id,
             "relaymesh",
@@ -2252,13 +2555,14 @@ impl RelayChatEngine {
         )? {
             return Ok(None);
         }
+        // Never auto-pin unknown LoRa broadcasters; record as `unknown` until verified (Alert #13).
         let _ = self.store.upsert_peer(
             account_id,
             "relaymesh",
             &sender_fp,
             Some(&sender_fp),
             Some(&format!("LoRa-{}", &decoded.sender_short_hex[..6])),
-            None,
+            Some("unknown"),
         )?;
         let conv = self.store.upsert_conversation(
             account_id,
@@ -3715,6 +4019,29 @@ impl RelayChatEngine {
         expires_in_ms: Option<u64>,
         thumbnail_b64: Option<&str>,
     ) -> Result<(OperationDto, AttachmentView), EngineError> {
+        self.send_encrypted_attachment_inner(
+            account_id,
+            conversation_id,
+            client_id,
+            AttachmentUploadInput::FilePath(file_path),
+            mime_type,
+            expires_in_ms,
+            thumbnail_b64,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_encrypted_attachment_inner(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        client_id: &str,
+        input: AttachmentUploadInput<'_>,
+        mime_type: Option<&str>,
+        expires_in_ms: Option<u64>,
+        thumbnail_b64: Option<&str>,
+    ) -> Result<(OperationDto, AttachmentView), EngineError> {
         let acct = self.store.get_account(account_id)?;
         let conv = self.store.get_conversation(account_id, conversation_id)?;
         if conv.kind == "direct"
@@ -3726,22 +4053,39 @@ impl RelayChatEngine {
         }
         let expires_at_ms = expires_in_ms.map(|ttl| now_ms().saturating_add(ttl.max(1000)));
         if conv.plane == "relaymesh" && conv.crypto_suite == "noise" {
-            let p = Path::new(file_path);
-            let meta = std::fs::metadata(p).map_err(|_| EngineError::InvalidRequest)?;
-            if !meta.is_file() || meta.len() == 0 {
-                return Err(EngineError::InvalidRequest);
-            }
-            if meta.len() > 262_144 {
-                return Err(EngineError::PayloadTooLarge);
-            }
-            let file_bytes =
-                zeroize::Zeroizing::new(std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?);
-            let fname = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(sanitize_display_filename)
-                .unwrap_or_else(|| "attachment.bin".into());
-            let resolved_mime = infer_mime_type(p, mime_type);
+            let (file_bytes, fname, resolved_mime) = match input {
+                AttachmentUploadInput::FilePath(file_path) => {
+                    let p = Path::new(file_path);
+                    let meta = std::fs::metadata(p).map_err(|_| EngineError::InvalidRequest)?;
+                    if !meta.is_file() || meta.len() == 0 {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    if meta.len() > 262_144 {
+                        return Err(EngineError::PayloadTooLarge);
+                    }
+                    let fb = zeroize::Zeroizing::new(
+                        std::fs::read(p).map_err(|_| EngineError::InvalidRequest)?,
+                    );
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(sanitize_display_filename)
+                        .unwrap_or_else(|| "attachment.bin".into());
+                    let resolved_mime = infer_mime_type(p, mime_type);
+                    (fb, fname, resolved_mime)
+                }
+                AttachmentUploadInput::Memory { file_name, bytes } => {
+                    if bytes.is_empty() {
+                        return Err(EngineError::InvalidRequest);
+                    }
+                    if bytes.len() > 262_144 {
+                        return Err(EngineError::PayloadTooLarge);
+                    }
+                    let safe_name = sanitize_display_filename(&file_name);
+                    let resolved_mime = infer_mime_type(Path::new(&safe_name), mime_type);
+                    (bytes, safe_name, resolved_mime)
+                }
+            };
             let raw_bytes = match crate::media::strip_image_metadata(&resolved_mime, &file_bytes) {
                 Some(cleaned) => zeroize::Zeroizing::new(cleaned),
                 None => file_bytes,
@@ -3862,9 +4206,33 @@ impl RelayChatEngine {
         let outcome = tokio::select! {
             biased;
             _ = cancelled => Err(EngineError::UploadCancelled),
-            result = encrypt_and_upload_attachment(
-                &self.store, account_id, signer.as_ref(), &endpoints.blossom_url, Path::new(file_path), mime_type,
-            ) => result,
+            result = async {
+                match input {
+                    AttachmentUploadInput::FilePath(file_path) => {
+                        encrypt_and_upload_attachment(
+                            &self.store,
+                            account_id,
+                            signer.as_ref(),
+                            &endpoints.blossom_url,
+                            Path::new(file_path),
+                            mime_type,
+                        )
+                        .await
+                    }
+                    AttachmentUploadInput::Memory { file_name, bytes } => {
+                        encrypt_and_upload_attachment_bytes(
+                            &self.store,
+                            account_id,
+                            signer.as_ref(),
+                            &endpoints.blossom_url,
+                            &file_name,
+                            mime_type.unwrap_or("application/octet-stream"),
+                            bytes,
+                        )
+                        .await
+                    }
+                }
+            } => result,
         };
         let registered = self
             .uploads
@@ -3899,7 +4267,9 @@ impl RelayChatEngine {
             && let Some(raw_thumb) = thumbnail_b64.map(str::trim)
             && !raw_thumb.is_empty()
             && raw_thumb.len() <= 6144
-            && BASE64_STD.decode(raw_thumb).is_ok()
+            && BASE64_STD
+                .decode(raw_thumb)
+                .is_ok_and(|bytes| crate::media::is_valid_thumbnail_image_bytes(&bytes))
         {
             prepared.descriptor.thumbnail_b64 = Some(raw_thumb.to_owned());
         }
@@ -4349,8 +4719,7 @@ impl RelayChatEngine {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
             .take(16)
             .collect();
-        let voice_dir = self.store.data_dir().join("voice_staging").join(account_id);
-        let file_path = voice_dir.join(format!(
+        let file_name = format!(
             "voice_{}_{}.wav",
             now_ms(),
             if safe_cid_prefix.is_empty() {
@@ -4358,40 +4727,31 @@ impl RelayChatEngine {
             } else {
                 &safe_cid_prefix
             }
-        ));
+        );
         let conv_plane = self
             .store
             .get_conversation(account_id, conversation_id)
             .map(|c| c.plane)
             .unwrap_or_default();
-        if matches!(conv_plane.as_str(), "relaymesh" | "bitchat") {
-            crate::media::write_compact_voice_note_wav(
-                &file_path,
-                pcm_or_wav.as_deref(),
-                sample_rate_hz,
-                duration_ms,
-            )?;
+        // Build WAV strictly in RAM (`Zeroizing<Vec<u8>>`) — zero plaintext ever touches `voice_staging/` (Round-2 #3).
+        let wav_bytes = if matches!(conv_plane.as_str(), "relaymesh" | "bitchat") {
+            build_compact_voice_note_wav_bytes(pcm_or_wav.as_deref(), sample_rate_hz, duration_ms)?
         } else {
-            write_voice_note_wav(
-                &file_path,
-                pcm_or_wav.as_deref(),
-                sample_rate_hz,
-                duration_ms,
-            )?;
-        }
-        let path_str = file_path.to_string_lossy().into_owned();
-        let res = self
-            .send_encrypted_attachment_expiring(
-                account_id,
-                conversation_id,
-                client_id,
-                &path_str,
-                Some("audio/wav"),
-                expires_in_ms,
-            )
-            .await;
-        let _ = std::fs::remove_file(&file_path);
-        res
+            build_voice_note_wav_bytes(pcm_or_wav.as_deref(), sample_rate_hz, duration_ms)?
+        };
+        self.send_encrypted_attachment_inner(
+            account_id,
+            conversation_id,
+            client_id,
+            AttachmentUploadInput::Memory {
+                file_name,
+                bytes: wav_bytes,
+            },
+            Some("audio/wav"),
+            expires_in_ms,
+            None,
+        )
+        .await
     }
 
     pub async fn mark_message_read(
@@ -4545,9 +4905,31 @@ impl RelayChatEngine {
         self.mesh.set_mode(true, Some(mode))?;
 
         const MAX_UDP_MESH_PEERS: usize = 64;
-        let is_valid_udp_peer = |addr: &SocketAddr| {
-            addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+        // Restrict UDP mesh peers strictly to local/private LAN & link-local addresses
+        // so a malicious Wi-Fi hotspot/NSD record can never trigger unproxied WAN UDP
+        // packets that deanonymize Tor users (Alert #7).
+        let is_valid_udp_peer = |addr: &SocketAddr| -> bool {
+            if addr.port() == 0 {
+                return false;
+            }
+            match addr.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    ip.is_loopback() || ip.is_private() || ip.is_link_local()
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let seg0 = ip.segments()[0];
+                    ip.is_loopback()
+                        || (seg0 & 0xfe00) == 0xfc00 // Unique Local Address fc00::/7
+                        || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                }
+            }
         };
+        let tor_proxy_active = self
+            .store
+            .get_setting(account_id, "endpoint_proxy_url")
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
 
         let local_addr = {
             let mut map = self.mesh_udp_runtimes.write().await;
@@ -4630,8 +5012,10 @@ impl RelayChatEngine {
                     }
                 });
                 // Best-effort zero-config LAN UDP multicast discovery (`239.255.77.77:49217`)
-                // so peers on the same Wi-Fi automatically find each other without manual ip:port.
-                let discovery_task = {
+                // disabled automatically while Tor/SOCKS5 proxy is configured to prevent LAN leaks (Alert #7).
+                let discovery_task = if tor_proxy_active {
+                    None
+                } else {
                     const LAN_MCAST_GROUP: std::net::Ipv4Addr =
                         std::net::Ipv4Addr::new(239, 255, 77, 77);
                     const LAN_MCAST_PORT: u16 = 49217;
@@ -4658,12 +5042,21 @@ impl RelayChatEngine {
                         };
                         let beacon = format!("RLCD:{my_fp_tag}:{my_port}");
                         let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
-                        let mut tick = tokio::time::interval(Duration::from_secs(6));
+                        // Battery-friendly LAN multicast (#56): 15s in foreground/emergency, 45s in background.
+                        let mut tick = tokio::time::interval(Duration::from_secs(15));
+                        let mut tick_count: u64 = 0;
                         let mut rx_buf = [0u8; 256];
                         loop {
                             tokio::select! {
                                 _ = tick.tick() => {
-                                    let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
+                                    tick_count = tick_count.wrapping_add(1);
+                                    let is_bg = weak_disc
+                                        .upgrade()
+                                        .and_then(|e| e.mesh.status(&e.store, &aid_disc, None).ok())
+                                        .is_some_and(|st| matches!(st.mode.as_str(), "background" | "low_power"));
+                                    if !is_bg || tick_count.is_multiple_of(3) {
+                                        let _ = disc_sock.send_to(beacon.as_bytes(), mcast_dest).await;
+                                    }
                                 }
                                 recv = disc_sock.recv_from(&mut rx_buf) => {
                                     let Ok((n, src)) = recv else { break; };
@@ -4742,6 +5135,17 @@ impl RelayChatEngine {
             json!({"mesh": &status}),
         );
         Ok(status)
+    }
+
+    /// Immediately aborts any running LAN UDP multicast discovery beacon for `account_id`
+    /// when a Tor/SOCKS5 proxy is enabled at runtime so zero cleartext LAN beacons leak (Round-2 #4).
+    pub async fn stop_udp_multicast_discovery(&self, account_id: &str) {
+        let mut map = self.mesh_udp_runtimes.write().await;
+        if let Some(rt) = map.get_mut(account_id)
+            && let Some(dt) = rt.discovery_task.take()
+        {
+            dt.abort();
+        }
     }
 
     pub async fn stop_mesh(&self, account_id: &str) -> Result<MeshStatusDto, EngineError> {
@@ -5284,6 +5688,32 @@ impl RelayChatEngine {
             .store
             .get_conversation(account_id, conversation_id)
             .ok();
+        // Block unsolicited CallKit / Telecom ringing from unverified strangers in direct chats (Round-3 #4).
+        if signal.action == "invite"
+            && let Some(ref conv) = conv_opt
+            && conv.kind == "direct"
+        {
+            let is_self = acct
+                .nostr_public_key
+                .as_deref()
+                .is_some_and(|pk| pk.eq_ignore_ascii_case(sender))
+                || acct.mesh_fingerprint.eq_ignore_ascii_case(sender);
+            if !is_self {
+                let dm_policy = self
+                    .store
+                    .get_setting(account_id, "privacy.dm_policy")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "requests".to_owned());
+                if dm_policy != "everyone"
+                    && !self
+                        .store
+                        .is_peer_accepted_contact(account_id, &conv.plane, sender)
+                {
+                    return;
+                }
+            }
+        }
         if let Some(ref conv) = conv_opt
             && let Ok(participants) = self.store.list_participants(account_id, conversation_id)
         {
@@ -5816,22 +6246,37 @@ impl RelayChatEngine {
         &self,
         account_id: &str,
         include_account_keys: bool,
+        current_pin: Option<&str>,
+        passphrase: Option<&str>,
     ) -> Result<Value, EngineError> {
-        let token =
-            self.mls
-                .export_device_pairing_bundle(&self.store, account_id, include_account_keys)?;
-        Ok(json!({"pairing_token": token}))
+        // Require Vault PIN re-authentication before exporting raw account keys (Alert #8).
+        if include_account_keys && self.store.has_account_pin(account_id) {
+            self.store
+                .verify_pin_for_sensitive_action(account_id, current_pin)?;
+        }
+        let (token, pairing_code) = self.mls.export_device_pairing_bundle_v2(
+            &self.store,
+            account_id,
+            include_account_keys,
+            passphrase,
+        )?;
+        Ok(json!({
+            "pairing_token": token,
+            "pairing_code": &*pairing_code,
+        }))
     }
 
     pub async fn accept_device_pairing(
         self: &Arc<Self>,
         existing_account_id: Option<&str>,
         pairing_token: &str,
+        passphrase: &str,
     ) -> Result<Value, EngineError> {
-        let res = self.mls.accept_device_pairing_bundle(
+        let res = self.mls.accept_device_pairing_bundle_v2(
             &self.store,
             existing_account_id,
             pairing_token,
+            passphrase,
         )?;
         if existing_account_id.is_none()
             && let Some(aid) = res.get("account_id").and_then(|v| v.as_str())
@@ -6604,11 +7049,19 @@ impl RelayChatEngine {
         path_str: Option<&str>,
         vault_kek: Option<[u8; 32]>,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::open_at_path_with_kek_policy(path_str, vault_kek, false)
+    }
+
+    pub fn open_at_path_with_kek_policy(
+        path_str: Option<&str>,
+        vault_kek: Option<[u8; 32]>,
+        require_kek: bool,
+    ) -> Result<Arc<Self>, EngineError> {
         let p = path_str
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        Self::open_with_kek(p.as_deref(), vault_kek)
+        Self::open_with_kek_policy(p.as_deref(), vault_kek, require_kek)
     }
 
     /// Publishes an encrypted self-addressed NIP-17 multi-device sync envelope (`__relaychat_sync_v1__`)

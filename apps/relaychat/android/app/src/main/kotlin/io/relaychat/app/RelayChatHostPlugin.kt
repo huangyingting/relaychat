@@ -7,10 +7,15 @@ import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -26,6 +31,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.ExifInterface
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.PlaybackParams
@@ -35,12 +41,15 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Debug
 import android.os.Environment
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.telecom.PhoneAccount
 import android.telecom.PhoneAccountHandle
@@ -53,9 +62,14 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
+import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -63,6 +77,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -85,7 +101,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
         private const val REQ_SCAN_QR = 9402
         private const val REQ_CONFIRM_CREDENTIAL = 9403
         private const val REQ_RUNTIME_PERMS = 9404
-        private const val KEYSTORE_ALIAS = "io.relaychat.vault.pin.v2"
+        private const val KEYSTORE_KEK_ALIAS = "io.relaychat.vault.kek.v3"
+        private const val KEYSTORE_BIOPIN_ALIAS = "io.relaychat.vault.biopin.v3"
         private const val CALL_NOTIF_CHANNEL = "io.relaychat.calls"
         private const val CALL_NOTIF_ID = 42017
         private const val MSG_NOTIF_CHANNEL = "io.relaychat.messages"
@@ -116,6 +133,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
             }
             RelayChatBackgroundSyncService.schedulePeriodic(activity.applicationContext)
+            plugin.registerPowerAndThermalObservers()
             MethodChannel(messenger, SCANNER_CHANNEL).setMethodCallHandler(plugin::onScannerCall)
             MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler(plugin::onBiometricCall)
             MethodChannel(messenger, CALLKIT_CHANNEL).setMethodCallHandler(plugin::onCallKitCall)
@@ -151,6 +169,80 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private var nsdManager: NsdManager? = null
     private var nsdRegListener: NsdManager.RegistrationListener? = null
     private var nsdDiscListener: NsdManager.DiscoveryListener? = null
+    private var powerStateReceiver: BroadcastReceiver? = null
+    private var thermalListener: Any? = null
+
+    private fun readThermalStateLabel(): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return "nominal"
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return "nominal"
+        return when (pm.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE, PowerManager.THERMAL_STATUS_LIGHT -> "nominal"
+            PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
+            PowerManager.THERMAL_STATUS_SEVERE -> "severe"
+            else -> "critical"
+        }
+    }
+
+    private fun emitPowerStateChanged() {
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+        val payload = mapOf(
+            "power_save" to (pm?.isPowerSaveMode == true),
+            "charging" to (bm?.isCharging == true),
+            "thermal_state" to readThermalStateLabel()
+        )
+        activity.runOnUiThread {
+            mediaChannel?.invokeMethod("powerStateChanged", payload)
+        }
+    }
+
+    private fun registerPowerAndThermalObservers() {
+        if (powerStateReceiver == null) {
+            val rx = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context, intent: Intent?) {
+                    if (intent?.action == PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) {
+                        emitPowerStateChanged()
+                    }
+                }
+            }
+            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    activity.registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    activity.registerReceiver(rx, filter)
+                }
+                powerStateReceiver = rx
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && thermalListener == null) {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null) {
+                val listener = PowerManager.OnThermalStatusChangedListener {
+                    emitPowerStateChanged()
+                }
+                runCatching {
+                    pm.addThermalStatusListener(activity.mainExecutor, listener)
+                    thermalListener = listener
+                }
+            }
+        }
+    }
+
+    private fun unregisterPowerAndThermalObservers() {
+        powerStateReceiver?.let { rx ->
+            runCatching { activity.unregisterReceiver(rx) }
+        }
+        powerStateReceiver = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener
+            if (listener != null) {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                runCatching { pm?.removeThermalStatusListener(listener) }
+            }
+        }
+        thermalListener = null
+    }
 
     fun isWalkieTalkiePttEnabled(): Boolean = walkieTalkiePttEnabled
 
@@ -448,6 +540,148 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
                 result.success(true)
             }
+            "playAudioBytes" -> {
+                val b64 = call.argument<String>("audio_b64")?.trim()
+                if (b64.isNullOrEmpty() || b64.length > 22_000_000) {
+                    result.error("invalid_argument", "Invalid audio payload", null)
+                    return
+                }
+                val replied = AtomicBoolean(false)
+                fun replySuccess() {
+                    if (replied.compareAndSet(false, true)) {
+                        activity.runOnUiThread { result.success(true) }
+                    }
+                }
+                fun replyError(code: String, msg: String?) {
+                    if (replied.compareAndSet(false, true)) {
+                        activity.runOnUiThread { result.error(code, msg, null) }
+                    }
+                }
+                audioExecutor.execute {
+                    val pcmOrWav = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                    if (pcmOrWav == null || pcmOrWav.isEmpty() || pcmOrWav.size > 16 * 1024 * 1024) {
+                        replyError("invalid_argument", "Malformed audio payload")
+                        return@execute
+                    }
+                    var mp: MediaPlayer? = null
+                    try {
+                        synchronized(this@RelayChatHostPlugin) {
+                            runCatching { mediaPlayer?.stop() }
+                            runCatching { mediaPlayer?.release() }
+                            mediaPlayer = null
+                        }
+                        val player = MediaPlayer()
+                        mp = player
+                        val dataSource = object : MediaDataSource() {
+                            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                                if (position >= pcmOrWav.size) return -1
+                                val avail = (pcmOrWav.size - position.toInt()).coerceAtMost(size)
+                                System.arraycopy(pcmOrWav, position.toInt(), buffer, offset, avail)
+                                return avail
+                            }
+                            override fun getSize(): Long = pcmOrWav.size.toLong()
+                            override fun close() {
+                                pcmOrWav.fill(0)
+                            }
+                        }
+                        player.setOnCompletionListener { p ->
+                            pcmOrWav.fill(0)
+                            synchronized(this@RelayChatHostPlugin) {
+                                runCatching { p.release() }
+                                if (mediaPlayer === p) mediaPlayer = null
+                            }
+                        }
+                        player.setOnErrorListener { p, _, _ ->
+                            pcmOrWav.fill(0)
+                            synchronized(this@RelayChatHostPlugin) {
+                                runCatching { p.release() }
+                                if (mediaPlayer === p) mediaPlayer = null
+                            }
+                            replyError("playback_failed", "MediaPlayer error")
+                            true
+                        }
+                        player.setOnPreparedListener { p ->
+                            synchronized(this@RelayChatHostPlugin) {
+                                if (mediaPlayer === p) {
+                                    p.start()
+                                } else {
+                                    runCatching { p.release() }
+                                }
+                            }
+                            replySuccess()
+                        }
+                        player.setDataSource(dataSource)
+                        synchronized(this@RelayChatHostPlugin) { mediaPlayer = player }
+                        player.prepareAsync()
+                    } catch (e: Exception) {
+                        pcmOrWav.fill(0)
+                        synchronized(this@RelayChatHostPlugin) {
+                            runCatching { mp?.release() }
+                            if (mediaPlayer === mp) mediaPlayer = null
+                        }
+                        replyError("playback_failed", e.message)
+                    }
+                }
+            }
+            "scrubTempFile" -> {
+                val path = call.argument<String>("path")?.trim()
+                if (!path.isNullOrEmpty() && !path.contains("..")) {
+                    ioExecutor.execute {
+                        secureScrubCacheFile(path)
+                        activity.runOnUiThread { result.success(true) }
+                    }
+                } else {
+                    result.success(true)
+                }
+            }
+            "scrubAllPickedTempFiles" -> {
+                ioExecutor.execute {
+                    sweepStalePickedFiles(0L)
+                    activity.runOnUiThread { result.success(true) }
+                }
+            }
+            "copySensitiveClipboard" -> {
+                val text = call.argument<String>("text") ?: ""
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm != null && text.isNotEmpty()) {
+                    val clip = ClipData.newPlainText("RelayChat", text)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        clip.description.extras = PersistableBundle().apply {
+                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        clip.description.extras = PersistableBundle().apply {
+                            putBoolean("android.content.extra.IS_SENSITIVE", true)
+                        }
+                    }
+                    runCatching { cm.setPrimaryClip(clip) }
+                    result.success(true)
+                } else {
+                    result.success(false)
+                }
+            }
+            "clearClipboard" -> {
+                val expected = call.argument<String>("expected_text")
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm != null) {
+                    val currentText = runCatching {
+                        cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                    }.getOrNull()
+                    if (expected == null || currentText == expected) {
+                        runCatching {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                cm.clearPrimaryClip()
+                            } else {
+                                cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                            }
+                        }
+                    }
+                }
+                result.success(true)
+            }
+            "getDeviceSecurityPosture" -> {
+                result.success(collectDeviceSecurityPosture())
+            }
             "getOrCreateVaultKek" -> {
                 result.success(getOrCreateHardwareVaultKek())
             }
@@ -524,14 +758,50 @@ class RelayChatHostPlugin(private val activity: Activity) {
             "getUnifiedPushEndpoint" -> {
                 result.success(RelayChatUnifiedPushReceiver.savedEndpoint(activity))
             }
+            "listUnifiedPushDistributors" -> {
+                val probe = Intent("org.unifiedpush.android.distributor.REGISTER")
+                val receivers = runCatching {
+                    activity.packageManager.queryBroadcastReceivers(probe, 0)
+                }.getOrDefault(emptyList())
+                val pinned = RelayChatUnifiedPushReceiver.pinnedDistributorPackage(activity)
+                val list = receivers.mapNotNull { ri ->
+                    val pkg = ri.activityInfo?.packageName?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                    val label = runCatching { ri.loadLabel(activity.packageManager)?.toString() }.getOrNull() ?: pkg
+                    val sig = readPackageSigningCertSha256(pkg) ?: ""
+                    mapOf(
+                        "package" to pkg,
+                        "label" to label,
+                        "signing_sha256_prefix" to sig.take(16),
+                        "pinned" to (pkg == pinned)
+                    )
+                }
+                result.success(list)
+            }
             "registerUnifiedPush" -> {
-                val token = RelayChatUnifiedPushReceiver.getOrCreateToken(activity)
+                val requestedPkg = call.argument<String>("distributor_package")?.trim()
                 val probe = Intent("org.unifiedpush.android.distributor.REGISTER")
                 val distributors = runCatching {
                     activity.packageManager.queryBroadcastReceivers(probe, 0)
                 }.getOrDefault(emptyList())
-                val targetPkg = distributors.firstOrNull()?.activityInfo?.packageName
-                if (targetPkg != null) {
+                val pinnedPkg = RelayChatUnifiedPushReceiver.pinnedDistributorPackage(activity)
+                // Never blindly pick an unpinned distributor when multiple exist or user hasn't
+                // explicitly chosen one; require explicit package selection or existing pin (Alert #6).
+                val chosenPkg = when {
+                    !requestedPkg.isNullOrEmpty() -> requestedPkg
+                    !pinnedPkg.isNullOrEmpty() -> pinnedPkg
+                    else -> null
+                }
+                val match = chosenPkg?.let { target ->
+                    distributors.firstOrNull { it.activityInfo?.packageName == target }
+                }
+                val targetPkg = match?.activityInfo?.packageName
+                val certSig = targetPkg?.let { readPackageSigningCertSha256(it) }
+                if (targetPkg != null && !certSig.isNullOrEmpty()) {
+                    val token = RelayChatUnifiedPushReceiver.pinDistributorAndRotateToken(
+                        activity,
+                        targetPkg,
+                        certSig
+                    )
                     val regIntent = Intent("org.unifiedpush.android.distributor.REGISTER").apply {
                         setPackage(targetPkg)
                         putExtra("application", activity.packageName)
@@ -568,6 +838,17 @@ class RelayChatHostPlugin(private val activity: Activity) {
             "batteryPercent" -> {
                 val battery = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
                 result.success(battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 })
+            }
+            "isPowerSaveMode" -> {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                result.success(pm?.isPowerSaveMode == true)
+            }
+            "isCharging" -> {
+                val battery = activity.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+                result.success(battery?.isCharging == true)
+            }
+            "getThermalState" -> {
+                result.success(readThermalStateLabel())
             }
             "setWalkieTalkiePtt" -> {
                 walkieTalkiePttEnabled = call.argument<Boolean>("enabled") ?: false
@@ -949,8 +1230,21 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 }
                 activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                     .edit()
-                    .remove("pin_$accountId")
+                    .remove("pin_v3_$accountId")
                     .apply()
+                result.success(true)
+            }
+            "clearAllPins" -> {
+                activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .commit()
+                runCatching {
+                    val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                    if (ks.containsAlias(KEYSTORE_BIOPIN_ALIAS)) {
+                        ks.deleteEntry(KEYSTORE_BIOPIN_ALIAS)
+                    }
+                }
                 result.success(true)
             }
             "setScreenPrivacy" -> {
@@ -978,25 +1272,42 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     result.success(null)
                     return
                 }
+                val prefs = activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
+                val storedV3 = prefs.getString("pin_v3_$accountId", null)
+                if (storedV3.isNullOrEmpty()) {
+                    result.success(null)
+                    return
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val cipher = initBiometricDecryptCipherOrPurge(accountId!!)
+                    if (cipher == null) {
+                        result.success(null)
+                        return
+                    }
                     pendingBiometricAccountId = accountId
                     pendingBiometricResult = result
                     try {
                         val builder = BiometricPrompt.Builder(activity)
                             .setTitle("解锁微联密钥保险箱")
-                            .setSubtitle("验证指纹、面容或系统锁屏凭据以解密本地保险箱")
+                            .setSubtitle("验证硬件生物特征以解密本地保险箱密钥")
+                            .setNegativeButton(
+                                "使用密码解锁",
+                                activity.mainExecutor
+                            ) { _, _ ->
+                                val cb = pendingBiometricResult ?: return@setNegativeButton
+                                pendingBiometricResult = null
+                                pendingBiometricAccountId = null
+                                cb.success(null)
+                            }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            builder.setAllowedAuthenticators(
-                                BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                            )
-                        } else {
-                            @Suppress("DEPRECATION")
-                            builder.setDeviceCredentialAllowed(true)
+                            builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                         }
                         val prompt = builder.build()
                         val cancelSignal = CancellationSignal()
+                        // Bind Cipher inside BiometricPrompt.CryptoObject so TEE/StrongBox
+                        // cryptographically gates decryption per biometric verification (Alert #2).
                         prompt.authenticate(
+                            BiometricPrompt.CryptoObject(cipher),
                             cancelSignal,
                             activity.mainExecutor,
                             object : BiometricPrompt.AuthenticationCallback() {
@@ -1005,7 +1316,13 @@ class RelayChatHostPlugin(private val activity: Activity) {
                                     val aid = pendingBiometricAccountId
                                     pendingBiometricResult = null
                                     pendingBiometricAccountId = null
-                                    cb.success(if (aid != null) decryptPinFromPrefs(aid) else null)
+                                    val authedCipher = authResult?.cryptoObject?.cipher
+                                    val pin = if (aid != null && authedCipher != null) {
+                                        decryptPinWithAuthenticatedCipher(aid, authedCipher)
+                                    } else {
+                                        null
+                                    }
+                                    cb.success(pin)
                                 }
 
                                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
@@ -1020,26 +1337,11 @@ class RelayChatHostPlugin(private val activity: Activity) {
                     } catch (_: Exception) {
                         pendingBiometricResult = null
                         pendingBiometricAccountId = null
+                        result.success(null)
+                        return
                     }
                 }
-                @Suppress("DEPRECATION")
-                val confirm = km.createConfirmDeviceCredentialIntent(
-                    "解锁 RelayChat 密钥保险箱",
-                    "验证指纹、面容或系统凭据以解密本地保险箱"
-                )
-                if (confirm == null) {
-                    result.success(null)
-                    return
-                }
-                pendingBiometricAccountId = accountId
-                pendingBiometricResult = result
-                try {
-                    activity.startActivityForResult(confirm, REQ_CONFIRM_CREDENTIAL)
-                } catch (_: Exception) {
-                    pendingBiometricResult = null
-                    pendingBiometricAccountId = null
-                    result.success(null)
-                }
+                result.success(null)
             }
             else -> result.notImplemented()
         }
@@ -1111,7 +1413,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
                 .setCategory(android.app.Notification.CATEGORY_CALL)
                 .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
                 .setContentTitle(if (video) "RelayChat 加密视频来电" else "RelayChat 加密语音来电")
-                .setContentText("来自 ${caller.take(16)}…")
+                .setContentText("端到端加密通话请求")
                 .setOngoing(true)
                 .build()
             nm.notify(CALL_NOTIF_ID, notif)
@@ -1148,14 +1450,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
             }
             REQ_CONFIRM_CREDENTIAL -> {
                 val cb = pendingBiometricResult ?: return false
-                val acctId = pendingBiometricAccountId
                 pendingBiometricResult = null
                 pendingBiometricAccountId = null
-                if (resultCode == Activity.RESULT_OK && acctId != null) {
-                    cb.success(decryptPinFromPrefs(acctId))
-                } else {
-                    cb.success(null)
-                }
+                cb.success(null)
                 return true
             }
         }
@@ -1165,8 +1462,8 @@ class RelayChatHostPlugin(private val activity: Activity) {
     private fun sweepStalePickedFiles(maxAgeMs: Long = 15L * 60L * 1000L) {
         val cutoff = System.currentTimeMillis() - maxAgeMs
         activity.cacheDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.startsWith("relaychat_pick_") && f.lastModified() <= cutoff) {
-                f.delete()
+            if (f.isFile && f.name.startsWith("relaychat_pick_") && (maxAgeMs <= 0L || f.lastModified() <= cutoff)) {
+                secureScrubCacheFile(f.absolutePath)
             }
         }
     }
@@ -1229,67 +1526,238 @@ class RelayChatHostPlugin(private val activity: Activity) {
         }
     }
 
-    private fun getOrCreateVaultSecretKey(): SecretKey {
+    /**
+     * Dedicated Vault KEK wrapping key (`io.relaychat.vault.kek.v3`) separated from
+     * biometric PIN keys, configured with `setUnlockedDeviceRequired(true)` and
+     * StrongBox hardware security module backing (with automatic TEE fallback, Alert #2).
+     */
+    private fun getOrCreateKekSecretKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                KEYSTORE_ALIAS,
+        (ks.getKey(KEYSTORE_KEK_ALIAS, null) as? SecretKey)?.let { return it }
+        fun buildSpec(strongBox: Boolean): KeyGenParameterSpec {
+            val b = KeyGenParameterSpec.Builder(
+                KEYSTORE_KEK_ALIAS,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setRandomizedEncryptionRequired(true)
                 .setKeySize(256)
-                .build()
-        )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                b.setUnlockedDeviceRequired(true)
+                if (strongBox) b.setIsStrongBoxBacked(true)
+            }
+            return b.build()
+        }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                gen.init(buildSpec(strongBox = true))
+                return gen.generateKey()
+            } catch (_: Exception) {
+                // Fall back to TEE when StrongBox chip is absent.
+            }
+        }
+        gen.init(buildSpec(strongBox = false))
         return gen.generateKey()
     }
 
+    /**
+     * Dedicated RSA-2048 OAEP-SHA256 Keystore keypair (`io.relaychat.vault.biopin.v3`)
+     * requiring per-use `BiometricPrompt.CryptoObject` authentication on every decrypt,
+     * invalidated automatically when new biometrics are enrolled (Alert #2).
+     */
+    private fun ensureBiometricPinKeyPair(): KeyStore {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (ks.containsAlias(KEYSTORE_BIOPIN_ALIAS)) return ks
+        fun buildSpec(strongBox: Boolean): KeyGenParameterSpec {
+            val b = KeyGenParameterSpec.Builder(
+                KEYSTORE_BIOPIN_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setKeySize(2048)
+                .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA1)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
+                .setUserAuthenticationRequired(true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                b.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+            } else {
+                @Suppress("DEPRECATION")
+                b.setUserAuthenticationValidityDurationSeconds(-1)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                b.setInvalidatedByBiometricEnrollment(true)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                b.setUnlockedDeviceRequired(true)
+                if (strongBox) b.setIsStrongBoxBacked(true)
+            }
+            return b.build()
+        }
+        val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                kpg.initialize(buildSpec(strongBox = true))
+                kpg.generateKeyPair()
+                return ks
+            } catch (_: Exception) {
+                // Fall back to TEE when StrongBox RSA is unsupported.
+            }
+        }
+        kpg.initialize(buildSpec(strongBox = false))
+        kpg.generateKeyPair()
+        return ks
+    }
+
+    private fun oaepSpec(): OAEPParameterSpec =
+        OAEPParameterSpec(
+            "SHA-256",
+            "MGF1",
+            MGF1ParameterSpec.SHA1,
+            PSource.PSpecified.DEFAULT
+        )
+
     private fun encryptPinToPrefs(accountId: String, pin: String): Boolean {
-        val plainBytes = pin.toByteArray(Charsets.UTF_8)
-        val aadBytes = ("relaychat-pin-v1:" + accountId).toByteArray(Charsets.UTF_8)
+        val payload = ("$accountId:$pin").toByteArray(Charsets.UTF_8)
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateVaultSecretKey())
-            cipher.updateAAD(aadBytes)
-            val ct = cipher.doFinal(plainBytes)
-            val combined = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
-                Base64.encodeToString(ct, Base64.NO_WRAP)
+            val ks = ensureBiometricPinKeyPair()
+            val pubKey = ks.getCertificate(KEYSTORE_BIOPIN_ALIAS)?.publicKey ?: return false
+            val cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding")
+            cipher.init(Cipher.ENCRYPT_MODE, pubKey, oaepSpec())
+            val ct = cipher.doFinal(payload)
             activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
                 .edit()
-                .putString("pin_$accountId", combined)
+                .putString("pin_v3_$accountId", Base64.encodeToString(ct, Base64.NO_WRAP))
                 .apply()
             true
         } catch (_: Exception) {
             false
         } finally {
-            plainBytes.fill(0)
+            payload.fill(0)
         }
     }
 
-    private fun decryptPinFromPrefs(accountId: String): String? {
+    private fun initBiometricDecryptCipherOrPurge(accountId: String): Cipher? {
+        return try {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val privKey = ks.getKey(KEYSTORE_BIOPIN_ALIAS, null) as? PrivateKey ?: return null
+            val cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding")
+            cipher.init(Cipher.DECRYPT_MODE, privKey, oaepSpec())
+            cipher
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            // New biometric enrolled -> purge stored PIN & rotate keypair cleanly.
+            activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
+                .edit()
+                .remove("pin_v3_$accountId")
+                .apply()
+            runCatching {
+                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                ks.deleteEntry(KEYSTORE_BIOPIN_ALIAS)
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun decryptPinWithAuthenticatedCipher(accountId: String, cipher: Cipher): String? {
         var plainBytes: ByteArray? = null
-        val aadBytes = ("relaychat-pin-v1:" + accountId).toByteArray(Charsets.UTF_8)
         return try {
             val raw = activity.getSharedPreferences("relaychat_biometric_vault", Context.MODE_PRIVATE)
-                .getString("pin_$accountId", null) ?: return null
-            val parts = raw.split(":")
-            if (parts.size != 2) return null
-            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-            val ct = Base64.decode(parts[1], Base64.NO_WRAP)
-            if (iv.size != 12 || ct.size < 17 || ct.size > 1024) return null
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateVaultSecretKey(), GCMParameterSpec(128, iv))
-            cipher.updateAAD(aadBytes)
+                .getString("pin_v3_$accountId", null) ?: return null
+            val ct = Base64.decode(raw, Base64.NO_WRAP)
+            if (ct.isEmpty() || ct.size > 1024) return null
             plainBytes = cipher.doFinal(ct)
-            String(plainBytes, Charsets.UTF_8)
+            val decoded = String(plainBytes, Charsets.UTF_8)
+            val prefix = "$accountId:"
+            if (decoded.startsWith(prefix)) decoded.substring(prefix.length) else null
         } catch (_: Exception) {
             null
         } finally {
             plainBytes?.fill(0)
         }
+    }
+
+    private fun secureScrubCacheFile(rawPath: String) {
+        runCatching {
+            val f = File(rawPath)
+            if (!f.isFile || Files.isSymbolicLink(f.toPath())) return
+            val cacheRoot = activity.cacheDir.canonicalFile
+            val canon = f.canonicalFile
+            if (!canon.path.startsWith(cacheRoot.path + File.separator)) return
+            if (!canon.name.startsWith("relaychat_pick_")) return
+            val len = canon.length()
+            if (len in 1..(20L * 1024L * 1024L)) {
+                RandomAccessFile(canon, "rws").use { raf ->
+                    val zeros = ByteArray(65536)
+                    var remaining = len
+                    while (remaining > 0) {
+                        val n = remaining.coerceAtMost(zeros.size.toLong()).toInt()
+                        raf.write(zeros, 0, n)
+                        remaining -= n
+                    }
+                }
+            }
+            canon.delete()
+        }
+    }
+
+    private fun readPackageSigningCertSha256(pkg: String): String? {
+        return runCatching {
+            val pm = activity.packageManager
+            val sigBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+                val info = pi.signingInfo
+                val sigs = if (info?.hasMultipleSigners() == true) info.apkContentsSigners else info?.signingCertificateHistory
+                sigs?.firstOrNull()?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION")
+                val pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                pi.signatures?.firstOrNull()?.toByteArray()
+            }
+            sigBytes?.let { bytes ->
+                MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+            }
+        }.getOrNull()
+    }
+
+    private fun collectDeviceSecurityPosture(): Map<String, Any> {
+        val suPaths = listOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+            "/su/bin/su",
+            "/data/local/xbin/su",
+            "/data/local/bin/su",
+            "/system/app/Superuser.apk",
+            "/sbin/.magisk"
+        )
+        val rooted = (Build.TAGS?.contains("test-keys") == true) ||
+            suPaths.any { runCatching { File(it).exists() }.getOrDefault(false) }
+        val tracerPid = runCatching {
+            File("/proc/self/status").readLines()
+                .firstOrNull { it.startsWith("TracerPid:") }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.toIntOrNull() ?: 0
+        }.getOrDefault(0)
+        val debuggerAttached = Debug.isDebuggerConnected() || tracerPid != 0
+        val hookingDetected = runCatching {
+            File("/proc/self/maps").useLines { lines ->
+                lines.any { line ->
+                    val low = line.lowercase()
+                    low.contains("frida") || low.contains("xposed") || low.contains("lsposed")
+                }
+            }
+        }.getOrDefault(false)
+        return mapOf(
+            "rooted" to rooted,
+            "debugger_attached" to debuggerAttached,
+            "hooking_detected" to hookingDetected,
+            "compromised" to (rooted || debuggerAttached || hookingDetected)
+        )
     }
 
     private fun resetAudioRoute() {
@@ -1310,18 +1778,18 @@ class RelayChatHostPlugin(private val activity: Activity) {
 
     private fun getOrCreateHardwareVaultKek(): String? {
         val prefs = activity.getSharedPreferences("relaychat_vault_kek", Context.MODE_PRIVATE)
-        val existing = prefs.getString("kek_v1", null)
-        if (!existing.isNullOrEmpty()) {
+        val existingV3 = prefs.getString("kek_v3", null)
+        if (!existingV3.isNullOrEmpty()) {
             var plain: ByteArray? = null
             return try {
-                val parts = existing.split(":")
+                val parts = existingV3.split(":")
                 if (parts.size != 2) return null
                 val iv = Base64.decode(parts[0], Base64.NO_WRAP)
                 val ct = Base64.decode(parts[1], Base64.NO_WRAP)
                 if (iv.size != 12 || ct.size < 48) return null
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, getOrCreateVaultSecretKey(), GCMParameterSpec(128, iv))
-                cipher.updateAAD("relaychat-vault-kek-v1".toByteArray(Charsets.UTF_8))
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateKekSecretKey(), GCMParameterSpec(128, iv))
+                cipher.updateAAD("relaychat-vault-kek-v3".toByteArray(Charsets.UTF_8))
                 plain = cipher.doFinal(ct)
                 if (plain.size == 32) {
                     Base64.encodeToString(plain, Base64.NO_WRAP)
@@ -1338,13 +1806,13 @@ class RelayChatHostPlugin(private val activity: Activity) {
         SecureRandom().nextBytes(fresh)
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateVaultSecretKey())
-            cipher.updateAAD("relaychat-vault-kek-v1".toByteArray(Charsets.UTF_8))
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKekSecretKey())
+            cipher.updateAAD("relaychat-vault-kek-v3".toByteArray(Charsets.UTF_8))
             val ct = cipher.doFinal(fresh)
             val stored = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
                 Base64.encodeToString(ct, Base64.NO_WRAP)
-            // Synchronous commit() ensures kek_v1 is durably flushed before Rust migrates vault.key.
-            if (!prefs.edit().putString("kek_v1", stored).commit()) {
+            // Synchronous commit() ensures kek_v3 is durably flushed before Rust wraps vault.key.
+            if (!prefs.edit().putString("kek_v3", stored).commit()) {
                 return null
             }
             Base64.encodeToString(fresh, Base64.NO_WRAP)
@@ -1360,7 +1828,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
             val outPath = compressImageFile(path, 64, 55) ?: return null
             val f = File(outPath)
             val bytes = if (f.isFile && f.length() in 1..4096) f.readBytes() else null
-            runCatching { f.delete() }
+            secureScrubCacheFile(outPath)
             bytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
         } catch (_: Exception) {
             null
@@ -1755,8 +2223,9 @@ class RelayChatHostPlugin(private val activity: Activity) {
         val mgr = activity.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         nsdManager = mgr
         val serviceType = "_relaychat._udp."
-        val suffix = java.util.UUID.randomUUID().toString().take(6)
-        var registeredName = "relaychat-${android.os.Build.MODEL.take(10).replace(Regex("[^A-Za-z0-9-]"), "")}-$suffix"
+        val suffix = java.util.UUID.randomUUID().toString().take(8)
+        // Use purely ephemeral random NSD instance name without leaking device Build.MODEL (Alert #7).
+        var registeredName = "rc-$suffix"
         val svcInfo = NsdServiceInfo().apply {
             serviceName = registeredName
             setServiceType(serviceType)
@@ -1782,7 +2251,13 @@ class RelayChatHostPlugin(private val activity: Activity) {
                         synchronized(resolveLock) { resolving = false }
                         @Suppress("DEPRECATION")
                         val inet = s?.host
-                        val host = inet?.hostAddress
+                        // Strictly reject public internet IPs from mDNS/NSD so a malicious Wi-Fi LAN
+                        // cannot force unproxied WAN UDP packets that deanonymize Tor users (Alert #7).
+                        val isLocalLan = inet != null &&
+                            (inet.isSiteLocalAddress || inet.isLinkLocalAddress) &&
+                            !inet.isAnyLocalAddress &&
+                            !inet.isMulticastAddress
+                        val host = if (isLocalLan) inet?.hostAddress else null
                         val port = s?.port ?: 0
                         if (!host.isNullOrEmpty() && port in 1..65535) {
                             val cleanHost = host.substringBefore('%')
@@ -1841,6 +2316,7 @@ class RelayChatHostPlugin(private val activity: Activity) {
     }
 
     fun dispose() {
+        unregisterPowerAndThermalObservers()
         stopNsdLanDiscovery()
         RelayChatUnifiedPushReceiver.onEndpointChanged = null
         RelayChatUnifiedPushReceiver.onWakeMessage = null

@@ -9,6 +9,7 @@ import 'package:relaychat_core/personal_sync.dart';
 import 'cohere_transcribe_nano.dart';
 import 'crash_diagnostics.dart';
 import 'qr_code_view.dart';
+import 'security_dialogs.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -40,12 +41,14 @@ class _SettingsViewState extends State<SettingsView> {
   final _proxyCtrl = TextEditingController();
   final _backupPassCtrl = TextEditingController();
   final _pinCtrl = TextEditingController();
+  final _newPinCtrl = TextEditingController();
   final _duressPinCtrl = TextEditingController();
   String _duressAction = 'wipe';
   final _profileDisplayCtrl = TextEditingController();
   final _profileNip05Ctrl = TextEditingController();
   final _profileAboutCtrl = TextEditingController();
   final _pairAcceptCtrl = TextEditingController();
+  final _pairCodeAcceptCtrl = TextEditingController();
   final _pushTokenCtrl = TextEditingController();
   final _favoritesSearchCtrl = TextEditingController();
   final _glitchtipDsnCtrl = TextEditingController();
@@ -143,9 +146,13 @@ class _SettingsViewState extends State<SettingsView> {
   void dispose() {
     _backupPassCtrl.clear();
     _pinCtrl.clear();
+    _newPinCtrl.clear();
     _duressPinCtrl.clear();
     _pairAcceptCtrl.clear();
+    _pairCodeAcceptCtrl.clear();
     _pushTokenCtrl.clear();
+    widget.store.controller.clearLastDevicePairingToken();
+    widget.store.controller.clearLastBackup();
     _relaysCtrl.dispose();
     _dmRelaysCtrl.dispose();
     _blossomCtrl.dispose();
@@ -154,11 +161,13 @@ class _SettingsViewState extends State<SettingsView> {
     _proxyCtrl.dispose();
     _backupPassCtrl.dispose();
     _pinCtrl.dispose();
+    _newPinCtrl.dispose();
     _duressPinCtrl.dispose();
     _profileDisplayCtrl.dispose();
     _profileNip05Ctrl.dispose();
     _profileAboutCtrl.dispose();
     _pairAcceptCtrl.dispose();
+    _pairCodeAcceptCtrl.dispose();
     _pushTokenCtrl.dispose();
     _favoritesSearchCtrl.dispose();
     _glitchtipDsnCtrl.dispose();
@@ -320,7 +329,9 @@ class _SettingsViewState extends State<SettingsView> {
     _profileAboutCtrl.text = ctrl.currentProfile?.about ?? '';
     _backupPassCtrl.clear();
     _pinCtrl.clear();
+    _newPinCtrl.clear();
     _pairAcceptCtrl.clear();
+    _pairCodeAcceptCtrl.clear();
     _pushTokenCtrl.clear();
   }
 
@@ -682,9 +693,17 @@ class _SettingsViewState extends State<SettingsView> {
                 onPressed: () async {
                   final picked = await widget.store.mediaBridge
                       .pickAttachmentFile();
-                  if (mounted && picked != null && picked.isNotEmpty) {
-                    widget.store.setAvatarPath(picked);
-                    showCopiedToast('已更新本地头像');
+                  if (picked != null && picked.isNotEmpty) {
+                    if (mounted && !ctrl.isAccountLocked) {
+                      final saved = await widget.store.setAvatarFromPickedFile(
+                        picked,
+                      );
+                      if (mounted && saved) {
+                        showCopiedToast('已加密保存本地头像');
+                      }
+                    } else if (picked.contains('relaychat_pick_')) {
+                      unawaited(widget.store.mediaBridge.scrubTempFile(picked));
+                    }
                   }
                 },
                 icon: const Icon(Icons.photo_camera_outlined, size: 16),
@@ -853,10 +872,26 @@ class _SettingsViewState extends State<SettingsView> {
             enableSuggestions: false,
             autocorrect: false,
             decoration: InputDecoration(
-              labelText: acct.hasPin ? '输入当前密码或新密码' : '设置 4 位以上锁屏密码',
+              labelText: acct.hasPin
+                  ? s.t('输入当前锁屏密码（修改/关闭/应急密码必填）', 'Current PIN (required)')
+                  : s.t('设置 4 位以上锁屏密码', 'Set 4+ character PIN'),
               isDense: true,
             ),
           ),
+          if (acct.hasPin) ...[
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('settings-new-pin-input'),
+              controller: _newPinCtrl,
+              obscureText: true,
+              enableSuggestions: false,
+              autocorrect: false,
+              decoration: InputDecoration(
+                labelText: s.t('输入 4 位以上新锁屏密码', 'New 4+ character PIN'),
+                isDense: true,
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
           Wrap(
             spacing: 8,
@@ -867,11 +902,21 @@ class _SettingsViewState extends State<SettingsView> {
                 onPressed: ctrl.busy
                     ? null
                     : () async {
-                        final v = _pinCtrl.text.trim();
-                        if (v.isEmpty) return;
                         final targetAccountId = acct.accountId;
+                        final String nextPin;
+                        final String? curPin;
+                        if (acct.hasPin) {
+                          curPin = _pinCtrl.text.trim();
+                          nextPin = _newPinCtrl.text.trim();
+                          if (curPin.isEmpty || nextPin.isEmpty) return;
+                        } else {
+                          curPin = null;
+                          nextPin = _pinCtrl.text.trim();
+                          if (nextPin.isEmpty) return;
+                        }
                         _pinCtrl.clear();
-                        await ctrl.setPinCode(v);
+                        _newPinCtrl.clear();
+                        await ctrl.setPinCode(nextPin, currentPin: curPin);
                         if (mounted &&
                             ctrl.errorMessage == null &&
                             ctrl.activeAccount?.accountId == targetAccountId &&
@@ -879,12 +924,16 @@ class _SettingsViewState extends State<SettingsView> {
                           unawaited(
                             widget.store.mediaBridge.saveBiometricPin(
                               accountId: targetAccountId,
-                              pin: v,
+                              pin: nextPin,
                             ),
                           );
                         }
                       },
-                child: Text(acct.hasPin ? '修改密码' : '开启锁屏密码'),
+                child: Text(
+                  acct.hasPin
+                      ? s.t('修改密码', 'Change PIN')
+                      : s.t('开启锁屏密码', 'Enable PIN Lock'),
+                ),
               ),
               if (acct.hasPin) ...[
                 OutlinedButton(
@@ -1184,7 +1233,66 @@ class _SettingsViewState extends State<SettingsView> {
             ),
           FilledButton.icon(
             key: const Key('settings-export-device-pair-btn'),
-            onPressed: ctrl.busy ? null : () => ctrl.exportMlsDevicePairing(),
+            onPressed: ctrl.busy
+                ? null
+                : () async {
+                    String? currentPin;
+                    if (acct.hasPin) {
+                      currentPin = await showDialog<String>(
+                        context: context,
+                        builder: (ctx) =>
+                            DialogResourceScope<TextEditingController>(
+                              create: TextEditingController.new,
+                              dispose: (c) {
+                                c.clear();
+                                c.dispose();
+                              },
+                              builder: (ctx, pCtrl) => WeChatDialog(
+                                title: s.t(
+                                  '验证锁屏密码以导出设备密钥',
+                                  'Confirm PIN to Export Device Keys',
+                                ),
+                                icon: Icons.verified_user_outlined,
+                                content: TextField(
+                                  key: const Key('pair-export-pin-confirm'),
+                                  controller: pCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  autofocus: true,
+                                  decoration: InputDecoration(
+                                    labelText: s.t(
+                                      '输入当前锁屏密码',
+                                      'Enter current PIN',
+                                    ),
+                                    isDense: true,
+                                  ),
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(ctx),
+                                    child: Text(s.t('取消', 'Cancel')),
+                                  ),
+                                  FilledButton(
+                                    key: const Key(
+                                      'pair-export-pin-confirm-btn',
+                                    ),
+                                    onPressed: () =>
+                                        Navigator.pop(ctx, pCtrl.text.trim()),
+                                    child: Text(s.t('确认', 'Confirm')),
+                                  ),
+                                ],
+                              ),
+                            ),
+                      );
+                      if (!mounted ||
+                          currentPin == null ||
+                          currentPin.isEmpty) {
+                        return;
+                      }
+                    }
+                    await ctrl.exportMlsDevicePairing(currentPin: currentPin);
+                  },
             icon: const Icon(Icons.qr_code_2, size: 18),
             label: Text(
               widget.store.strings.t(
@@ -1203,21 +1311,77 @@ class _SettingsViewState extends State<SettingsView> {
                     data: ctrl.lastDevicePairingToken!,
                     size: 190,
                   ),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    key: const Key('copy-device-pair-token-btn'),
-                    onPressed: () => widget.store.mediaBridge
-                        .copySensitiveToClipboard(ctrl.lastDevicePairingToken!),
-                    icon: const Icon(Icons.copy, size: 16),
-                    label: Text(
-                      widget.store.strings.t('复制登录同步码', 'Copy Pairing Code'),
+                  if (ctrl.lastDevicePairingCode != null &&
+                      ctrl.lastDevicePairingCode!.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      key: const Key('device-pairing-code-badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: pal.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: pal.cardBorder),
+                      ),
+                      child: Text(
+                        '${s.t("独立配对口令（不内置于二维码）：", "Out-of-band pairing code: ")}${ctrl.lastDevicePairingCode!}',
+                        style: WeChatTypography.mono(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: pal.textPrimary,
+                        ),
+                      ),
                     ),
+                  ],
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const Key('copy-device-pair-token-btn'),
+                        onPressed: () =>
+                            widget.store.mediaBridge.copySensitiveToClipboard(
+                              ctrl.lastDevicePairingToken!,
+                            ),
+                        icon: const Icon(Icons.copy, size: 16),
+                        label: Text(
+                          widget.store.strings.t(
+                            '复制加密配对载荷',
+                            'Copy Encrypted Bundle',
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        key: const Key('clear-device-pair-token-btn'),
+                        onPressed: ctrl.clearLastDevicePairingToken,
+                        child: Text(s.t('隐藏并清除', 'Hide & Clear')),
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
           ],
           const SizedBox(height: 12),
+          TextField(
+            key: const Key('settings-pair-code-input'),
+            controller: _pairCodeAcceptCtrl,
+            obscureText: true,
+            enableSuggestions: false,
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: s.t(
+                '输入另一台设备显示的独立配对口令',
+                'Enter Out-of-Band Pairing Code',
+              ),
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 8),
           Row(
             children: [
               Expanded(
@@ -1228,8 +1392,8 @@ class _SettingsViewState extends State<SettingsView> {
                   autocorrect: false,
                   decoration: InputDecoration(
                     labelText: widget.store.strings.t(
-                      '输入另一台设备的登录同步码',
-                      'Enter Pairing Code from Other Device',
+                      '输入另一台设备的加密配对载荷',
+                      'Enter Encrypted Pairing Bundle',
                     ),
                     isDense: true,
                   ),
@@ -1253,7 +1417,12 @@ class _SettingsViewState extends State<SettingsView> {
                             raw.isNotEmpty &&
                             !ctrl.isAccountLocked &&
                             ctrl.activeAccount?.accountId == targetAccountId) {
-                          await ctrl.acceptMlsDevicePairing(raw);
+                          final code = _pairCodeAcceptCtrl.text.trim();
+                          _pairCodeAcceptCtrl.clear();
+                          await ctrl.acceptMlsDevicePairing(
+                            raw,
+                            passphrase: code,
+                          );
                         }
                       },
                 icon: const Icon(Icons.qr_code_scanner),
@@ -1265,9 +1434,11 @@ class _SettingsViewState extends State<SettingsView> {
                     ? null
                     : () async {
                         final v = _pairAcceptCtrl.text.trim();
+                        final code = _pairCodeAcceptCtrl.text.trim();
                         if (v.isEmpty) return;
                         _pairAcceptCtrl.clear();
-                        await ctrl.acceptMlsDevicePairing(v);
+                        _pairCodeAcceptCtrl.clear();
+                        await ctrl.acceptMlsDevicePairing(v, passphrase: code);
                       },
                 child: Text(widget.store.strings.t('确认同步', 'Confirm Sync')),
               ),
@@ -1370,11 +1541,70 @@ class _SettingsViewState extends State<SettingsView> {
                 key: const Key('settings-export-backup-btn'),
                 onPressed: ctrl.busy
                     ? null
-                    : () {
+                    : () async {
                         final pass = _backupPassCtrl.text;
                         if (pass.isEmpty) return;
+                        String? currentPin;
+                        if (acct.hasPin) {
+                          currentPin = await showDialog<String>(
+                            context: context,
+                            builder: (ctx) =>
+                                DialogResourceScope<TextEditingController>(
+                                  create: TextEditingController.new,
+                                  dispose: (c) {
+                                    c.clear();
+                                    c.dispose();
+                                  },
+                                  builder: (ctx, pCtrl) => WeChatDialog(
+                                    title: s.t(
+                                      '验证当前锁屏密码以导出备份',
+                                      'Verify PIN to Export Backup',
+                                    ),
+                                    icon: Icons.verified_user_outlined,
+                                    content: TextField(
+                                      key: const Key(
+                                        'backup-export-pin-confirm',
+                                      ),
+                                      controller: pCtrl,
+                                      obscureText: true,
+                                      enableSuggestions: false,
+                                      autocorrect: false,
+                                      autofocus: true,
+                                      decoration: InputDecoration(
+                                        labelText: s.t(
+                                          '输入当前锁屏密码',
+                                          'Enter current PIN',
+                                        ),
+                                        isDense: true,
+                                      ),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () => Navigator.pop(ctx),
+                                        child: Text(s.t('取消', 'Cancel')),
+                                      ),
+                                      FilledButton(
+                                        key: const Key(
+                                          'backup-export-pin-confirm-btn',
+                                        ),
+                                        onPressed: () => Navigator.pop(
+                                          ctx,
+                                          pCtrl.text.trim(),
+                                        ),
+                                        child: Text(s.t('确认', 'Confirm')),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                          );
+                          if (!mounted ||
+                              currentPin == null ||
+                              currentPin.isEmpty) {
+                            return;
+                          }
+                        }
                         _backupPassCtrl.clear();
-                        ctrl.exportBackup(pass);
+                        await ctrl.exportBackup(pass, currentPin: currentPin);
                       },
                 icon: const Icon(Icons.save_alt, size: 18),
                 label: Text(widget.store.strings.t('生成备份', 'Export Backup')),
@@ -1442,6 +1672,11 @@ class _SettingsViewState extends State<SettingsView> {
                             ),
                           ),
                         ),
+                      TextButton(
+                        key: const Key('clear-backup-bundle-btn'),
+                        onPressed: ctrl.clearLastBackup,
+                        child: Text(s.t('隐藏并清除', 'Hide & Clear')),
+                      ),
                     ],
                   ),
                 ],
@@ -2449,13 +2684,91 @@ class _SettingsViewState extends State<SettingsView> {
               OutlinedButton.icon(
                 key: const Key('settings-register-unifiedpush-btn'),
                 onPressed: () async {
-                  await widget.store.mediaBridge.registerUnifiedPush();
-                  if (mounted) {
+                  // Require explicit user selection & package/cert pinning before
+                  // handing out the UnifiedPush connector token (Alert #6).
+                  final distributors = await widget.store.mediaBridge
+                      .listUnifiedPushDistributors();
+                  if (!mounted || !context.mounted) return;
+                  if (distributors.isEmpty) {
                     showCopiedToast(
                       s.t(
-                        '已发起 UnifiedPush 后台唤醒注册',
-                        'UnifiedPush wake registration requested',
+                        '未检测到可用的 UnifiedPush 推送分发器',
+                        'No UnifiedPush distributors detected on device',
                       ),
+                    );
+                    return;
+                  }
+                  final chosen = await showDialog<String>(
+                    context: context,
+                    builder: (ctx) => WeChatDialog(
+                      title: s.t(
+                        '选择并信任 UnifiedPush 分发器',
+                        'Choose & Pin UnifiedPush Distributor',
+                      ),
+                      icon: Icons.notifications_active_outlined,
+                      content: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            s.t(
+                              '仅向你明确信任的推送服务分发连接令牌（核对包名与签名摘要）：',
+                              'Only pin a distributor you trust (verify package and signing digest):',
+                            ),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: WeChatColors.of(ctx).textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          for (final d in distributors)
+                            ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(
+                                (d['label'] ?? d['package'] ?? '').toString(),
+                              ),
+                              subtitle: Text(
+                                '${d['package']} · SHA256:${d['signing_sha256_prefix']}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: WeChatTypography.mono(fontSize: 11),
+                              ),
+                              trailing: d['pinned'] == true
+                                  ? const Icon(
+                                      Icons.verified_outlined,
+                                      size: 16,
+                                      color: WeChatColors.brandGreen,
+                                    )
+                                  : null,
+                              onTap: () =>
+                                  Navigator.pop(ctx, d['package']?.toString()),
+                            ),
+                        ],
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: Text(s.t('取消', 'Cancel')),
+                        ),
+                      ],
+                    ),
+                  );
+                  if (!mounted || chosen == null || chosen.isEmpty) return;
+                  final ok = await widget.store.mediaBridge.registerUnifiedPush(
+                    distributorPackage: chosen,
+                  );
+                  if (mounted) {
+                    showCopiedToast(
+                      ok
+                          ? s.t(
+                              '已固定分发器 $chosen 并请求后台唤醒注册',
+                              'Pinned distributor $chosen for UnifiedPush',
+                            )
+                          : s.t(
+                              '分发器注册失败，请重试',
+                              'UnifiedPush registration failed',
+                            ),
                     );
                   }
                 },
@@ -2564,8 +2877,28 @@ class _SettingsViewState extends State<SettingsView> {
                           title: widget.store.strings.scanProvisionBtn,
                           hintText: 'relaychat://provision?relays=wss://…&service=https://…',
                         );
-                        if (!mounted || raw == null) return;
-                        final ok = await ctrl.applyProvisioningUri(raw);
+                        if (!mounted || !context.mounted || raw == null) {
+                          return;
+                        }
+                        final bundle = ProvisioningBundle.tryParse(raw);
+                        if (bundle == null) {
+                          showCopiedToast(
+                            s.t('无效的服务器配置二维码', 'Invalid provisioning QR'),
+                          );
+                          return;
+                        }
+                        if (!context.mounted) return;
+                        final review = await showProvisioningReviewDialog(
+                          context: context,
+                          store: widget.store,
+                          bundle: bundle,
+                          currentEndpoints: ctrl.endpoints,
+                        );
+                        if (!mounted || !review.confirmed) return;
+                        final ok = await ctrl.applyProvisioningUri(
+                          raw,
+                          currentPin: review.currentPin,
+                        );
                         if (mounted && ok) {
                           final ep = ctrl.endpoints;
                           _relaysCtrl.text = ep.relays.join(', ');
@@ -2653,11 +2986,13 @@ class _SettingsViewState extends State<SettingsView> {
                           );
                           final dsn = _glitchtipDsnCtrl.text.trim();
                           if (dsn.isNotEmpty) {
+                            final proxyOn = ctrl.proxyUrl.trim().isNotEmpty;
                             final ok =
                                 await RelayChatDiagnosticsLog.sendSentryEvent(
                                   dsn: dsn,
                                   summary: summary,
                                   entries: entries,
+                                  proxyActive: proxyOn,
                                 );
                             if (mounted) {
                               setState(() {
@@ -2665,6 +3000,11 @@ class _SettingsViewState extends State<SettingsView> {
                                     ? s.t(
                                         '已发送脱敏诊断事件到自建 GlitchTip / Sentry',
                                         'Sent scrubbed event to GlitchTip / Sentry',
+                                      )
+                                    : proxyOn
+                                    ? s.t(
+                                        '已启用 Tor/SOCKS5 代理，已阻止直连 Sentry 以防泄露 IP',
+                                        'Blocked direct Sentry upload while Tor/SOCKS5 proxy is active',
                                       )
                                     : s.t(
                                         'DSN 发送失败，请检查地址与网络',
@@ -2788,11 +3128,13 @@ class _SettingsViewState extends State<SettingsView> {
                               _testingSentry = true;
                               _sentryFeedback = null;
                             });
+                            final proxyOn = ctrl.proxyUrl.trim().isNotEmpty;
                             final ok =
                                 await RelayChatDiagnosticsLog.sendSentryEvent(
                                   dsn: dsn,
                                   summary: 'RelayChat GlitchTip/Sentry connectivity test',
                                   entries: const ['connectivity_test=ok'],
+                                  proxyActive: proxyOn,
                                 );
                             if (mounted) {
                               setState(() {
@@ -2801,6 +3143,11 @@ class _SettingsViewState extends State<SettingsView> {
                                     ? s.t(
                                         '测试连接成功，服务端已接收',
                                         'Connection test succeeded',
+                                      )
+                                    : proxyOn
+                                    ? s.t(
+                                        '已启用 Tor/SOCKS5 代理，已阻止直连 Sentry 以防泄露 IP',
+                                        'Blocked direct Sentry test while Tor/SOCKS5 proxy is active',
                                       )
                                     : s.t(
                                         '测试连接失败，请检查 DSN 与网络',
@@ -3235,6 +3582,7 @@ class _SettingsViewState extends State<SettingsView> {
                       accountId: targetAccountId,
                     ),
                   );
+                  unawaited(widget.store.mediaBridge.scrubAllPickedTempFiles());
                   RelayChatDiagnosticsLog.shared.purgeAll();
                   await ctrl.logoutCurrentAccount(eraseLocalData: true);
                 },
@@ -3760,6 +4108,8 @@ class _SettingsViewState extends State<SettingsView> {
         return ColoredBox(
           color: pal.canvasBg,
           child: ListView(
+            addAutomaticKeepAlives: false,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(240),
             padding: const EdgeInsets.only(top: 10, bottom: 28),
             children: [
               buildHeroProfileCard(wide: false),

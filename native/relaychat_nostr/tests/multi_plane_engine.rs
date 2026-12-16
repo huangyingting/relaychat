@@ -433,8 +433,17 @@ async fn nostr_nip17_dm_reactions_edit_redact_attachments_and_nip28_channels() {
         .await
         .unwrap();
     assert_eq!(decrypted_att.state, "available");
-    let downloaded_bytes = fs::read(decrypted_att.local_cache_path.unwrap()).unwrap();
-    assert_eq!(downloaded_bytes, plain_attachment);
+    let on_disk = fs::read(decrypted_att.local_cache_path.unwrap()).unwrap();
+    assert!(
+        on_disk.starts_with(b"RCAT1"),
+        "Cached attachments on disk must be encrypted with RCAT1 (Alert #4)"
+    );
+    assert_ne!(on_disk, plain_attachment);
+    let downloaded_bytes = bob_engine
+        .store
+        .read_cached_attachment_bytes(&bob.account_id, &bob_att_id)
+        .unwrap();
+    assert_eq!(&*downloaded_bytes, plain_attachment);
     let _ = fs::remove_file(&sample_file);
 
     // 3. NIP-28 Public Channel (`kind 40` + `kind 42`)
@@ -457,6 +466,19 @@ async fn nostr_nip17_dm_reactions_edit_redact_attachments_and_nip28_channels() {
             "Public NIP-28 announcement!",
             None,
             None,
+        )
+        .await
+        .unwrap();
+
+    // Bob explicitly joins Alice's NIP-28 public channel (unjoined channels never auto-pollute Inbox, Round-3 #2)
+    bob_engine
+        .create_conversation(
+            &bob.account_id,
+            "nostr",
+            "public",
+            "channel",
+            "#nostr-dev",
+            std::slice::from_ref(&chan.external_id),
         )
         .await
         .unwrap();
@@ -533,6 +555,31 @@ async fn marmot_openmls_three_party_group_chat_and_eviction_forward_secrecy() {
     let (_, charlie_kp) = charlie_eng
         .publish_mls_key_package(&charlie.account_id)
         .await
+        .unwrap();
+
+    // Bob and Charlie explicitly accept Alice as a contact before receiving MLS Welcomes (Round-3 #2)
+    let alice_pk = alice.nostr_public_key.as_deref().unwrap();
+    bob_eng
+        .store
+        .upsert_peer(
+            &bob.account_id,
+            "nostr",
+            alice_pk,
+            None,
+            Some("Alice"),
+            Some("pinned"),
+        )
+        .unwrap();
+    charlie_eng
+        .store
+        .upsert_peer(
+            &charlie.account_id,
+            "nostr",
+            alice_pk,
+            None,
+            Some("Alice"),
+            Some("pinned"),
+        )
         .unwrap();
 
     // Alice creates a 3-party Marmot OpenMLS group inviting Bob and Charlie!
@@ -939,4 +986,85 @@ async fn relaymesh_v1_multihop_noise_xx_dm_qr_verification_couriers_and_bitchat(
     node_a.shutdown().await;
     node_b.shutdown().await;
     node_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_power_event_bus_close_wakes_immediately_and_adaptive_expiry_query() {
+    let engine = RelayChatEngine::open(None).unwrap();
+    let acct = engine
+        .store
+        .create_local_account(Some("PowerNode"))
+        .unwrap();
+
+    // No expiring items -> adaptive sweeper can sleep the full 60s interval.
+    assert_eq!(engine.store.next_expiry_ms(&acct.account_id), None);
+
+    let conv = engine
+        .create_conversation(
+            &acct.account_id,
+            "relaymesh",
+            "public",
+            "channel",
+            "#power-ttl",
+            &[],
+        )
+        .await
+        .unwrap();
+    engine
+        .send_text_in_conversation(
+            &acct.account_id,
+            &conv.conversation_id,
+            "ttl-probe-1",
+            "Disappearing message",
+            None,
+            Some(30_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        engine.store.next_expiry_ms(&acct.account_id).is_some(),
+        "Adaptive sweeper must detect pending disappearing message expiry"
+    );
+
+    // Verify Nostr runtime background suspend & resume (#56).
+    let relay = Relay::start().await;
+    let nostr_acct = engine
+        .store
+        .create_nostr_account(
+            Some("PowerNostr"),
+            EndpointConfig {
+                relays: vec![relay.url.clone()],
+                dm_relays: vec![relay.url.clone()],
+                blossom_url: String::new(),
+                service_url: String::new(),
+                call_url: String::new(),
+            },
+        )
+        .unwrap();
+    engine
+        .activate_account(&nostr_acct.account_id)
+        .await
+        .unwrap();
+    assert_eq!(engine.active_nostr_runtime_count().await, 1);
+    assert_eq!(engine.set_power_state(true).await, 1);
+    assert_eq!(engine.active_nostr_runtime_count().await, 0);
+    // Background SQLite WAL compaction & memory shrink must succeed cleanly.
+    engine.store.compact_for_background().unwrap();
+    assert_eq!(engine.set_power_state(false).await, 1);
+    assert_eq!(engine.active_nostr_runtime_count().await, 1);
+
+    // A 25s background wait_events call must wake immediately (<500ms) on shutdown().
+    let waiter_engine = engine.clone();
+    let aid = acct.account_id.clone();
+    let start = std::time::Instant::now();
+    let waiter =
+        tokio::spawn(async move { waiter_engine.wait_events(Some(&aid), 999_999, 25_000).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    engine.shutdown().await;
+    let _ = waiter.await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "shutdown() must wake long-sleeping event waiters immediately, took {:?}",
+        start.elapsed()
+    );
 }

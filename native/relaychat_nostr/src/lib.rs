@@ -125,13 +125,13 @@ mod tls_tests {
         let snap = eng_a.snapshot(&acct.account_id).await.expect("snapshot");
         assert_eq!(snap["relay_health"]["status"], "offline");
 
-        let token = eng_a
+        let (token, code) = eng_a
             .mls
-            .export_device_pairing_bundle(&eng_a.store, &acct.account_id, true)
+            .export_device_pairing_bundle_v2(&eng_a.store, &acct.account_id, true, None)
             .expect("export pairing");
         let eng_b = RelayChatEngine::open(None).expect("open B");
         let accepted = eng_b
-            .accept_device_pairing(None, &token)
+            .accept_device_pairing(None, &token, &code)
             .await
             .expect("accept pairing");
         assert_eq!(accepted["backfilled_messages"].as_u64(), Some(1));
@@ -291,7 +291,7 @@ mod tls_tests {
             .expect("put proxy");
         let (bundle, _) = eng_a
             .store
-            .export_backup(&acct.account_id, "strong-backup-passphrase")
+            .export_backup(&acct.account_id, "strong-backup-passphrase", None)
             .expect("export");
         let eng_b = RelayChatEngine::open(None).expect("open B");
         let restored = eng_b
@@ -495,7 +495,7 @@ mod tls_tests {
             bytes: 1234,
             duration_ms: None,
             waveform: Vec::new(),
-            thumbnail_b64: Some("AQIDBA==".into()),
+            thumbnail_b64: Some("iVBORw0KGgoAAAANSUhEUg==".into()),
         };
         let tags = crate::media::build_nip17_kind15_tags(dummy_pk, &desc, None, None).unwrap();
         let rumor = nostr_sdk::prelude::EventBuilder::new(
@@ -505,7 +505,23 @@ mod tls_tests {
         .tags(tags)
         .finalize_unsigned(dummy_pk);
         let parsed = crate::media::parse_nip17_kind15_rumor(&rumor).expect("parse kind 15");
-        assert_eq!(parsed.thumbnail_b64.as_deref(), Some("AQIDBA=="));
+        assert_eq!(
+            parsed.thumbnail_b64.as_deref(),
+            Some("iVBORw0KGgoAAAANSUhEUg==")
+        );
+        // Non-image garbage bytes in `thumb` tag must be rejected by magic-byte validation (Round-3 #4)
+        let mut bad_desc = desc.clone();
+        bad_desc.thumbnail_b64 = Some("AQIDBA==".into());
+        let bad_tags =
+            crate::media::build_nip17_kind15_tags(dummy_pk, &bad_desc, None, None).unwrap();
+        let bad_rumor = nostr_sdk::prelude::EventBuilder::new(
+            nostr_sdk::prelude::Kind::Custom(15),
+            bad_desc.url.clone(),
+        )
+        .tags(bad_tags)
+        .finalize_unsigned(dummy_pk);
+        let bad_parsed = crate::media::parse_nip17_kind15_rumor(&bad_rumor).unwrap();
+        assert!(bad_parsed.thumbnail_b64.is_none());
     }
 
     #[tokio::test]
@@ -515,6 +531,18 @@ mod tls_tests {
         let eng_b = RelayChatEngine::open(None).expect("open B");
         let a = eng_a.store.create_local_account(Some("Alice")).unwrap();
         let b = eng_b.store.create_local_account(Some("Bob")).unwrap();
+        // Bob explicitly accepts Alice as a contact so Alice's call invite is permitted (Round-3 #4).
+        eng_b
+            .store
+            .upsert_peer(
+                &b.account_id,
+                "relaymesh",
+                &a.mesh_fingerprint,
+                Some(&a.mesh_fingerprint),
+                Some("Alice"),
+                Some("pinned"),
+            )
+            .unwrap();
         let st_b = eng_b
             .start_mesh(&b.account_id, "balanced", &[])
             .await
@@ -679,7 +707,7 @@ mod tls_tests {
             .unwrap();
         let (bundle, _) = eng_a
             .store
-            .export_backup(&a.account_id, "backup-passphrase-123")
+            .export_backup(&a.account_id, "backup-passphrase-123", None)
             .unwrap();
         let eng_c = RelayChatEngine::open(None).unwrap();
         let restored = eng_c
@@ -711,23 +739,25 @@ mod tls_tests {
             .store
             .create_nostr_account(Some("Origin"), crate::store::EndpointConfig::default())
             .unwrap();
-        let pair_tok = n_eng
+        let (pair_tok, pair_code) = n_eng
             .mls
-            .export_device_pairing_bundle(&n_eng.store, &n_acct.account_id, true)
+            .export_device_pairing_bundle_v2(&n_eng.store, &n_acct.account_id, true, None)
             .unwrap();
         {
             let target1 = RelayChatEngine::open(Some(&dir)).unwrap();
             let _ = target1
                 .mls
-                .accept_device_pairing_bundle(&target1.store, None, &pair_tok)
+                .accept_device_pairing_bundle_v2(&target1.store, None, &pair_tok, &pair_code)
                 .unwrap();
         }
         {
             let target2 = RelayChatEngine::open(Some(&dir)).unwrap();
-            let replay_res =
-                target2
-                    .mls
-                    .accept_device_pairing_bundle(&target2.store, None, &pair_tok);
+            let replay_res = target2.mls.accept_device_pairing_bundle_v2(
+                &target2.store,
+                None,
+                &pair_tok,
+                &pair_code,
+            );
             assert_eq!(replay_res, Err(EngineError::IdempotencyConflict));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -966,5 +996,290 @@ mod tls_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_security_hardening_and_legacy_removal() {
+        let dir = std::env::temp_dir().join(format!("rc_r2_sec_{}", uuid::Uuid::new_v4()));
+        let kek = [0x42u8; 32];
+
+        // 1. Mobile fail-closed KEK policy rejects raw unwrapped 32-byte vault.key (no legacy compat)
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vault.key"), [0x99u8; 32]).unwrap();
+        assert!(store::ClientStore::open_in_dir_with_kek_policy(&dir, Some(kek), true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Open cleanly with KEK
+        let eng = RelayChatEngine::open_with_kek_policy(Some(&dir), Some(kek), true).unwrap();
+        let acct = eng
+            .store
+            .create_nostr_account(Some("Alice"), store::EndpointConfig::default())
+            .unwrap();
+        eng.store
+            .set_account_pin(&acct.account_id, "123456")
+            .unwrap();
+
+        // 2. Round-2 #1: export_backup requires primary PIN re-authentication
+        assert!(
+            eng.store
+                .export_backup(&acct.account_id, "backup-pass", None)
+                .is_err()
+        );
+        assert!(
+            eng.store
+                .export_backup(&acct.account_id, "backup-pass", Some("000000"))
+                .is_err()
+        );
+        assert!(
+            eng.store
+                .export_backup(&acct.account_id, "backup-pass", Some("123456"))
+                .is_ok()
+        );
+
+        // 3. Round-2 #3: send_voice_note never writes plaintext to voice_staging/
+        let peer_pk = nostr_sdk::prelude::Keys::generate().public_key().to_hex();
+        let conv = eng
+            .store
+            .upsert_conversation(
+                &acct.account_id,
+                "nostr",
+                &peer_pk,
+                "nip17",
+                "direct",
+                "private",
+                "Bob",
+            )
+            .unwrap();
+        let (_, voice_att) = eng
+            .send_voice_note(
+                &acct.account_id,
+                &conv.conversation_id,
+                "cid-voice-r2",
+                None,
+                16_000,
+                500,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !dir.join("voice_staging").exists(),
+            "voice_staging directory must never be created on disk"
+        );
+        let voice_cache = std::path::PathBuf::from(voice_att.local_cache_path.as_ref().unwrap());
+        let raw_on_disk = std::fs::read(&voice_cache).unwrap();
+        assert!(raw_on_disk.starts_with(store::ATTACHMENT_CACHE_MAGIC));
+        let decrypted_wav = eng
+            .store
+            .read_cached_attachment_bytes(&acct.account_id, &voice_att.attachment_id)
+            .unwrap();
+        assert!(decrypted_wav.starts_with(b"RIFF"));
+
+        // 4. Legacy plaintext attachment cache fallback removed: tampering to non-RCAT1 fails closed
+        let mut tampered_path = voice_cache.clone();
+        tampered_path.set_extension("plain");
+        std::fs::write(&tampered_path, b"RIFF_UNENCRYPTED_PLAINTEXT").unwrap();
+        eng.store
+            .update_attachment_downloaded(
+                &acct.account_id,
+                &voice_att.attachment_id,
+                tampered_path.to_str().unwrap(),
+            )
+            .unwrap();
+        assert!(
+            eng.store
+                .read_cached_attachment_bytes(&acct.account_id, &voice_att.attachment_id)
+                .is_err()
+        );
+
+        // 5. Round-2 #9: update_attachment_downloaded upserts engine_attachment_cleanup even when
+        // no cleanup row existed, so sweep_expired unlinks the downloaded cache file on expiry.
+        let (_, exp_att) = eng
+            .send_voice_note_expiring(
+                &acct.account_id,
+                &conv.conversation_id,
+                "cid-exp-r2",
+                None,
+                16_000,
+                400,
+                Some(1_000),
+            )
+            .await
+            .unwrap();
+        let exp_path = std::path::PathBuf::from(exp_att.local_cache_path.as_ref().unwrap());
+        assert!(exp_path.exists());
+        // Simulate missing cleanup row before download upsert
+        eng.store
+            .update_attachment_downloaded(
+                &acct.account_id,
+                &exp_att.attachment_id,
+                exp_path.to_str().unwrap(),
+            )
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
+        let purged = eng.store.sweep_expired(&acct.account_id).unwrap();
+        assert!(purged >= 1);
+        assert!(
+            !exp_path.exists(),
+            "expired downloaded attachment must be unlinked from disk"
+        );
+
+        // 6. Round-2 #4: stop_udp_multicast_discovery aborts active UDP discovery cleanly
+        let _ = eng
+            .start_mesh(&acct.account_id, "balanced", &[])
+            .await
+            .unwrap();
+        eng.stop_udp_multicast_discovery(&acct.account_id).await;
+
+        // 7. Round-2 #8: Duress "decoy" concealment persists across engine close & cold reopen
+        eng.store
+            .set_account_duress_pin(&acct.account_id, "123456", "999999", "decoy")
+            .unwrap();
+        eng.lock_account(&acct.account_id).await.unwrap();
+        let decoy = eng
+            .unlock_account(&acct.account_id, "999999")
+            .await
+            .unwrap();
+        assert_ne!(decoy.account_id, acct.account_id);
+        let visible_before = eng.store.list_accounts().unwrap();
+        assert_eq!(visible_before.len(), 1);
+        assert_eq!(visible_before[0].account_id, decoy.account_id);
+        eng.shutdown().await;
+
+        // Reopen vault cold: decoy filter MUST survive restart so real account stays hidden!
+        let eng2 = RelayChatEngine::open_with_kek_policy(Some(&dir), Some(kek), true).unwrap();
+        let visible_after = eng2.store.list_accounts().unwrap();
+        assert_eq!(visible_after.len(), 1);
+        assert_eq!(visible_after[0].account_id, decoy.account_id);
+        eng2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round3_anti_social_engineering_and_zero_click_containment() {
+        let dir_normal = std::env::temp_dir().join(format!("rc_r3_norm_{}", uuid::Uuid::new_v4()));
+        let dir_decoy = std::env::temp_dir().join(format!("rc_r3_decoy_{}", uuid::Uuid::new_v4()));
+        let kek = [0x77u8; 32];
+
+        // 1. Round-3 #7: Normal vault and duress-decoy vault both store neutral `vault_state_v1`
+        //    with identical row count & ciphertext length, and zero telltale `duress_decoy_account_id`.
+        let eng_norm =
+            RelayChatEngine::open_with_kek_policy(Some(&dir_normal), Some(kek), true).unwrap();
+        let norm_acct = eng_norm
+            .store
+            .create_local_account(Some("NormalUser"))
+            .unwrap();
+        eng_norm
+            .store
+            .set_account_pin(&norm_acct.account_id, "123456")
+            .unwrap();
+        eng_norm.shutdown().await;
+
+        let eng_decoy =
+            RelayChatEngine::open_with_kek_policy(Some(&dir_decoy), Some(kek), true).unwrap();
+        let real_acct = eng_decoy
+            .store
+            .create_local_account(Some("RealUser"))
+            .unwrap();
+        eng_decoy
+            .store
+            .set_account_pin(&real_acct.account_id, "123456")
+            .unwrap();
+        eng_decoy
+            .store
+            .set_account_duress_pin(&real_acct.account_id, "123456", "999999", "decoy")
+            .unwrap();
+        eng_decoy.lock_account(&real_acct.account_id).await.unwrap();
+        let _ = eng_decoy
+            .unlock_account(&real_acct.account_id, "999999")
+            .await
+            .unwrap();
+        eng_decoy.shutdown().await;
+
+        let read_meta = |d: &std::path::Path| -> Vec<(String, i64)> {
+            let conn = rusqlite::Connection::open(d.join("relaychat_client.sqlite3")).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT key, length(value_cipher) FROM engine_vault_meta ORDER BY key")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let norm_meta = read_meta(&dir_normal);
+        let decoy_meta = read_meta(&dir_decoy);
+        assert_eq!(norm_meta.len(), 1);
+        assert_eq!(norm_meta[0].0, "vault_state_v1");
+        assert_eq!(
+            norm_meta, decoy_meta,
+            "normal and duress-decoy vaults must have identical engine_vault_meta key & ciphertext size"
+        );
+        let raw_decoy_db =
+            std::fs::read(dir_decoy.join("relaychat_client.sqlite3")).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&raw_decoy_db).contains("duress_decoy_account_id"),
+            "telltale duress_decoy_account_id key must never appear in SQLite"
+        );
+        let _ = std::fs::remove_dir_all(&dir_normal);
+        let _ = std::fs::remove_dir_all(&dir_decoy);
+
+        // 2. Round-3 #1: Unsolicited discovered mesh peer defaults to `unknown` (NOT `pinned`)
+        let eng_a = RelayChatEngine::open(None).unwrap();
+        let eng_b = RelayChatEngine::open(None).unwrap();
+        let a = eng_a.store.create_local_account(Some("Stranger")).unwrap();
+        let b = eng_b.store.create_local_account(Some("Victim")).unwrap();
+        let (peer_view, changed) = eng_b
+            .store
+            .upsert_mesh_peer_checked(
+                &b.account_id,
+                "relaymesh",
+                &a.mesh_fingerprint,
+                &a.mesh_fingerprint,
+                Some("Stranger"),
+            )
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(peer_view.trust, "unknown");
+        assert!(!eng_b.store.is_peer_accepted_contact(
+            &b.account_id,
+            "relaymesh",
+            &a.mesh_fingerprint
+        ));
+
+        // 3. Round-3 #4: Unverified nearby stranger cannot trigger CallKit / Telecom ringing!
+        let st_b = eng_b
+            .start_mesh(&b.account_id, "balanced", &[])
+            .await
+            .unwrap();
+        let b_udp = st_b.local_udp_addr.clone().unwrap();
+        let _ = eng_a
+            .start_mesh(&a.account_id, "balanced", std::slice::from_ref(&b_udp))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let conv_a = eng_a
+            .create_conversation(
+                &a.account_id,
+                "relaymesh",
+                "noise",
+                "direct",
+                "Victim",
+                std::slice::from_ref(&b.mesh_fingerprint),
+            )
+            .await
+            .unwrap();
+        let _ = eng_a
+            .start_call(&a.account_id, &conv_a.conversation_id, false)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        assert!(
+            eng_b
+                .calls
+                .list_active_calls_for_account(&b.account_id)
+                .is_empty(),
+            "unverified stranger must never trigger incoming call ringing"
+        );
+        eng_a.shutdown().await;
+        eng_b.shutdown().await;
     }
 }

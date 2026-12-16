@@ -1,12 +1,57 @@
 import AVFoundation
 import CallKit
 import CoreLocation
+import Darwin
 import Flutter
 import LocalAuthentication
+#if canImport(MetricKit)
+import MetricKit
+#endif
+import MachO
 import Security
 import Speech
 import UIKit
 import UniformTypeIdentifiers
+
+#if canImport(MetricKit)
+@available(iOS 13.0, *)
+private final class RelayChatMetricKitObserver: NSObject, MXMetricManagerSubscriber {
+    private let lock = NSLock()
+    private var payloadCount: Int = 0
+    private var cumulativeCpuSeconds: Double = 0.0
+    private var peakMemoryMb: Double = 0.0
+    private var latestSummaryTimeMs: Int64 = 0
+
+    func didReceive(_ payloads: [MXMetricPayload]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for payload in payloads {
+            payloadCount += 1
+            if let cpu = payload.cpuMetrics {
+                cumulativeCpuSeconds += cpu.cumulativeCPUTime.converted(to: .seconds).value
+            }
+            if let mem = payload.memoryMetrics {
+                let mb = mem.peakMemoryUsage.converted(to: .megabytes).value
+                if mb > peakMemoryMb {
+                    peakMemoryMb = mb
+                }
+            }
+            latestSummaryTimeMs = Int64(payload.timeStampEnd.timeIntervalSince1970 * 1000.0)
+        }
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return [
+            "payload_count": payloadCount,
+            "cumulative_cpu_seconds": cumulativeCpuSeconds,
+            "peak_memory_mb": peakMemoryMb,
+            "latest_timestamp_ms": latestSummaryTimeMs,
+        ]
+    }
+}
+#endif
 
 private final class ScannerPreviewViewController: UIViewController {
     var previewLayer: AVCaptureVideoPreviewLayer?
@@ -32,6 +77,7 @@ private final class ScannerPreviewViewController: UIViewController {
 /// - `io.relaychat.rtc/callkit` (`reportIncomingCall`, `dismissIncomingCall`)
 final class RelayChatHostPlugin: NSObject,
     FlutterStreamHandler,
+    AVAudioPlayerDelegate,
     UIDocumentPickerDelegate,
     AVCaptureMetadataOutputObjectsDelegate,
     CXProviderDelegate
@@ -53,9 +99,21 @@ final class RelayChatHostPlugin: NSObject,
     private var scannerController: UIViewController?
     private var captureSession: AVCaptureSession?
     private var callEventSink: FlutterEventSink?
+    private var powerObservers: [NSObjectProtocol] = []
+    private var metricObserver: AnyObject?
     private(set) var screenPrivacyEnabled: Bool = true
 
     func dispose() {
+        for obs in powerObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        powerObservers.removeAll()
+        #if canImport(MetricKit)
+        if #available(iOS 13.0, *), let obs = metricObserver as? RelayChatMetricKitObserver {
+            MXMetricManager.shared.remove(obs)
+        }
+        #endif
+        metricObserver = nil
         captureSession?.stopRunning()
         captureSession = nil
         scannerController?.dismiss(animated: false)
@@ -76,6 +134,81 @@ final class RelayChatHostPlugin: NSObject,
         audioPlayer?.stop()
         audioPlayer = nil
         stopIosCallAudioEngine()
+        deactivateAudioSessionIfIdle()
+    }
+
+    private func deactivateAudioSessionIfIdle() {
+        guard callAudioEngine == nil, !isRecordingVoice, audioPlayer?.isPlaying != true else {
+            return
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        if audioPlayer === player {
+            audioPlayer = nil
+        }
+        deactivateAudioSessionIfIdle()
+    }
+
+    private static func readThermalStateLabel() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal, .fair:
+            return "nominal"
+        case .serious:
+            return "severe"
+        case .critical:
+            return "critical"
+        @unknown default:
+            return "nominal"
+        }
+    }
+
+    private static func readIsCharging() -> Bool {
+        let device = UIDevice.current
+        let prev = device.isBatteryMonitoringEnabled
+        device.isBatteryMonitoringEnabled = true
+        let state = device.batteryState
+        device.isBatteryMonitoringEnabled = prev
+        return state == .charging || state == .full
+    }
+
+    private func registerPowerAndMetricObservers() {
+        let nc = NotificationCenter.default
+        let pushState: (Notification) -> Void = { [weak self] _ in
+            guard let self = self else { return }
+            let payload: [String: Any] = [
+                "power_save": ProcessInfo.processInfo.isLowPowerModeEnabled,
+                "charging": Self.readIsCharging(),
+                "thermal_state": Self.readThermalStateLabel(),
+            ]
+            DispatchQueue.main.async {
+                self.mediaChannel?.invokeMethod("powerStateChanged", arguments: payload)
+            }
+        }
+        powerObservers.append(
+            nc.addObserver(
+                forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main,
+                using: pushState
+            )
+        )
+        powerObservers.append(
+            nc.addObserver(
+                forName: ProcessInfo.thermalStateDidChangeNotification,
+                object: nil,
+                queue: .main,
+                using: pushState
+            )
+        )
+        #if canImport(MetricKit)
+        if #available(iOS 13.0, *) {
+            let obs = RelayChatMetricKitObserver()
+            MXMetricManager.shared.add(obs)
+            metricObserver = obs
+        }
+        #endif
     }
 
     private static func secureRemoveFile(at url: URL) {
@@ -127,12 +260,18 @@ final class RelayChatHostPlugin: NSObject,
             .setMethodCallHandler(instance.handleCallKit)
         FlutterEventChannel(name: "io.relaychat.rtc/callkit_events", binaryMessenger: messenger)
             .setStreamHandler(instance)
+        instance.registerPowerAndMetricObservers()
         return instance
     }
 
     func dispatchDeepLink(_ uri: String) {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.lowercased().hasPrefix("relaychat://"), trimmed.count <= 4096 else {
+        let lower = trimmed.lowercased()
+        // Reject external `relaychat://open` internal notification route on iOS (Alert #16).
+        guard lower.hasPrefix("relaychat://"),
+              !lower.hasPrefix("relaychat://open"),
+              trimmed.count <= 4096
+        else {
             return
         }
         if !initialDeepLinkConsumed {
@@ -173,24 +312,45 @@ final class RelayChatHostPlugin: NSObject,
                     create: true
                 )
                 var vaultUrl = appSupport.appendingPathComponent("RelayChat", isDirectory: true)
+                // Upgrade vault directory to Class A (`FileProtectionType.complete`, Alert #3)
+                // so a locked seized iPhone in AFU state cannot read vault files or attachments.
                 try fm.createDirectory(
                     at: vaultUrl,
                     withIntermediateDirectories: true,
                     attributes: [
                         .posixPermissions: NSNumber(value: Int16(0o700)),
-                        .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+                        .protectionKey: FileProtectionType.complete,
                     ]
                 )
                 try fm.setAttributes(
                     [
                         .posixPermissions: NSNumber(value: Int16(0o700)),
-                        .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+                        .protectionKey: FileProtectionType.complete,
                     ],
                     ofItemAtPath: vaultUrl.path
                 )
                 var resourceValues = URLResourceValues()
                 resourceValues.isExcludedFromBackup = true
                 try vaultUrl.setResourceValues(resourceValues)
+                // Recursively apply Class A (`FileProtectionType.complete`) to every child
+                // file and subdirectory inside the vault (Round-2 #2).
+                if let enumerator = fm.enumerator(
+                    at: vaultUrl,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+                ) {
+                    for case let itemUrl as URL in enumerator {
+                        let vals = try? itemUrl.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        if vals?.isSymbolicLink == true { continue }
+                        let mode: Int16 = (vals?.isDirectory == true) ? 0o700 : 0o600
+                        try? fm.setAttributes(
+                            [
+                                .posixPermissions: NSNumber(value: mode),
+                                .protectionKey: FileProtectionType.complete,
+                            ],
+                            ofItemAtPath: itemUrl.path
+                        )
+                    }
+                }
                 result(vaultUrl.path)
             } catch {
                 result(FlutterError(code: "io_error", message: error.localizedDescription, details: nil))
@@ -245,6 +405,7 @@ final class RelayChatHostPlugin: NSObject,
                 try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
                 let player = try AVAudioPlayer(contentsOf: fileUrl)
+                player.delegate = self
                 player.enableRate = true
                 player.play()
                 audioPlayer = player
@@ -256,7 +417,81 @@ final class RelayChatHostPlugin: NSObject,
         case "stopAudio":
             audioPlayer?.stop()
             audioPlayer = nil
+            deactivateAudioSessionIfIdle()
             result(true)
+
+        case "playAudioBytes":
+            guard let b64 = (args?["audio_b64"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !b64.isEmpty,
+                  b64.count <= 22_000_000,
+                  let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                  !data.isEmpty,
+                  data.count <= 16 * 1024 * 1024
+            else {
+                result(FlutterError(code: "invalid_argument", message: "valid audio_b64 required", details: nil))
+                return
+            }
+            do {
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                try AVAudioSession.sharedInstance().setActive(true)
+                let player = try AVAudioPlayer(data: data)
+                player.delegate = self
+                player.enableRate = true
+                player.play()
+                audioPlayer = player
+                result(true)
+            } catch {
+                deactivateAudioSessionIfIdle()
+                result(FlutterError(code: "playback_failed", message: error.localizedDescription, details: nil))
+            }
+
+        case "copySensitiveClipboard":
+            let text = (args?["text"] as? String) ?? ""
+            let clearMs = min(max((args?["clear_after_ms"] as? Int) ?? 45_000, 5_000), 300_000)
+            if !text.isEmpty {
+                // Prevent Universal Clipboard iCloud/BLE exfiltration & set OS expiration (Alert #11).
+                let item: [String: Any] = [UIPasteboard.typeAutomatic: text]
+                let options: [UIPasteboard.OptionsKey: Any] = [
+                    .localOnly: true,
+                    .expirationDate: Date().addingTimeInterval(Double(clearMs) / 1000.0),
+                ]
+                UIPasteboard.general.setItems([item], options: options)
+                result(true)
+            } else {
+                result(false)
+            }
+
+        case "clearClipboard":
+            let expected = args?["expected_text"] as? String
+            if expected == nil || UIPasteboard.general.string == expected {
+                UIPasteboard.general.items = []
+            }
+            result(true)
+
+        case "scrubTempFile":
+            if let path = (args?["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !path.isEmpty, !path.contains("..") {
+                let tmpRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+                let fileUrl = URL(fileURLWithPath: path)
+                let resolved = fileUrl.resolvingSymlinksInPath().path
+                if resolved.hasPrefix(tmpRoot + "/") {
+                    Self.secureRemoveFile(at: fileUrl)
+                }
+            }
+            result(true)
+
+        case "scrubAllPickedTempFiles":
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory
+            if let items = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                for url in items where url.lastPathComponent.hasPrefix("relaychat_pick_") {
+                    Self.secureRemoveFile(at: url)
+                }
+            }
+            result(true)
+
+        case "getDeviceSecurityPosture":
+            result(Self.collectDeviceSecurityPosture())
 
         case "setPlaybackSpeed":
             let speed = Float(min(max((args?["speed"] as? Double) ?? 1.0, 0.5), 2.5))
@@ -278,6 +513,7 @@ final class RelayChatHostPlugin: NSObject,
             if route == "reset" {
                 try? session.overrideOutputAudioPort(.none)
                 try? session.setCategory(.ambient, mode: .default)
+                deactivateAudioSessionIfIdle()
             } else if route == "speaker" {
                 try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
                 try? session.overrideOutputAudioPort(.speaker)
@@ -306,6 +542,24 @@ final class RelayChatHostPlugin: NSObject,
             let level = device.batteryLevel
             device.isBatteryMonitoringEnabled = monitoring
             if level >= 0 { result(Int((level * 100).rounded())) } else { result(nil) }
+
+        case "isPowerSaveMode":
+            result(ProcessInfo.processInfo.isLowPowerModeEnabled)
+
+        case "isCharging":
+            result(Self.readIsCharging())
+
+        case "getThermalState":
+            result(Self.readThermalStateLabel())
+
+        case "getEnergyMetricsSummary":
+            #if canImport(MetricKit)
+            if #available(iOS 13.0, *), let obs = metricObserver as? RelayChatMetricKitObserver {
+                result(obs.snapshot())
+                return
+            }
+            #endif
+            result(nil)
 
         case "startCallAudioStream":
             let callId = (args?["call_id"] as? String) ?? ""
@@ -435,6 +689,7 @@ final class RelayChatHostPlugin: NSObject,
                         self.isRecordingVoice = false
                         self.audioRecorder = nil
                         self.activeVoiceTempUrl = nil
+                        self.deactivateAudioSessionIfIdle()
                         defer { Self.secureRemoveFile(at: tempUrl) }
                         if let wavData = try? Data(contentsOf: tempUrl) {
                             let rawPcm = Self.extractWavDataChunk(from: wavData)
@@ -515,14 +770,32 @@ final class RelayChatHostPlugin: NSObject,
             cb?(nil)
             return
         }
-        try? FileManager.default.setAttributes(
-            [
-                .posixPermissions: NSNumber(value: Int16(0o600)),
-                .protectionKey: FileProtectionType.completeUnlessOpen,
-            ],
-            ofItemAtPath: url.path
+        let rawName = url.lastPathComponent
+        let cleanName = String(
+            rawName.unicodeScalars
+                .filter { $0.value >= 0x20 && $0.value != 0x7F && $0 != "/" && $0 != "\\" }
+                .prefix(80)
         )
-        cb?(url.path)
+        let safeName = cleanName.isEmpty ? "file.bin" : cleanName
+        let stagedUrl = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "relaychat_pick_\(UUID().uuidString)_\(safeName)"
+        )
+        do {
+            try FileManager.default.copyItem(at: url, to: stagedUrl)
+            try? FileManager.default.setAttributes(
+                [
+                    .posixPermissions: NSNumber(value: Int16(0o600)),
+                    .protectionKey: FileProtectionType.complete,
+                ],
+                ofItemAtPath: stagedUrl.path
+            )
+            // Zero-overwrite & delete the original Inbox copy so only the prefixed staged file exists (Round-2 #3).
+            Self.secureRemoveFile(at: url)
+            cb?(stagedUrl.path)
+        } catch {
+            Self.secureRemoveFile(at: url)
+            cb?(nil)
+        }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -623,6 +896,16 @@ final class RelayChatHostPlugin: NSObject,
             result(true)
             return
         }
+        if call.method == "clearAllPins" {
+            let q: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "io.relaychat.vault.pin.v2",
+                kSecAttrSynchronizable as String: kCFBooleanFalse!,
+            ]
+            SecItemDelete(q as CFDictionary)
+            result(true)
+            return
+        }
         guard let rawAccountId = args?["account_id"] as? String else {
             result(nil)
             return
@@ -646,20 +929,30 @@ final class RelayChatHostPlugin: NSObject,
             }
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: "io.relaychat.vault.pin",
+                kSecAttrService as String: "io.relaychat.vault.pin.v2",
                 kSecAttrAccount as String: accountId,
                 kSecAttrSynchronizable as String: kCFBooleanFalse!,
             ]
             SecItemDelete(query as CFDictionary)
+            var accessErr: Unmanaged<CFError>?
+            guard let accessControl = SecAccessControlCreateWithFlags(
+                kCFAllocatorDefault,
+                kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+                [.biometryCurrentSet],
+                &accessErr
+            ) else {
+                result(false)
+                return
+            }
             var addQuery = query
             addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            addQuery[kSecAttrAccessControl as String] = accessControl
             result(SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess)
 
         case "clearPin":
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: "io.relaychat.vault.pin",
+                kSecAttrService as String: "io.relaychat.vault.pin.v2",
                 kSecAttrAccount as String: accountId,
                 kSecAttrSynchronizable as String: kCFBooleanFalse!,
             ]
@@ -671,38 +964,32 @@ final class RelayChatHostPlugin: NSObject,
                 result(nil)
                 return
             }
+            // Enforce hardware Keychain ACL (`biometryCurrentSet`) atomically inside
+            // `SecItemCopyMatching` via `kSecUseAuthenticationContext` (Alert #3).
             let context = LAContext()
-            var authError: NSError?
-            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
-                result(nil)
-                return
-            }
+            context.localizedReason = "验证面容 ID 或触控 ID 以解密 RelayChat 加密保险箱"
             isEvaluatingBiometrics = true
-            context.evaluatePolicy(
-                .deviceOwnerAuthentication,
-                localizedReason: "验证面容 ID 或设备密码以解锁 RelayChat 加密保险箱"
-            ) { [weak self] success, _ in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let query: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: "io.relaychat.vault.pin.v2",
+                    kSecAttrAccount as String: accountId,
+                    kSecAttrSynchronizable as String: kCFBooleanFalse!,
+                    kSecReturnData as String: true,
+                    kSecMatchLimit as String: kSecMatchLimitOne,
+                    kSecUseAuthenticationContext as String: context,
+                ]
+                var out: AnyObject?
+                let status = SecItemCopyMatching(query as CFDictionary, &out)
+                let pin: String?
+                if status == errSecSuccess, let data = out as? Data {
+                    pin = String(data: data, encoding: .utf8)
+                } else {
+                    pin = nil
+                }
                 DispatchQueue.main.async {
                     self?.isEvaluatingBiometrics = false
-                    guard success else {
-                        result(nil)
-                        return
-                    }
-                    let query: [String: Any] = [
-                        kSecClass as String: kSecClassGenericPassword,
-                        kSecAttrService as String: "io.relaychat.vault.pin",
-                        kSecAttrAccount as String: accountId,
-                        kSecAttrSynchronizable as String: kCFBooleanFalse!,
-                        kSecReturnData as String: true,
-                        kSecMatchLimit as String: kSecMatchLimitOne,
-                    ]
-                    var out: AnyObject?
-                    let status = SecItemCopyMatching(query as CFDictionary, &out)
-                    if status == errSecSuccess, let data = out as? Data, let pin = String(data: data, encoding: .utf8) {
-                        result(pin)
-                    } else {
-                        result(nil)
-                    }
+                    result(pin)
                 }
             }
 
@@ -741,8 +1028,9 @@ final class RelayChatHostPlugin: NSObject,
             activeCallId = safeCallId
             callIdByUUID[uuid] = safeCallId
             let update = CXCallUpdate()
-            update.remoteHandle = CXHandle(type: .generic, value: String(safeCaller.prefix(16)))
-            update.localizedCallerName = "RelayChat (\(safeCaller.prefix(12))…)"
+            // Avoid leaking caller pubkeys into iOS CallKit Recents / iCloud call history.
+            update.remoteHandle = CXHandle(type: .generic, value: "RelayChat")
+            update.localizedCallerName = "RelayChat Encrypted Call"
             update.hasVideo = hasVideo
             callProvider.reportNewIncomingCall(with: uuid, update: update) { [weak self] err in
                 DispatchQueue.main.async {
@@ -798,6 +1086,7 @@ final class RelayChatHostPlugin: NSObject,
             "event": "end",
             "call_id": endedId,
         ])
+        deactivateAudioSessionIfIdle()
         action.fulfill()
     }
 
@@ -837,38 +1126,88 @@ final class RelayChatHostPlugin: NSObject,
         ]
     }
 
+    private static func collectDeviceSecurityPosture() -> [String: Any] {
+        let jbPaths = [
+            "/Applications/Cydia.app",
+            "/Applications/Sileo.app",
+            "/Applications/Zebra.app",
+            "/Library/MobileSubstrate/MobileSubstrate.dylib",
+            "/usr/sbin/sshd",
+            "/bin/bash",
+            "/var/jb",
+        ]
+        #if targetEnvironment(simulator)
+        let jailbroken = false
+        #else
+        let jailbroken = jbPaths.contains { FileManager.default.fileExists(atPath: $0) }
+        #endif
+        var info = kinfo_proc()
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        var size = MemoryLayout<kinfo_proc>.stride
+        let rc = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
+        let debuggerAttached = (rc == 0) && ((info.kp_proc.p_flag & P_TRACED) != 0)
+        var hookingDetected = false
+        let imageCount = _dyld_image_count()
+        for i in 0..<imageCount {
+            if let namePtr = _dyld_get_image_name(i) {
+                let name = String(cString: namePtr).lowercased()
+                if name.contains("frida") || name.contains("substrate") || name.contains("ellekit") {
+                    hookingDetected = true
+                    break
+                }
+            }
+        }
+        return [
+            "rooted": jailbroken,
+            "debugger_attached": debuggerAttached,
+            "hooking_detected": hookingDetected,
+            "compromised": jailbroken || debuggerAttached || hookingDetected,
+        ]
+    }
+
     private func getOrCreateKeychainVaultKek() -> String? {
-        let query: [String: Any] = [
+        // Class A (`WhenPasscodeSetThisDeviceOnly`) KEK prevents AFU forensic extraction (Alert #3).
+        let v2Query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "io.relaychat.vault.kek",
-            kSecAttrAccount as String: "vault_kek_v1",
+            kSecAttrAccount as String: "vault_kek_v2",
             kSecAttrSynchronizable as String: kCFBooleanFalse!,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
-        var existing: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &existing)
-        if status == errSecSuccess, let data = existing as? Data, data.count == 32 {
+        var existingV2: AnyObject?
+        let statusV2 = SecItemCopyMatching(v2Query as CFDictionary, &existingV2)
+        if statusV2 == errSecSuccess, let data = existingV2 as? Data, data.count == 32 {
             return data.base64EncodedString()
         }
-        if status != errSecItemNotFound {
+        if statusV2 != errSecItemNotFound {
             return nil
         }
-        var raw = Data(count: 32)
-        let rc = raw.withUnsafeMutableBytes { ptr in
+
+        var keyBytes = Data(count: 32)
+        let rc = keyBytes.withUnsafeMutableBytes { ptr in
             SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
         }
         guard rc == errSecSuccess else { return nil }
-        let addQuery: [String: Any] = [
+
+        let addV2: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "io.relaychat.vault.kek",
-            kSecAttrAccount as String: "vault_kek_v1",
+            kSecAttrAccount as String: "vault_kek_v2",
             kSecAttrSynchronizable as String: kCFBooleanFalse!,
-            kSecValueData as String: raw,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: keyBytes,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
         ]
-        guard SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess else { return nil }
-        return raw.base64EncodedString()
+        var addStatus = SecItemAdd(addV2 as CFDictionary, nil)
+        if addStatus != errSecSuccess {
+            // Fallback on passcode-less simulator/dev devices to WhenUnlockedThisDeviceOnly
+            // (still Class A — never AFU Class C).
+            var fallbackV2 = addV2
+            fallbackV2[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            addStatus = SecItemAdd(fallbackV2 as CFDictionary, nil)
+        }
+        guard addStatus == errSecSuccess else { return nil }
+        return keyBytes.base64EncodedString()
     }
 
     private func startIosCallAudioEngine(callId: String) -> Bool {
@@ -983,5 +1322,6 @@ final class RelayChatHostPlugin: NSObject,
         callAudioEngine?.stop()
         callPlayerNode = nil
         callAudioEngine = nil
+        deactivateAudioSessionIfIdle()
     }
 }

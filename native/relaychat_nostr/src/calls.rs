@@ -253,6 +253,19 @@ pub(crate) async fn build_nip98_authorization_for_signer(
     Ok(format!("Nostr {}", BASE64_STD.encode(ev.as_json())))
 }
 
+/// Derives a domain-separated LiveKit SFrame E2EE key strictly from `media_secret`
+/// (independent of the displayed `key_fingerprint` and never shared with `relaychatd`, Alert #15).
+fn derive_livekit_sframe_key_b64(
+    media_secret: &[u8; 32],
+    call_id: &str,
+    key_epoch: u64,
+) -> Option<String> {
+    let ctx = format!("relaychat-livekit-sframe-v1:{call_id}:{key_epoch}");
+    crate::crypto::derive_subkey(media_secret, ctx.as_bytes())
+        .ok()
+        .map(|k| BASE64_STD.encode(k.as_ref()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallSessionViewDto {
     pub call_id: String,
@@ -264,6 +277,8 @@ pub struct CallSessionViewDto {
     pub revision: u64,
     pub key_epoch: u64,
     pub key_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sframe_key_b64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub participant_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -543,6 +558,7 @@ impl CallSubsystem {
             revision,
             key_epoch: 1,
             key_fingerprint: key_fp,
+            sframe_key_b64: derive_livekit_sframe_key_b64(&media_secret, &call_id, 1),
             participant_id: Some(owner_participant_id),
             invitation_capability: Some(invitation_capability),
             sfu_url,
@@ -714,6 +730,7 @@ impl CallSubsystem {
             revision,
             key_epoch,
             key_fingerprint: sha256_hex(media_secret.as_ref()),
+            sframe_key_b64: derive_livekit_sframe_key_b64(&media_secret, call_id, key_epoch),
             participant_id: Some(participant_id),
             invitation_capability: resolved_capability,
             sfu_url,
@@ -777,6 +794,8 @@ impl CallSubsystem {
         st.rx_window_bitmap = 0;
         st.view.key_epoch += 1;
         st.view.key_fingerprint = sha256_hex(&st.media_secret);
+        st.view.sframe_key_b64 =
+            derive_livekit_sframe_key_b64(&st.media_secret, call_id, st.view.key_epoch);
         Ok(st.view.clone())
     }
 
@@ -1097,6 +1116,7 @@ impl CallSubsystem {
                 revision: signal.revision.max(1),
                 key_epoch: signal.key_epoch.max(1),
                 key_fingerprint: String::new(),
+                sframe_key_b64: None,
                 participant_id: None,
                 invitation_capability: None,
                 sfu_url: None,
@@ -1159,6 +1179,11 @@ impl CallSubsystem {
                     revision: signal.revision.max(1),
                     key_epoch: signal.key_epoch.max(1),
                     key_fingerprint: sha256_hex(media_secret.as_ref()),
+                    sframe_key_b64: derive_livekit_sframe_key_b64(
+                        &media_secret,
+                        &signal.call_id,
+                        signal.key_epoch.max(1),
+                    ),
                     participant_id: None,
                     invitation_capability: signal
                         .invitation_capability
@@ -1263,6 +1288,7 @@ impl CallSubsystem {
                         revision: signal.revision,
                         key_epoch: signal.key_epoch,
                         key_fingerprint: String::new(),
+                        sframe_key_b64: None,
                         participant_id: None,
                         invitation_capability: None,
                         sfu_url: None,
@@ -1317,6 +1343,11 @@ impl CallSubsystem {
                 st.view.key_epoch = signal.key_epoch;
                 st.view.revision = signal.revision.max(st.view.revision);
                 st.view.key_fingerprint = sha256_hex(&st.media_secret);
+                st.view.sframe_key_b64 = derive_livekit_sframe_key_b64(
+                    &st.media_secret,
+                    &signal.call_id,
+                    st.view.key_epoch,
+                );
                 if let Some(cap) = signal
                     .invitation_capability
                     .as_deref()
@@ -1535,6 +1566,8 @@ impl CallSubsystem {
         st.view.revision = new_rev;
         st.view.key_epoch = next_epoch;
         st.view.key_fingerprint = sha256_hex(&st.media_secret);
+        st.view.sframe_key_b64 =
+            derive_livekit_sframe_key_b64(&st.media_secret, call_id, next_epoch);
         if let Some(cap) = new_cap {
             st.view.invitation_capability = Some(cap);
         }

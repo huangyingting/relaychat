@@ -90,6 +90,11 @@ void main() {
       ctrlBob.timelineFor(bobDm.conversationId).single.decryptedBody,
       'Reactive push from Persistent Worker Isolate!',
     );
+    // Round-3 #1/#2: Bob's unsolicited DM starts as a Message Request; accepting Alice
+    // allows Alice's subsequent OpenMLS group Welcome to join automatically.
+    expect(ctrlBob.isConversationMessageRequest(bobDm), isTrue);
+    await ctrlBob.acceptMessageRequest(bobDm);
+    expect(ctrlBob.isConversationMessageRequest(bobDm), isFalse);
 
     // 2. Marmot OpenMLS encrypted group: Bob publishes KeyPackage (kind 443), Alice creates MLS group
     final kpRef = await ctrlBob.publishMlsKeyPackage();
@@ -207,9 +212,19 @@ void main() {
     expect(pol.any((r) => r.url == relay.url), isTrue);
 
     // 3. MLS multi-device pairing across two separate encrypted vaults
-    final pairToken = await c1.exportMlsDevicePairing(includeAccountKeys: true);
+    // Exporting keys when PIN is configured must require currentPin (Alert #8).
+    await c1.exportMlsDevicePairing(includeAccountKeys: true);
+    expect(c1.errorMessage, isNotNull);
+    final pairToken = await c1.exportMlsDevicePairing(
+      includeAccountKeys: true,
+      currentPin: '9182',
+    );
     expect(pairToken, isNotNull);
-    await c2.acceptMlsDevicePairing(pairToken!);
+    expect(pairToken!.startsWith('relaychat-pair-v2:'), isTrue);
+    final pairCode = c1.lastDevicePairingCode;
+    expect(pairCode, isNotNull);
+    expect(pairToken.contains(pairCode!), isFalse);
+    await c2.acceptMlsDevicePairing(pairToken, passphrase: pairCode);
     expect(c2.activeAccount?.nostrPublicKey, c1.activeAccount?.nostrPublicKey);
 
     // 4. Courier opt-in toggle on real Rust engine
@@ -408,12 +423,27 @@ void main() {
     expect(c1.timelineFor(relayMeshTarget.conversationId), isNotEmpty);
 
     // 8. v7+ FFI: 4-lane concurrent execution (Media + Sync + Command + Realtime)
-    //    without head-of-line blocking + PIN brute-force rate-limit cooldown
+    //    without head-of-line blocking + PIN re-auth on backup export + brute-force cooldown
+    await expectLater(
+      gw1.exportBackup(
+        accountId: c1.activeAccount!.accountId,
+        sessionGeneration: c1.activeAccount!.sessionGeneration,
+        passphrase: 'v7-heavy-argon2id-passphrase',
+      ),
+      throwsA(
+        isA<MessagingException>().having(
+          (e) => e.failure,
+          'failure',
+          MessagingFailure.accountLocked,
+        ),
+      ),
+    );
     final concurrentFutures = await Future.wait<Object?>([
       gw1.exportBackup(
         accountId: c1.activeAccount!.accountId,
         sessionGeneration: c1.activeAccount!.sessionGeneration,
         passphrase: 'v7-heavy-argon2id-passphrase',
+        currentPin: '9182',
       ),
       gw1.runDiagnostics(
         accountId: c1.activeAccount!.accountId,
@@ -720,5 +750,58 @@ void main() {
       WorkerIsolateEngineGateway.laneForCommand('calls_start'),
       'command',
     );
+  });
+
+  test(
+      'WorkerIsolateEngineGateway (#56) toggles 25s background sleep mode and closes instantaneously',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('rc_worker_power_');
+    addTearDown(() async {
+      await dir.delete(recursive: true).catchError((Object _) => dir);
+    });
+    final gw = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dir.path,
+    );
+    expect(gw.isAppBackgrounded, isFalse);
+    gw.setAppBackgrounded(true);
+    expect(gw.isAppBackgrounded, isTrue);
+
+    final sw = Stopwatch()..start();
+    await gw.close();
+    sw.stop();
+    expect(sw.elapsedMilliseconds, lessThan(1500));
+  });
+
+  test(
+      'WorkerIsolateEngineGateway lazily spawns media lane on mobile and reclaims it on background',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('rc_worker_lazy_');
+    addTearDown(() async {
+      await dir.delete(recursive: true).catchError((Object _) => dir);
+    });
+    final gw = await WorkerIsolateEngineGateway.open(
+      libraryPath: nativeTestLibrary,
+      dataDir: dir.path,
+      lazyMediaLane: true,
+    );
+    addTearDown(gw.close);
+
+    // Starts with 4 isolates (command + sync + realtime + event-pump); media lane deferred.
+    expect(gw.activeIsolateCount, 4);
+
+    // Invoking a media-lane command spawns the 5th isolate cleanly.
+    final acct = await gw.createLocalMeshAccount(displayName: 'LazyMedia');
+    final backup = await gw.exportBackup(
+      accountId: acct.accountId,
+      sessionGeneration: acct.sessionGeneration,
+      passphrase: 'strong-passphrase-123',
+    );
+    expect(backup.encryptedBundle, isNotEmpty);
+    expect(gw.activeIsolateCount, 5);
+
+    // Backgrounding when idle reclaims the media isolate back to 4 isolates.
+    gw.setAppBackgrounded(true);
+    expect(gw.activeIsolateCount, 4);
   });
 }

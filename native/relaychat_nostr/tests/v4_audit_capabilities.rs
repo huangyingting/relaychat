@@ -103,6 +103,19 @@ async fn v4_nip28_public_channel_metadata_replies_reactions_and_deletion() {
         .await
         .unwrap();
 
+    // Bob explicitly joins Alice's NIP-28 public channel (unjoined global channels never auto-create, Round-3 #2)
+    bob_engine
+        .create_conversation(
+            &bob.account_id,
+            "nostr",
+            "public",
+            "channel",
+            "#rust-v4",
+            std::slice::from_ref(&chan.external_id),
+        )
+        .await
+        .unwrap();
+
     // 3. Bob receives both messages, resolves reply_to to Bob's local root message_id!
     let bob_conv_id = tokio::time::timeout(Duration::from_secs(6), async {
         loop {

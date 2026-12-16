@@ -24,6 +24,54 @@ class UiAssetCache {
   final Set<String> _probingPaths = <String>{};
   final ValueNotifier<int> _fileAvailabilityRevision = ValueNotifier<int>(0);
   int _thumbnailDecodeCount = 0;
+  final LinkedHashMap<String, MemoryImage> _decryptedImages =
+      LinkedHashMap<String, MemoryImage>();
+  final Set<String> _decryptingIds = <String>{};
+  final Set<String> _plainFileFallbackIds = <String>{};
+
+  /// Returns an in-memory [MemoryImage] for an `RCAT1` at-rest encrypted
+  /// attachment, or schedules a single async decryption through [loader]
+  /// without ever writing plaintext to flash (Alert #4). Falls back to
+  /// [FileImage] only if [loader] returns `null` (e.g., in-memory test doubles).
+  ImageProvider? decryptedAttachmentImage(
+    String attachmentId,
+    Future<Uint8List?> Function() loader, {
+    String? fallbackPath,
+  }) {
+    final hit = _decryptedImages.remove(attachmentId);
+    if (hit != null) {
+      _decryptedImages[attachmentId] = hit;
+      return hit;
+    }
+    if (_plainFileFallbackIds.contains(attachmentId) &&
+        fallbackPath != null &&
+        fallbackPath.isNotEmpty) {
+      return FileImage(File(fallbackPath));
+    }
+    if (_decryptingIds.add(attachmentId)) {
+      unawaited(
+        loader()
+            .then((bytes) {
+              if (bytes != null && bytes.isNotEmpty) {
+                _decryptedImages[attachmentId] = MemoryImage(bytes);
+                while (_decryptedImages.length > 48) {
+                  _decryptedImages.remove(_decryptedImages.keys.first);
+                }
+                _fileAvailabilityRevision.value++;
+              } else {
+                if (_plainFileFallbackIds.add(attachmentId)) {
+                  _fileAvailabilityRevision.value++;
+                }
+              }
+            })
+            .catchError((Object _) {})
+            .whenComplete(() {
+              _decryptingIds.remove(attachmentId);
+            }),
+      );
+    }
+    return null;
+  }
 
   /// Notifies listeners whenever a background async file existence probe
   /// resolves to a different state than previously assumed.
@@ -133,6 +181,9 @@ class UiAssetCache {
 
   void clear() {
     _thumbnails.clear();
+    _decryptedImages.clear();
+    _decryptingIds.clear();
+    _plainFileFallbackIds.clear();
     _fileExists.clear();
     _probingPaths.clear();
     _fileAvailabilityRevision.value++;

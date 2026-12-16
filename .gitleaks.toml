@@ -1,0 +1,14 @@
+# Extend default gitleaks rules while allowlisting strictly verified synthetic
+# test fixtures in unit-test commits so PR range scans never false-positive.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist synthetic unit-test placeholder strings in high_risk_modules_test.dart"
+commits = [
+  "2bad0ec0c65e154d57bc9ed81768ffe3fe0a5907",
+  "cc189bcc92c7c48726b8837eae9cfad86fec183b",
+]
+paths = [
+  '''^packages/relaychat_ui/test/high_risk_modules_test\.dart$''',
+]

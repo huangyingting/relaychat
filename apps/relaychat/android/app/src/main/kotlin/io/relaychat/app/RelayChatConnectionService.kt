@@ -98,8 +98,9 @@ class RelayChatConnectionService : ConnectionService() {
         }
         conn.connectionProperties = Connection.PROPERTY_SELF_MANAGED
         conn.audioModeIsVoip = true
-        conn.setAddress(Uri.fromParts("sip", caller.take(16), null), TelecomManager.PRESENTATION_ALLOWED)
-        conn.setCallerDisplayName("RelayChat (${caller.take(12)}…)", TelecomManager.PRESENTATION_ALLOWED)
+        // Redact caller pubkey from Android Telecom / call history to match iOS CallKit privacy (Round-3 #4).
+        conn.setAddress(Uri.fromParts("sip", "relaychat", null), TelecomManager.PRESENTATION_ALLOWED)
+        conn.setCallerDisplayName("RelayChat Encrypted Call", TelecomManager.PRESENTATION_ALLOWED)
         conn.setRinging()
         synchronized(stateLock) {
             activeCallId = callId

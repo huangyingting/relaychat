@@ -177,14 +177,16 @@ void main() {
         final att = mediaMsg.attachments.first;
         expect(att.ciphertextSha256, isNotEmpty);
 
-        // Download back from real relaychatd Blossom and verify decrypted bytes.
+        // Download back from real relaychatd Blossom and verify at-rest RCAT1 encryption
+        // on disk + in-memory decrypted bytes (Alert #4).
         final downloaded = await ctrl.downloadAttachment(att.attachmentId);
         expect(downloaded, isNotNull);
         expect(downloaded!.localCachePath, isNotNull);
-        expect(
-          await File(downloaded.localCachePath!).readAsString(),
-          secretPayload,
-        );
+        final onDisk = await File(downloaded.localCachePath!).readAsBytes();
+        expect(utf8.decode(onDisk.take(5).toList()), 'RCAT1');
+        final decryptedBytes = await ctrl.readAttachmentBytes(att.attachmentId);
+        expect(decryptedBytes, isNotNull);
+        expect(utf8.decode(decryptedBytes!), secretPayload);
 
         // 4. Submit zero-PII diagnostics to real relaychatd & verify /v1/diagnostics/summary.
         final diagRes = await gw.submitDiagnostics(
@@ -208,7 +210,12 @@ void main() {
           await deniedRes.drain<void>();
           expect(deniedRes.statusCode, 403);
 
-          // Authenticated summary request returns 200 with exact crate version v0.2.1.
+          // Authenticated summary request returns 200 with exact Cargo.toml crate version.
+          final cargoToml = File(
+            '$repositoryRoot/native/relaychat_nostr/Cargo.toml',
+          ).readAsStringSync();
+          final expectedVersion =
+              'v${RegExp(r'^version\s*=\s*"([^"]+)"', multiLine: true).firstMatch(cargoToml)!.group(1)!}';
           final okReq = await http
               .getUrl(Uri.parse('${daemon.baseUrl}/v1/diagnostics/summary'));
           okReq.headers.set('X-Forwarded-For', '203.0.113.42');
@@ -219,7 +226,7 @@ void main() {
           final parsed = jsonDecode(body) as Map<String, dynamic>;
           expect(parsed['total'], 1);
           final byVersion = parsed['by_version'] as Map<String, dynamic>;
-          expect(byVersion['v0.2.1'], 1);
+          expect(byVersion[expectedVersion], 1);
         } finally {
           http.close(force: true);
         }

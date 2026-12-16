@@ -248,6 +248,19 @@ async fn relaymesh_v1_binary_header_512_chunk_media_voice_read_courier_and_quara
         .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
 
+    // Node B accepts Node A as a contact so offline inline attachments auto-cache (Round-3 #1)
+    node_b
+        .store
+        .upsert_peer(
+            &acct_b.account_id,
+            "relaymesh",
+            &acct_a.mesh_fingerprint,
+            Some(&acct_a.mesh_fingerprint),
+            Some("AliceOff"),
+            Some("pinned"),
+        )
+        .unwrap();
+
     let dm_ab = node_a
         .create_conversation(
             &acct_a.account_id,
@@ -308,10 +321,15 @@ async fn relaymesh_v1_binary_header_512_chunk_media_voice_read_courier_and_quara
                     .timeline_page(&acct_b.account_id, &c.conversation_id, None, 20)
                     .unwrap();
                 let has_file = page.items.iter().any(|m| {
-                    m.attachments
-                        .first()
-                        .and_then(|a| a.local_cache_path.as_ref())
-                        .is_some_and(|p| fs::read(p).ok().as_deref() == Some(raw_tile.as_slice()))
+                    m.attachments.first().is_some_and(|a| {
+                        a.local_cache_path
+                            .as_ref()
+                            .is_some_and(|p| fs::read(p).is_ok_and(|raw| raw.starts_with(b"RCAT1")))
+                            && node_b
+                                .store
+                                .read_cached_attachment_bytes(&acct_b.account_id, &a.attachment_id)
+                                .is_ok_and(|b| b.as_slice() == raw_tile.as_slice())
+                    })
                 });
                 if let Some(vn_item) = page.items.iter().find(|m| m.kind == "audio")
                     && has_file
@@ -621,16 +639,30 @@ async fn pin_app_lock_nip00_02_05_46_65_and_mls_device_pairing() {
     .await;
     assert!(!nip65_list.as_array().unwrap().is_empty());
 
-    // 4. Marmot Multi-Device Pairing (`DevicesPairExport` -> `DevicesPairAccept`)
-    let exported = ffi_ok(json!({
+    // 4. Marmot Multi-Device Pairing v2 (`DevicesPairExport` -> `DevicesPairAccept`, Alert #8)
+    // Exporting raw account keys without current_pin must be rejected!
+    let no_pin_err = ffi_err(json!({
         "command": "devices_pair_export",
         "engine_handle": h1,
         "account_id": alice_id,
         "include_account_keys": true,
     }))
     .await;
+    assert_eq!(no_pin_err, "account_locked");
+
+    let exported = ffi_ok(json!({
+        "command": "devices_pair_export",
+        "engine_handle": h1,
+        "account_id": alice_id,
+        "include_account_keys": true,
+        "current_pin": "246810",
+    }))
+    .await;
     let token = exported["pairing_token"].as_str().unwrap().to_owned();
-    assert!(token.starts_with("relaychat-pair-v1:"));
+    let code = exported["pairing_code"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("relaychat-pair-v2:"));
+    assert!(code.len() >= 8);
+    assert!(!token.contains(&code));
 
     let h2 = ffi_ok(json!({
         "command": "engine_open",
@@ -643,6 +675,7 @@ async fn pin_app_lock_nip00_02_05_46_65_and_mls_device_pairing() {
         "command": "devices_pair_accept",
         "engine_handle": h2,
         "pairing_token": token,
+        "passphrase": code,
     }))
     .await;
     assert_eq!(accepted["account"]["nostr_public_key"], alice_pk);
@@ -900,6 +933,19 @@ async fn encrypted_call_signaling_rekey_voice_note_delete_and_aux_services() {
         .get_attachment_descriptor(&alice.account_id, &vn_att.attachment_id)
         .unwrap();
     assert_eq!(deleted_state, "deleted");
+
+    // Bob accepts Alice as a contact so Alice's encrypted call invite rings Bob (Round-3 #4)
+    eng_b
+        .store
+        .upsert_peer(
+            &bob.account_id,
+            "nostr",
+            alice.nostr_public_key.as_deref().unwrap(),
+            None,
+            Some("Alice"),
+            Some("pinned"),
+        )
+        .unwrap();
 
     // 3. Encrypted NIP-17 Call Signaling (`invite` -> `ringing` -> `accept` -> `rekey` -> `hangup`)
     let started = eng_a

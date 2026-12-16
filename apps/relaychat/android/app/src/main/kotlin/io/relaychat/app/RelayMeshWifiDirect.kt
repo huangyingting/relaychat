@@ -34,6 +34,15 @@ internal class RelayMeshWifiDirect(
     private val request = WifiP2pDnsSdServiceRequest.newInstance(serviceType)
     private var service: WifiP2pDnsSdServiceInfo? = null
     private var serviceId = ""
+    private var sessionSecret = ""
+    private var lastConnectAttemptMs = 0L
+
+    private fun secretTag(secret: String): String {
+        if (secret.isEmpty()) return ""
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("relaymesh-p2p-v2:$secret".toByteArray(Charsets.UTF_8))
+        return digest.take(4).joinToString("") { "%02x".format(it) }
+    }
 
     val supported get() = manager != null &&
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
@@ -50,12 +59,16 @@ internal class RelayMeshWifiDirect(
         return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun start(done: (Boolean) -> Unit) {
-        if (!supported || !permitted() || manager == null) {
+    fun start(pairingSecret: String, done: (Boolean) -> Unit) {
+        val trimmedSecret = pairingSecret.trim()
+        // Fail closed: require a non-empty >=8-char pairing secret so nearby attackers
+        // cannot spoof DNS-SD advertisements or derive the HMAC handshake key (Round-2 #5).
+        if (!supported || !permitted() || manager == null || trimmedSecret.length < 8) {
             stop()
             return done(false)
         }
         if (channel != null) return done(active)
+        sessionSecret = trimmedSecret
         starting = done
         try {
             var session: WifiP2pManager.Channel? = null
@@ -116,21 +129,42 @@ internal class RelayMeshWifiDirect(
         receiver = rx
         val name = "rc-" + UUID.randomUUID().toString()
         serviceId = name
-        val local = WifiP2pDnsSdServiceInfo.newInstance(name, serviceType, mapOf("v" to "1"))
+        val tag = secretTag(sessionSecret)
+        if (tag.isEmpty()) {
+            stop()
+            return
+        }
+        val txt = mapOf("v" to "2", "h" to tag)
+        val local = WifiP2pDnsSdServiceInfo.newInstance(name, serviceType, txt)
         service = local
-        mgr.setDnsSdResponseListeners(ch, { instance, type, device ->
-            // One initiator per pair. Never invite arbitrary nearby Wi-Fi devices.
-            if (active && !connecting && link == null && instance.startsWith("rc-") &&
-                instance.length == name.length && instance > name &&
-                type.trimEnd('.').equals("$serviceType.local", ignoreCase = true)
-            ) guarded(ch) {
-                connecting = true
-                serviceId = instance
-                val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
-                mgr.connect(ch, config, listener(ch) { refreshGroup(mgr, ch) })
-                handler.postDelayed({ if (channel === ch && link == null) stop() }, 90_000)
+        val matchedTxtPeers = HashSet<String>()
+        mgr.setDnsSdResponseListeners(
+            ch,
+            { instance, type, device ->
+                // Strictly require matching pairing-secret TXT hash and rate-limit invitations
+                // so spoofed advertisements cannot force arbitrary joins (Alert #14 / Round-2 #5).
+                val now = System.currentTimeMillis()
+                val secretOk = matchedTxtPeers.contains(device.deviceAddress)
+                if (active && !connecting && link == null && secretOk &&
+                    now - lastConnectAttemptMs >= 5_000L &&
+                    instance.startsWith("rc-") &&
+                    instance.length == name.length && instance > name &&
+                    type.trimEnd('.').equals("$serviceType.local", ignoreCase = true)
+                ) guarded(ch) {
+                    lastConnectAttemptMs = now
+                    connecting = true
+                    serviceId = instance
+                    val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
+                    mgr.connect(ch, config, listener(ch) { refreshGroup(mgr, ch) })
+                    handler.postDelayed({ if (channel === ch && link == null) stop() }, 90_000)
+                }
+            },
+            { _, record, device ->
+                if (record["h"] == tag) {
+                    matchedTxtPeers.add(device.deviceAddress)
+                }
             }
-        }, null)
+        )
         mgr.addLocalService(ch, local, listener(ch) {
             mgr.addServiceRequest(ch, request, listener(ch) { scan(mgr, ch) })
         })
@@ -170,7 +204,8 @@ internal class RelayMeshWifiDirect(
                         onFrame = { bytes ->
                             if (channel === ch && permitted()) inbound(bytes, tag)
                         },
-                        onClosed = { if (channel === ch) stop() }
+                        onClosed = { if (channel === ch) stop() },
+                        sessionSecret = sessionSecret
                     ).also { it.start() }
                 }
             }

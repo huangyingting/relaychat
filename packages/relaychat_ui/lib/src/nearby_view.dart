@@ -9,6 +9,7 @@ import 'package:relaychat_core/relaychat_core.dart';
 import 'lora_serial_panel.dart';
 import 'offline_map.dart';
 import 'qr_code_view.dart';
+import 'security_dialogs.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -285,20 +286,24 @@ class _NearbyViewState extends State<NearbyView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Row(
+                Row(
                   children: [
-                    Icon(
-                      Icons.shield_outlined,
-                      color: WeChatColors.orangeAccent,
+                    const Icon(
+                      Icons.gpp_maybe_rounded,
+                      color: WeChatColors.unreadRed,
                       size: 20,
                     ),
-                    SizedBox(width: 8),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '安全提醒：以下身边好友更换了登录设备，请当面确认是本人',
-                        style: TextStyle(
+                        s.t(
+                          '安全警报：以下节点加密密钥发生突变（可能存在中间人冒充攻击或设备重装），请核对指纹后再决定',
+                          'Security Alert: Peer identity keys changed (possible MITM or reinstall). Verify fingerprints first.',
+                        ),
+                        style: const TextStyle(
                           fontWeight: FontWeight.w600,
-                          fontSize: 14,
+                          fontSize: 13.5,
+                          color: WeChatColors.unreadRed,
                         ),
                       ),
                     ),
@@ -312,9 +317,33 @@ class _NearbyViewState extends State<NearbyView> {
                       children: [
                         WeChatAvatar(label: qp.displayName, size: 36),
                         const SizedBox(width: 10),
-                        Expanded(child: Text(qp.displayName)),
-                        OutlinedButton(
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                qp.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              Text(
+                                WeChatFormatters.shortId(
+                                  qp.fingerprint ?? qp.externalId,
+                                ),
+                                style: WeChatTypography.mono(
+                                  fontSize: 11,
+                                  color: pal.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        FilledButton(
                           key: Key('quarantine-block-${qp.peerId}'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: WeChatColors.unreadRed,
+                            foregroundColor: Colors.white,
+                          ),
                           onPressed: ctrl.busy
                               ? null
                               : () => ctrl.resolveQuarantinedPeer(
@@ -324,14 +353,23 @@ class _NearbyViewState extends State<NearbyView> {
                           child: Text(widget.store.strings.t('拉黑', 'Block')),
                         ),
                         const SizedBox(width: 6),
-                        FilledButton(
+                        OutlinedButton(
                           key: Key('quarantine-trust-${qp.peerId}'),
                           onPressed: ctrl.busy
                               ? null
-                              : () => ctrl.resolveQuarantinedPeer(
-                                  peerId: qp.peerId,
-                                  reverifyAndTrust: true,
-                                ),
+                              : () async {
+                                  final ok = await showQuarantineReverifyDialog(
+                                    context: context,
+                                    store: widget.store,
+                                    peer: qp,
+                                  );
+                                  if (ok && mounted) {
+                                    await ctrl.resolveQuarantinedPeer(
+                                      peerId: qp.peerId,
+                                      reverifyAndTrust: true,
+                                    );
+                                  }
+                                },
                           child: Text(
                             widget.store.strings.t('确认是本人', 'Verify Identity'),
                           ),
@@ -1024,7 +1062,7 @@ class _NearbyViewState extends State<NearbyView> {
           WeChatSwitchRow(
             key: const Key('mesh-wifi-direct-switch'),
             title: 'Wi-Fi Direct / P2P 高带宽通道',
-            subtitle: 'Android · 开启附近组网后发现设备，发现不代表已连接',
+            subtitle: 'Android · 需与附近伙伴约定共享配对口令（≥8 位，双向 HMAC 鉴权）',
             value: widget.store.wifiDirectEnabled,
             onChanged:
                 ctrl.busy ||
@@ -1033,7 +1071,89 @@ class _NearbyViewState extends State<NearbyView> {
                     !widget.store.bleBridge.isSupportedMobilePlatform
                 ? null
                 : (v) async {
-                    await widget.store.setWifiDirectEnabled(v);
+                    var pairingSecret = '';
+                    if (v) {
+                      final entered = await showDialog<String>(
+                        context: context,
+                        builder: (ctx) =>
+                            DialogResourceScope<TextEditingController>(
+                              create: TextEditingController.new,
+                              dispose: (c) {
+                                c.clear();
+                                c.dispose();
+                              },
+                              builder: (ctx, secretCtrl) => WeChatDialog(
+                                title: s.t(
+                                  '输入 Wi-Fi Direct 共享配对口令',
+                                  'Enter Wi-Fi Direct Pairing Passphrase',
+                                ),
+                                subtitle: s.t(
+                                  '双方输入相同口令（至少 8 位）用于双向 HMAC 鉴权，防止附近未知设备劫持连接',
+                                  'Both peers enter the same >=8-char passphrase for mutual HMAC authentication',
+                                ),
+                                icon: Icons.wifi_tethering_rounded,
+                                content: TextField(
+                                  key: const Key('wifi-direct-secret-input'),
+                                  controller: secretCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  autofocus: true,
+                                  decoration: InputDecoration(
+                                    labelText: s.t(
+                                      '共享配对口令（至少 8 位）',
+                                      'Shared Passphrase (>=8 chars)',
+                                    ),
+                                    isDense: true,
+                                  ),
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () {
+                                      secretCtrl.clear();
+                                      Navigator.pop(ctx);
+                                    },
+                                    child: Text(s.t('取消', 'Cancel')),
+                                  ),
+                                  FilledButton(
+                                    key: const Key(
+                                      'wifi-direct-secret-confirm-btn',
+                                    ),
+                                    onPressed: () {
+                                      final val = secretCtrl.text.trim();
+                                      secretCtrl.clear();
+                                      Navigator.pop(ctx, val);
+                                    },
+                                    child: Text(s.t('开启', 'Enable')),
+                                  ),
+                                ],
+                              ),
+                            ),
+                      );
+                      if (!mounted || entered == null || entered.length < 8) {
+                        if (mounted &&
+                            context.mounted &&
+                            entered != null &&
+                            entered.length < 8) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                s.t(
+                                  '配对口令长度不能少于 8 位',
+                                  'Pairing passphrase must be at least 8 characters',
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                        return;
+                      }
+                      pairingSecret = entered;
+                    }
+                    await widget.store.setWifiDirectEnabled(
+                      v,
+                      pairingSecret: pairingSecret,
+                    );
                     if (!mounted) return;
                     await _radioStatus();
                     if (v &&
@@ -1508,6 +1628,8 @@ class _NearbyViewState extends State<NearbyView> {
         return ColoredBox(
           color: pal.canvasBg,
           child: ListView(
+            addAutomaticKeepAlives: false,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(240),
             padding: const EdgeInsets.symmetric(vertical: 10),
             children: [
               ?quarantineBanner,

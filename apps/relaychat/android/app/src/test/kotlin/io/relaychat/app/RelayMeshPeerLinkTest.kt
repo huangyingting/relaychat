@@ -14,8 +14,13 @@ class RelayMeshPeerLinkTest {
     private val received = LinkedBlockingQueue<ByteArray>()
     private val closed = CountDownLatch(1)
 
-    private fun peer(server: Boolean, id: String = "test") = RelayMeshPeerLink(
-        local, iface, server, id, { it() }, { received.add(it) }, { closed.countDown() }
+    private fun peer(
+        server: Boolean,
+        id: String = "test",
+        secret: String = "shared-test-secret"
+    ) = RelayMeshPeerLink(
+        local, iface, server, id, { it() }, { received.add(it) }, { closed.countDown() },
+        sessionSecret = secret
     )
 
     @Test fun exchangesDistinctFramesInBothDirectionsAndRejectsAfterClose() {
@@ -53,6 +58,50 @@ class RelayMeshPeerLinkTest {
                 assertFalse(client.connected)
                 assertTrue(received.isEmpty())
             }
+        }
+    }
+
+    @Test fun mismatchedPairingSecretFailsHmacHandshake() {
+        val ownerClosed = CountDownLatch(1)
+        val owner = RelayMeshPeerLink(
+            local, iface, true, "shared-svc", { it() }, { received.add(it) },
+            { ownerClosed.countDown() }, sessionSecret = "secret-alpha"
+        )
+        val client = RelayMeshPeerLink(
+            local, iface, false, "shared-svc", { it() }, { received.add(it) },
+            { closed.countDown() }, sessionSecret = "secret-wrong"
+        )
+        owner.use { o ->
+            o.start()
+            client.use { c ->
+                c.start()
+                assertTrue(closed.await(5, TimeUnit.SECONDS))
+                assertTrue(ownerClosed.await(5, TimeUnit.SECONDS))
+                assertFalse(o.connected)
+                assertFalse(c.connected)
+                assertTrue(received.isEmpty())
+            }
+        }
+    }
+
+    @Test fun emptyOrShortPairingSecretFailsClosed() {
+        val emptyClosed = CountDownLatch(1)
+        val shortClosed = CountDownLatch(1)
+        RelayMeshPeerLink(
+            local, iface, true, "shared-svc", { it() }, { received.add(it) },
+            { emptyClosed.countDown() }, sessionSecret = ""
+        ).use { link ->
+            link.start()
+            assertTrue(emptyClosed.await(2, TimeUnit.SECONDS))
+            assertFalse(link.connected)
+        }
+        RelayMeshPeerLink(
+            local, iface, false, "shared-svc", { it() }, { received.add(it) },
+            { shortClosed.countDown() }, sessionSecret = "1234567"
+        ).use { link ->
+            link.start()
+            assertTrue(shortClosed.await(2, TimeUnit.SECONDS))
+            assertFalse(link.connected)
         }
     }
 }

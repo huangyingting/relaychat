@@ -23,4 +23,25 @@ struct RunnerTests {
     #expect(a != b)
     #expect(a.base64EncodedString().count == 44)
   }
+
+  @Test func iosThermalAndLowPowerApisAvailable() {
+    let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    let thermal = ProcessInfo.processInfo.thermalState
+    #expect(lowPower == true || lowPower == false)
+    #expect(
+      thermal == .nominal || thermal == .fair || thermal == .serious || thermal == .critical
+    )
+  }
+
+  @Test func iosSecAccessControlBiometryCurrentSetConstructsCleanly() {
+    var err: Unmanaged<CFError>?
+    let acl = SecAccessControlCreateWithFlags(
+      kCFAllocatorDefault,
+      kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+      [.biometryCurrentSet],
+      &err
+    )
+    #expect(acl != nil)
+    #expect(err == nil)
+  }
 }

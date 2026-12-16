@@ -202,7 +202,7 @@ fn is_base64url_token(s: &str, min_len: usize, max_len: usize) -> bool {
 fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -211,6 +211,8 @@ fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_multicast()
                 || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+                || (a == 192 && b == 0 && c == 0) // RFC 6890 IETF protocol assignments
+                || (a == 198 && (b == 18 || b == 19)) // RFC 2544 benchmarking
                 || a == 0
                 || a >= 240
         }
@@ -218,10 +220,30 @@ fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_forbidden_ssrf_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            // Block IPv4-compatible (::a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d),
+            // NAT64 (64:ff9b::/96 & 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001::/32),
+            // Discard (100::/64), Documentation (2001:db8::/32) (Round-2 #7).
+            let is_v4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1);
+            let is_v4_translated = segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0;
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001);
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_discard = segs[0..4] == [0x0100, 0, 0, 0];
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let seg0 = segs[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || is_v4_compat
+                || is_v4_translated
+                || is_nat64
+                || is_6to4
+                || is_teredo
+                || is_discard
+                || is_doc
                 || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
                 || (seg0 & 0xffc0) == 0xfec0 // deprecated site-local
@@ -256,7 +278,8 @@ fn is_valid_push_token(provider: &str, token: &str, allow_insecure_up: bool) -> 
             if allow_insecure_up {
                 return matches!(u.scheme(), "https" | "http");
             }
-            if u.scheme() != "https" {
+            // Enforce standard HTTPS port 443 to prevent SSRF port scanning via UnifiedPush (Round-2 #7).
+            if u.scheme() != "https" || u.port().is_some_and(|p| p != 443) {
                 return false;
             }
             let h_low = host.trim_end_matches('.').to_ascii_lowercase();
@@ -761,6 +784,46 @@ impl Server {
             )
             .map_err(|e| e.to_string())?;
         Ok(cnt > 0)
+    }
+
+    /// Returns `true` ONLY when `pubkey` is an active, registered, non-disabled user
+    /// in `service_users` (prevents anonymous throwaway keypairs from enumerating or
+    /// wake-spamming private `relaychatd` instances, Round-3 #9).
+    fn is_active_registered_user(&self, pubkey: &str) -> Result<bool, String> {
+        let conn = self.store.lock()?;
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM service_users WHERE nostr_public_key = ?1 AND disabled_at IS NULL",
+                params![pubkey.trim().to_ascii_lowercase()],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(cnt > 0)
+    }
+
+    fn allow_wake_push_caller(&self, pubkey: &str) -> bool {
+        let now_f = self.now() as f64;
+        let Ok(mut map) = self.rl_buckets.lock() else {
+            return false;
+        };
+        let key = format!("wake:{}", pubkey.trim().to_ascii_lowercase());
+        if !map.contains_key(&key) && map.len() >= MAX_IP_BUCKETS {
+            map.retain(|_, b| now_f - b.last_seen_secs < 600.0);
+        }
+        const WAKE_BURST: f64 = 12.0;
+        const WAKE_RPS: f64 = 0.5;
+        let bucket = map.entry(key).or_insert(IpBucket {
+            tokens: WAKE_BURST,
+            last_seen_secs: now_f,
+        });
+        let elapsed = (now_f - bucket.last_seen_secs).max(0.0);
+        bucket.tokens = (bucket.tokens + elapsed * WAKE_RPS).min(WAKE_BURST);
+        bucket.last_seen_secs = now_f;
+        if bucket.tokens < 1.0 {
+            return false;
+        }
+        bucket.tokens -= 1.0;
+        true
     }
 
     fn check_service_idempotency(
@@ -3627,12 +3690,22 @@ async fn handle_wake_push(State(srv): State<Arc<Server>>, req: Request<Body>) ->
             false,
         );
     }
-    if srv.is_user_disabled(&ev.pubkey).unwrap_or(true) {
+    // Require an active registered user (not arbitrary throwaway pubkeys) and enforce
+    // per-caller wake quota + constant response to prevent account/device enumeration (Round-3 #9).
+    if !srv.is_active_registered_user(&ev.pubkey).unwrap_or(false) {
         return api_error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "account is disabled",
+            "active registered account required",
             false,
+        );
+    }
+    if !srv.allow_wake_push_caller(&ev.pubkey) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "wake push rate limit exceeded",
+            true,
         );
     }
     let payload = match serde_json::from_slice::<WakePushReq>(&raw) {
@@ -3653,10 +3726,10 @@ async fn handle_wake_push(State(srv): State<Arc<Server>>, req: Request<Body>) ->
             );
         }
     };
-    let n = srv
+    let _ = srv
         .dispatch_wake_push_for_pubkeys(&payload.recipients, payload.reason.trim())
         .await;
-    let mut r = json_response(StatusCode::ACCEPTED, json!({"dispatched": n}));
+    let mut r = json_response(StatusCode::ACCEPTED, json!({"accepted": true}));
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
@@ -4674,6 +4747,69 @@ async fn handle_end_call(
     }
     srv.delete_livekit_room(&call_id).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::*;
+
+    #[test]
+    fn unifiedpush_ssrf_blocks_ipv6_transition_ranges_and_non_443_ports() {
+        let blocked_ips = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378::1",
+            "2001:db8::1",
+            "100::1",
+            "fc00::1",
+            "fe80::1",
+        ];
+        for raw in blocked_ips {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                is_forbidden_ssrf_ip(ip),
+                "expected {raw} to be blocked as SSRF target"
+            );
+        }
+        assert!(!is_forbidden_ssrf_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_forbidden_ssrf_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
+
+        assert!(!is_valid_push_token(
+            "unifiedpush",
+            "https://ntfy.example.org:8443/up_topic_123456",
+            false
+        ));
+        assert!(!is_valid_push_token(
+            "unifiedpush",
+            "https://[64:ff9b::127.0.0.1]/up_topic_123456",
+            false
+        ));
+        assert!(is_valid_push_token(
+            "unifiedpush",
+            "https://ntfy.example.org/up_topic_123456",
+            false
+        ));
+        assert!(is_valid_push_token(
+            "unifiedpush",
+            "https://ntfy.example.org:443/up_topic_123456",
+            false
+        ));
+    }
 }
 
 #[derive(Deserialize)]

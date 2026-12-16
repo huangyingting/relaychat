@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:relaychat_core/relaychat_core.dart';
 
 import 'qr_code_view.dart';
+import 'security_dialogs.dart';
 import 'store.dart';
 import 'wechat_controls.dart';
 import 'wechat_theme.dart';
@@ -50,6 +51,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   final _nip49PassCtrl = TextEditingController();
   final _bunkerUriCtrl = TextEditingController();
   final _pairTokenCtrl = TextEditingController();
+  final _pairCodeCtrl = TextEditingController();
   final _backupBundleCtrl = TextEditingController();
   final _backupPassCtrl = TextEditingController();
 
@@ -63,6 +65,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _nip49PassCtrl.dispose();
     _bunkerUriCtrl.dispose();
     _pairTokenCtrl.dispose();
+    _pairCodeCtrl.dispose();
     _backupBundleCtrl.dispose();
     _backupPassCtrl.dispose();
     super.dispose();
@@ -100,6 +103,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _nip49PassCtrl.clear();
     _bunkerUriCtrl.clear();
     _pairTokenCtrl.clear();
+    _pairCodeCtrl.clear();
     _backupBundleCtrl.clear();
     _backupPassCtrl.clear();
   }
@@ -135,7 +139,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       case _OnboardingMode.pairDevice:
         final pairToken = _pairTokenCtrl.text.trim();
         if (pairToken.isEmpty) return;
-        await ctrl.acceptMlsDevicePairing(pairToken);
+        await ctrl.acceptMlsDevicePairing(
+          pairToken,
+          passphrase: _pairCodeCtrl.text.trim(),
+        );
       case _OnboardingMode.restoreBackup:
         final bundle = _backupBundleCtrl.text.trim();
         if (bundle.isEmpty || _backupPassCtrl.text.isEmpty) return;
@@ -501,6 +508,24 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                     ),
                                   ],
                                 ),
+                                const SizedBox(height: 10),
+                                TextField(
+                                  key: const Key('onboarding-pair-code'),
+                                  controller: _pairCodeCtrl,
+                                  obscureText: true,
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  decoration: InputDecoration(
+                                    labelText: widget.store.strings.t(
+                                      '独立配对口令',
+                                      'Out-of-Band Pairing Code',
+                                    ),
+                                    hintText: widget.store.strings.t(
+                                      '输入旧设备屏幕上显示的独立配对口令',
+                                      'Enter the pairing code shown on your existing device',
+                                    ),
+                                  ),
+                                ),
                                 const SizedBox(height: 16),
                               ],
                               if (_mode == _OnboardingMode.importKey) ...[
@@ -653,20 +678,35 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                                           if (!mounted || raw == null) return;
                                           final bundle =
                                               ProvisioningBundle.tryParse(raw);
-                                          if (bundle != null) {
-                                            setState(() {
-                                              if (bundle.relays.isNotEmpty) {
-                                                _relaysCtrl.text = bundle.relays
-                                                    .join(', ');
-                                              }
-                                              if (bundle
-                                                  .serviceUrl
-                                                  .isNotEmpty) {
-                                                _serviceUrlCtrl.text =
-                                                    bundle.serviceUrl;
-                                              }
-                                            });
+                                          if (bundle == null ||
+                                              !mounted ||
+                                              !context.mounted) {
+                                            return;
                                           }
+                                          final review =
+                                              await showProvisioningReviewDialog(
+                                                context: context,
+                                                store: widget.store,
+                                                bundle: bundle,
+                                                requirePinIfConfigured: false,
+                                              );
+                                          if (!mounted || !review.confirmed) {
+                                            return;
+                                          }
+                                          final resolved = bundle
+                                              .toEndpointConfig();
+                                          setState(() {
+                                            if (resolved.relays.isNotEmpty) {
+                                              _relaysCtrl.text = resolved.relays
+                                                  .join(', ');
+                                            }
+                                            if (resolved
+                                                .serviceUrl
+                                                .isNotEmpty) {
+                                              _serviceUrlCtrl.text =
+                                                  resolved.serviceUrl;
+                                            }
+                                          });
                                         },
                                   icon: const Icon(
                                     Icons.qr_code_scanner_rounded,

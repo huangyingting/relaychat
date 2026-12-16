@@ -46,8 +46,17 @@ fn runtime() -> &'static Runtime {
     install_sanitized_panic_hook();
     crate::ensure_crypto_provider();
     RUNTIME.get_or_init(|| {
+        // Mobile phones benefit from fewer idle Tokio workers & shorter blocking-pool
+        // keepalive to cut kernel thread stacks, scheduler wakeups, and PSS RAM.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let workers = 2usize;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let workers = 4usize;
+
         Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(workers)
+            .max_blocking_threads(4)
+            .thread_keep_alive(std::time::Duration::from_secs(15))
             .thread_name("relaychat-core")
             .enable_all()
             .build()
@@ -76,9 +85,15 @@ enum Request {
         data_dir: Option<String>,
         #[serde(default)]
         vault_kek_b64: Option<String>,
+        #[serde(default)]
+        require_kek: bool,
     },
     EngineClose {
         engine_handle: u64,
+    },
+    EngineSetPowerState {
+        engine_handle: u64,
+        backgrounded: bool,
     },
     AccountsList {
         engine_handle: u64,
@@ -121,6 +136,8 @@ enum Request {
         #[serde(default)]
         session_generation: Option<u64>,
         passphrase: String,
+        #[serde(default)]
+        current_pin: Option<String>,
     },
     AccountsRestore {
         engine_handle: u64,
@@ -303,6 +320,13 @@ enum Request {
         attachment_id: String,
     },
     AttachmentsDownload {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        attachment_id: String,
+    },
+    AttachmentsReadBytes {
         engine_handle: u64,
         account_id: String,
         #[serde(default)]
@@ -499,6 +523,8 @@ enum Request {
         #[serde(default)]
         session_generation: Option<u64>,
         pin: String,
+        #[serde(default)]
+        current_pin: Option<String>,
     },
     AccountsClearPin {
         engine_handle: u64,
@@ -506,6 +532,13 @@ enum Request {
         #[serde(default)]
         session_generation: Option<u64>,
         current_pin: String,
+    },
+    AccountsVerifyPin {
+        engine_handle: u64,
+        account_id: String,
+        #[serde(default)]
+        session_generation: Option<u64>,
+        pin: String,
     },
     AccountsLock {
         engine_handle: u64,
@@ -579,12 +612,18 @@ enum Request {
         session_generation: Option<u64>,
         #[serde(default = "default_true")]
         include_account_keys: bool,
+        #[serde(default)]
+        current_pin: Option<String>,
+        #[serde(default)]
+        passphrase: Option<String>,
     },
     DevicesPairAccept {
         engine_handle: u64,
         #[serde(default)]
         account_id: Option<String>,
         pairing_token: String,
+        #[serde(default)]
+        passphrase: String,
     },
     AttachmentsDelete {
         engine_handle: u64,
@@ -920,6 +959,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
         Request::EngineOpen {
             data_dir,
             vault_kek_b64,
+            require_kek,
         } => {
             if engines()
                 .lock()
@@ -948,9 +988,10 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 }
                 None => None,
             };
-            let inst = RelayChatEngine::open_at_path_with_kek(
+            let inst = RelayChatEngine::open_at_path_with_kek_policy(
                 data_dir.as_deref(),
                 vault_kek.as_deref().copied(),
+                require_kek,
             )?;
             let handle = match allocate_handle() {
                 Ok(handle) => handle,
@@ -986,6 +1027,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 inst.shutdown().await;
             }
             Ok(json!({}))
+        }
+        Request::EngineSetPowerState {
+            engine_handle,
+            backgrounded,
+        } => {
+            let inst = engine(engine_handle)?;
+            let affected = inst.set_power_state(backgrounded).await;
+            Ok(json!({
+                "backgrounded": backgrounded,
+                "affected_runtimes": affected,
+            }))
         }
         Request::AccountsList { engine_handle } => {
             Ok(json!(engine(engine_handle)?.store.list_accounts()?))
@@ -1064,11 +1116,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             passphrase,
+            current_pin,
         } => {
             let passphrase = Zeroizing::new(passphrase);
+            let current_pin = current_pin.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            let (bundle, ncryptsec) = inst.store.export_backup(&account_id, &passphrase)?;
+            let (bundle, ncryptsec) = inst.store.export_backup(
+                &account_id,
+                &passphrase,
+                current_pin.as_deref().map(String::as_str),
+            )?;
             let ncryptsec = ncryptsec.map(Zeroizing::new);
             Ok(json!({
                 "encrypted_bundle": bundle,
@@ -1409,6 +1467,19 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 inst.download_attachment(&account_id, &attachment_id)
                     .await?
             ))
+        }
+        Request::AttachmentsReadBytes {
+            engine_handle,
+            account_id,
+            session_generation,
+            attachment_id,
+        } => {
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            let plain = inst
+                .store
+                .read_cached_attachment_bytes(&account_id, &attachment_id)?;
+            Ok(json!({"bytes_b64": BASE64_STD.encode(&*plain)}))
         }
         Request::MeshStart {
             engine_handle,
@@ -1775,7 +1846,11 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 inst.store.put_setting(&account_id, &name, &value)?
             };
             if name == "endpoint_proxy_url" {
+                let proxy_enabled = parsed_proxy.is_some();
                 crate::set_active_socks5_proxy(Some(&account_id), parsed_proxy);
+                if proxy_enabled {
+                    inst.stop_udp_multicast_discovery(&account_id).await;
+                }
                 let endpoints = inst.store.get_endpoints(&account_id)?;
                 inst.configure_endpoints(&account_id, endpoints).await?;
             } else if name.starts_with("pinned_msg:")
@@ -1824,11 +1899,17 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             pin,
+            current_pin,
         } => {
             let pin = Zeroizing::new(pin);
+            let current_pin = current_pin.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            Ok(json!(inst.set_account_pin(&account_id, &pin)?))
+            Ok(json!(inst.set_account_pin_with_current(
+                &account_id,
+                &pin,
+                current_pin.as_deref().map(String::as_str),
+            )?))
         }
         Request::AccountsClearPin {
             engine_handle,
@@ -1840,6 +1921,19 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
             Ok(json!(inst.clear_account_pin(&account_id, &current_pin)?))
+        }
+        Request::AccountsVerifyPin {
+            engine_handle,
+            account_id,
+            session_generation,
+            pin,
+        } => {
+            let pin = Zeroizing::new(pin);
+            let inst = engine(engine_handle)?;
+            inst.verify_generation(&account_id, session_generation)?;
+            inst.store
+                .verify_pin_for_sensitive_action(&account_id, Some(&pin))?;
+            Ok(json!({"verified": true}))
         }
         Request::AccountsLock {
             engine_handle,
@@ -1959,17 +2053,28 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
             account_id,
             session_generation,
             include_account_keys,
+            current_pin,
+            passphrase,
         } => {
+            let current_pin = current_pin.map(Zeroizing::new);
+            let passphrase = passphrase.map(Zeroizing::new);
             let inst = engine(engine_handle)?;
             inst.verify_generation(&account_id, session_generation)?;
-            inst.export_device_pairing(&account_id, include_account_keys)
+            inst.export_device_pairing(
+                &account_id,
+                include_account_keys,
+                current_pin.as_deref().map(String::as_str),
+                passphrase.as_deref().map(String::as_str),
+            )
         }
         Request::DevicesPairAccept {
             engine_handle,
             account_id,
             pairing_token,
+            passphrase,
         } => {
             let pairing_token = Zeroizing::new(pairing_token);
+            let passphrase = Zeroizing::new(passphrase);
             let inst = engine(engine_handle)?;
             if let Some(ref aid) = account_id {
                 if aid.trim().is_empty() || aid.len() > 128 {
@@ -1977,7 +2082,7 @@ async fn dispatch(request: Request) -> Result<Value, EngineError> {
                 }
                 inst.verify_generation(aid, None)?;
             }
-            inst.accept_device_pairing(account_id.as_deref(), &pairing_token)
+            inst.accept_device_pairing(account_id.as_deref(), &pairing_token, &passphrase)
                 .await
         }
         Request::AttachmentsDelete {
@@ -2532,7 +2637,12 @@ pub unsafe extern "C" fn relaychat_nostr_request(data: *const u8, length: usize)
 pub unsafe extern "C" fn relaychat_nostr_free(value: *mut c_char) {
     if !value.is_null() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(unsafe { CString::from_raw(value) });
+            // Scrub decrypted timeline/key/audio JSON bytes before freeing FFI heap slab (Alert #12).
+            let mut bytes = unsafe { CString::from_raw(value) }.into_bytes_with_nul();
+            for b in &mut bytes {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }));
     }
 }

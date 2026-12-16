@@ -3092,14 +3092,22 @@ impl MeshSubsystem {
                     if sha256_hex(&raw_bytes) != inline.sha256_hex.to_ascii_lowercase() {
                         return Err(EngineError::CryptoFailure);
                     }
-                    persist_mesh_inline_attachment(
-                        store,
+                    // Gate automatic inline attachment caching to accepted/verified peers
+                    // so unverified nearby strangers cannot auto-trigger Skia/speaker playback (Round-3 #1).
+                    if store.is_peer_accepted_contact(
                         account_id,
-                        &msg.message_id,
-                        inline,
-                        &raw_bytes,
-                    )?;
-                    msg = store.get_message(account_id, &msg.message_id)?;
+                        "relaymesh",
+                        &env.sender_fingerprint,
+                    ) {
+                        persist_mesh_inline_attachment(
+                            store,
+                            account_id,
+                            &msg.message_id,
+                            inline,
+                            &raw_bytes,
+                        )?;
+                        msg = store.get_message(account_id, &msg.message_id)?;
+                    }
                 }
 
                 // Emit authenticated Noise delivery receipt back to sender!
@@ -3357,14 +3365,20 @@ impl MeshSubsystem {
                     if sha256_hex(&raw_bytes) != inline.sha256_hex.to_ascii_lowercase() {
                         return Err(EngineError::CryptoFailure);
                     }
-                    persist_mesh_inline_attachment(
-                        store,
+                    if store.is_peer_accepted_contact(
                         account_id,
-                        &msg.message_id,
-                        inline,
-                        &raw_bytes,
-                    )?;
-                    msg = store.get_message(account_id, &msg.message_id)?;
+                        "relaymesh",
+                        &env.sender_fingerprint,
+                    ) {
+                        persist_mesh_inline_attachment(
+                            store,
+                            account_id,
+                            &msg.message_id,
+                            inline,
+                            &raw_bytes,
+                        )?;
+                        msg = store.get_message(account_id, &msg.message_id)?;
+                    }
                 }
                 Ok(MeshIngestOutcome::MessageReceived {
                     message: msg,
@@ -4272,22 +4286,26 @@ impl MeshSubsystem {
 
 /// Maximum LoRa / Meshtastic on-air frame budget (strict airtime & MTU cap).
 pub const LORA_MAX_FRAME_BYTES: usize = 220;
-const LORA_HEADER_BYTES: usize = 20;
+/// Authenticated LoRa v2 header:
+/// `[magic(2) | ver=2(1) | ttl(1) | pkt_id(8) | sender_sign_pub(32) | ed25519_sig(64)] = 108 bytes`
+/// Leaves up to 112 bytes of UTF-8 text per 220-byte LoRa frame (Alert #13).
+const LORA_V2_HEADER_BYTES: usize = 108;
 const LORA_MAGIC: [u8; 2] = *b"RL";
-const LORA_VERSION: u8 = 1;
+const LORA_VERSION_V2: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedLoraFrame {
     pub hop_ttl: u8,
     pub packet_id_hex: String,
+    pub sender_fingerprint_hex: String,
     pub sender_short_hex: String,
     pub text: String,
 }
 
-/// Encodes a compact ≤220-byte RelayMesh LoRa tunnel frame suitable for
-/// Meshtastic / BLE-serial LoRa bridges (2–15 km off-grid text, SOS, or location).
-pub fn encode_lora_frame(
-    sender_fingerprint_hex: &str,
+/// Encodes an Ed25519-authenticated ≤220-byte RelayMesh LoRa v2 tunnel frame
+/// suitable for Meshtastic / BLE-serial LoRa bridges (Alert #13).
+pub fn encode_lora_frame_signed(
+    mesh_sign_secret: &[u8; 32],
     text: &str,
     hop_ttl: u8,
 ) -> Result<Vec<u8>, EngineError> {
@@ -4302,38 +4320,48 @@ pub fn encode_lora_frame(
         return Err(EngineError::InvalidRequest);
     }
     let body = clean.as_bytes();
-    if LORA_HEADER_BYTES + body.len() > LORA_MAX_FRAME_BYTES {
+    if LORA_V2_HEADER_BYTES + body.len() > LORA_MAX_FRAME_BYTES {
         return Err(EngineError::PayloadTooLarge);
-    }
-    let fp_bytes =
-        hex::decode(sender_fingerprint_hex.trim()).map_err(|_| EngineError::InvalidRequest)?;
-    if fp_bytes.len() < 8 {
-        return Err(EngineError::InvalidRequest);
     }
     use rand::RngCore;
     let mut pkt_id = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut pkt_id);
     let ttl = hop_ttl.clamp(1, MAX_MESH_HOPS);
 
-    let mut out = Vec::with_capacity(LORA_HEADER_BYTES + body.len());
+    use ed25519_dalek::Signer;
+    let signing_key = SigningKey::from_bytes(mesh_sign_secret);
+    let pub_bytes = signing_key.verifying_key().to_bytes();
+
+    let mut sign_input = Vec::with_capacity(44 + body.len());
+    sign_input.extend_from_slice(&LORA_MAGIC);
+    sign_input.push(LORA_VERSION_V2);
+    sign_input.push(ttl);
+    sign_input.extend_from_slice(&pkt_id);
+    sign_input.extend_from_slice(&pub_bytes);
+    sign_input.extend_from_slice(body);
+    let sig = signing_key.sign(&sign_input).to_bytes();
+
+    let mut out = Vec::with_capacity(LORA_V2_HEADER_BYTES + body.len());
     out.extend_from_slice(&LORA_MAGIC);
-    out.push(LORA_VERSION);
+    out.push(LORA_VERSION_V2);
     out.push(ttl);
     out.extend_from_slice(&pkt_id);
-    out.extend_from_slice(&fp_bytes[..8]);
+    out.extend_from_slice(&pub_bytes);
+    out.extend_from_slice(&sig);
     out.extend_from_slice(body);
     Ok(out)
 }
 
-/// Decodes and validates a compact ≤220-byte LoRa bridge frame.
+/// Decodes and cryptographically verifies an Ed25519-signed ≤220-byte LoRa v2 frame,
+/// strictly rejecting unauthenticated v1 or forged frames (Alert #13).
 pub fn decode_lora_frame(raw: &[u8]) -> Result<DecodedLoraFrame, EngineError> {
-    if raw.len() <= LORA_HEADER_BYTES {
+    if raw.len() <= LORA_V2_HEADER_BYTES {
         return Err(EngineError::InvalidRequest);
     }
     if raw.len() > LORA_MAX_FRAME_BYTES {
         return Err(EngineError::PayloadTooLarge);
     }
-    if raw[0..2] != LORA_MAGIC || raw[2] != LORA_VERSION {
+    if raw[0..2] != LORA_MAGIC || raw[2] != LORA_VERSION_V2 {
         return Err(EngineError::InvalidRequest);
     }
     let hop_ttl = raw[3];
@@ -4341,9 +4369,17 @@ pub fn decode_lora_frame(raw: &[u8]) -> Result<DecodedLoraFrame, EngineError> {
         return Err(EngineError::InvalidRequest);
     }
     let packet_id_hex = hex::encode(&raw[4..12]);
-    let sender_short_hex = hex::encode(&raw[12..20]);
-    let text =
-        std::str::from_utf8(&raw[LORA_HEADER_BYTES..]).map_err(|_| EngineError::InvalidRequest)?;
+    let mut pub_arr = [0u8; 32];
+    pub_arr.copy_from_slice(&raw[12..44]);
+    let sig_bytes = &raw[44..108];
+    let body = &raw[LORA_V2_HEADER_BYTES..];
+
+    let mut sign_input = Vec::with_capacity(44 + body.len());
+    sign_input.extend_from_slice(&raw[0..44]);
+    sign_input.extend_from_slice(body);
+    crate::crypto::verify_ed25519_detached(&pub_arr, &sign_input, sig_bytes)?;
+
+    let text = std::str::from_utf8(body).map_err(|_| EngineError::InvalidRequest)?;
     if text.trim().is_empty()
         || text
             .chars()
@@ -4351,9 +4387,12 @@ pub fn decode_lora_frame(raw: &[u8]) -> Result<DecodedLoraFrame, EngineError> {
     {
         return Err(EngineError::InvalidRequest);
     }
+    let sender_fingerprint_hex = sha256_hex(&pub_arr);
+    let sender_short_hex = sender_fingerprint_hex[..16].to_owned();
     Ok(DecodedLoraFrame {
         hop_ttl,
         packet_id_hex,
+        sender_fingerprint_hex,
         sender_short_hex,
         text: text.to_owned(),
     })
@@ -4405,9 +4444,12 @@ fn persist_mesh_inline_attachment(
     } else {
         trimmed_dots
     };
-    let cached_plain_path = cache_dir.join(format!("{}_{}", &sha_lower[..16], safe_name));
-    crate::media::write_private_file(&cached_plain_path, raw_bytes)?;
-    let cache_str = cached_plain_path.to_string_lossy().into_owned();
+    let cache_file_name = format!("{}_{}", &sha_lower[..16], safe_name);
+    let cached_enc_path = cache_dir.join(&cache_file_name);
+    let cached_cipher =
+        store.encrypt_cached_attachment_bytes(account_id, &cache_file_name, raw_bytes)?;
+    crate::media::write_private_file(&cached_enc_path, &cached_cipher)?;
+    let cache_str = cached_enc_path.to_string_lossy().into_owned();
     let safe_display_name = crate::media::sanitize_display_filename(&inline.file_name);
     let safe_mime = crate::media::infer_mime_type(
         std::path::Path::new(&safe_display_name),

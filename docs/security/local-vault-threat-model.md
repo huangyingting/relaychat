@@ -6,14 +6,21 @@ This document defines the cryptographic storage guarantees and explicit threat b
 
 ## 1. Key Hierarchy & OS Keychain Wrapping
 - **Master Vault Key (`vault.key`)**: 256-bit random key generated per data directory with `0o700` directory and `0o600` file permissions.
-- **Hardware / OS Keychain KEK (`KEK1` envelope across all 5 platforms)**:
-  - **Android**: AES-GCM / hardware-backed Android Keystore KEK (`RelayChatHostPlugin.kt` `getOrCreateVaultKek`).
-  - **iOS**: iOS Keychain (`RelayChatHostPlugin.swift`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+- **Hardware / OS Keychain KEK (`KEK1` envelope across all 5 platforms, fail-closed on mobile)**:
+  - **Android**: Dedicated AES-256-GCM StrongBox/TEE `UnlockedDeviceRequired` KEK (`io.relaychat.vault.kek.v3`), strictly separated from per-use `BiometricPrompt.CryptoObject` RSA-2048 OAEP biometric PIN storage (`io.relaychat.vault.biopin.v3`, invalidated by new biometric enrollment).
+  - **iOS**: Class A Keychain KEK (`vault_kek_v2`, `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly`), Class A `FileProtectionType.complete` vault directory, and `SecAccessControl([.biometryCurrentSet])` biometric PIN enforced via `kSecUseAuthenticationContext`.
   - **macOS**: macOS Keychain (`MainFlutterWindow.swift`, `SecItemCopyMatching` / `SecItemAdd` / `SecRandomCopyBytes`).
   - **Windows**: Windows DPAPI user-credential-bound blob (`flutter_window.cpp`, `CryptProtectData` / `CryptUnprotectData` / `BCryptGenRandom`).
   - **Linux Desktop**: Secret Service (`linux_security_helpers.h` / `my_application.cc`, `secret-tool` backed by GNOME Keyring / KWallet, fail-closed with zero plaintext fallback).
-  - When a KEK is supplied, `vault.key` is encrypted on disk as `KEK1 || ChaCha20-Poly1305(master_key)` and legacy unwrapped `vault.key` files are transparently migrated in-place.
-- **Diagnostics Hygiene**: Local sanitized ring-buffer logs (`diagnostics.log`, `last_crash.json`) are written with `0o600` permissions and unconditionally deleted on account wipe (`eraseLocalData: true`) or Duress PIN wipe.
+  - On Android and iOS, opening the vault enforces `require_kek: true` (fail-closed if hardware KEK is unavailable — never writes an unwrapped `vault.key`).
+- **Two-Factor PIN Key Wrapping (`PIN1` envelope)**:
+  - When a Vault PIN is configured, `engine_account_secrets.secret_bundle_cipher` is cryptographically re-wrapped with `PIN1 || wrap_salt(16) || ChaCha20-Poly1305(HKDF(vault_subkey || Argon2id(PIN, wrap_salt)))`.
+  - Unwrapped PIN keys are zeroized and evicted immediately on `lock_account()`, `list_accounts()` reads only non-secret `engine_account_meta` while locked, rotating a PIN requires verifying `current_pin`, and deleting `engine_account_locks` cannot decrypt `PIN1` secrets.
+- **At-Rest Encrypted Attachment Cache (`RCAT1`)**:
+  - Cached photos, voice notes, and files under `<data_dir>/attachments/<account_id>/` are encrypted on disk as `RCAT1 || ChaCha20-Poly1305(HKDF(projection_key, "attachment-cache-v1"))` and decrypted strictly in memory (`MemoryImage` / Android `MediaDataSource` / iOS `AVAudioPlayer(data:)`), purged on every lock/account switch/memory pressure.
+- **Duress PIN & Cryptographic Shredding**:
+  - Duress configuration is stored inside an encrypted constant-size 50-byte `duress_slot_cipher` (with random padding when unset — no plaintext `engine_account_duress_locks` table).
+  - Duress `"wipe"` deletes all accounts, runs `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;`, rotates `vault.key` (cryptographically shredding pre-wipe flash blocks), removes `attachments/`/`voice_staging/`/`blossom_staging/`/diagnostics logs, and clears all OS biometric PIN entries. Duress `"decoy"` hides real accounts from `list_accounts()`.
 - **Domain-Separated HKDF Subkeys**:
   - `vault-account-secrets-v1`: account Nostr/Noise/MLS secret key bundles.
   - `vault-metadata-v1`: private self-hosted endpoint configurations (`engine_endpoints`: Relays, DM Relays, Blossom, Service, Call SFU).

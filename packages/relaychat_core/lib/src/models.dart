@@ -746,6 +746,7 @@ class CallSessionView {
     required this.revision,
     required this.keyEpoch,
     required this.keyFingerprint,
+    this.sframeKeyB64,
     this.participants = const [],
     this.participantId,
     this.invitationCapability,
@@ -764,6 +765,7 @@ class CallSessionView {
         revision: (json['revision'] as num?)?.toInt() ?? 1,
         keyEpoch: (json['key_epoch'] as num?)?.toInt() ?? 1,
         keyFingerprint: json['key_fingerprint'] as String? ?? '',
+        sframeKeyB64: json['sframe_key_b64'] as String?,
         participants: (json['participants'] as List<dynamic>? ?? const [])
             .map((e) => e.toString())
             .toList(growable: false),
@@ -782,6 +784,7 @@ class CallSessionView {
   final int revision;
   final int keyEpoch;
   final String keyFingerprint;
+  final String? sframeKeyB64;
   final List<String> participants;
   final String? participantId;
   final String? invitationCapability;
@@ -898,43 +901,143 @@ class ProvisioningBundle {
     ).toString();
   }
 
+  static String _canonicalHost(String host) {
+    var clean = host.trim().toLowerCase().replaceAll(RegExp(r'^\[|\]$'), '');
+    while (clean.endsWith('.')) {
+      clean = clean.substring(0, clean.length - 1);
+    }
+    return clean;
+  }
+
+  static bool _isBlockedIpv4Octets(int a, int b, int c) =>
+      a == 0 ||
+      a == 10 ||
+      a == 127 ||
+      (a == 100 && (b & 0xC0) == 0x40) || // RFC 6598 CGNAT
+      (a == 169 && b == 254) || // Link-local / cloud metadata
+      (a == 172 && b >= 16 && b <= 31) || // RFC 1918
+      (a == 192 && b == 0 && c == 0) || // RFC 6890 IETF protocol assignments
+      (a == 192 && b == 0 && c == 2) || // TEST-NET-1
+      (a == 192 && b == 168) || // RFC 1918
+      (a == 198 && (b == 18 || b == 19)) || // RFC 2544 benchmarking
+      (a == 198 && b == 51 && c == 100) || // TEST-NET-2
+      (a == 203 && b == 0 && c == 113) || // TEST-NET-3
+      a >= 224;
+
+  static List<int>? _tryParseIpv4Octets(String clean) {
+    final parts = clean.split('.');
+    if (parts.length != 4) return null;
+    final octets = <int>[];
+    for (final p in parts) {
+      if (p.isEmpty || (p.length > 1 && p.startsWith('0'))) return null;
+      final n = int.tryParse(p);
+      if (n == null || n < 0 || n > 255) return null;
+      octets.add(n);
+    }
+    return octets;
+  }
+
+  static List<int>? _tryParseIpv6Bytes(String clean) {
+    if (!clean.contains(':')) return null;
+    try {
+      return Uri.parseIPv6Address(clean);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Canonical loopback detector catching `localhost`, `localhost.`, `*.localhost`,
+  /// `127.0.0.0/8`, `::1`, `[0:0:0:0:0:0:0:1]`, `[::ffff:127.0.0.1]`, and
+  /// `[::127.0.0.1]` (Round-2 #6).
+  static bool isLoopbackHost(String host) {
+    final clean = _canonicalHost(host);
+    if (clean.isEmpty) return false;
+    if (clean == 'localhost' || clean.endsWith('.localhost')) return true;
+    final v4 = _tryParseIpv4Octets(clean);
+    if (v4 != null) return v4[0] == 127;
+    final v6 = _tryParseIpv6Bytes(clean);
+    if (v6 != null && v6.length == 16) {
+      final isV6Loopback =
+          v6.sublist(0, 15).every((b) => b == 0) && v6[15] == 1;
+      if (isV6Loopback) return true;
+      final isV4Mapped = v6.sublist(0, 10).every((b) => b == 0) &&
+          v6[10] == 0xff &&
+          v6[11] == 0xff;
+      if (isV4Mapped && v6[12] == 127) return true;
+      final isV4Compat =
+          v6.sublist(0, 12).every((b) => b == 0) && v6[12] == 127;
+      if (isV4Compat) return true;
+    }
+    return false;
+  }
+
+  static bool isLoopbackUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.isEmpty) return false;
+    return isLoopbackHost(uri.host);
+  }
+
   static bool _isBlockedPrivateHost(String host) {
-    final clean = host.trim().toLowerCase().replaceAll(RegExp(r'^\[|\]$'), '');
+    final clean = _canonicalHost(host);
     if (clean.isEmpty) return true;
-    if (clean == 'localhost' || clean == '127.0.0.1' || clean == '::1') {
-      return false;
+    if (isLoopbackHost(clean)) {
+      // Allow canonical localhost/127.0.0.1/::1 only (reject subdomains like sub.localhost
+      // and non-canonical IPv4-mapped/compatible loopback forms).
+      return clean != 'localhost' && clean != '127.0.0.1' && clean != '::1';
     }
     if (clean.endsWith('.local') || clean.endsWith('.internal')) {
       return true;
     }
-    final parts = clean.split('.');
-    if (parts.length == 4) {
-      final octets = parts.map(int.tryParse).toList(growable: false);
-      if (octets.every((o) => o != null && o >= 0 && o <= 255)) {
-        final a = octets[0]!;
-        final b = octets[1]!;
-        if (a == 0 ||
-            a == 10 ||
-            a == 127 ||
-            (a == 169 && b == 254) ||
-            (a == 172 && b >= 16 && b <= 31) ||
-            (a == 192 && b == 168) ||
-            (a == 100 && (b & 0xC0) == 0x40) ||
-            a >= 224) {
-          return true;
-        }
-      }
+    // Reject obfuscated numeric/hex/octal IPv4 literals (e.g. 2130706433, 0x7f000001).
+    final labels = clean.split('.');
+    if (labels.every((l) =>
+        l.isNotEmpty &&
+        (RegExp(r'^[0-9]+$').hasMatch(l) ||
+            RegExp(r'^0x[0-9a-f]+$').hasMatch(l)))) {
+      final v4 = _tryParseIpv4Octets(clean);
+      if (v4 == null) return true;
+      return _isBlockedIpv4Octets(v4[0], v4[1], v4[2]);
     }
     if (clean.contains(':')) {
-      // Block link-local fe80::/10, ULA fc00::/7, unspecified ::, multicast ff00::/8
-      if (clean == '::' ||
-          clean.startsWith('fe8') ||
-          clean.startsWith('fe9') ||
-          clean.startsWith('fea') ||
-          clean.startsWith('feb') ||
-          clean.startsWith('fc') ||
-          clean.startsWith('fd') ||
-          clean.startsWith('ff')) {
+      final v6 = _tryParseIpv6Bytes(clean);
+      if (v6 == null || v6.length != 16) return true;
+      final isUnspecified = v6.every((b) => b == 0);
+      if (isUnspecified) return true;
+      final b0 = v6[0], b1 = v6[1], b2 = v6[2], b3 = v6[3];
+      // Multicast ff00::/8, ULA fc00::/7, link-local fe80::/10, site-local fec0::/10
+      if (b0 == 0xff ||
+          (b0 & 0xfe) == 0xfc ||
+          (b0 == 0xfe && (b1 & 0xc0) == 0x80) ||
+          (b0 == 0xfe && (b1 & 0xc0) == 0xc0)) {
+        return true;
+      }
+      // NAT64, 6to4, Teredo, documentation, discard, IPv4-compatible, IPv4-translated
+      final isNat64 = b0 == 0x00 &&
+          b1 == 0x64 &&
+          b2 == 0xff &&
+          b3 == 0x9b &&
+          (v6.sublist(4, 12).every((b) => b == 0) ||
+              (v6[4] == 0 && v6[5] == 1));
+      if (isNat64 ||
+          (b0 == 0x20 && b1 == 0x02) ||
+          (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) ||
+          (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8) ||
+          (b0 == 0x01 && b1 == 0x00 && v6.sublist(2, 8).every((b) => b == 0))) {
+        return true;
+      }
+      final isV4Compat = v6.sublist(0, 12).every((b) => b == 0);
+      final isV4Translated = v6.sublist(0, 8).every((b) => b == 0) &&
+          v6[8] == 0xff &&
+          v6[9] == 0xff &&
+          v6[10] == 0 &&
+          v6[11] == 0;
+      if (isV4Compat || isV4Translated) return true;
+      final isV4Mapped = v6.sublist(0, 10).every((b) => b == 0) &&
+          v6[10] == 0xff &&
+          v6[11] == 0xff;
+      if (isV4Mapped && _isBlockedIpv4Octets(v6[12], v6[13], v6[14])) {
         return true;
       }
     }

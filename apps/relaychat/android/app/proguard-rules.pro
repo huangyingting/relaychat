@@ -1,7 +1,12 @@
-# RelayChat Android R8 / ProGuard keep rules (Issue #40)
-
-# Keep RelayChat native plugins, services, receivers, and platform channel entrypoints
--keep class io.relaychat.app.** { *; }
+# RelayChat Android R8 / ProGuard keep rules (Issue #40, Alert #14/Tamper Hardening)
+# Keep ONLY manifest-declared Android entrypoints so internal security helpers
+# and cryptographic bridge methods are obfuscated by R8 instead of exposed verbatim.
+-keep public class io.relaychat.app.MainActivity { *; }
+-keep public class io.relaychat.app.RelayChatQrScannerActivity { *; }
+-keep public class io.relaychat.app.RelayChatMeshService { *; }
+-keep public class io.relaychat.app.RelayChatBackgroundSyncService { *; }
+-keep public class io.relaychat.app.RelayChatConnectionService { *; }
+-keep public class io.relaychat.app.RelayChatUnifiedPushReceiver { *; }
 
 # Keep Flutter embedding and plugin registration
 -keep class io.flutter.** { *; }

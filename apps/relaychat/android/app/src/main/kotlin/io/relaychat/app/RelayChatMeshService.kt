@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 /**
  * Persistent foreground service (`connectedDevice`) that keeps RelayMesh v1 /
@@ -22,7 +23,9 @@ import android.os.IBinder
 class RelayChatMeshService : Service() {
     private var powerReceiver: BroadcastReceiver? = null
     private var screenInteractive = true
-    private var lowBattery = false
+    private var batteryPercent = 100
+    private var charging = false
+    private var powerSaveMode = false
     private var lastAdaptiveMode: String? = null
 
     companion object {
@@ -30,6 +33,27 @@ class RelayChatMeshService : Service() {
         private const val NOTIF_ID = 42019
         const val ACTION_START = "io.relaychat.mesh.START"
         const val ACTION_STOP = "io.relaychat.mesh.STOP"
+
+        /**
+         * Resolves the power-optimal BLE radio profile for normal foreground mesh
+         * sessions (never overrides explicit emergency SOS mode):
+         * - `"background"` (4s scan / 26s sleep 13% duty cycle, `LOW_POWER`, `TX_POWER_LOW`)
+         *   whenever OS Battery Saver is enabled, the screen is locked, or unplugged
+         *   battery drops to <= 20%.
+         * - `"foreground"` (`BALANCED`, `TX_POWER_MEDIUM`) only when the screen is
+         *   actively on and power conditions allow.
+         */
+        fun resolveAdaptiveBleMode(
+            screenInteractive: Boolean,
+            batteryPercent: Int,
+            charging: Boolean,
+            powerSaveMode: Boolean
+        ): String = when {
+            powerSaveMode -> "background"
+            !charging && batteryPercent in 0..20 -> "background"
+            !screenInteractive -> "background"
+            else -> "foreground"
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, RelayChatMeshService::class.java).apply {
@@ -84,32 +108,45 @@ class RelayChatMeshService : Service() {
 
     private fun registerAdaptivePowerReceiver() {
         if (powerReceiver != null) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        screenInteractive = pm?.isInteractive ?: true
+        powerSaveMode = pm?.isPowerSaveMode ?: false
+        charging = bm?.isCharging ?: false
+        batteryPercent = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it in 0..100 } ?: 100
+
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
         }
         val rx = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_ON -> screenInteractive = true
                     Intent.ACTION_SCREEN_OFF -> screenInteractive = false
+                    PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                        val powerMgr = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        powerSaveMode = powerMgr?.isPowerSaveMode == true
+                    }
                     Intent.ACTION_BATTERY_CHANGED -> {
                         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
                         val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-                        val pct = if (level >= 0) (level * 100) / scale else 100
-                        lowBattery = pct < 15
+                        if (level >= 0) {
+                            batteryPercent = (level * 100) / scale
+                        }
+                        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                        charging = plugged != 0
                     }
                 }
-                // Map to RelayMeshBlePlugin modes:
-                // - "balanced" => LOW_POWER (battery < 15%)
-                // - "emergency" => BALANCED (screen locked)
-                // - "foreground" => LOW_LATENCY (screen active)
-                val adaptiveMode = when {
-                    lowBattery -> "balanced"
-                    !screenInteractive -> "emergency"
-                    else -> "foreground"
-                }
+                val adaptiveMode = resolveAdaptiveBleMode(
+                    screenInteractive = screenInteractive,
+                    batteryPercent = batteryPercent,
+                    charging = charging,
+                    powerSaveMode = powerSaveMode
+                )
                 if (adaptiveMode != lastAdaptiveMode) {
                     lastAdaptiveMode = adaptiveMode
                     RelayMeshBlePlugin.onAdaptivePowerProfileChanged(adaptiveMode)

@@ -217,11 +217,14 @@ class RelayChatDiagnosticsLog {
 
   /// Sends a strictly PII-free diagnostic/crash event to a user-configured
   /// self-hosted GlitchTip or Sentry instance ONLY when explicitly triggered.
+  /// Blocked when Tor/SOCKS5 proxy is active so direct Dart HTTP cannot leak WAN IP (Alert #7).
   static Future<bool> sendSentryEvent({
     required String dsn,
     required String summary,
     required List<String> entries,
+    bool proxyActive = false,
   }) async {
+    if (proxyActive) return false;
     final parsed = parseSelfHostedDsn(dsn);
     if (parsed == null) return false;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
@@ -255,9 +258,10 @@ class RelayChatDiagnosticsLog {
   static Future<bool> configureNativeCrashCapture({
     required bool enabled,
     required String dsn,
+    bool proxyActive = false,
   }) async {
-    final parsed = enabled ? parseSelfHostedDsn(dsn) : null;
-    if (!enabled || parsed == null) {
+    final parsed = (enabled && !proxyActive) ? parseSelfHostedDsn(dsn) : null;
+    if (!enabled || proxyActive || parsed == null) {
       if (Sentry.isEnabled) {
         try {
           await Sentry.close();

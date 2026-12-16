@@ -19,13 +19,24 @@ class RelayChatBackgroundSyncService : JobService() {
 
         fun schedulePeriodic(context: Context) {
             val js = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && js.getPendingJob(JOB_PERIODIC_ID) != null) {
+                return
+            }
             val comp = ComponentName(context, RelayChatBackgroundSyncService::class.java)
-            val info = JobInfo.Builder(JOB_PERIODIC_ID, comp)
+            val builder = JobInfo.Builder(JOB_PERIODIC_ID, comp)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(15L * 60L * 1000L)
                 .setPersisted(true)
-                .build()
-            runCatching { js.schedule(info) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                // 30-minute interval with 10-minute Doze flex window lets Android coalesce
+                // radio wakeups with OS maintenance windows (~50% fewer standby radio ramps).
+                builder.setPeriodic(30L * 60L * 1000L, 10L * 60L * 1000L)
+            } else {
+                builder.setPeriodic(30L * 60L * 1000L)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setRequiresBatteryNotLow(true)
+            }
+            runCatching { js.schedule(builder.build()) }
         }
 
         fun scheduleImmediate(context: Context) {

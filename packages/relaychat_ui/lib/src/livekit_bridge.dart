@@ -89,6 +89,12 @@ class RelayChatLiveKitBridge extends ChangeNotifier {
   }
 
   static String deriveEpochKeyMaterial(CallSessionView call) {
+    // Prefer dedicated domain-separated HKDF SFrame key derived inside Rust from
+    // `media_secret` (independent of public `keyFingerprint`, Alert #15).
+    final dedicated = call.sframeKeyB64?.trim() ?? '';
+    if (dedicated.isNotEmpty) {
+      return 'relaychat-sframe-v2:${call.callId}:${call.keyEpoch}:$dedicated';
+    }
     final cap = call.invitationCapability?.trim() ?? '';
     return 'relaychat-sframe-v1:${call.callId}:${call.keyEpoch}:${call.keyFingerprint}:$cap';
   }
