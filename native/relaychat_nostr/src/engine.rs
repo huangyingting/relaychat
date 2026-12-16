@@ -1274,8 +1274,8 @@ impl RelayChatEngine {
                     self.events.emit(
                         account_id,
                         acct.session_generation,
-                        "mlsWelcomeQuarantined",
-                        json!({"sender": &sender_hex, "reason": "unverified_sender"}),
+                        "permissionRequired",
+                        json!({"sender": &sender_hex, "reason": "mls_welcome_unverified_sender"}),
                     );
                     return Ok(());
                 }
