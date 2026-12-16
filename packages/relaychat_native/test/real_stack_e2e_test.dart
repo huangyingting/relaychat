@@ -177,14 +177,16 @@ void main() {
         final att = mediaMsg.attachments.first;
         expect(att.ciphertextSha256, isNotEmpty);
 
-        // Download back from real relaychatd Blossom and verify decrypted bytes.
+        // Download back from real relaychatd Blossom and verify at-rest RCAT1 encryption
+        // on disk + in-memory decrypted bytes (Alert #4).
         final downloaded = await ctrl.downloadAttachment(att.attachmentId);
         expect(downloaded, isNotNull);
         expect(downloaded!.localCachePath, isNotNull);
-        expect(
-          await File(downloaded.localCachePath!).readAsString(),
-          secretPayload,
-        );
+        final onDisk = await File(downloaded.localCachePath!).readAsBytes();
+        expect(utf8.decode(onDisk.take(5).toList()), 'RCAT1');
+        final decryptedBytes = await ctrl.readAttachmentBytes(att.attachmentId);
+        expect(decryptedBytes, isNotNull);
+        expect(utf8.decode(decryptedBytes!), secretPayload);
 
         // 4. Submit zero-PII diagnostics to real relaychatd & verify /v1/diagnostics/summary.
         final diagRes = await gw.submitDiagnostics(
