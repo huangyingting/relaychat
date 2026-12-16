@@ -1,6 +1,6 @@
 # RelayChat Documentation Hub · 文档总览
 
-Welcome to the systematic documentation for **RelayChat (微联)** (`v0.2.1`, application ID `io.relaychat.app`).
+Welcome to the systematic documentation for **RelayChat (微联)** (`v0.2.3`, application ID `io.relaychat.app`).
 
 Use the role-based map below to jump straight to the guide you need. Every local link in this documentation tree is continuously verified by `tools/validate_design.py`.
 
@@ -10,7 +10,7 @@ Use the role-based map below to jump straight to the guide you need. Every local
 
 | Badge | Meaning |
 | :--- | :--- |
-| **Current** | Maintained source of truth reflecting `v0.2.1` and `main` |
+| **Current** | Maintained source of truth reflecting `v0.2.3` and `main` |
 | **Reference** | Machine-validated protocol, OpenAPI, JSON Schema, and SQL contracts |
 
 ---
@@ -20,7 +20,7 @@ Use the role-based map below to jump straight to the guide you need. Every local
 | Audience | Recommended Starting Point |
 | :--- | :--- |
 | **End Users (终端用户)** | [End-User Guide (EN)](user-guide/README.md) · [用户使用指南 (简体中文)](user-guide/README.zh-CN.md) |
-| **App & Engine Developers (开发者)** | [Developer Getting Started](developer/getting-started.md) → [Build & Release Guide](developer/build-and-release.md) |
+| **App & Engine Developers (开发者)** | [Developer Getting Started](developer/getting-started.md) → [Engineering Best Practices & Lessons Learned](developer/engineering-best-practices.md) → [Build & Release Guide](developer/build-and-release.md) |
 | **Self-Hosters & Operators (运维与自托管)** | [Self-Hosting & Operations Guide](operations/deployment.md) |
 | **Architects & Protocol Engineers (架构师)** | [System Architecture (EN)](architecture/system-architecture.md) · [系统架构说明书 (简体中文)](architecture/system-architecture.zh-CN.md) · [Client Reactive Architecture & Design Considerations](architecture/client-reactive-and-design-considerations.md) |
 | **Security Reviewers (安全审计)** | [Security Model & Hardening Audit Summary](security/audit-summary.md) |
@@ -35,6 +35,7 @@ Use the role-based map below to jump straight to the guide you need. Every local
 
 ### 2. Developer & Release Engineering (`docs/developer/`) — **Current**
 - [Getting Started & Local Development](developer/getting-started.md) — Toolchain prerequisites, monorepo layout, local run workflows, and per-layer test/lint commands.
+- [Engineering Best Practices & Lessons Learned (工程实战经验指南)](developer/engineering-best-practices.md) — Battle-tested lessons and benchmarks across Flutter UI rendering, 10-pass mobile battery/radio/memory optimization, non-blocking FFI & Rust performance, 3-round mobile security hardening, anti-social-engineering UX design, and multi-platform CI/CD.
 - [Build, Packaging & Multi-Platform Release](developer/build-and-release.md) — Native library cross-compilation (`scripts/build_mobile_native.sh`), platform bundling (Android/iOS/Linux/macOS/Windows), artifact naming conventions, and GitHub Actions CI/CD.
 - [Client Host App Reference (`apps/relaychat/README.md`)](../apps/relaychat/README.md) — Platform host layout and native bundling details for `io.relaychat.app`.
 
